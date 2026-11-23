@@ -846,7 +846,7 @@ pub fn dim_image(rgb: &[u8], factor: f64, floor: u8) -> Vec<u8> {
     let floor_f = floor as f64;
     let content_min_f = CONTENT_MIN as f64;
 
-    for px in out.chunks_exact_mut(3) {
+    for px in out.as_chunks_mut::<3>().0 {
         let (r, g, b) = (px[0], px[1], px[2]);
         if r == 0 && g == 0 && b == 0 {
             continue;
@@ -1020,10 +1020,8 @@ mod tests {
         p.observe("studio1/1", "dec", Some(100.0), 4);
         assert_eq!(p.get("studio1/1", "dec", None), None);
 
-        let mut tick = 10u64;
-        for _ in 0..(HOLD + LEARN_N - 1) {
+        for tick in (10u64..).take(HOLD + LEARN_N - 1) {
             p.observe("studio1/1", "dec", Some(120.0), tick);
-            tick += 1;
         }
         let val = p.get("studio1/1", "dec", None).unwrap();
         assert!((val - 120.0).abs() < 1e-3);

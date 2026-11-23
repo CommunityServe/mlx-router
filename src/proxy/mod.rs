@@ -524,12 +524,14 @@ fn serve_dashboard(path: &str) -> Response<ProxyBody> {
     }
 }
 
-async fn read_json_control_body(req: Request<Incoming>) -> Result<Map<String, Value>, Response<ProxyBody>> {
+async fn read_json_control_body(
+    req: Request<Incoming>,
+) -> Result<Map<String, Value>, Box<Response<ProxyBody>>> {
     if req.headers().contains_key(http::header::TRANSFER_ENCODING) {
-        return Err(json_reply_close(
+        return Err(Box::new(json_reply_close(
             StatusCode::BAD_REQUEST,
             br#"{"error":"chunked body not supported"}"#,
-        ));
+        )));
     }
     let cl = req
         .headers()
@@ -537,42 +539,42 @@ async fn read_json_control_body(req: Request<Incoming>) -> Result<Map<String, Va
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<usize>().ok());
     let Some(cl) = cl else {
-        return Err(json_reply(
+        return Err(Box::new(json_reply(
             StatusCode::BAD_REQUEST,
             br#"{"error":"invalid content length"}"#,
-        ));
+        )));
     };
     if cl == 0 || cl > MAX_CONTROL_JSON_BYTES {
         if cl > MAX_CONTROL_JSON_BYTES {
-            return Err(json_reply_close(
+            return Err(Box::new(json_reply_close(
                 StatusCode::BAD_REQUEST,
                 br#"{"error":"invalid content length"}"#,
-            ));
+            )));
         }
-        return Err(json_reply(
+        return Err(Box::new(json_reply(
             StatusCode::BAD_REQUEST,
             br#"{"error":"invalid content length"}"#,
-        ));
+        )));
     }
     let Ok(collected) = req.into_body().collect().await else {
-        return Err(json_reply(
+        return Err(Box::new(json_reply(
             StatusCode::BAD_REQUEST,
             br#"{"error":"invalid json"}"#,
-        ));
+        )));
     };
     let bytes = collected.to_bytes();
     let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-        return Err(json_reply(
+        return Err(Box::new(json_reply(
             StatusCode::BAD_REQUEST,
             br#"{"error":"invalid json"}"#,
-        ));
+        )));
     };
     match val {
         Value::Object(map) => Ok(map),
-        _ => Err(json_reply(
+        _ => Err(Box::new(json_reply(
             StatusCode::BAD_REQUEST,
             br#"{"error":"expected json object"}"#,
-        )),
+        ))),
     }
 }
 
@@ -643,7 +645,7 @@ async fn handle_display_route(
                 }
                 let payload = match read_json_control_body(req).await {
                     Ok(p) => p,
-                    Err(resp) => return resp,
+                    Err(resp) => return *resp,
                 };
                 let Some(layout) = payload.get("layout").and_then(|v| v.as_str()) else {
                     return json_reply(
@@ -665,7 +667,7 @@ async fn handle_display_route(
                 }
                 let payload = match read_json_control_body(req).await {
                     Ok(p) => p,
-                    Err(resp) => return resp,
+                    Err(resp) => return *resp,
                 };
                 let Some(enabled) = payload.get("enabled").and_then(|v| v.as_bool()) else {
                     return json_reply(
@@ -681,7 +683,7 @@ async fn handle_display_route(
                 }
                 let payload = match read_json_control_body(req).await {
                     Ok(p) => p,
-                    Err(resp) => return resp,
+                    Err(resp) => return *resp,
                 };
                 return match display.ingest(&Value::Object(payload)) {
                     Ok(()) => json_reply(StatusCode::OK, br#"{"ok":true}"#),

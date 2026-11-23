@@ -37,7 +37,7 @@ impl Canvas {
         let len = width * height * 3;
         let mut buf = vec![0u8; len];
         if bg != (0, 0, 0) {
-            for px in buf.chunks_exact_mut(3) {
+            for px in buf.as_chunks_mut::<3>().0 {
                 px[0] = bg.0;
                 px[1] = bg.1;
                 px[2] = bg.2;
@@ -73,7 +73,7 @@ impl Canvas {
         for y in cy0..=cy1 {
             let row_start = (y as usize) * stride + (cx0 as usize) * 3;
             let row_end = (y as usize) * stride + (cx1 as usize + 1) * 3;
-            for px in self.buf[row_start..row_end].chunks_exact_mut(3) {
+            for px in self.buf[row_start..row_end].as_chunks_mut::<3>().0 {
                 px[0] = color.0;
                 px[1] = color.1;
                 px[2] = color.2;
