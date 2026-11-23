@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mlx-router"
+version = "0.1.0"
+description = "Sticky router, dashboard and pixel display for mlx-serve backends"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.scripts]
+mlx-router = "mlx_router.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["mlx_router*"]
+
+[tool.setuptools.package-data]
+mlx_router = ["dashboard/*"]

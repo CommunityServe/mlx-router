@@ -1,0 +1,39 @@
+{
+  "listen": "0.0.0.0:11234",
+  "title": "Studio cluster",
+  "api_key_env": "MLX_ROUTER_API_KEY",
+  "backends": [
+    {
+      "name": "S1",
+      "url": "http://127.0.0.1:11311",
+      "box": "studio1",
+      "mem_total_gb": 256
+    },
+    {
+      "name": "S2",
+      "url": "http://10.254.12.2:11312",
+      "box": "studio2",
+      "mem_total_gb": 256
+    }
+  ],
+  "request_log": {
+    "path": "~/.mlx-router/requests.jsonl",
+    "max_mb": 256
+  },
+  "display": {
+    "enabled": true,
+    "nodes": [
+      "studio1",
+      "studio2"
+    ],
+    "ingest_key_file": "~/.pxt_ingest_key",
+    "state_file": "~/.mlx-router/display.json",
+    "dim": "20:00-07:30@0.25",
+    "tz": "America/New_York",
+    "mirror": {
+      "enabled": false,
+      "url": "http://192.168.86.251:18100",
+      "key_file": "~/.pxt_relay_key"
+    }
+  }
+}
