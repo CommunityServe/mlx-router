@@ -1,124 +1,149 @@
 # mlx-router
 
-**A sticky, OpenAI- and Anthropic-compatible proxy, live web dashboard, and 128×64 pixel cluster display for [mlx-serve](https://github.com/ddalcu/mlx-serve) backends.**
+**Treat a cluster of Apple Silicon / [mlx-serve](https://github.com/ddalcu/mlx-serve) machines as one fast, resilient LLM endpoint.**
 
-- **Zero runtime dependencies** — Python 3.9+ standard library only (runs directly on stock macOS `/usr/bin/python3` 3.9.6 as well as Python 3.12+; no frontend build step, no CDN, no Pillow at runtime).
-- **Prefix-cache-aware sticky routing** — pins conversations by system + first user message and cache-variant hash, balances new sessions by least-inflight, and automatically retries/re-homes on GPU memory refusals.
-- **Real-time web dashboard (`/dashboard`)** — Overview, Backends (live 8 s token-rate & hardware charts, 5 m TTFT & prefix-cache hit tiles), Requests (router inflight/recent feed with bounded prompt tails + direct-to-server ring), and Display gallery.
-- **Built-in 128×64 pixel display** — renders all five [pixoticker](https://github.com/STRML/pixoticker) cluster layouts (`rows`, `cols`, `quad`, `spark`, `focus`) in pure Python with byte-for-byte parity, fed by `/ingest` node agents or the backend sampler, and optionally mirrored to a pixoticker relay or any ESP32 HTTP receiver.
+Point your coding agents, IDE plugins, and scripts at a single URL (`http://cluster:11234`). Behind that address, `mlx-router` spreads work across every healthy Mac in your cluster while keeping each conversation pinned to the machine holding its warm KV prefix cache—so multi-turn agent loops hit cached prefixes in milliseconds instead of re-prefilling 60k+ tokens on every turn.
+
+![mlx-router Overview dashboard showing 4 Mac Studio backends, 1m/5m/1h latency windows, and 60-minute cluster traffic](docs/images/dashboard-overview.png)
 
 ---
 
-## Architecture
+## Why you care
+
+Running multiple `mlx-serve` boxes today forces an ugly trade-off:
+- **Point every tool at one Mac** and the rest of your cluster sits idle while one box queues or OOMs.
+- **Put a generic round-robin proxy in front** and every turn of a coding agent lands on a different Mac, throwing away the KV prefix cache and paying a full cold prefill on every tool call.
+
+`mlx-router` gives you the best of both worlds with zero changes to your clients:
+
+- **One endpoint, OpenAI & Anthropic compatible** — Works out of the box with Claude Code (`/v1/messages`), OpenAI SDKs, Cursor, Aider, Codex, and `curl` (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`).
+- **Transparent KV-cache affinity** — Automatically pins each conversation to the backend holding its prefix cache by hashing the `system` prompt, first `user` message, and cache-affecting template parameters (`tools`, `reasoning_effort`, `response_format`, `enable_thinking`, etc.). Branching conversations get distinct `X-Session-Key` chains without clobbering sibling prefixes.
+- **Load-aware placement** — New conversations are placed on the healthy backend with the fewest inflight requests, keeping throughput balanced across the cluster as concurrent agents spin up.
+- **Automatic failover & memory-refusal re-homing** — Unreachable backends are marked down for 30 s while traffic shifts seamlessly. If a backend rejects a growing context due to GPU memory pressure (`400 memory_refused` / `no_memory`, or a mid-stream refusal), `mlx-router` transparently retries on a node with headroom and re-homes the sticky mapping instead of failing your agent mid-task.
+- **Full cluster observability** — Real-time token rates, 5-minute TTFT percentiles and prefix-cache hit rates, live inflight and recent requests with prompt tails, and even direct-to-server traffic that bypassed the router.
+
+---
+
+## How it works
 
 ```text
-  LLM clients & coding agents              pixostat node agents (each Mac)
-  (OpenAI / Anthropic / curl)              (GPU, mem, temp, watts, CPU, TP)
-              │                                           │
-              │ POST /v1/{chat/completions,messages,...}  │ POST /ingest (X-Api-Key)
-              ▼                                           ▼
-  ┌───────────────────────────────────────────────────────────────────────────┐
-  │                              mlx-router                                   │
-  │                                                                           │
-  │  Sticky Router & Proxy      Request Feed & Log      Backend Sampler       │
-  │  • LRU sticky table         • Inflight + recent     • 1 Hz /metrics.json  │
-  │  • Least-inflight pick      • Bounded prompt tail   • 8 s live-gauge TPS  │
-  │  • Memory-refusal re-home   • Direct-to-server ring • 5 m TTFT / hit rate │
-  │  • X-DS41-Request-Id        • 0600 JSONL rotation                         │
-  │                                                                           │
-  │  Web Dashboard (/dashboard)             128×64 Display Engine (/display)  │
-  │  • Overview / Backends / Requests /     • rows, cols, quad, spark, focus  │
-  │    Display tabs (light & dark)          • Learned peaks + night dimming   │
-  └───────────────┬──────────────────────────────────────────┬────────────────┘
-                  │                                          │
-                  │ HTTP/1.1 streaming relay                 │ POST /frame?fmt=888
-                  ▼                                          │ (24,576 B RGB888,
-        mlx-serve backends                                   │  on change only)
-    (S1/studio1, S2/studio2, ...)                            ▼
-                                                   pixoticker relay / ESP32
+  Claude Code · Cursor · Aider · OpenAI / Anthropic SDKs · curl
+                              │
+                              │  One URL: http://<router>:11234
+                              ▼
+                 ┌─────────────────────────┐
+                 │       mlx-router        │
+                 │                         │
+                 │  • Conversation key     │──▶ Warm sticky hit? Stay on same Mac
+                 │    + cache-variant hash │──▶ New session? Pick least-inflight Mac
+                 │  • Health & OOM retry   │──▶ Connect fail / memory refusal? Re-home
+                 │  • Live feed & sampler  │──▶ /dashboard, /stats.json, /backends.json
+                 └────┬───────┬───────┬────┘
+                      │       │       │  Unbuffered HTTP/1.1 SSE relay
+                      ▼       ▼       ▼  (stamps X-DS41-Request-Id & X-DS41-Group)
+                  studio1  studio2  studio3 ...
+                 mlx-serve mlx-serve mlx-serve
 ```
+
+- **Streaming safety**: Responses stream chunked without buffering. If a backend drops mid-stream, `mlx-router` closes the client socket without a terminating chunk (so the client sees a real error, never a silently truncated completion) and counts a `cut`; if the client hangs up early, it records `client_gone` without penalizing the backend.
+- **Explicit pinning when you need it**: Pass `X-DS41-Pin-Group: S2` to pin a benchmark or batch job to one backend (unknown names return `400`; unreachable pinned backends fail closed with `503`).
+- **Internal endpoint isolation**: `/v1/cache*` and `/v1/internal*` always return `404` and are never exposed through the proxy.
 
 ---
 
 ## Quickstart
 
-### 1. Install (or run from checkout)
+### 1. Configure your backends
 
-```bash
-# Editable install (exposes the `mlx-router` console script)
-pip install -e .
+Copy [`examples/router.json`](examples/router.json) and list your `mlx-serve` instances:
 
-# Or run directly without installing (Python 3.9+)
-python3 -m mlx_router --version
+```json
+{
+  "listen": "0.0.0.0:11234",
+  "title": "Mac Studio MLX Cluster",
+  "api_key_env": "MLX_ROUTER_API_KEY",
+  "backends": [
+    {"name": "S1", "url": "http://127.0.0.1:11311",  "box": "studio1", "mem_total_gb": 512},
+    {"name": "S2", "url": "http://10.254.12.2:11312", "box": "studio2", "mem_total_gb": 512}
+  ]
+}
 ```
 
-### 2. Configure & validate
-
-Copy [`examples/router.json`](examples/router.json), adjust your backend URLs/boxes, and validate strictly before starting:
+### 2. Validate and run
 
 ```bash
-cp examples/router.json router.json
+# Strict config validation (rejects typos / unknown keys with exact dotted path)
 python3 -m mlx_router -c router.json --check
-```
 
-`--check` validates every key, type, range, URL, timezone, and dim spec without binding a port (exit `0` on success, `2` on error).
-
-### 3. Run
-
-```bash
+# Start the router
 MLX_ROUTER_API_KEY="your-router-secret" python3 -m mlx_router -c router.json
 ```
 
-### 4. Verify & open the dashboard
+Or install the `mlx-router` CLI entrypoint with `pip install -e .`.
 
-- Open **`http://127.0.0.1:11234/dashboard`** (`GET /` redirects to `/dashboard`).
-- Smoke-test routing and inspect the sticky group header (`X-DS41-Group`):
+### 3. Point your clients at one URL
 
+**OpenAI SDK / compatible tools:**
+```bash
+export OPENAI_BASE_URL="http://127.0.0.1:11234/v1"
+export OPENAI_API_KEY="your-backend-or-router-key"
+```
+
+**Claude Code / Anthropic SDK:**
+```bash
+export ANTHROPIC_BASE_URL="http://127.0.0.1:11234"
+export ANTHROPIC_API_KEY="your-backend-or-router-key"
+```
+
+**Verify sticky routing with `curl`:**
 ```bash
 curl -i http://127.0.0.1:11234/v1/chat/completions \
   -H "Content-Type: application/json" \
-  -d '{
-    "model": "default",
-    "messages": [{"role": "user", "content": "Hello from mlx-router"}]
-  }'
+  -d '{"model":"default","messages":[{"role":"user","content":"Hello cluster"}]}'
 ```
+The response includes `X-DS41-Group: S1` (or whichever backend was picked). Subsequent turns in that conversation automatically return to the same backend to reuse its warm KV cache.
 
-Look for `X-DS41-Group: S1` in the response headers; repeating the same conversation routes back to `S1` to hit its warm KV prefix cache.
-
----
-
-## Core Capabilities
-
-### Sticky Routing & Failure Handling
-- **Conversation affinity**: Computes a SHA-256 conversation key from the `system` message(s) and first `user` message (or `prompt` prefix for completions), plus a message-chain and cache-variant hash (`tools`, `response_format`, `enable_thinking`, `reasoning_effort`, etc.) so branched conversations keep distinct `X-Session-Key` sessions.
-- **Least-inflight placement**: New keys go to the healthy backend with the fewest inflight requests (breaking ties deterministically). Backends whose TCP connect fails are marked down for 30 s while traffic shifts to remaining healthy backends.
-- **Memory-refusal retry & re-home**: If a backend returns a memory refusal (`400` with `memory_refused` / `no_memory` / `import_no_room`, or an SSE refusal), the router retries on another live backend and re-homes the sticky key; if all backends refuse, it returns the refusal and restores the prior mapping.
-- **Unbuffered streaming relay**: SSE streams pass through chunked without buffering. A mid-stream backend failure cuts the chunked response cleanly (no terminating `0\r\n\r\n`) and increments `cut`; client hangups increment `client_gone` without blaming the backend.
-- **Headers & pinning**: Every forwarded request is stamped with `X-DS41-Request-Id` (for `mlx-serve`'s `recent_requests` ring correlation) and responses carry `X-DS41-Group`. Clients may force a backend with `X-DS41-Pin-Group: <name>` (unknown group returns `400`; unavailable pinned group fails closed).
-- **Internal route isolation**: `/v1/cache*` and `/v1/internal*` always return `404` and are never forwarded.
-
-### Live Web Dashboard (`/dashboard`)
-Pure vanilla HTML/CSS/JS served straight from [`mlx_router/dashboard/`](mlx_router/dashboard/) with light/dark theme toggle (`Auto` / `Light` / `Dark`) and isolated per-panel error banners (a failing endpoint never stalls other tabs):
-
-| Tab | What it shows |
-|---|---|
-| **Overview** | Cluster title, uptime, inflight & routed totals, sticky keys/sessions, rolling `1m` / `5m` / `1h` latency & error windows, 1-hour traffic bar chart (`series_1h`), and per-backend status cards. |
-| **Backends** | HTML5 `<canvas>` live charts per backend (`decode_tps`, `prefill_tps`, `running`/`waiting`, GPU %, memory GB), 5-minute TTFT `p50`/`p90` & prefix-cache hit-rate tiles, and active sessions table. |
-| **Requests** | Live `inflight` + `recent` router requests alongside each backend's **Direct to mlx-serve** table (requests that bypassed the router). Expandable prompt tails stay open across refreshes; 401 triggers an inline API key drawer stored in `sessionStorage` with an in-memory fallback when storage is denied. |
-| **Display** | Live gallery of all 5 rendered 128×64 PNG layouts (`image-rendering: pixelated`). Click any tile to pin it (`POST /display/select`), toggle **Auto** rotation, toggle **Mirror** (`POST /display/mirror`) with delivery counters, and inspect live node metrics. Shows a clean disabled state when `display.enabled` is `false`. |
-
-### Built-in 128×64 Pixel Display & Mirroring
-When `display.enabled` is `true`, `mlx-router` runs a 1 Hz render loop over the first four `display.nodes`:
-- **Five layouts**: `rows`, `cols`, `quad`, `spark`, `focus` — or `"auto"` to rotate every `display.rotate_s` seconds.
-- **Color-coded metrics**: Cyan GPU (`G`), violet memory (`M`, red above 90%), blue CPU (`C`), green decode (`D`), amber prefill (`P`), neutral watts (`W`), white/amber/red temperature (`C`).
-- **Two data sources**: A fresh [`pixostat` agent](docs/agent-setup.md#2-pixostat-node-telemetry-agents-boardagentpy) report via `POST /ingest` wins whole for that node until `display.ttl_s` expires; otherwise `mlx-router` falls back to its backend sampler for the backend whose `box` matches the node name. Agent-only nodes (such as tensor-parallel workers) are supported seamlessly.
-- **Learned peaks & persistence**: Focus-view range bars learn each node's sustained peak (3-sample hold, 3-day half-life decay, keyed by node and TP width) and persist alongside the pinned layout and mirror toggle in `display.state_file` (written atomically).
-- **Night dimming (`display.dim` & `display.tz`)**: Optional `"HH:MM-HH:MM@LEVEL[:FLOOR]"` schedule (e.g. `"20:00-07:30@0.25"`, default floor `40`) evaluated in `display.tz`. Dimming applies **only to mirrored frames** — dashboard previews (`/display/frame.png`) and `/display/frame.rgb` are always full brightness.
-- **HTTP frame mirroring (`display.mirror`)**: Posts raw 24,576-byte RGB888 frames (`128 × 64 × 3`) to `<url>/frame?fmt=888` only when pixels change, attaching `X-Api-Key` from `key_file` when set. Redirects (`3xx`) are never followed.
+Open **`http://127.0.0.1:11234/dashboard`** to watch your cluster live.
 
 ---
 
-## CLI Reference
+## Live Cluster Dashboard
+
+`mlx-router` ships a built-in, four-tab dashboard at `/dashboard` (`GET /` redirects there) with light/dark theme support and isolated per-panel error banners.
+
+### Per-Backend Live Telemetry (`Backends`)
+Live decode & prefill throughput computed from `mlx-serve`'s live token gauges over an 8 s window (so rates read accurately mid-stream instead of dropping to zero until a request completes), alongside running/waiting queue depth, GPU utilization, memory footprint, 5-minute TTFT `p50`/`p90`, prefix-cache hit rate, and active sessions:
+
+![mlx-router Backends tab showing live decode/prefill charts, running/waiting queues, GPU and memory curves, TTFT p50/p90, and cache hit rate](docs/images/dashboard-backends.png)
+
+### Live Request Feed & Direct-to-Server Visibility (`Requests`)
+Watch every inflight and finished request across the cluster—including cached vs. total prompt tokens, TTFT, total duration, sticky session key, `moved from <group>` re-homing events, and expandable 500-character prompt tails that stay open across refreshes. Below the router table, **Direct to mlx-serve** surfaces requests that hit a backend directly without going through the router (for example, local evals or benchmark harnesses):
+
+![mlx-router Requests tab showing live inflight requests, sticky cache hits, moved-from notes, expanded prompt tail, and direct-to-server requests](docs/images/dashboard-requests.png)
+
+---
+
+## Optional: Built-in 128×64 Cluster Display & Hardware Mirroring
+
+When `"display": {"enabled": true}` is configured, `mlx-router` also drives a 128×64 cluster status board directly in the **Display** tab—and can optionally mirror live frames to a [pixoticker](https://github.com/STRML/pixoticker) LED matrix relay or any ESP32 driver accepting raw RGB888 over HTTP (`POST <url>/frame?fmt=888`).
+
+![mlx-router Display tab showing all five 128x64 pixel layouts across 4 Studios, mirror controls, and live node telemetry](docs/images/dashboard-display.png)
+
+- **Five layouts**: `rows`, `cols`, `quad`, `spark`, and `focus` (click any tile to pin it, or toggle **Auto** to rotate every `rotate_s` seconds).
+- **Sampler + agent telemetry**: Works out of the box from `mlx-router`'s own `/metrics.json` sampler, and upgrades seamlessly when [`pixostat` (`board/agent.py`)](docs/agent-setup.md#2-pixostat-node-telemetry-agents-boardagentpy) posts per-Mac GPU temp, system watts, CPU %, and tensor-parallel worker state to `POST /ingest`.
+- **Night dimming & learned peaks**: `display.dim` (`"HH:MM-HH:MM@LEVEL[:FLOOR]"`, evaluated in `display.tz`) dims mirrored hardware frames at night while keeping dashboard previews full brightness. Learned rate peaks, pinned layout, and mirror state persist atomically in `display.state_file`.
+
+---
+
+## Lightweight by Design
+
+- **Python 3.9+ standard library only at runtime** — Runs directly on macOS stock `/usr/bin/python3` (3.9.6) as well as Python 3.12+ with zero `pip` runtime dependencies, no Pillow required at runtime, no frontend build step, and no external CDN assets.
+- **Strict configuration validation** — Unknown keys fail fast at startup with their exact dotted path (`unknown config key: display.mirror.foo`), preventing silent typos in production.
+- **Graceful persistence** — `SIGTERM` / `SIGINT` cleanly flushes both `sticky.file` (preserving warm routing across router restarts) and `display.state_file`.
+
+---
+
+## CLI & Configuration Reference
 
 ```text
 python3 -m mlx_router [-c CONFIG] [--check] [--version]
@@ -126,19 +151,11 @@ python3 -m mlx_router [-c CONFIG] [--check] [--version]
 
 | Flag | Description |
 |---|---|
-| `-c`, `--config PATH` | Path to the JSON configuration file (required unless `--version`). |
-| `--check` | Parse and strictly validate the config, print summary, and exit `0` (`2` on error). |
+| `-c`, `--config PATH` | Path to JSON configuration file (required unless `--version`). |
+| `--check` | Validate config strictly, print backend count & bind address, and exit `0` (`2` on error). |
 | `--version` | Print `mlx-router <version>` and exit `0`. |
 
-Sending `SIGTERM` or `SIGINT` triggers a graceful shutdown that flushes `sticky.file` and `display.state_file`.
-
----
-
-## Configuration Reference
-
-`mlx-router` uses **strict validation**: any unknown key raises a `ConfigError` naming its exact dotted path (e.g. `unknown config key: display.mirror.foo` or `unknown config key: backends[0].extra`).
-
-All keys and their defaults (from [`mlx_router/config.py`](mlx_router/config.py)):
+All configuration keys with their defaults (from [`mlx_router/config.py`](mlx_router/config.py)):
 
 ```json
 {
@@ -191,43 +208,37 @@ All keys and their defaults (from [`mlx_router/config.py`](mlx_router/config.py)
 }
 ```
 
-### Field Notes
-- **Router API key precedence**: Non-empty env var named by `api_key_env` → stripped contents of `api_key_file` → `None` (no key configured). Secrets are never printed to logs, URLs, `/stats.json`, or unauthenticated `/display/state.json`.
-- **`backends[]`**: Non-empty list with unique `name` and valid `http://` or `https://` `url`. `box` links a backend to `GET /metrics.json?node=<box>` and fallback display metrics; `mem_total_gb` enables memory-percentage rendering from sampler data.
-- **`sticky.file`**: When set, saves the sticky LRU table atomically every 60 s and on shutdown, reloading on restart.
-- **`request_log.path`**: Writes one JSON line per finished `POST` (mode `0600`, rotates to `.1` above `max_mb`) and seeds `/requests.json` on startup.
-- **`sampler`**: Polls `/metrics.json` on each backend in a background thread with a per-fetch timeout of `interval_s`. Live decode/prefill rates come from `gauges.generation_tokens_live` and `gauges.prefill_tokens_live` over an 8 s window so rates stay non-zero mid-stream; 5-minute TTFT percentiles and cache hit rate automatically reset on server restart.
+- **Router API key precedence**: Non-empty env var named by `api_key_env` → stripped contents of `api_key_file` → `None`. Secrets are never printed to logs, URLs, `/stats.json`, or unauthenticated `/display/state.json`.
+- **`backends[].box` & `mem_total_gb`**: Links each backend to `GET /metrics.json?node=<box>` and fallback display metrics.
+- **`request_log.path`**: Optional `0600` JSONL log (rotates to `.1` above `max_mb`) that seeds `/requests.json` on startup.
 
 ---
 
-## HTTP Surface & Auth Model
+## HTTP API & Auth Model
 
-### Feed Auth
-Protected telemetry and control endpoints use **feed auth**:
+Protected inspection and control routes use **feed auth**:
 - **Loopback peers** (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/8`) are admitted automatically.
-- **Remote peers** must send `Authorization: Bearer <router-key>` or `X-Api-Key: <router-key>` (compared in constant time). With no router key configured, only loopback is admitted.
+- **Remote peers** must send `Authorization: Bearer <router-key>` or `X-Api-Key: <router-key>` (constant-time). Without a configured router key, only loopback is admitted.
 
 > [!WARNING]
-> **Same-host reverse proxy caveat:** Feed auth inspects the TCP socket peer address (`client_address[0]`) and ignores `X-Forwarded-For`. Placing nginx, Caddy, or Tailscale Serve on the **same host** makes every proxied request arrive from `127.0.0.1`/`::1`, granting loopback feed auth to all external callers. See [docs/deploy.md](docs/deploy.md#3-reverse-proxy-caveats-x-forwarded-for-warning) before fronting `mlx-router` with a reverse proxy.
-
-### Route Table
+> **Same-host reverse proxy caveat:** Feed auth checks the TCP peer address (`client_address[0]`) and ignores `X-Forwarded-For`. Fronting `mlx-router` with nginx, Caddy, or Tailscale Serve on the **same host** makes every external caller arrive from `127.0.0.1`/`::1` (loopback). See [docs/deploy.md](docs/deploy.md#3-reverse-proxy-caveats-x-forwarded-for-warning) for safe deployment patterns.
 
 | Method & Path | Auth | Behavior |
 |---|---|---|
 | `GET /` | open | `302` redirect to `/dashboard`. |
-| `GET /health` | open | `200 {"status":"ok"}` if any backend answers `/health`, else `503`. |
-| `GET /stats.json` | open | Router title, uptime, sticky keys/sessions, `1m`/`5m`/`1h` windows, `series_1h`, per-backend counters. |
-| `GET /backends.json` | open | Sampler snapshot (`latest`, `series`, `window_5m`, `sessions`). Never includes `recent_requests`. |
-| `GET /requests.json?limit=N` | feed auth | `{now, inflight, recent, seeded, direct}` including bounded `prompt_tail` and direct-to-server rows. |
-| `GET /metrics.json?node=BOX` | open (partial) | Proxies `/metrics.json` from the backend whose `box` is `BOX` (`404` unknown, `503` unreachable). Strips `recent_requests` unless caller has feed auth. Bare `/metrics.json` forwards normally. |
-| `GET /dashboard`, `/dashboard/<file>` | open | Serves dashboard assets (`html`, `js`, `css`). Traversal attempts return `404`. |
-| `GET /display/state.json` | open (partial) | Display layout, rotation, dim factor, node states, mirror counters (`mirror.url` & `mirror.last_error` only with feed auth). |
-| `GET /display/frame.png?layout=` | open | 128×64 PNG (undimmed, cached per tick & layout; `400` on unknown layout). |
-| `GET /display/frame.rgb?layout=` | open | Raw 24,576-byte RGB888 frame (undimmed). |
-| `POST /display/select` | feed auth or ingest key | `{"layout": "auto" \| "rows" \| "cols" \| "quad" \| "spark" \| "focus"}`. |
-| `POST /display/mirror` | feed auth | `{"enabled": true \| false}`. |
-| `POST /layout` | `X-Api-Key` == ingest key | Alias of `/display/select` for existing pixoticker board scripts (refused when no ingest key is configured). |
-| `POST /ingest` | `X-Api-Key` == ingest key | Accepts `pixostat` agent JSON (refused when no ingest key is configured). |
+| `GET /health` | open | `200 {"status":"ok"}` when any backend answers `/health`, else `503`. |
+| `GET /stats.json` | open | Cluster uptime, sticky keys/sessions, `1m`/`5m`/`1h` windows, `series_1h`, per-backend counters. |
+| `GET /backends.json` | open | Live sampler snapshot (`latest`, `series`, `window_5m`, `sessions`). Never includes `recent_requests`. |
+| `GET /requests.json?limit=N` | feed auth | `{now, inflight, recent, seeded, direct}` with bounded `prompt_tail` and direct-to-server rows. |
+| `GET /metrics.json?node=BOX` | open (partial) | Proxies `/metrics.json` for backend `BOX` (`404` unknown, `503` down); strips `recent_requests` unless feed auth. |
+| `GET /dashboard`, `/dashboard/<file>` | open | Serves static dashboard assets (`html`, `js`, `css`); path traversal returns `404`. |
+| `GET /display/state.json` | open (partial) | Display state & mirror status (`mirror.url` & `mirror.last_error` only with feed auth). |
+| `GET /display/frame.png?layout=` | open | 128×64 undimmed PNG (`400` invalid layout). |
+| `GET /display/frame.rgb?layout=` | open | Raw 24,576-byte undimmed RGB888 frame. |
+| `POST /display/select` | feed auth or ingest key | Pin layout (`"auto"` or `"rows"`/`"cols"`/`"quad"`/`"spark"`/`"focus"`). |
+| `POST /display/mirror` | feed auth | Toggle hardware frame mirroring (`{"enabled": true \| false}`). |
+| `POST /layout` | `X-Api-Key` == ingest key | Alias of `/display/select` for pixoticker scripts (refused if no ingest key configured). |
+| `POST /ingest` | `X-Api-Key` == ingest key | Accepts `pixostat` agent telemetry JSON (refused if no ingest key configured). |
 | `/display/*`, `/ingest`, `/layout` (display off) | — | Always `404`, **never forwarded** to backends. |
 | `/v1/cache*`, `/v1/internal*` | — | Always `404`, **never forwarded** to backends. |
 | Any other path | backend auth | Forwarded to selected backend with `X-DS41-Request-Id` and response `X-DS41-Group`. |
@@ -236,45 +247,21 @@ Protected telemetry and control endpoints use **feed auth**:
 
 ## Guides & Documentation
 
-- **[Agent Setup Guide](docs/agent-setup.md)** — Connecting AI coding agents & OpenAI/Anthropic SDKs, setting up `pixostat` (`board/agent.py`) Mac telemetry daemons, and an automated agent runbook for provisioning & verifying `mlx-router`.
-- **[Production Deployment Guide](docs/deploy.md)** — Key generation & `0600` permissions, macOS `launchd` service plist, reverse-proxy security rules, shadow deployment beside `ds41-router.py`, and ESP32/pixoticker relay mirroring.
-- **[Example Configuration](examples/router.json)** — Ready-to-adapt two-Studio config with request logging, night dimming, and relay mirroring.
-- **[v1 Design & Contracts](docs/plan.md)** — Module ownership, data schemas, and verification gates.
+- **[Agent Setup Guide](docs/agent-setup.md)** — Connecting Claude Code, Cursor, OpenAI/Anthropic SDKs, setting up `pixostat` (`board/agent.py`) Mac LaunchDaemons, and a complete automated setup runbook.
+- **[Production Deployment Guide](docs/deploy.md)** — `0600` secret files, macOS `launchd` service plist, reverse-proxy security rules, shadow deployment alongside `ds41-router.py`, and ESP32/pixoticker relay mirroring.
+- **[Example Configuration](examples/router.json)** — Two-Studio starter config with request logging, night dimming, and relay mirroring.
+- **[Architecture & Contracts](docs/plan.md)** — Module boundaries, schemas, and verification gates.
 
 ---
 
 ## Development & Testing
 
-Run the full test suite (unit tests, 60 byte-for-byte golden display parity tests, static & Node VM dashboard checks, and live subprocess E2E tests) on Python 3.9 and 3.12:
-
 ```bash
-# macOS stock Python 3.9
+# Run full suite on macOS stock Python 3.9
 /usr/bin/python3 -m unittest discover -s tests -v
 
-# Python 3.12+
+# Run full suite on Python 3.12+
 python3.12 -m unittest discover -s tests -v
 ```
 
-### Regenerating display golden fixtures
-Golden `.rgb` fixtures in [`tests/fixtures/display/`](tests/fixtures/display/) are generated against pinned pixoticker commit `7dca062da807bb26c5f3e7f80ae1b11d4dabb602` using Pillow (dev-only; runtime & tests require zero Pillow):
-
-```bash
-python3 tests/fixtures/display/make_golden.py --pixoticker-dir /path/to/pixoticker
-```
-
-### Package layout
-
-```text
-mlx_router/
-  __main__.py, cli.py   CLI entrypoint (`python3 -m mlx_router`)
-  config.py, util.py    strict JSON schema validation, loopback/secret/atomic helpers
-  server.py             wires config -> Router, Sampler, DisplayService, HTTP server
-  router.py, sticky.py  sticky LRU routing, refusal re-homing, 1m/5m/1h stats & persistence
-  proxy.py              HTTP/1.1 route table, streaming relay, static dashboard serving
-  feed.py, auth.py      RequestLog, RequestFeed, bounded prompt_tail, UsageTail, feed_allowed
-  direct.py             parallel direct-to-server recent_requests cache
-  sampler.py            1 Hz /metrics.json sampler, live-gauge Rates, 5m windows
-  display/              pure-Python 128x64 canvas, PNG encoder, 5 layouts, board, peaks, dimmer, sink
-  dashboard/            vanilla HTML/CSS/JS live dashboard (no build step, no CDN)
-tests/                  unit tests, stubs, 60 golden RGB fixtures, and full E2E subprocess suite
-```
+The test suite covers unit tests, 60 byte-for-byte golden display parity fixtures (regenerable via `tests/fixtures/display/make_golden.py` using Pillow), static + Node VM dashboard checks, and live subprocess E2E tests.
