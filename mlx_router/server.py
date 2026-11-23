@@ -166,6 +166,7 @@ def create_server(cfg: dict[str, Any], *, api_key: Optional[str] = None) -> AppS
     if sticky_file:
         sticky_store = StickyStore(router, os.path.expanduser(sticky_file))
         sticky_store.load()
+        router.sticky_store = sticky_store
 
     sampler = BackendSampler(
         backends,

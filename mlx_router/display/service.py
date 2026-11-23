@@ -22,15 +22,18 @@ _NUMERIC_INGEST_FIELDS = (
 ) + RATE_FIELDS
 
 
-def _atomic_write_json(path: str, data: dict) -> None:
-    expanded = os.path.expanduser(path)
-    parent = os.path.dirname(os.path.abspath(expanded))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    tmp = f"{expanded}.{os.getpid()}.{threading.get_ident()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f)
-    os.replace(tmp, expanded)
+try:
+    from mlx_router.util import atomic_write_json as _atomic_write_json
+except ImportError:
+    def _atomic_write_json(path: str, data: dict) -> None:
+        expanded = os.path.expanduser(path)
+        parent = os.path.dirname(os.path.abspath(expanded))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp = f"{expanded}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, expanded)
 
 
 class DisplayService:

@@ -1128,9 +1128,9 @@
         return;
       }
       if (!res.ok) throw new Error("HTTP " + res.status);
-      const data = await res.json();
+      await res.json();
       setBanner("display", null);
-      renderDisplay(data);
+      await pollDisplay();
     } catch (err) {
       setBanner("display", "Layout selection failed (" + err.message + ")");
     }
@@ -1151,9 +1151,9 @@
         return;
       }
       if (!res.ok) throw new Error("HTTP " + res.status);
-      const data = await res.json();
+      await res.json();
       setBanner("display", null);
-      renderDisplay(data);
+      await pollDisplay();
     } catch (err) {
       setBanner("display", "Mirror toggle failed (" + err.message + ")");
     }

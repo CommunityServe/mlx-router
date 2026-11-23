@@ -525,6 +525,9 @@ class Handler(BaseHTTPRequestHandler):
         if path in ROUTES and "POST" not in ROUTES[path]:
             return self.reject_method_not_allowed(ROUTES[path], True)
 
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            return self.reply(400, b'{"error":"chunked request body not supported"}', "application/json")
         raw_cl = self.headers.get("Content-Length")
         cl = 0 if raw_cl is None else int_or_none(raw_cl)
         if cl is None or cl < 0:

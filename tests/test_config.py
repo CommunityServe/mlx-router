@@ -237,6 +237,12 @@ class TestConfig(unittest.TestCase):
         with self.assertRaises(ConfigError):
             validate_config({"display": {"layout": "grid"}})
 
+        with self.assertRaises(ConfigError):
+            validate_config({"display": {"enabled": True, "nodes": []}})
+        # Empty nodes is still allowed when display is disabled
+        cfg_disabled = validate_config({"display": {"enabled": False, "nodes": []}})
+        self.assertEqual(cfg_disabled["display"]["nodes"], [])
+
         for good_dim in (None, "20:00-07:30@0.25", "00:00-23:59@1.0:40", "9:00-17:00@0.5:0"):
             cfg = validate_config({"display": {"dim": good_dim}})
             self.assertEqual(cfg["display"]["dim"], good_dim)

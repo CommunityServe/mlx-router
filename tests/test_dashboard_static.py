@@ -361,6 +361,8 @@ buildStubTree();
 
 let reqCall = 0;
 let displayEnabled = false;
+let displayLayout = "auto";
+let mirrorEnabled = false;
 let posted = [];
 const fetchCalls = [];
 
@@ -443,38 +445,30 @@ async function fakeFetch(url, opts) {
       async json() {
         return {
           layouts: ["rows", "cols", "quad", "spark", "focus"],
-          layout: "auto", current: "quad", rotate_s: 15, tick_s: 1, dim_factor: 1.0,
+          layout: displayLayout, current: displayLayout === "auto" ? "quad" : displayLayout, rotate_s: 15, tick_s: 1, dim_factor: 1.0,
           nodes: [{ name: "studio1", state: "LIVE", source: "sampler", age: 0.4, gpu: 78, mem: 50, dec: 44.2, pre: 310.5, temp: null, watts: null, cpu: null, tp: null }],
-          mirror: { enabled: false, sent: 2, last_sent_at: 999, last_ok: true, url: "http://relay.local", last_error: null },
+          mirror: { enabled: mirrorEnabled, sent: mirrorEnabled ? 3 : 2, last_sent_at: 999, last_ok: true, url: "http://relay.local", last_error: null },
         };
       },
     };
   }
   if (url === "/display/select") {
     posted.push({ url, body: JSON.parse(opts.body) });
-    const chosen = JSON.parse(opts.body).layout;
+    displayLayout = JSON.parse(opts.body).layout;
     return {
       ok: true, status: 200,
       async json() {
-        return {
-          layouts: ["rows", "cols", "quad", "spark", "focus"],
-          layout: chosen, current: chosen === "auto" ? "rows" : chosen, rotate_s: 15, tick_s: 1, dim_factor: 1.0,
-          nodes: [], mirror: { enabled: false, sent: 2, last_ok: true },
-        };
+        return { ok: true, layout: displayLayout, current: displayLayout === "auto" ? "quad" : displayLayout };
       },
     };
   }
   if (url === "/display/mirror") {
     posted.push({ url, body: JSON.parse(opts.body) });
-    const en = JSON.parse(opts.body).enabled;
+    mirrorEnabled = JSON.parse(opts.body).enabled;
     return {
       ok: true, status: 200,
       async json() {
-        return {
-          layouts: ["rows", "cols", "quad", "spark", "focus"],
-          layout: "auto", current: "rows", rotate_s: 15, tick_s: 1, dim_factor: 1.0,
-          nodes: [], mirror: { enabled: en, sent: 3, last_ok: true, url: "relay-host", last_error: "none" },
-        };
+        return { ok: true, enabled: mirrorEnabled };
       },
     };
   }
@@ -550,20 +544,26 @@ sandbox.window.document = sandbox.document;
   assert.strictEqual(tiles.length, 5);
   assert(tiles[0].querySelector("img.pixel-frame").src.includes("/display/frame.png?layout=rows"));
 
-  // Click a tile -> POST /display/select
+  // Click a tile -> POST /display/select and re-polls /display/state.json preserving nodes
   await byId.get("display-gallery").trigger("click", { target: tiles[1] });
-  await new Promise(r => setTimeout(r, 10));
+  await new Promise(r => setTimeout(r, 15));
   assert.deepStrictEqual(posted[0], { url: "/display/select", body: { layout: "cols" } });
+  assert(byId.get("display-nodes-table").children.length > 0, "nodes table preserved after select");
 
   // Click Auto -> POST /display/select {"layout": "auto"}
   await byId.get("display-auto-btn").trigger("click");
-  await new Promise(r => setTimeout(r, 10));
+  await new Promise(r => setTimeout(r, 15));
   assert.deepStrictEqual(posted[1], { url: "/display/select", body: { layout: "auto" } });
 
-  // Click Mirror -> POST /display/mirror
+  // Click Mirror twice -> POST /display/mirror true then false (proves full state re-fetched)
   await byId.get("display-mirror-btn").trigger("click");
-  await new Promise(r => setTimeout(r, 10));
+  await new Promise(r => setTimeout(r, 15));
   assert.deepStrictEqual(posted[2], { url: "/display/mirror", body: { enabled: true } });
+  assert.strictEqual(byId.get("display-mirror-btn").dataset.enabled, "1");
+  await byId.get("display-mirror-btn").trigger("click");
+  await new Promise(r => setTimeout(r, 15));
+  assert.deepStrictEqual(posted[3], { url: "/display/mirror", body: { enabled: false } });
+  assert.strictEqual(byId.get("display-mirror-btn").dataset.enabled, "0");
 
   // Toggle theme
   await byId.get("theme-toggle").trigger("click");

@@ -224,6 +224,8 @@ def validate_config(raw: dict[str, Any]) -> dict[str, Any]:
     nodes = display["nodes"]
     if not isinstance(nodes, list) or any(not isinstance(n, str) or not n.strip() for n in nodes):
         raise ConfigError("display.nodes must be a list of non-empty strings")
+    if display["enabled"] and not nodes:
+        raise ConfigError("display.nodes must not be empty when display.enabled is true")
     if display["layout"] not in VALID_LAYOUTS:
         raise ConfigError(
             f"display.layout {display['layout']!r} must be one of {sorted(VALID_LAYOUTS)}"
