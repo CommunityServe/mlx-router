@@ -1,1 +1,2606 @@
 //! Live TP1 <-> TP4 SwitchController state machine (owned by V2-U7).
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures_util::future::join_all;
+use serde_json::{json, Value};
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::cluster::admission::{AdmissionQueue, ReqKind};
+use crate::cluster::internal::{drained_clean, valid_mode_report};
+use crate::types::{unix_now_s, BackendSpec, InternalApi, ModeReport, SwitcherConfig};
+
+/// Default `tp4.floor_mib` when `layout_dir/tp4.floor_mib` is absent.
+pub const TP4_DEFAULT_FLOOR_MIB: u64 = 16384;
+/// Default formation epoch deadline (ms).
+pub const FORMATION_DEADLINE_MS: u64 = 1900;
+/// Poll grace added past formation epoch deadline (seconds).
+pub const FORMATION_POLL_GRACE_S: f64 = 0.1;
+
+const OK_STATES: [&str; 3] = ["idle", "released", "aborted"];
+const TRANSIENT_STATES: [&str; 4] = ["draining", "forming", "aborting", "releasing"];
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Clock abstraction returning monotonic-style seconds (`f64`).
+pub type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
+
+/// Default monotonic clock (starts at `1.0` so `0.0` deadlines are always in the past).
+pub fn default_clock() -> Clock {
+    let start = Instant::now();
+    Arc::new(move || 1.0 + start.elapsed().as_secs_f64())
+}
+
+/// Host callbacks decoupling `SwitchController` from `RouterCore`/`Mover`/`Layout` internals.
+pub trait SwitchHost: Send + Sync {
+    fn total_inflight(&self) -> u64 {
+        0
+    }
+
+    fn take_generation_peak(&self) -> u64 {
+        0
+    }
+
+    fn is_borrowed_or_drained(&self, _backend_name: &str) -> bool {
+        false
+    }
+
+    fn is_backend_down(&self, _backend_name: &str) -> bool {
+        false
+    }
+
+    fn mark_backend_down(&self, _backend_name: &str) {}
+
+    fn invalidate_prompt_credits(&self, _backend_names: &[String]) {}
+
+    fn preimport(&self, _leader: &BackendSpec, _budget_s: f64) -> Value {
+        json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0})
+    }
+
+    fn log_event(&self, event: Value) {
+        if let Ok(line) = serde_json::to_string(&event) {
+            println!("{line}");
+        }
+    }
+}
+
+/// Default no-op host logging structured JSON events to stdout.
+#[derive(Debug, Default)]
+pub struct DefaultSwitchHost;
+
+impl SwitchHost for DefaultSwitchHost {}
+
+/// Tuning overrides for `SwitchController` (defaults match `ds41-router.py:2835-2838`).
+#[derive(Debug, Clone)]
+pub struct SwitchTuning {
+    pub drain_s: f64,
+    pub down_s: f64,
+    pub abort_silent_s: f64,
+    pub preimport_s: f64,
+    pub poll_s: f64,
+    pub skew_ms: f64,
+    pub miss_limit: u64,
+    pub pin_fails: usize,
+    pub pin_window_s: f64,
+    pub formation_deadline_ms: u64,
+}
+
+impl Default for SwitchTuning {
+    fn default() -> Self {
+        Self {
+            drain_s: 1.0,
+            down_s: 2.0,
+            abort_silent_s: 2.0,
+            preimport_s: 10.0,
+            poll_s: 1.0,
+            skew_ms: 150.0,
+            miss_limit: 3,
+            pin_fails: 3,
+            pin_window_s: 600.0,
+            formation_deadline_ms: FORMATION_DEADLINE_MS,
+        }
+    }
+}
+
+/// Non-reentrant state protected by `std::sync::Mutex` (never held across `.await`).
+pub struct SwitchInner {
+    pub mode: String,
+    pub n: u64,
+    pub since: f64,
+    pub phase_state: String,
+    pub phase_since: Option<f64>,
+    pub switch_n: Option<u64>,
+    pub n_loaded: bool,
+    pub last_attempt: u64,
+    pub max_seen: u64,
+    pub adopted: bool,
+    pub reports: HashMap<String, ModeReport>,
+    pub misses: HashMap<String, u64>,
+    pub supported: HashMap<String, Option<bool>>,
+    pub last_poll_ok: HashMap<String, bool>,
+    pub poll_status: HashMap<String, u16>,
+    pub offsets_ms: HashMap<String, Option<f64>>,
+    pub recovery_needed: HashSet<String>,
+    pub abort_since: HashMap<String, f64>,
+    pub backoff_until: f64,
+    pub calm_until: f64,
+    pub idle_since: Option<f64>,
+    pub drain_since: Option<f64>,
+    pub drain_retry_at: f64,
+    pub concurrent: bool,
+    pub failures: Vec<f64>,
+    pub pin_persisted: bool,
+    pub unwritten_pin: Option<Value>,
+    pub switches_up: u64,
+    pub switches_down: u64,
+    pub aborts: u64,
+    pub failed_count: u64,
+    pub skipped_count: u64,
+    pub mixed_falls: u64,
+    pub restarts_ordered: u64,
+    pub history: VecDeque<Value>,
+    pub generation: u64,
+    pub prompt_waiters: usize,
+}
+
+impl SwitchInner {
+    fn new(backends: &[BackendSpec]) -> Self {
+        let mut misses = HashMap::new();
+        let mut supported = HashMap::new();
+        let mut last_poll_ok = HashMap::new();
+        for b in backends {
+            misses.insert(b.name.clone(), 0);
+            supported.insert(b.name.clone(), None);
+            last_poll_ok.insert(b.name.clone(), false);
+        }
+        Self {
+            mode: "tp1".to_string(),
+            n: 0,
+            since: unix_now_s(),
+            phase_state: "idle".to_string(),
+            phase_since: None,
+            switch_n: None,
+            n_loaded: false,
+            last_attempt: 0,
+            max_seen: 0,
+            adopted: false,
+            reports: HashMap::new(),
+            misses,
+            supported,
+            last_poll_ok,
+            poll_status: HashMap::new(),
+            offsets_ms: HashMap::new(),
+            recovery_needed: HashSet::new(),
+            abort_since: HashMap::new(),
+            backoff_until: 0.0,
+            calm_until: 0.0,
+            idle_since: None,
+            drain_since: None,
+            drain_retry_at: 0.0,
+            concurrent: false,
+            failures: Vec::new(),
+            pin_persisted: false,
+            unwritten_pin: None,
+            switches_up: 0,
+            switches_down: 0,
+            aborts: 0,
+            failed_count: 0,
+            skipped_count: 0,
+            mixed_falls: 0,
+            restarts_ordered: 0,
+            history: VecDeque::with_capacity(10),
+            generation: 0,
+            prompt_waiters: 0,
+        }
+    }
+
+    fn floor(&self) -> u64 {
+        self.switch_n.unwrap_or(0)
+    }
+
+    fn next_n(&self) -> u64 {
+        self.floor().max(self.last_attempt).max(self.max_seen) + 1
+    }
+}
+
+/// Live TP1 <-> TP4 SwitchController.
+pub struct SwitchController {
+    backends: Vec<BackendSpec>,
+    layout_dir: PathBuf,
+    config: SwitcherConfig,
+    tuning: SwitchTuning,
+    members: BTreeMap<String, Vec<String>>,
+    leader_name: String,
+    internal: Arc<dyn InternalApi>,
+    admission: Arc<AdmissionQueue>,
+    host: Arc<dyn SwitchHost>,
+    clock: Clock,
+    inner: Mutex<SwitchInner>,
+    tick_lock: AsyncMutex<()>,
+}
+
+impl SwitchController {
+    /// Construct a new `SwitchController`.
+    pub fn new(
+        backends: Vec<BackendSpec>,
+        layout_dir: impl Into<PathBuf>,
+        config: SwitcherConfig,
+        members: BTreeMap<String, Vec<String>>,
+        internal: Arc<dyn InternalApi>,
+        admission: Arc<AdmissionQueue>,
+        host: Arc<dyn SwitchHost>,
+    ) -> Self {
+        let leader_name = config
+            .leader
+            .clone()
+            .filter(|l| backends.iter().any(|b| b.name == *l))
+            .unwrap_or_else(|| {
+                backends
+                    .first()
+                    .map(|b| b.name.clone())
+                    .unwrap_or_else(|| "S1".to_string())
+            });
+        let inner = SwitchInner::new(&backends);
+        Self {
+            backends,
+            layout_dir: layout_dir.into(),
+            config,
+            tuning: SwitchTuning::default(),
+            members,
+            leader_name,
+            internal,
+            admission,
+            host,
+            clock: default_clock(),
+            inner: Mutex::new(inner),
+            tick_lock: AsyncMutex::new(()),
+        }
+    }
+
+    /// Override clock (primarily for deterministic testing).
+    pub fn with_clock(mut self, clock: Clock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Override low-level switch timeouts/tuning (primarily for testing).
+    pub fn with_tuning(mut self, tuning: SwitchTuning) -> Self {
+        self.tuning = tuning;
+        self
+    }
+
+    /// Configured TP4 leader backend name.
+    pub fn leader_name(&self) -> &str {
+        &self.leader_name
+    }
+
+    /// Current `(mode, N)` tuple.
+    pub fn layout_mode_n(&self) -> (String, u64) {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (inner.mode.clone(), inner.n)
+    }
+
+    /// Box name for a backend (first configured `members[name]`, else `b.box_name`).
+    pub fn box_of(&self, b: &BackendSpec) -> String {
+        if let Some(boxes) = self.members.get(&b.name) {
+            if let Some(first) = boxes.first() {
+                if !first.is_empty() {
+                    return first.clone();
+                }
+            }
+        }
+        if !b.box_name.is_empty() {
+            b.box_name.clone()
+        } else {
+            b.name.clone()
+        }
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.layout_dir.join(name)
+    }
+
+    fn pin_on_disk(&self) -> bool {
+        match std::fs::metadata(self.path("switch.pinned")) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true, // Unreadable marker still blocks switching.
+        }
+    }
+
+    /// True if `switch.on` exists and switching is not pinned.
+    pub fn switch_on(&self) -> bool {
+        let unwritten = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .unwritten_pin
+            .is_some();
+        !unwritten && self.path("switch.on").exists() && !self.pin_on_disk()
+    }
+
+    fn switch_on_with_inner(&self, inner: &SwitchInner) -> bool {
+        inner.unwritten_pin.is_none() && self.path("switch.on").exists() && !self.pin_on_disk()
+    }
+
+    fn any_borrowed_or_drained(&self) -> bool {
+        let borrows = read_all_borrows(&self.layout_dir);
+        self.backends.iter().any(|b| {
+            self.host.is_borrowed_or_drained(&b.name)
+                || self.path(&format!("drain.{}", b.name)).exists()
+                || borrows.contains(&b.name)
+        })
+    }
+
+    fn box_blocked(&self, b: &BackendSpec, borrows: &HashSet<String>) -> bool {
+        let box_name = self.box_of(b);
+        self.host.is_borrowed_or_drained(&b.name)
+            || self.path(&format!("drain.{}", b.name)).exists()
+            || borrows.contains(&b.name)
+            || self.path(&format!("restart.{box_name}")).exists()
+            || self.host.is_backend_down(&b.name)
+    }
+
+    /// Load `layout_dir/switch.n` once if not yet loaded.
+    pub fn load_switch_n(&self) {
+        {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.n_loaded {
+                return;
+            }
+        }
+        let mut error = None;
+        let loaded = match std::fs::read_to_string(self.path("switch.n")) {
+            Ok(text) => match text.trim().parse::<u64>() {
+                Ok(val) => Some(val),
+                Err(e) => {
+                    error = Some(format!("parse error: {e}"));
+                    None
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(0),
+            Err(e) => {
+                error = Some(format!("read error: {e}"));
+                None
+            }
+        };
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.n_loaded {
+                return;
+            }
+            inner.switch_n = loaded;
+            inner.n_loaded = true;
+            inner.generation = inner.generation.saturating_add(1);
+        }
+        self.admission.notify_all();
+        if let Some(err) = error {
+            self.host.log_event(json!({
+                "ts": unix_now_s(),
+                "event": "switch_n_unreadable",
+                "level": "error",
+                "error": err,
+            }));
+        }
+    }
+
+    /// Persist `n` atomically with `0600` permissions to `layout_dir/switch.n` BEFORE sending any `N`.
+    pub fn write_switch_n(&self, n: u64) -> bool {
+        let p = self.path("switch.n");
+        if let Err(e) = write_atomic_with_mode(&p, &format!("{n}\n"), 0o600) {
+            self.host.log_event(json!({
+                "ts": unix_now_s(),
+                "event": "switch_n_write_failed",
+                "level": "error",
+                "error": e,
+            }));
+            return false;
+        }
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.switch_n != Some(n) {
+                inner.switch_n = Some(n);
+                inner.generation = inner.generation.saturating_add(1);
+            }
+        }
+        self.admission.notify_all();
+        true
+    }
+
+    fn box_open_inner(inner: &SwitchInner, leader_name: &str, miss_limit: u64, b: &BackendSpec) -> bool {
+        let Some(rep) = inner.reports.get(&b.name) else {
+            return false;
+        };
+        let misses = inner.misses.get(&b.name).copied().unwrap_or(0);
+        if misses >= miss_limit || rep.quarantined || !rep.admitting {
+            return false;
+        }
+        if inner.mode == "tp4" {
+            b.name == leader_name
+                && rep.mode == "tp4"
+                && rep.state == "formed"
+                && rep.role == "leader"
+        } else {
+            rep.mode == "tp1"
+                && OK_STATES.contains(&rep.state.as_str())
+                && rep.high_water >= inner.floor()
+        }
+    }
+
+    /// True if backend is currently open according to its mode report (or legacy fallback).
+    pub fn mode_open(&self, backend_name: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(b) = self.backends.iter().find(|b| b.name == backend_name) else {
+            return false;
+        };
+        match inner.supported.get(backend_name).copied().flatten() {
+            Some(true) => Self::box_open_inner(&inner, &self.leader_name, self.tuning.miss_limit, b),
+            Some(false) => {
+                inner.mode == "tp1"
+                    && (!self.switch_on_with_inner(&inner)
+                        || inner.poll_status.get(backend_name).copied() == Some(404))
+            }
+            None => false,
+        }
+    }
+
+    /// True if router admission allows forwarding to `backend_name`.
+    pub fn admits(&self, backend_name: &str) -> bool {
+        !self.admission.hold_active() && self.mode_open(backend_name)
+    }
+
+    /// True if `backend_name` is open for recovery traffic.
+    pub fn recovery_open(&self, backend_name: &str, check_cooldown: bool) -> bool {
+        let mode_open = self.mode_open(backend_name);
+        let polled = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.last_poll_ok.get(backend_name).copied().unwrap_or(false)
+                || (inner.supported.get(backend_name).copied().flatten() == Some(false)
+                    && inner.poll_status.get(backend_name).copied() == Some(404))
+        };
+        polled && mode_open && (!check_cooldown || !self.host.is_backend_down(backend_name))
+    }
+
+    /// True if backend is a TP4 follower (so cannot serve peer-fetch exports).
+    pub fn is_follower(&self, backend_name: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.mode != "tp4" || backend_name == self.leader_name {
+            return false;
+        }
+        match inner.reports.get(backend_name) {
+            None => true,
+            Some(rep) => rep.mode == "tp4",
+        }
+    }
+
+    /// True while a backend is mid-attempt and no box can take a turn.
+    pub fn stalled_for_switch(&self) -> bool {
+        let any_admitted = self.backends.iter().any(|b| self.admits(&b.name));
+        if any_admitted {
+            return false;
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.reports.iter().any(|(name, rep)| {
+            TRANSIENT_STATES.contains(&rep.state.as_str())
+                && inner.misses.get(name).copied().unwrap_or(0) < self.tuning.miss_limit
+        })
+    }
+
+    /// Check whether any condition currently blocks TP1 -> TP4 step-up.
+    pub fn up_blocker(
+        &self,
+        inner: &SwitchInner,
+        total_inflight: u64,
+        switch_on: bool,
+        any_borrowed_or_drained: bool,
+    ) -> Option<&'static str> {
+        if inner.prompt_waiters > 0 || self.admission.active_prompt_reason().is_some() {
+            return Some("prompt");
+        }
+        if inner.switch_n.is_none() || !switch_on {
+            return Some("off");
+        }
+        let now = (self.clock)();
+        if now < inner.backoff_until {
+            return Some("backoff");
+        }
+        if now < inner.calm_until {
+            return Some("calm");
+        }
+        if any_borrowed_or_drained {
+            return Some("box");
+        }
+        let borrows = read_all_borrows(&self.layout_dir);
+        for b in &self.backends {
+            if inner.supported.get(&b.name).copied().flatten() != Some(true)
+                || !inner.last_poll_ok.get(&b.name).copied().unwrap_or(false)
+                || !Self::box_open_inner(inner, &self.leader_name, self.tuning.miss_limit, b)
+            {
+                return Some("state");
+            }
+            if self.box_blocked(b, &borrows) {
+                return Some("box");
+            }
+        }
+        if total_inflight > 0 {
+            return Some("busy");
+        }
+        None
+    }
+
+    /// Convenience helper computing `up_blocker` from current state.
+    pub fn current_up_blocker(&self) -> Option<&'static str> {
+        let total_inflight = self.host.total_inflight();
+        let any_borrowed_or_drained = self.any_borrowed_or_drained();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let switch_on = self.switch_on_with_inner(&inner);
+        self.up_blocker(&inner, total_inflight, switch_on, any_borrowed_or_drained)
+    }
+
+    /// Check TP4 -> TP1 step-down triggers.
+    pub fn down_reason(
+        &self,
+        prompt_reason: Option<&str>,
+        switch_on: bool,
+        any_borrowed_or_drained: bool,
+        concurrent: bool,
+    ) -> Option<String> {
+        if let Some(r) = prompt_reason {
+            return Some(r.to_string());
+        }
+        if !switch_on {
+            return Some("switch.on removed".to_string());
+        }
+        if any_borrowed_or_drained {
+            return Some("borrow".to_string());
+        }
+        if concurrent {
+            return Some("concurrency".to_string());
+        }
+        None
+    }
+
+    /// Read `layout_dir/tp4.max_prompt_tokens` (`None` if absent, `Some(0)` fail-closed if unreadable).
+    pub fn prompt_limit(&self) -> Option<usize> {
+        match self.read_prompt_limit() {
+            Ok(v) => v,
+            Err(err) => {
+                self.host.log_event(json!({
+                    "ts": unix_now_s(),
+                    "event": "prompt_limit_unreadable",
+                    "level": "error",
+                    "error": err,
+                }));
+                Some(0)
+            }
+        }
+    }
+
+    /// Read `layout_dir/tp4.max_prompt_tokens` with explicit parse/IO error reporting.
+    pub fn read_prompt_limit(&self) -> Result<Option<usize>, String> {
+        match std::fs::read_to_string(self.path("tp4.max_prompt_tokens")) {
+            Ok(text) => text
+                .trim()
+                .parse::<usize>()
+                .map(Some)
+                .map_err(|e| format!("invalid tp4.max_prompt_tokens: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("unreadable tp4.max_prompt_tokens: {e}")),
+        }
+    }
+
+    /// Read `layout_dir/tp4.floor_mib`, defaulting to `config.tp4_floor_mib` (16384 MiB).
+    pub fn read_floor_mib(&self) -> Result<u64, String> {
+        match std::fs::read_to_string(self.path("tp4.floor_mib")) {
+            Ok(text) => text
+                .trim()
+                .parse::<u64>()
+                .map_err(|e| format!("invalid tp4.floor_mib: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let default = if self.config.tp4_floor_mib > 0 {
+                    self.config.tp4_floor_mib
+                } else {
+                    TP4_DEFAULT_FLOOR_MIB
+                };
+                Ok(default)
+            }
+            Err(e) => Err(format!("unreadable tp4.floor_mib: {e}")),
+        }
+    }
+
+    /// Return TP1-only reason if `uncached_tokens` exceeds `limit`.
+    pub fn tp1_only_reason(&self, uncached_tokens: usize, limit: Option<usize>) -> Option<String> {
+        let lim = limit?;
+        if uncached_tokens > lim {
+            Some(format!("prompt_limit:{uncached_tokens}>{lim}"))
+        } else {
+            None
+        }
+    }
+
+    /// Hold TP1 step-up for `calm_s` (e.g. after an ablated TP1 request).
+    pub fn stay_tp1(&self) {
+        let target = (self.clock)() + self.config.calm_s;
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if target > inner.calm_until {
+            inner.calm_until = target;
+        }
+    }
+
+    /// Mark recovery finished for `backend_name`.
+    pub fn finish_recovery(&self, backend_name: &str) {
+        if !self.recovery_open(backend_name, false) {
+            return;
+        }
+        if self.admission.hold_active() || self.host.is_backend_down(backend_name) {
+            return;
+        }
+        let removed = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.abort_since.remove(backend_name);
+            inner.recovery_needed.remove(backend_name)
+        };
+        if removed {
+            self.admission.notify_all();
+        }
+    }
+
+    /// Poll a single backend's `/v1/internal/mode` without holding any lock across `.await`.
+    pub async fn poll_one(&self, b: &BackendSpec) {
+        let sent = unix_now_s();
+        let (status, rep_val, _err) = self
+            .internal
+            .call(
+                b,
+                "GET",
+                "/v1/internal/mode",
+                None,
+                Duration::from_millis(500),
+            )
+            .await;
+        let recv = unix_now_s();
+
+        let parsed = if status == 200 {
+            rep_val.as_ref().and_then(valid_mode_report)
+        } else {
+            None
+        };
+
+        let mut invalidate_credit = false;
+        let auth_error;
+        let notify;
+
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_hw_n = inner.reports.get(&b.name).map(|r| (r.n, r.high_water));
+            let prev_poll_status = inner.poll_status.get(&b.name).copied();
+            let prev_poll_ok = inner.last_poll_ok.get(&b.name).copied().unwrap_or(false);
+
+            auth_error = matches!(status, 401 | 403) && prev_poll_status != Some(status);
+            inner.poll_status.insert(b.name.clone(), status);
+            inner.last_poll_ok.insert(b.name.clone(), parsed.is_some());
+
+            if let Some(norm) = parsed {
+                if let Some((pn, phw)) = prev_hw_n {
+                    if norm.n < pn || norm.high_water < phw {
+                        invalidate_credit = true;
+                    }
+                }
+                inner.supported.insert(b.name.clone(), Some(true));
+                inner.misses.insert(b.name.clone(), 0);
+                inner.max_seen = inner.max_seen.max(norm.n).max(norm.high_water);
+
+                if TRANSIENT_STATES.contains(&norm.state.as_str()) && !self.admission.hold_active() {
+                    inner.recovery_needed.insert(b.name.clone());
+                } else if norm.mode == "tp1"
+                    && OK_STATES.contains(&norm.state.as_str())
+                    && !norm.quarantined
+                {
+                    inner.abort_since.remove(&b.name);
+                }
+
+                let offset = norm
+                    .clock_ms
+                    .map(|c| ((c as f64 - ((sent + recv) / 2.0) * 1000.0) * 10.0).round() / 10.0);
+                inner.offsets_ms.insert(b.name.clone(), offset);
+                inner.reports.insert(b.name.clone(), norm);
+                notify = true;
+            } else {
+                if prev_poll_ok {
+                    invalidate_credit = true;
+                }
+                if status != 200 && inner.supported.get(&b.name).copied().flatten() != Some(true) {
+                    inner.supported.insert(b.name.clone(), Some(false));
+                }
+                let miss = inner.misses.entry(b.name.clone()).or_insert(0);
+                *miss = miss.saturating_add(1);
+                notify = true;
+            }
+        }
+
+        if invalidate_credit {
+            self.host.invalidate_prompt_credits(std::slice::from_ref(&b.name));
+        }
+        if notify || invalidate_credit {
+            self.admission.notify_all();
+        }
+        if auth_error {
+            self.host.log_event(json!({
+                "ts": unix_now_s(),
+                "event": "switch_mode_auth_error",
+                "level": "error",
+                "box": self.box_of(b),
+                "status": status,
+            }));
+        }
+    }
+
+    /// Poll all backends concurrently.
+    pub async fn poll_all(&self) {
+        self.load_switch_n();
+        let futs = self.backends.iter().map(|b| self.poll_one(b));
+        join_all(futs).await;
+    }
+
+    async fn command(
+        &self,
+        b: &BackendSpec,
+        cmd: &str,
+        payload: Option<Value>,
+        timeout: Duration,
+    ) -> (u16, Option<Value>) {
+        if cmd == "abort" {
+            let now = (self.clock)();
+            let new_target = {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let inserted = inner.recovery_needed.insert(b.name.clone());
+                inner.abort_since.entry(b.name.clone()).or_insert(now);
+                inner.aborts = inner.aborts.saturating_add(1);
+                inserted
+            };
+            if new_target {
+                self.admission.notify_all();
+            }
+        }
+        let path = format!("/v1/internal/{cmd}");
+        let (status, obj, _) = self
+            .internal
+            .call(b, "POST", &path, payload.as_ref(), timeout)
+            .await;
+        if status == 400 {
+            self.host.log_event(json!({
+                "ts": unix_now_s(),
+                "event": "switch_command_error",
+                "level": "error",
+                "box": self.box_of(b),
+                "command": cmd,
+                "status": status,
+                "reason": obj,
+            }));
+        }
+        (status, obj)
+    }
+
+    /// Quiesce persistent RDMA QPs on all backends before `drain`/`form` (`tp4`/`join`) (Carbon finding #4).
+    ///
+    /// Best-effort: `404` / `501` / errors on unmodified `mlx-serve` are ignored.
+    async fn quiesce_rdma_all(&self) {
+        let timeout = Duration::from_secs_f64(self.tuning.drain_s.clamp(0.1, 2.0));
+        let futs = self.backends.iter().map(|b| async move {
+            let (status, _val, _err) = self
+                .internal
+                .call(b, "POST", "/v1/cache/rdma/quiesce", Some(&json!({})), timeout)
+                .await;
+            (b.name.clone(), status)
+        });
+        let _ = join_all(futs).await;
+    }
+
+    fn set_layout(&self, mode: &str, n: Option<u64>, preserve_leader: bool) {
+        let to_invalidate: Vec<String> = if preserve_leader {
+            self.backends
+                .iter()
+                .filter(|b| b.name != self.leader_name)
+                .map(|b| b.name.clone())
+                .collect()
+        } else {
+            self.backends.iter().map(|b| b.name.clone()).collect()
+        };
+        self.host.invalidate_prompt_credits(&to_invalidate);
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.mode = mode.to_string();
+            if let Some(new_n) = n {
+                inner.n = new_n;
+            }
+            inner.since = unix_now_s();
+            inner.generation = inner.generation.saturating_add(1);
+        }
+        self.admission.notify_all();
+    }
+
+    fn set_phase(&self, state: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.phase_state = state.to_string();
+        inner.phase_since = if state == "idle" {
+            None
+        } else {
+            Some(unix_now_s())
+        };
+    }
+
+    fn adopt(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.adopted {
+            return;
+        }
+        let has_tp4 = inner.reports.values().any(|r| r.mode == "tp4");
+        let ready = self.backends.iter().all(|b| {
+            inner.reports.contains_key(&b.name)
+                || inner.misses.get(&b.name).copied().unwrap_or(0) >= self.tuning.miss_limit
+                || (!has_tp4 && inner.supported.get(&b.name).copied().flatten() == Some(false))
+        });
+        if !ready {
+            return;
+        }
+        inner.adopted = true;
+        let reps: Vec<&ModeReport> = match self
+            .backends
+            .iter()
+            .map(|b| inner.reports.get(&b.name))
+            .collect::<Option<Vec<_>>>()
+        {
+            Some(v) => v,
+            None => return,
+        };
+        let ns: HashSet<u64> = reps.iter().map(|r| r.n).collect();
+        if ns.len() != 1 {
+            return;
+        }
+        let n = reps[0].n;
+        let shaped = reps.iter().all(|r| r.mode == "tp4" && r.state == "formed");
+        let roles_ok = self.backends.iter().zip(reps.iter()).all(|(b, r)| {
+            let expected = if b.name == self.leader_name {
+                "leader"
+            } else {
+                "follower"
+            };
+            r.role == expected
+        });
+        if shaped && roles_ok && Self::tp4_fault_inner(&inner, &self.backends, &self.leader_name, self.tuning.miss_limit, n, |b| self.box_of(b)).is_none() {
+            inner.mode = "tp4".to_string();
+            inner.n = n;
+            inner.since = unix_now_s();
+            inner.generation = inner.generation.saturating_add(1);
+            drop(inner);
+            self.admission.notify_all();
+            self.host.log_event(json!({
+                "ts": unix_now_s(),
+                "event": "layout_adopted",
+                "mode": "tp4",
+                "N": n,
+            }));
+        }
+    }
+
+    fn tp4_fault_inner<'a, F>(
+        inner: &SwitchInner,
+        backends: &[BackendSpec],
+        leader_name: &str,
+        miss_limit: u64,
+        n: u64,
+        box_of: F,
+    ) -> Option<String>
+    where
+        F: Fn(&BackendSpec) -> String + 'a,
+    {
+        for b in backends {
+            let misses = inner.misses.get(&b.name).copied().unwrap_or(0);
+            let Some(rep) = inner.reports.get(&b.name) else {
+                return Some(format!("mixed: {} missing", box_of(b)));
+            };
+            if misses >= miss_limit {
+                return Some(format!("mixed: {} missing", box_of(b)));
+            }
+            if rep.quarantined {
+                return Some(format!("mixed: {} quarantined", box_of(b)));
+            }
+            let expected_role = if b.name == leader_name {
+                "leader"
+            } else {
+                "follower"
+            };
+            if (
+                rep.mode.as_str(),
+                rep.n,
+                rep.state.as_str(),
+                rep.role.as_str(),
+            ) != ("tp4", n, "formed", expected_role)
+            {
+                return Some(format!(
+                    "mixed: {} reports {}/{} N={}",
+                    box_of(b),
+                    rep.mode,
+                    rep.state,
+                    rep.n
+                ));
+            }
+        }
+        None
+    }
+
+    fn tp4_fault(&self, n: Option<u64>) -> Option<String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let target_n = n.unwrap_or(inner.n);
+        Self::tp4_fault_inner(
+            &inner,
+            &self.backends,
+            &self.leader_name,
+            self.tuning.miss_limit,
+            target_n,
+            |b| self.box_of(b),
+        )
+    }
+
+    fn record_failure(&self, reason: &str) {
+        let now = (self.clock)();
+        let pin_to_write = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner
+                .failures
+                .retain(|&t| now - t <= self.tuning.pin_window_s);
+            inner.failures.push(now);
+            inner.backoff_until = now + self.config.backoff_s;
+            inner.failed_count = inner.failed_count.saturating_add(1);
+            if inner.failures.len() < self.tuning.pin_fails {
+                None
+            } else {
+                Some(json!({
+                    "since": unix_now_s(),
+                    "reason": format!(
+                        "{} failures in {} s: {reason}",
+                        inner.failures.len(),
+                        self.tuning.pin_window_s as u64
+                    ),
+                }))
+            }
+        };
+
+        if let Some(pin) = pin_to_write {
+            let pin_text = pin.to_string();
+            match write_atomic_with_mode(&self.path("switch.pinned"), &pin_text, 0o600) {
+                Ok(()) => {
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let changed = inner.unwritten_pin.is_some();
+                    inner.pin_persisted = true;
+                    inner.unwritten_pin = None;
+                    if changed {
+                        drop(inner);
+                        self.admission.notify_all();
+                    }
+                }
+                Err(e) => {
+                    {
+                        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                        let changed = inner.unwritten_pin.is_none();
+                        inner.pin_persisted = false;
+                        inner.unwritten_pin = Some(pin.clone());
+                        if changed {
+                            drop(inner);
+                            self.admission.notify_all();
+                        }
+                    }
+                    self.host.log_event(json!({
+                        "ts": unix_now_s(),
+                        "event": "switch_pin_write_failed",
+                        "level": "error",
+                        "error": e,
+                    }));
+                }
+            }
+            if let Err(e) = std::fs::remove_file(self.path("switch.on")) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    self.host.log_event(json!({
+                        "ts": unix_now_s(),
+                        "event": "switch_off_failed",
+                        "level": "error",
+                        "error": e.to_string(),
+                    }));
+                }
+            }
+            self.host.log_event(json!({
+                "ts": unix_now_s(),
+                "event": "switch_pinned",
+                "level": "error",
+                "since": pin["since"],
+                "reason": pin["reason"],
+            }));
+        }
+    }
+
+    async fn abort_all(&self, n: u64, own: bool) {
+        let targets: Vec<(BackendSpec, u64)> = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            self.backends
+                .iter()
+                .map(|b| {
+                    let use_n = if own {
+                        inner
+                            .reports
+                            .get(&b.name)
+                            .map(|r| if r.n > 0 { r.n } else { n })
+                            .unwrap_or(n)
+                    } else {
+                        n
+                    };
+                    (b.clone(), use_n)
+                })
+                .collect()
+        };
+        let timeout = Duration::from_secs_f64(self.tuning.drain_s.max(0.1));
+        let futs = targets
+            .into_iter()
+            .map(|(b, use_n)| async move { self.command(&b, "abort", Some(json!({"n": use_n})), timeout).await });
+        let _ = join_all(futs).await;
+    }
+
+    pub fn order_restart(&self, b: &BackendSpec, reason: &str, n: u64) -> bool {
+        let box_name = self.box_of(b);
+        self.host.invalidate_prompt_credits(std::slice::from_ref(&b.name));
+        let path = self.path(&format!("restart.{box_name}"));
+        let content = format!("ts={}\nn={n}\nreason={reason}\n", unix_now_s() as u64);
+        match write_atomic_if_absent(&path, &content) {
+            Ok(true) => {
+                {
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.restarts_ordered = inner.restarts_ordered.saturating_add(1);
+                }
+                self.host.log_event(json!({
+                    "ts": unix_now_s(),
+                    "event": "restart_ordered",
+                    "box": box_name,
+                    "reason": reason,
+                    "N": n,
+                }));
+                true
+            }
+            Ok(false) => false,
+            Err(e) => {
+                self.host.log_event(json!({
+                    "ts": unix_now_s(),
+                    "event": "restart_order_failed",
+                    "box": box_name,
+                    "error": e,
+                }));
+                false
+            }
+        }
+    }
+
+    async fn fall_mixed(&self, reason: &str) {
+        let n = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let n = inner.n;
+            for b in &self.backends {
+                inner.recovery_needed.insert(b.name.clone());
+            }
+            inner.mixed_falls = inner.mixed_falls.saturating_add(1);
+            n
+        };
+        self.set_layout("tp1", None, false);
+        self.record_failure(reason);
+        self.host.log_event(json!({
+            "ts": unix_now_s(),
+            "event": "switch_failed",
+            "level": "warn",
+            "N": n,
+            "reason": reason,
+        }));
+        self.abort_all(n, true).await;
+    }
+
+    /// Notify controller that the TP4 leader stalled (called by `ProgressWatchdog`).
+    pub async fn leader_stalled_async(&self, reason: &str) {
+        let _guard = self.tick_lock.lock().await;
+        let (mode, n) = self.layout_mode_n();
+        if mode != "tp4" {
+            return;
+        }
+        if let Some(leader) = self.backends.iter().find(|b| b.name == self.leader_name) {
+            self.order_restart(leader, &format!("leader_stall: {reason}"), n);
+        }
+        self.fall_mixed(&format!("mixed: leader stall: {reason}")).await;
+    }
+
+    /// Synchronous entry point compatible with `ClusterApi::leader_stalled`.
+    pub fn leader_stalled(self: &Arc<Self>, reason: &str) {
+        let (mode, n) = self.layout_mode_n();
+        if mode != "tp4" {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let me = Arc::clone(self);
+            let reason_owned = reason.to_string();
+            handle.spawn(async move {
+                me.leader_stalled_async(&reason_owned).await;
+            });
+        } else {
+            if let Some(leader) = self.backends.iter().find(|b| b.name == self.leader_name) {
+                self.order_restart(leader, &format!("leader_stall: {reason}"), n);
+            }
+            {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                for b in &self.backends {
+                    inner.recovery_needed.insert(b.name.clone());
+                }
+                inner.mixed_falls = inner.mixed_falls.saturating_add(1);
+            }
+            self.set_layout("tp1", None, false);
+            self.record_failure(&format!("mixed: leader stall: {reason}"));
+        }
+    }
+
+    async fn fence(&self) {
+        let late: Vec<(BackendSpec, u64)> = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let floor = inner.floor();
+            self.backends
+                .iter()
+                .filter_map(|b| {
+                    let rep = inner.reports.get(&b.name)?;
+                    if rep.high_water < floor && rep.state != "formed" && rep.state != "releasing" {
+                        Some((b.clone(), floor.max(rep.n)))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        if !late.is_empty() {
+            let timeout = Duration::from_secs_f64(self.tuning.drain_s.max(0.1));
+            let futs = late
+                .into_iter()
+                .map(|(b, n)| async move { self.command(&b, "abort", Some(json!({"n": n})), timeout).await });
+            let _ = join_all(futs).await;
+        }
+    }
+
+    async fn chase(&self) {
+        let (mode, layout_n) = self.layout_mode_n();
+        if mode != "tp1" {
+            return;
+        }
+        let now = (self.clock)();
+        let mut to_finish = Vec::new();
+        let mut to_restart = Vec::new();
+        let mut to_resend = Vec::new();
+
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for b in &self.backends {
+                let rep = inner.reports.get(&b.name).cloned();
+                let misses = inner.misses.get(&b.name).copied().unwrap_or(0);
+                let missing = misses >= self.tuning.miss_limit;
+                let needs_rec = inner.recovery_needed.contains(&b.name);
+                if rep.is_none() && !needs_rec {
+                    continue;
+                }
+                if missing && !needs_rec {
+                    continue;
+                }
+                if let Some(ref r) = rep {
+                    if !missing && !r.quarantined && OK_STATES.contains(&r.state.as_str()) && r.mode == "tp1" {
+                        to_finish.push(b.name.clone());
+                        continue;
+                    }
+                }
+                let since = *inner.abort_since.entry(b.name.clone()).or_insert(now);
+                if needs_rec {
+                    if let Some(ref r) = rep {
+                        if r.quarantined {
+                            to_restart.push((b.clone(), "quarantined"));
+                        } else if now - since >= self.tuning.abort_silent_s {
+                            to_restart.push((b.clone(), "no tp1 report after abort"));
+                        }
+                    } else if now - since >= self.tuning.abort_silent_s {
+                        to_restart.push((b.clone(), "no tp1 report after abort"));
+                    }
+                }
+                if let Some(ref r) = rep {
+                    if r.n > 0 && !missing {
+                        to_resend.push((b.clone(), r.n));
+                    }
+                }
+            }
+        }
+
+        for name in to_finish {
+            self.finish_recovery(&name);
+        }
+        for (b, reason) in to_restart {
+            self.order_restart(&b, reason, layout_n);
+        }
+        if !to_resend.is_empty() {
+            let timeout = Duration::from_secs_f64(self.tuning.drain_s.max(0.1));
+            let futs = to_resend
+                .into_iter()
+                .map(|(b, n)| async move { self.command(&b, "abort", Some(json!({"n": n})), timeout).await });
+            let _ = join_all(futs).await;
+        }
+    }
+
+    async fn preflight(&self) -> Result<(), (String, Value)> {
+        self.poll_all().await;
+        let floor_mib = match self.read_floor_mib() {
+            Ok(v) if v > 0 => v,
+            _ => return Err(("memory".to_string(), json!({}))),
+        };
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if self
+            .backends
+            .iter()
+            .any(|b| inner.supported.get(&b.name).copied().flatten() != Some(true))
+        {
+            return Err(("unsupported".to_string(), json!({})));
+        }
+        if self.backends.iter().any(|b| {
+            !inner.last_poll_ok.get(&b.name).copied().unwrap_or(false)
+                || !Self::box_open_inner(&inner, &self.leader_name, self.tuning.miss_limit, b)
+        }) {
+            return Err(("state".to_string(), json!({})));
+        }
+        if self.backends.iter().any(|b| {
+            inner
+                .reports
+                .get(&b.name)
+                .and_then(|r| r.room_mib)
+                .is_none_or(|room| room < floor_mib)
+        }) {
+            return Err(("memory".to_string(), json!({})));
+        }
+        let mut offsets_map = serde_json::Map::new();
+        let mut vals = Vec::with_capacity(self.backends.len());
+        for b in &self.backends {
+            let off = inner.offsets_ms.get(&b.name).copied().flatten();
+            offsets_map.insert(
+                self.box_of(b),
+                off.map(Value::from).unwrap_or(Value::Null),
+            );
+            let Some(v) = off else {
+                return Err(("skew".to_string(), json!({"offsets_ms": offsets_map})));
+            };
+            vals.push(v);
+        }
+        let min_o = vals.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_o = vals.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if max_o - min_o > self.tuning.skew_ms {
+            return Err(("skew".to_string(), json!({"offsets_ms": offsets_map})));
+        }
+        Ok(())
+    }
+
+    /// Execute one TP1 -> TP4 step-up attempt (retries once on `"stale"`).
+    pub async fn run_up(&self, retry: bool) -> String {
+        if self.layout_mode_n().0 != "tp1" {
+            return "skipped:mode".to_string();
+        }
+        let mut out = self.up_once().await;
+        if out == "stale" && retry {
+            out = self.up_once().await;
+        }
+        if out == "stale" {
+            "failed:stale".to_string()
+        } else {
+            out
+        }
+    }
+
+    async fn up_once(&self) -> String {
+        if let Err((reason, extra)) = self.preflight().await {
+            {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.skipped_count = inner.skipped_count.saturating_add(1);
+            }
+            self.host.log_event(json!({
+                "ts": unix_now_s(),
+                "event": "switch_skipped",
+                "reason": reason,
+                "extra": extra,
+            }));
+            return format!("skipped:{reason}");
+        }
+
+        let leader = self
+            .backends
+            .iter()
+            .find(|b| b.name == self.leader_name)
+            .cloned()
+            .unwrap_or_else(|| self.backends[0].clone());
+        let pre = self.host.preimport(&leader, self.tuning.preimport_s);
+
+        let total_inflight = self.host.total_inflight();
+        if !self.admission.begin_hold_if_idle(total_inflight) {
+            return "busy".to_string();
+        }
+
+        self.set_phase("up");
+        let t0 = unix_now_s();
+        let (n, start_gen) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (inner.next_n(), inner.generation)
+        };
+
+        if !self.write_switch_n(n) {
+            self.admission.release_all();
+            self.set_phase("idle");
+            return "failed:switch_n".to_string();
+        }
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.last_attempt = n;
+        }
+
+        // Carbon finding #4: quiesce persistent RDMA QPs AFTER begin_hold_if_idle and BEFORE drain/form.
+        self.quiesce_rdma_all().await;
+
+        let (ok, why, t1, per_box) = self.form_group(n).await;
+
+        if !ok {
+            let names: Vec<String> = self.backends.iter().map(|b| b.name.clone()).collect();
+            self.host.invalidate_prompt_credits(&names);
+            self.abort_all(n, false).await;
+            self.poll_all().await;
+        } else {
+            // Re-verify generation/epoch before committing TP4 layout.
+            let gen_ok = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                // `write_switch_n` bumped generation by at most 1.
+                inner.generation <= start_gen.saturating_add(1) && inner.mode == "tp1"
+            };
+            if gen_ok {
+                self.set_layout("tp4", Some(n), true);
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.switches_up = inner.switches_up.saturating_add(1);
+            }
+        }
+
+        let t3 = unix_now_s();
+        self.admission.release_all();
+        self.set_phase("idle");
+        self.finish_record(n, "tp1", "tp4", "policy", ok, &why, t0, t1, t3, per_box, Some(pre));
+
+        if ok {
+            "ok".to_string()
+        } else if why == "stale" {
+            "stale".to_string()
+        } else {
+            self.record_failure(&why);
+            format!("failed:{why}")
+        }
+    }
+
+    async fn form_group(&self, n: u64) -> (bool, String, Option<f64>, Value) {
+        let mut per_box = serde_json::Map::new();
+        let deadline_ms =
+            (unix_now_s() * 1000.0) as u64 + ((self.tuning.drain_s * 1000.0) as u64).max(1);
+        let wait_ms = ((self.tuning.drain_s * 1000.0) as u64).min(1000);
+        let drain_timeout = Duration::from_secs_f64((self.tuning.drain_s + 0.5).max(0.2));
+
+        let drain_futs = self.backends.iter().map(|b| {
+            let payload = json!({"n": n, "deadline_ms": deadline_ms, "wait_ms": wait_ms});
+            async move {
+                let t = Instant::now();
+                let (st, obj) = self.command(b, "drain", Some(payload), drain_timeout).await;
+                let ms = (t.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+                (b.name.clone(), st, obj, ms)
+            }
+        });
+        let drain_results = join_all(drain_futs).await;
+
+        let mut bad = Vec::new();
+        for (name, st, obj, ms) in drain_results {
+            per_box.insert(name.clone(), json!({"drain_ms": ms}));
+            if st == 409 {
+                if let Some(ref v) = obj {
+                    if v.get("reason").and_then(|r| r.as_str()) == Some("stale") {
+                        if let Some(hw) = v.get("high_water").and_then(|h| h.as_u64()) {
+                            if hw >= n {
+                                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                inner.max_seen = inner.max_seen.max(hw);
+                                return (false, "stale".to_string(), None, Value::Object(per_box));
+                            }
+                        }
+                    }
+                }
+            }
+            let clean = st == 200 && obj.as_ref().is_some_and(drained_clean);
+            if !clean {
+                bad.push(name);
+            }
+        }
+        if !bad.is_empty() {
+            bad.sort();
+            return (
+                false,
+                format!("drain:{}", bad.join(",")),
+                None,
+                Value::Object(per_box),
+            );
+        }
+
+        let t1 = unix_now_s();
+        let form_dur = Duration::from_millis(self.tuning.formation_deadline_ms);
+        let mono_deadline = Instant::now() + form_dur;
+        let epoch_ms = (t1 * 1000.0).round() as u64 + self.tuning.formation_deadline_ms;
+        let poll_deadline = mono_deadline + Duration::from_secs_f64(FORMATION_POLL_GRACE_S);
+
+        let left = || {
+            mono_deadline
+                .saturating_duration_since(Instant::now())
+                .max(Duration::from_millis(1))
+        };
+
+        let leader = self
+            .backends
+            .iter()
+            .find(|b| b.name == self.leader_name)
+            .cloned()
+            .unwrap_or_else(|| self.backends[0].clone());
+
+        let tp4_t = Instant::now();
+        let (tp4_st, _) = self
+            .command(
+                &leader,
+                "tp4",
+                Some(json!({"n": n, "deadline_ms": epoch_ms})),
+                left(),
+            )
+            .await;
+        let tp4_ms = (tp4_t.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+        if let Some(entry) = per_box.get_mut(&leader.name).and_then(|v| v.as_object_mut()) {
+            entry.insert("tp4_ms".to_string(), json!(tp4_ms));
+        }
+        if tp4_st != 200 {
+            return (
+                false,
+                format!("tp4:{}:{tp4_st}", leader.name),
+                Some(t1),
+                Value::Object(per_box),
+            );
+        }
+
+        let followers: Vec<BackendSpec> = self
+            .backends
+            .iter()
+            .filter(|b| b.name != self.leader_name)
+            .cloned()
+            .collect();
+        let join_timeout = left();
+        let join_futs = followers.into_iter().map(|b| async move {
+            let t = Instant::now();
+            let (st, _) = self
+                .command(
+                    &b,
+                    "join",
+                    Some(json!({"n": n, "deadline_ms": epoch_ms})),
+                    join_timeout,
+                )
+                .await;
+            let ms = (t.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+            (b.name, st, ms)
+        });
+        let join_results = join_all(join_futs).await;
+        let mut failed_joins = Vec::new();
+        for (name, st, ms) in join_results {
+            if let Some(entry) = per_box.get_mut(&name).and_then(|v| v.as_object_mut()) {
+                entry.insert("join_ms".to_string(), json!(ms));
+            }
+            if st != 200 {
+                failed_joins.push(name);
+            }
+        }
+        if !failed_joins.is_empty() {
+            failed_joins.sort();
+            return (
+                false,
+                format!("join:{}", failed_joins.join(",")),
+                Some(t1),
+                Value::Object(per_box),
+            );
+        }
+
+        // Await formed across all backends.
+        loop {
+            self.poll_all().await;
+            let formed = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                self.backends.iter().all(|b| {
+                    inner
+                        .reports
+                        .get(&b.name)
+                        .is_some_and(|r| r.mode == "tp4" && r.state == "formed" && r.n == n)
+                })
+            };
+            if formed {
+                return (true, "ok".to_string(), Some(t1), Value::Object(per_box));
+            }
+            if Instant::now() >= poll_deadline {
+                return (
+                    false,
+                    "formation_deadline".to_string(),
+                    Some(t1),
+                    Value::Object(per_box),
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Step down from TP4 to TP1, extending admission waiters during active down drain.
+    pub async fn run_down(&self, reason: &str) -> String {
+        if self.layout_mode_n().0 != "tp4" {
+            return "skipped:mode".to_string();
+        }
+        let held = self.hold_for_down(reason);
+        if held != "ok" {
+            return held;
+        }
+
+        self.set_phase("down");
+        let t0 = unix_now_s();
+        let n = self.layout_mode_n().1;
+        let leader = self
+            .backends
+            .iter()
+            .find(|b| b.name == self.leader_name)
+            .cloned()
+            .unwrap_or_else(|| self.backends[0].clone());
+
+        let (status, _) = self
+            .command(
+                &leader,
+                "tp1",
+                Some(json!({"n": n})),
+                Duration::from_secs_f64(self.tuning.down_s.max(0.1)),
+            )
+            .await;
+        if status != 200 {
+            self.set_layout("tp1", None, false);
+            self.abort_all(n, true).await;
+            self.admission.release_all();
+            self.set_phase("idle");
+            let t3 = unix_now_s();
+            self.finish_record(
+                n,
+                "tp4",
+                "tp1",
+                reason,
+                false,
+                &format!("tp1_refused:{status}"),
+                t0,
+                Some(t0),
+                t3,
+                json!({}),
+                None,
+            );
+            self.record_failure("tp1 refused");
+            return format!("failed:tp1:{status}");
+        }
+
+        let missing = self.await_released(n).await;
+        for name in &missing {
+            if let Some(b) = self.backends.iter().find(|b| &b.name == name) {
+                self.host.mark_backend_down(&b.name);
+                let _ = self
+                    .command(b, "abort", Some(json!({"n": n})), Duration::from_millis(500))
+                    .await;
+                self.order_restart(b, &format!("no released {n} report"), n);
+            }
+        }
+        let preserve_leader = !missing.iter().any(|m| m == &leader.name);
+        self.set_layout("tp1", None, preserve_leader);
+        let t3 = unix_now_s();
+        self.admission.release_all();
+        self.set_phase("idle");
+
+        let ok = missing.is_empty();
+        if ok {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.switches_down = inner.switches_down.saturating_add(1);
+        } else {
+            self.record_failure("release");
+        }
+        let why = if ok {
+            "ok".to_string()
+        } else {
+            format!("release:{}", missing.join(","))
+        };
+        self.finish_record(n, "tp4", "tp1", reason, ok, &why, t0, Some(t0), t3, json!({}), None);
+        if ok {
+            "ok".to_string()
+        } else {
+            format!("partial:{}", missing.join(","))
+        }
+    }
+
+    fn hold_for_down(&self, reason: &str) -> String {
+        let now = (self.clock)();
+        let drain_since = {
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain_since
+        };
+        if drain_since.is_none() {
+            if self.admission.begin_hold_if_idle(self.host.total_inflight()) {
+                return "ok".to_string();
+            }
+            let retry_blocked = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                now < inner.drain_retry_at
+            };
+            if retry_blocked {
+                return "busy".to_string();
+            }
+            self.admission.begin_down_drain();
+            {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.drain_since = Some(now);
+            }
+            self.host.log_event(json!({
+                "ts": unix_now_s(),
+                "event": "down_drain",
+                "phase": "start",
+                "reason": reason,
+            }));
+            return "draining".to_string();
+        }
+
+        let since = drain_since.unwrap();
+        if self.host.total_inflight() == 0 {
+            {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.drain_since = None;
+            }
+            let ms = ((now - since).max(0.0) * 1000.0) as u64;
+            self.host.log_event(json!({
+                "ts": unix_now_s(),
+                "event": "down_drain",
+                "phase": "end",
+                "outcome": "idle",
+                "reason": reason,
+                "ms": ms,
+            }));
+            return "ok".to_string();
+        }
+        if now - since < self.config.down_drain_s {
+            return "draining".to_string();
+        }
+        self.release_drain("timeout", Some(reason), self.config.calm_s);
+        "drain_timeout".to_string()
+    }
+
+    fn release_drain(&self, outcome: &str, reason: Option<&str>, retry_after: f64) {
+        let now = (self.clock)();
+        let since = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = inner.drain_since.take();
+            if prev.is_some() {
+                inner.drain_retry_at = now + retry_after;
+            }
+            prev
+        };
+        if let Some(s) = since {
+            let ms = ((now - s).max(0.0) * 1000.0) as u64;
+            self.host.log_event(json!({
+                "ts": unix_now_s(),
+                "event": "down_drain",
+                "phase": "end",
+                "outcome": outcome,
+                "reason": reason,
+                "ms": ms,
+            }));
+            self.admission.release_all();
+        }
+    }
+
+    async fn await_released(&self, n: u64) -> Vec<String> {
+        let deadline = Instant::now() + Duration::from_secs_f64(self.tuning.down_s.max(0.1));
+        loop {
+            self.poll_all().await;
+            let missing: Vec<String> = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                self.backends
+                    .iter()
+                    .filter(|b| {
+                        !inner.reports.get(&b.name).is_some_and(|r| {
+                            !r.quarantined
+                                && r.mode == "tp1"
+                                && (r.state == "released" || r.state == "aborted")
+                                && r.n >= n
+                        })
+                    })
+                    .map(|b| b.name.clone())
+                    .collect()
+            };
+            if missing.is_empty() || Instant::now() >= deadline {
+                return missing;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_record(
+        &self,
+        n: u64,
+        src: &str,
+        dst: &str,
+        reason: &str,
+        ok: bool,
+        why: &str,
+        t0: f64,
+        t1: Option<f64>,
+        t3: f64,
+        per_box: Value,
+        pre: Option<Value>,
+    ) {
+        let outcome = if ok { "ok" } else { why };
+        let t1_t3_ms = t1.map(|s| ((t3 - s) * 1000.0 * 10.0).round() / 10.0);
+        let mut rec = json!({
+            "ts": unix_now_s(),
+            "event": "switch",
+            "N": n,
+            "from": src,
+            "to": dst,
+            "reason": reason,
+            "outcome": outcome,
+            "t0": (t0 * 1000.0).round() / 1000.0,
+            "t1": t1.map(|v| (v * 1000.0).round() / 1000.0),
+            "t3": (t3 * 1000.0).round() / 1000.0,
+            "t1_t3_ms": t1_t3_ms,
+            "per_box_ms": per_box,
+        });
+        if let Some(p) = pre {
+            rec.as_object_mut()
+                .unwrap()
+                .insert("preimport".to_string(), p);
+        }
+        if !ok {
+            rec.as_object_mut()
+                .unwrap()
+                .insert("level".to_string(), json!("warn"));
+        }
+        let hist_entry = json!({
+            "N": n,
+            "from": src,
+            "to": dst,
+            "reason": reason,
+            "outcome": outcome,
+            "t0": rec["t0"],
+            "t3": rec["t3"],
+            "t1_t3_ms": t1_t3_ms,
+        });
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.history.len() >= 10 {
+                inner.history.pop_front();
+            }
+            inner.history.push_back(hist_entry);
+        }
+        self.host.log_event(rec);
+        if !ok {
+            self.host.log_event(json!({
+                "ts": unix_now_s(),
+                "event": "switch_failed",
+                "level": "warn",
+                "N": n,
+                "reason": why,
+            }));
+        }
+    }
+
+    async fn policy(&self) {
+        if self.pin_on_disk() {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let changed = inner.unwritten_pin.is_some();
+            inner.pin_persisted = true;
+            inner.unwritten_pin = None;
+            if changed {
+                drop(inner);
+                self.admission.notify_all();
+            }
+        } else {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.pin_persisted {
+                inner.pin_persisted = false;
+                inner.failures.clear();
+                inner.backoff_until = 0.0;
+            }
+        }
+
+        let prompt_reason = self.admission.active_prompt_reason();
+        let mode = self.layout_mode_n().0;
+        let switch_on = self.switch_on();
+        let any_bd = self.any_borrowed_or_drained();
+
+        if mode == "tp4" {
+            let peak = self.host.take_generation_peak();
+            let concurrent = {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.concurrent = inner.concurrent || peak >= 2;
+                inner.concurrent
+            };
+            let Some(reason) = self.down_reason(prompt_reason.as_deref(), switch_on, any_bd, concurrent) else {
+                self.release_drain("cleared", None, 0.0);
+                return;
+            };
+            let res = self.run_down(&reason).await;
+            if res == "ok" && concurrent {
+                let calm_until = (self.clock)() + self.config.calm_s;
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.calm_until = calm_until;
+            }
+            return;
+        }
+
+        self.release_drain("left_tp4", None, 0.0);
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.concurrent = false;
+        }
+
+        let total_inflight = self.host.total_inflight();
+        let blocked = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            self.up_blocker(&inner, total_inflight, switch_on, any_bd)
+        };
+        if blocked.is_some() {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.idle_since = None;
+            return;
+        }
+
+        let now = (self.clock)();
+        let ready = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let since = *inner.idle_since.get_or_insert(now);
+            if now - since < self.config.up_stable_s {
+                false
+            } else {
+                inner.idle_since = None;
+                true
+            }
+        };
+        if ready {
+            let _ = self.run_up(true).await;
+        }
+    }
+
+    /// Execute one controller tick (`poll_all -> adopt -> tp4_fault -> chase -> fence -> policy`).
+    pub async fn tick(&self) {
+        let _guard = self.tick_lock.lock().await;
+        self.poll_all().await;
+        self.adopt();
+        let adopted = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .adopted;
+        if !adopted {
+            return;
+        }
+        if self.layout_mode_n().0 == "tp4" {
+            if let Some(reason) = self.tp4_fault(None) {
+                self.fall_mixed(&reason).await;
+            }
+        }
+        self.chase().await;
+        self.fence().await;
+        self.policy().await;
+    }
+
+    /// Wait for admission through the controller's `AdmissionQueue`, accounting prompt waiters.
+    pub async fn wait_admission(
+        &self,
+        prompt_reason: Option<String>,
+        cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Result<u64, String> {
+        let has_prompt = prompt_reason.is_some();
+        if has_prompt {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.prompt_waiters = inner.prompt_waiters.saturating_add(1);
+        }
+        let res = self
+            .admission
+            .wait_with_prompt(ReqKind::Switch, prompt_reason, cancel_rx)
+            .await;
+        if has_prompt {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.prompt_waiters = inner.prompt_waiters.saturating_sub(1);
+        }
+        res
+    }
+
+    /// Structured status snapshot `{mode, N, state, leader, up_blocker, boxes, switches_up, switches_down, aborts, backoff_until, calm_until}`.
+    pub fn stats(&self) -> Value {
+        let total_inflight = self.host.total_inflight();
+        let any_bd = self.any_borrowed_or_drained();
+        let now = (self.clock)();
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let switch_on = self.switch_on_with_inner(&inner);
+        let blocker = self.up_blocker(&inner, total_inflight, switch_on, any_bd);
+
+        let mut boxes = serde_json::Map::new();
+        for b in &self.backends {
+            let box_name = self.box_of(b);
+            let rep = inner.reports.get(&b.name);
+            let entry = json!({
+                "mode": rep.map(|r| r.mode.as_str()),
+                "N": rep.map(|r| r.n),
+                "hw": rep.map(|r| r.high_water),
+                "role": rep.map(|r| r.role.as_str()),
+                "state": rep.map(|r| r.state.as_str()),
+                "supported": inner.supported.get(&b.name).copied().flatten(),
+                "poll_ok": inner.last_poll_ok.get(&b.name).copied().unwrap_or(false),
+                "misses": inner.misses.get(&b.name).copied().unwrap_or(0),
+                "offset_ms": inner.offsets_ms.get(&b.name).copied().flatten(),
+                "room_mib": rep.and_then(|r| r.room_mib),
+                "quarantined": rep.map(|r| r.quarantined),
+                "admitting": rep.map(|r| r.admitting),
+                "in_flight": rep.map(|r| r.in_flight),
+            });
+            boxes.insert(box_name, entry);
+        }
+
+        let backoff = if now < inner.backoff_until {
+            json!(inner.backoff_until)
+        } else {
+            Value::Null
+        };
+        let calm = if now < inner.calm_until {
+            json!(inner.calm_until)
+        } else {
+            Value::Null
+        };
+
+        json!({
+            "mode": inner.mode,
+            "N": inner.n,
+            "state": inner.phase_state,
+            "leader": self.leader_name,
+            "up_blocker": blocker,
+            "boxes": boxes,
+            "switches_up": inner.switches_up,
+            "switches_down": inner.switches_down,
+            "aborts": inner.aborts,
+            "backoff_until": backoff,
+            "calm_until": calm,
+            "on": switch_on,
+            "failed": inner.failed_count,
+            "skipped": inner.skipped_count,
+            "mixed_falls": inner.mixed_falls,
+            "restarts_ordered": inner.restarts_ordered,
+            "history": inner.history.iter().cloned().collect::<Vec<_>>(),
+        })
+    }
+
+    /// Background poll loop until `shutdown` resolves.
+    pub async fn run_until(&self, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+        let interval = Duration::from_secs_f64(self.tuning.poll_s.max(0.05));
+        loop {
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {
+                    self.tick().await;
+                }
+                _ = shutdown.changed() => {
+                    if *shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn read_all_borrows(layout_dir: &Path) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Ok(entries) = std::fs::read_dir(layout_dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let name = fname.to_string_lossy();
+        if !name.starts_with("borrow.") || name.ends_with(".lock") || name.contains(".tmp") {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let mut found_groups = Vec::new();
+        for line in content.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("groups=") {
+                for g in rest.replace(' ', ",").split(',') {
+                    let g = g.trim();
+                    if !g.is_empty() {
+                        found_groups.push(g.to_string());
+                    }
+                }
+            }
+        }
+        if found_groups.is_empty() {
+            if let Some(suffix) = name.strip_prefix("borrow.") {
+                if !suffix.is_empty() {
+                    out.insert(suffix.to_string());
+                }
+            }
+        } else {
+            out.extend(found_groups);
+        }
+    }
+    out
+}
+
+pub(crate) fn write_atomic_with_mode(path: &Path, text: &str, mode: u32) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        "{}.tmp.{}.{}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id(),
+        seq
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(mode)
+        .open(&tmp)
+        .map_err(|e| format!("open tmp: {e}"))?;
+    file.set_permissions(std::fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("chmod tmp: {e}"))?;
+    file.write_all(text.as_bytes())
+        .map_err(|e| format!("write tmp: {e}"))?;
+    file.sync_all().map_err(|e| format!("sync tmp: {e}"))?;
+    drop(file);
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename: {e}")
+    })
+}
+
+/// Atomically create `path` only if it does not already exist (`Ok(false)` if already present).
+pub(crate) fn write_atomic_if_absent(path: &Path, text: &str) -> Result<bool, String> {
+    if path.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create_dir_all: {e}"))?;
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!(
+        "{}.tmp.{}.{}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        std::process::id(),
+        seq
+    ));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o644)
+        .open(&tmp)
+        .map_err(|e| format!("open tmp: {e}"))?;
+        file.write_all(text.as_bytes())
+        .map_err(|e| format!("write tmp: {e}"))?;
+    file.sync_all().map_err(|e| format!("sync tmp: {e}"))?;
+    drop(file);
+    match std::fs::hard_link(&tmp, path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(false)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(format!("hard_link: {e}"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use std::sync::atomic::AtomicU64;
+    use tempfile::TempDir;
+
+    struct BoxState {
+        mode: String,
+        n: u64,
+        hw: u64,
+        state: String,
+        role: String,
+        quarantined: bool,
+        admitting: bool,
+        room_mib: u64,
+        fail_cmd: Option<String>,
+        quiesce_supported: bool,
+    }
+
+    impl BoxState {
+        fn new() -> Self {
+            Self {
+                mode: "tp1".to_string(),
+                n: 0,
+                hw: 0,
+                state: "idle".to_string(),
+                role: "none".to_string(),
+                quarantined: false,
+                admitting: true,
+                room_mib: 32768,
+                fail_cmd: None,
+                quiesce_supported: true,
+            }
+        }
+
+        fn report(&self, peers: u64) -> Value {
+            json!({
+                "mode": self.mode,
+                "n": self.n,
+                "high_water": self.hw,
+                "state": self.state,
+                "role": self.role,
+                "peers": peers,
+                "progress": null,
+                "quarantined": self.quarantined,
+                "admitting": self.admitting,
+                "in_flight": 0,
+                "stalled_ms": 0,
+                "failure": "none",
+                "failure_rank": null,
+                "clock_ms": (unix_now_s() * 1000.0) as i64,
+                "room_mib": self.room_mib,
+                "build_id": "test-build",
+                "cache_rdma": true,
+            })
+        }
+    }
+
+    type RecordedCall = (String, String, String, Option<String>);
+
+    struct MockInternal {
+        layout_dir: PathBuf,
+        boxes: Mutex<HashMap<String, BoxState>>,
+        calls: Mutex<Vec<RecordedCall>>,
+    }
+
+    impl MockInternal {
+        fn new(layout_dir: &Path, names: &[&str]) -> Self {
+            let mut m = HashMap::new();
+            for n in names {
+                m.insert((*n).to_string(), BoxState::new());
+            }
+            Self {
+                layout_dir: layout_dir.to_path_buf(),
+                boxes: Mutex::new(m),
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn calls(&self) -> Vec<RecordedCall> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl InternalApi for MockInternal {
+        fn current_key(&self) -> Option<String> {
+            Some("k".to_string())
+        }
+
+        async fn call(
+            &self,
+            backend: &BackendSpec,
+            method: &str,
+            path: &str,
+            payload: Option<&Value>,
+            _timeout: Duration,
+        ) -> (u16, Option<Value>, Option<String>) {
+            let switch_n_on_disk = std::fs::read_to_string(self.layout_dir.join("switch.n"))
+                .ok()
+                .map(|s| s.trim().to_string());
+            self.calls.lock().unwrap().push((
+                backend.name.clone(),
+                method.to_string(),
+                path.to_string(),
+                switch_n_on_disk,
+            ));
+
+            let mut boxes = self.boxes.lock().unwrap();
+            let b = boxes.get_mut(&backend.name).unwrap();
+
+            if path == "/v1/internal/mode" {
+                let peers = if b.mode == "tp4" { 3 } else { 0 };
+                return (200, Some(b.report(peers)), None);
+            }
+            if path == "/v1/cache/rdma/quiesce" {
+                if b.quiesce_supported {
+                    return (200, Some(json!({"ok": true})), None);
+                } else {
+                    return (404, Some(json!({"error": "not found"})), None);
+                }
+            }
+
+            let cmd = path.rsplit('/').next().unwrap_or("");
+            if b.fail_cmd.as_deref() == Some(cmd) {
+                return (500, Some(json!({"ok": false})), None);
+            }
+            let arg_n = payload.and_then(|p| p.get("n")).and_then(|v| v.as_u64()).unwrap_or(0);
+            match cmd {
+                "drain" => {
+                    b.n = arg_n;
+                    b.hw = b.hw.max(arg_n);
+                    b.state = "draining".to_string();
+                    let mut rep = b.report(0);
+                    rep.as_object_mut().unwrap().insert("drained".to_string(), json!(true));
+                    (200, Some(rep), None)
+                }
+                "tp4" | "join" => {
+                    b.mode = "tp4".to_string();
+                    b.state = "formed".to_string();
+                    b.role = if cmd == "tp4" { "leader" } else { "follower" }.to_string();
+                    (200, Some(b.report(3)), None)
+                }
+                "tp1" => {
+                    drop(boxes);
+                    let mut boxes = self.boxes.lock().unwrap();
+                    for bx in boxes.values_mut() {
+                        bx.mode = "tp1".to_string();
+                        bx.state = "released".to_string();
+                        bx.role = "none".to_string();
+                    }
+                    let b = boxes.get("S1").unwrap();
+                    (200, Some(b.report(0)), None)
+                }
+                "abort" => {
+                    b.mode = "tp1".to_string();
+                    b.state = "aborted".to_string();
+                    b.role = "none".to_string();
+                    b.hw = b.hw.max(arg_n);
+                    (200, Some(b.report(0)), None)
+                }
+                _ => (404, None, None),
+            }
+        }
+    }
+
+    struct TestHost {
+        inflight: AtomicU64,
+        gen_peak: AtomicU64,
+        down: Mutex<HashSet<String>>,
+        events: Mutex<Vec<Value>>,
+    }
+
+    impl TestHost {
+        fn new() -> Self {
+            Self {
+                inflight: AtomicU64::new(0),
+                gen_peak: AtomicU64::new(0),
+                down: Mutex::new(HashSet::new()),
+                events: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl SwitchHost for TestHost {
+        fn total_inflight(&self) -> u64 {
+            self.inflight.load(Ordering::Relaxed)
+        }
+        fn take_generation_peak(&self) -> u64 {
+            self.gen_peak.swap(0, Ordering::Relaxed)
+        }
+        fn is_backend_down(&self, backend_name: &str) -> bool {
+            self.down.lock().unwrap().contains(backend_name)
+        }
+        fn mark_backend_down(&self, backend_name: &str) {
+            self.down.lock().unwrap().insert(backend_name.to_string());
+        }
+        fn log_event(&self, event: Value) {
+            self.events.lock().unwrap().push(event);
+        }
+    }
+
+    fn make_backends() -> Vec<BackendSpec> {
+        ["S1", "S2", "S3", "S4"]
+            .iter()
+            .enumerate()
+            .map(|(i, n)| BackendSpec {
+                name: (*n).to_string(),
+                url: format!("http://127.0.0.1:{}", 11300 + i),
+                scheme: "http".to_string(),
+                host: "127.0.0.1".to_string(),
+                port: 11300 + i as u16,
+                box_name: format!("studio{}", i + 1),
+                mem_total_gb: Some(512.0),
+            })
+            .collect()
+    }
+
+    fn make_cfg() -> SwitcherConfig {
+        SwitcherConfig {
+            enabled: true,
+            leader: Some("S1".to_string()),
+            up_stable_s: 0.0,
+            calm_s: 120.0,
+            backoff_s: 120.0,
+            hold_max_s: 4.5,
+            down_drain_s: 60.0,
+            recover_hold_s: 120.0,
+            recover_hold_max: 32,
+            tp4_floor_mib: 16384,
+        }
+    }
+
+    #[tokio::test]
+    async fn tp1_to_tp4_calls_quiesce_before_drain_and_persists_switch_n_0600_before_n() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("switch.on"), "").unwrap();
+
+        let internal = Arc::new(MockInternal::new(dir.path(), &["S1", "S2", "S3", "S4"]));
+        let admission = Arc::new(AdmissionQueue::default());
+        let host = Arc::new(TestHost::new());
+        let clock_now = Arc::new(Mutex::new(1000.0f64));
+        let clk_ref = clock_now.clone();
+        let clock: Clock = Arc::new(move || *clk_ref.lock().unwrap());
+
+        let ctl = SwitchController::new(
+            make_backends(),
+            dir.path(),
+            make_cfg(),
+            BTreeMap::new(),
+            internal.clone(),
+            admission.clone(),
+            host.clone(),
+        )
+        .with_clock(clock);
+
+        ctl.tick().await;
+
+        assert_eq!(ctl.layout_mode_n(), ("tp4".to_string(), 1));
+        assert!(ctl.admits("S1"));
+        assert!(!ctl.admits("S2"));
+        assert!(!admission.hold_active());
+
+        // Verify switch.n exists, has content "1\n", and 0600 mode.
+        let switch_n_path = dir.path().join("switch.n");
+        assert_eq!(std::fs::read_to_string(&switch_n_path).unwrap(), "1\n");
+        let mode = std::fs::metadata(&switch_n_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Verify ordering: quiesce BEFORE drain/tp4/join, and switch.n persisted BEFORE any N command.
+        let calls = internal.calls();
+        let first_quiesce = calls
+            .iter()
+            .position(|(_, _, p, _)| p == "/v1/cache/rdma/quiesce")
+            .expect("quiesce called");
+        let first_drain = calls
+            .iter()
+            .position(|(_, _, p, _)| p == "/v1/internal/drain")
+            .expect("drain called");
+        let first_tp4 = calls
+            .iter()
+            .position(|(_, _, p, _)| p == "/v1/internal/tp4")
+            .expect("tp4 called");
+        assert!(first_quiesce < first_drain);
+        assert!(first_drain < first_tp4);
+        for (_, _, p, n_seen) in &calls {
+            if matches!(
+                p.as_str(),
+                "/v1/internal/drain" | "/v1/internal/tp4" | "/v1/internal/join"
+            ) {
+                assert_eq!(n_seen.as_deref(), Some("1"));
+            }
+        }
+
+        let stats = ctl.stats();
+        assert_eq!(stats["mode"], json!("tp4"));
+        assert_eq!(stats["N"], json!(1));
+        assert_eq!(stats["switches_up"], json!(1));
+        assert_eq!(stats["leader"], json!("S1"));
+    }
+
+    #[tokio::test]
+    async fn tp4_step_down_on_concurrency_borrow_prompt_and_leader_stalled() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("switch.on"), "").unwrap();
+        let internal = Arc::new(MockInternal::new(dir.path(), &["S1", "S2", "S3", "S4"]));
+        let admission = Arc::new(AdmissionQueue::default());
+        let host = Arc::new(TestHost::new());
+        let clock_now = Arc::new(Mutex::new(1000.0f64));
+        let clk_ref = clock_now.clone();
+        let clock: Clock = Arc::new(move || *clk_ref.lock().unwrap());
+
+        let ctl = Arc::new(
+            SwitchController::new(
+                make_backends(),
+                dir.path(),
+                make_cfg(),
+                BTreeMap::new(),
+                internal.clone(),
+                admission.clone(),
+                host.clone(),
+            )
+            .with_clock(clock),
+        );
+
+        // Step up to TP4
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp4");
+
+        // 1) Concurrency >= 2 steps down and sets calm_until
+        host.gen_peak.store(2, Ordering::Relaxed);
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1");
+        assert_eq!(ctl.current_up_blocker(), Some("calm"));
+        assert_eq!(ctl.stats()["switches_down"], json!(1));
+
+        // Advance past calm_s -> steps back up to TP4
+        *clock_now.lock().unwrap() += 125.0;
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp4");
+
+        // 2) Borrow/drain steps down
+        std::fs::write(dir.path().join("drain.S2"), "").unwrap();
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1");
+        assert_eq!(ctl.current_up_blocker(), Some("box"));
+        std::fs::remove_file(dir.path().join("drain.S2")).unwrap();
+
+        // Back up to TP4
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp4");
+
+        // 3) Prompt limit + prompt waiter steps down
+        std::fs::write(dir.path().join("tp4.max_prompt_tokens"), "100\n").unwrap();
+        let limit = ctl.prompt_limit();
+        assert_eq!(limit, Some(100));
+        let reason = ctl.tp1_only_reason(500, limit).unwrap();
+        assert_eq!(reason, "prompt_limit:500>100");
+        let ctl_wait = ctl.clone();
+        let waiter = tokio::spawn(async move { ctl_wait.wait_admission(Some(reason), None).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(ctl.current_up_blocker(), Some("prompt"));
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1");
+        assert!(waiter.await.unwrap().is_ok());
+        std::fs::remove_file(dir.path().join("tp4.max_prompt_tokens")).unwrap();
+
+        // Back up to TP4, then 4) leader_stalled steps down + writes restart.studio1
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp4");
+        ctl.leader_stalled_async("progress stalled").await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1");
+        assert!(dir.path().join("restart.studio1").exists());
+        assert_eq!(ctl.current_up_blocker(), Some("backoff"));
+    }
+
+    #[tokio::test]
+    async fn abort_and_backoff_on_formation_failure_and_up_blocker_reasons() {
+        let dir = TempDir::new().unwrap();
+        let internal = Arc::new(MockInternal::new(dir.path(), &["S1", "S2", "S3", "S4"]));
+        let admission = Arc::new(AdmissionQueue::default());
+        let host = Arc::new(TestHost::new());
+        let clock_now = Arc::new(Mutex::new(1000.0f64));
+        let clk_ref = clock_now.clone();
+        let clock: Clock = Arc::new(move || *clk_ref.lock().unwrap());
+
+        let ctl = SwitchController::new(
+            make_backends(),
+            dir.path(),
+            make_cfg(),
+            BTreeMap::new(),
+            internal.clone(),
+            admission.clone(),
+            host.clone(),
+        )
+        .with_clock(clock);
+
+        ctl.poll_all().await;
+        assert_eq!(ctl.current_up_blocker(), Some("off"));
+
+        std::fs::write(dir.path().join("switch.on"), "").unwrap();
+        host.inflight.store(1, Ordering::Relaxed);
+        assert_eq!(ctl.current_up_blocker(), Some("busy"));
+        host.inflight.store(0, Ordering::Relaxed);
+        assert_eq!(ctl.current_up_blocker(), None);
+
+        // Inject join failure on S3 -> aborts and sets backoff_until
+        internal.boxes.lock().unwrap().get_mut("S3").unwrap().fail_cmd = Some("join".to_string());
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1");
+        assert_eq!(ctl.current_up_blocker(), Some("backoff"));
+        let stats = ctl.stats();
+        assert!(stats["aborts"].as_u64().unwrap() >= 4);
+        assert!(stats["backoff_until"].is_f64());
+        assert!(!admission.hold_active());
+    }
+
+    #[tokio::test]
+    async fn down_drain_extends_admission_until_idle_and_three_failures_pin_switch() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("switch.on"), "").unwrap();
+        let internal = Arc::new(MockInternal::new(dir.path(), &["S1", "S2", "S3", "S4"]));
+        let admission = Arc::new(AdmissionQueue::default());
+        let host = Arc::new(TestHost::new());
+        let clock_now = Arc::new(Mutex::new(1000.0f64));
+        let clk_ref = clock_now.clone();
+        let clock: Clock = Arc::new(move || *clk_ref.lock().unwrap());
+
+        let ctl = Arc::new(
+            SwitchController::new(
+                make_backends(),
+                dir.path(),
+                make_cfg(),
+                BTreeMap::new(),
+                internal.clone(),
+                admission.clone(),
+                host.clone(),
+            )
+            .with_clock(clock),
+        );
+
+        // Floor memory check skips when room_mib < tp4.floor_mib
+        std::fs::write(dir.path().join("tp4.floor_mib"), "65536\n").unwrap();
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1");
+        assert_eq!(ctl.stats()["skipped"], json!(1));
+        std::fs::remove_file(dir.path().join("tp4.floor_mib")).unwrap();
+
+        // Step up to TP4
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp4");
+
+        // Active inflight triggers down_drain (extending admission waiters), then completes when idle
+        host.inflight.store(1, Ordering::Relaxed);
+        std::fs::remove_file(dir.path().join("switch.on")).unwrap();
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp4");
+        assert!(admission.down_draining());
+        assert!(admission.hold_active());
+
+        // Clear inflight -> completes step-down and releases admission
+        host.inflight.store(0, Ordering::Relaxed);
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1");
+        assert!(!admission.hold_active());
+        assert!(!admission.down_draining());
+
+        // 3 failures within pin_window_s create switch.pinned (0600) and remove switch.on
+        std::fs::write(dir.path().join("switch.on"), "").unwrap();
+        internal.boxes.lock().unwrap().get_mut("S2").unwrap().fail_cmd = Some("join".to_string());
+        for _ in 0..3 {
+            *clock_now.lock().unwrap() += 130.0;
+            ctl.tick().await;
+        }
+        let pin_path = dir.path().join("switch.pinned");
+        assert!(pin_path.exists());
+        assert!(!dir.path().join("switch.on").exists());
+        let mode = std::fs::metadata(&pin_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(ctl.current_up_blocker(), Some("off"));
+    }
+}
