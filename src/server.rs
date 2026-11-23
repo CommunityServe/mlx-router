@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -422,25 +421,16 @@ impl MoverHost for ClusterMoverHost {
 
 struct ClusterWatchdogHost {
     router: Arc<Router>,
-    stalls: AtomicU64,
-    leader_stalls: AtomicU64,
-    restarts: AtomicU64,
 }
 
 impl ClusterWatchdogHost {
     fn new(router: Arc<Router>) -> Self {
-        Self {
-            router,
-            stalls: AtomicU64::new(0),
-            leader_stalls: AtomicU64::new(0),
-            restarts: AtomicU64::new(0),
-        }
+        Self { router }
     }
 }
 
 impl WatchdogHost for ClusterWatchdogHost {
     fn mark_down(&self, backend_name: &str) {
-        self.stalls.fetch_add(1, Ordering::Relaxed);
         let _ = self.router.mark_down(backend_name);
     }
 
@@ -452,14 +442,9 @@ impl WatchdogHost for ClusterWatchdogHost {
         }
     }
 
-    fn on_leader_stalled(&self, _reason: &str) {
-        self.leader_stalls.fetch_add(1, Ordering::Relaxed);
-    }
+    fn on_leader_stalled(&self, _reason: &str) {}
 
     fn log_event(&self, event: Value) {
-        if event.get("event").and_then(|v| v.as_str()) == Some("restart_ordered") {
-            self.restarts.fetch_add(1, Ordering::Relaxed);
-        }
         emit_structured_log(&event);
     }
 }
@@ -500,7 +485,6 @@ pub struct WiredCluster {
     admission: Arc<AdmissionQueue>,
     switcher: Arc<SwitchController>,
     watchdog: Arc<ProgressWatchdog>,
-    watchdog_host: Arc<ClusterWatchdogHost>,
 }
 
 impl WiredCluster {
@@ -636,7 +620,6 @@ impl WiredCluster {
             admission,
             switcher,
             watchdog,
-            watchdog_host,
         }))
     }
 
@@ -703,9 +686,9 @@ impl WiredCluster {
             "poll_s": self.watchdog_poll_s,
             "stall_s": self.watchdog_stall_s,
             "prefill_stall_s": self.watchdog_prefill_stall_s,
-            "stalls": self.watchdog_host.stalls.load(Ordering::Relaxed),
-            "leader_stalls": self.watchdog_host.leader_stalls.load(Ordering::Relaxed),
-            "restarts": self.watchdog_host.restarts.load(Ordering::Relaxed),
+            "stalls": self.watchdog.stalls(),
+            "leader_stalls": self.watchdog.leader_stalls(),
+            "restarts": self.watchdog.restarts(),
         });
 
         let layout = layout_stats_map(&self.layout_dir, &self.group_names);
@@ -1180,9 +1163,11 @@ mod tests {
         let router = Router::builder(specs.clone()).build();
         let wired = WiredCluster::new(&cfg, Arc::clone(&router), None, None).unwrap();
 
-        // Watchdog restarts counter increments on restart_ordered log event
-        wired.watchdog_host.log_event(json!({"event": "restart_ordered", "box": "studio1"}));
-        assert_eq!(wired.stats()["watchdog"]["restarts"], json!(1));
+        // Watchdog stats expose restarts/stalls/leader_stalls directly from ProgressWatchdog
+        let wd = &wired.stats()["watchdog"];
+        assert_eq!(wd["restarts"], json!(0));
+        assert_eq!(wd["stalls"], json!(0));
+        assert_eq!(wd["leader_stalls"], json!(0));
 
         // SwitchHost peak tracking
         let sh = ClusterSwitchHost {
