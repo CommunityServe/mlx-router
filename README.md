@@ -1,61 +1,101 @@
 # mlx-router
 
-**Treat a cluster of Apple Silicon / [mlx-serve](https://github.com/ddalcu/mlx-serve) machines as one fast, resilient LLM endpoint.**
+**Treat a cluster of Apple Silicon / [mlx-serve](https://github.com/ddalcu/mlx-serve) machines as one fast, self-healing LLM endpoint.**
 
-Point your coding agents, IDE plugins, and scripts at a single URL (`http://cluster:11234`). Behind that address, `mlx-router` spreads work across every healthy Mac in your cluster while keeping each conversation pinned to the machine holding its warm KV prefix cache—so multi-turn agent loops hit cached prefixes in milliseconds instead of re-prefilling 60k+ tokens on every turn.
+Point your coding agents, IDE plugins, and scripts at a single URL (`http://cluster:11234`). Behind that address, `mlx-router`—now a **single ~5 MB Rust binary** (~6 MB RSS, zero runtime dependencies)—spreads work across every healthy Mac in your cluster, keeps each conversation pinned to its warm KV prefix cache, migrates live KV caches peer-to-peer over **Thunderbolt 5 RDMA**, and orchestrates live **TP1 ↔ TP4** cluster switching without dropping clients.
 
-![mlx-router Overview dashboard showing 4 Mac Studio backends, 1m/5m/1h latency windows, and 60-minute cluster traffic](docs/images/dashboard-overview.png)
+![mlx-router v2 Overview dashboard showing 4 Mac Studio backends, Cluster Control & TB5 RDMA transfer status, 1m/5m/1h latency windows, and 60-minute cluster traffic](docs/images/dashboard-overview.png)
 
 ---
 
 ## Why you care
 
-Running multiple `mlx-serve` boxes today forces an ugly trade-off:
+Running multiple `mlx-serve` boxes today forces ugly trade-offs:
 - **Point every tool at one Mac** and the rest of your cluster sits idle while one box queues or OOMs.
 - **Put a generic round-robin proxy in front** and every turn of a coding agent lands on a different Mac, throwing away the KV prefix cache and paying a full cold prefill on every tool call.
+- **Run TP4 for single-user speed** and you're stuck when multiple agents spin up—or you lose warm KV caches every time a box drains, restarts, or rebalances.
 
-`mlx-router` gives you the best of both worlds with zero changes to your clients:
+`mlx-router` v2 handles the entire lifecycle in one binary with zero changes to your clients:
 
 - **One endpoint, OpenAI & Anthropic compatible** — Works out of the box with Claude Code (`/v1/messages`), OpenAI SDKs, Cursor, Aider, Codex, and `curl` (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`).
-- **Transparent KV-cache affinity** — Automatically pins each conversation to the backend holding its prefix cache by hashing the `system` prompt, first `user` message, and cache-affecting template parameters (`tools`, `reasoning_effort`, `response_format`, `enable_thinking`, etc.). Branching conversations get distinct `X-Session-Key` chains without clobbering sibling prefixes.
-- **Load-aware placement** — New conversations are placed on the healthy backend with the fewest inflight requests, keeping throughput balanced across the cluster as concurrent agents spin up.
-- **Automatic failover & memory-refusal re-homing** — Unreachable backends are marked down for 30 s while traffic shifts seamlessly. If a backend rejects a growing context due to GPU memory pressure (`400 memory_refused` / `no_memory`, or a mid-stream refusal), `mlx-router` transparently retries on a node with headroom and re-homes the sticky mapping instead of failing your agent mid-task.
-- **Full cluster observability** — Real-time token rates, 5-minute TTFT percentiles and prefix-cache hit rates, live inflight and recent requests with prompt tails, and even direct-to-server traffic that bypassed the router.
+- **Transparent KV-cache affinity & branching** — Pins each conversation to the backend holding its prefix cache by hashing the `system` prompt, first `user` message, and cache-affecting template parameters (`tools`, `reasoning_effort`, `response_format`, `enable_thinking`, etc.). Branching conversations get distinct `X-Session-Key` chains without clobbering sibling prefixes.
+- **Direct peer-to-peer Thunderbolt 5 RDMA KV-cache transfer** — When a session moves to another Studio (failover, memory refusal, drain/borrow evacuation, or rebalancing), `mlx-router` acts purely as the 1 KB HTTP control plane while `src` and `dst` `mlx-serve` instances transfer KV-cache pages directly over their cabled TB5 `rdma_en*` link—zero router hops, zero kernel socket copies—with automatic fallback to buffered HTTP `relay` for unmodified `mlx-serve` builds.
+- **Live TP1 ↔ TP4 switching & 3-tier admission holds** — Automatically forms a 4-way tensor-parallel group when the cluster is quiet (`SwitchController`), quiescing RDMA QPs before `jaccl` TP4 formation, and steps back down to 4× TP1 on concurrent bursts, large uncached prompts, ablation requests, or borrowed boxes while holding callers transparently in `AdmissionQueue`.
+- **Proactive evacuation, rebalancing & stall recovery** — Background `Mover` drains stopped/borrowed boxes and rebalances hot nodes; `ProgressWatchdog` watches live token progress counters (decode + prefill) and orders atomic `restart.<box>` recovery if an instance hangs.
+- **Built-in live dashboard & 128×64 pixel display** — Embedded web UI at `/dashboard` (zero external assets, zero CDN) plus a pure-Rust 128×64 cluster status board that can mirror to a [pixoticker](https://github.com/STRML/pixoticker) / ESP32 LED matrix.
 
 ---
 
 ## How it works
+
+### Request routing & proxy path
 
 ```text
   Claude Code · Cursor · Aider · OpenAI / Anthropic SDKs · curl
                               │
                               │  One URL: http://<router>:11234
                               ▼
-                 ┌─────────────────────────┐
-                 │       mlx-router        │
-                 │                         │
-                 │  • Conversation key     │──▶ Warm sticky hit? Stay on same Mac
-                 │    + cache-variant hash │──▶ New session? Pick least-inflight Mac
-                 │  • Health & OOM retry   │──▶ Connect fail / memory refusal? Re-home
-                 │  • Live feed & sampler  │──▶ /dashboard, /stats.json, /backends.json
-                 └────┬───────┬───────┬────┘
-                      │       │       │  Unbuffered HTTP/1.1 SSE relay
-                      ▼       ▼       ▼  (stamps X-DS41-Request-Id & X-DS41-Group)
-                  studio1  studio2  studio3 ...
-                 mlx-serve mlx-serve mlx-serve
+                 ┌──────────────────────────────────┐
+                 │        mlx-router (Rust)         │
+                 │                                  │
+                 │  • Conversation key + variant    │──▶ Warm sticky hit? Stay on same Mac
+                 │  • AdmissionQueue & SwitchCtrl   │──▶ Hold cleanly across TP1 ↔ TP4 / recovery
+                 │  • Mover & PeerFetch (TB5 RDMA)  │──▶ Migrate warm KV cache before/on re-home
+                 │  • ProgressWatchdog & Sampler    │──▶ /dashboard, /stats.json, /backends.json
+                 └────┬───────────┬───────────┬─────┘
+                      │           │           │  Unbuffered HTTP/1.1 SSE relay
+                      ▼           ▼           ▼  (stamps X-DS41-Request-Id & X-DS41-Group)
+                  studio1     studio2     studio3 ...
+                 mlx-serve   mlx-serve   mlx-serve
 ```
 
-- **Streaming safety**: Responses stream chunked without buffering. If a backend drops mid-stream, `mlx-router` closes the client socket without a terminating chunk (so the client sees a real error, never a silently truncated completion) and counts a `cut`; if the client hangs up early, it records `client_gone` without penalizing the backend.
-- **Explicit pinning when you need it**: Pass `X-DS41-Pin-Group: S2` to pin a benchmark or batch job to one backend (unknown names return `400`; unreachable pinned backends fail closed with `503`).
-- **Internal endpoint isolation**: `/v1/cache*` and `/v1/internal*` always return `404` and are never exposed through the proxy.
+### Direct Thunderbolt 5 RDMA KV-cache migration
+
+When `cluster.enabled` and `cluster.peer_fetch.enabled` are active, the router coordinates single-flight KV transfers without touching cache bytes on the data path:
+
+```text
+                       ┌──────────────────────────────┐
+                       │      mlx-router (Rust)       │
+                       │  Control plane only (~1 KB)  │
+                       │  • Single-flight dedup       │
+                       │  • Fresh build_id + link map │
+                       │  • Inflight barrier & unpin  │
+                       └──────┬────────────────┬──────┘
+          1. POST /v1/cache/  │                │ 2. POST /v1/cache/
+             rdma/offer       │                │    rdma/pull (ticket)
+                              ▼                ▼
+                     ┌─────────────┐      ┌─────────────┐
+                     │ mlx-serve A │══════│ mlx-serve B │
+                     │  (src box)  │ RDMA │  (dst box)  │
+                     └─────────────┘ READ └─────────────┘
+                       Direct TB5 RDMA (rdma_enX ↔ rdma_enY)
+                       3. DELETE /v1/cache/rdma/offer/{id}?clean=1|0
+```
+
+- **Two-tier transport ladder (`auto` / `rdma` / `relay`)**: Uses direct TB5 RDMA whenever a configured `rdma_links` pair exists, the cluster is in `tp1`, and `internal_key` is loaded. Automatically falls back to 2 MB buffered HTTP `relay` (`X-Cache-Export: 1` → `/v1/cache/import`) if either endpoint lacks RDMA routes (`404`/`501`) or has no direct link—so it works day-1 against unmodified `mlx-serve`.
+- **Strict terminal vs. fallback classification**: `400 import_no_room` / `507` / `memory_refused`, `cache_miss`, `409` duplicate, `409 mixed_build`, and `422` never waste bandwidth falling back to relay.
+- **DMA-safe unpinning**: `OfferPinGuard` holds backend `inflight` guards across Step 3 `DELETE` unpin (including detached async `Drop` cleanup on cancelled futures), sending `?clean=1` only on clean completion or pre-DMA rejections and `?clean=0` on `5xx`/timeouts so `src` quarantines pinned pages until `offer.expires_ms`.
+- **TP4 QP coexistence**: `SwitchController` calls `POST /v1/cache/rdma/quiesce` after `begin_hold_if_idle()` succeeds and before sending `drain`/`tp4`/`join` so `jaccl` TP4 QPs never collide with KV-transfer QPs.
+- **Streaming & isolation guarantees**: Unbuffered chunked SSE relay; backend drops mid-stream deliberately abort the chunked stream without a terminating chunk (`cut`) so clients never see silent truncation; client hang-ups record `client_gone` without penalizing the backend; `/v1/cache*` and `/v1/internal*` always return `404` externally.
 
 ---
 
 ## Quickstart
 
-### 1. Configure your backends
+### 1. Build the Rust binary
 
-Copy [`examples/router.json`](examples/router.json) and list your `mlx-serve` instances:
+Requires Rust 1.92+ (`cargo`):
+
+```bash
+cargo build --release
+# Produces ./target/release/mlx-router (~5 MB stripped binary, ~6 MB RSS)
+```
+
+> **Note:** The original Python 3.9+ standard-library runtime (`python3 -m mlx_router`) remains in-tree for standalone v1 routing/display/dashboard use (without v2 cluster switching or TB5 RDMA).
+
+### 2. Configure your cluster
+
+Copy [`examples/router.json`](examples/router.json) and list your `mlx-serve` instances (add `"cluster": {"enabled": true, ...}` when you want TB5 RDMA transfers, `Mover`, TP1↔TP4 switching, or `ProgressWatchdog`):
 
 ```json
 {
@@ -69,19 +109,17 @@ Copy [`examples/router.json`](examples/router.json) and list your `mlx-serve` in
 }
 ```
 
-### 2. Validate and run
+### 3. Validate and run
 
 ```bash
 # Strict config validation (rejects typos / unknown keys with exact dotted path)
-python3 -m mlx_router -c router.json --check
+./target/release/mlx-router -c router.json --check
 
 # Start the router
-MLX_ROUTER_API_KEY="your-router-secret" python3 -m mlx_router -c router.json
+MLX_ROUTER_API_KEY="your-router-secret" ./target/release/mlx-router -c router.json
 ```
 
-Or install the `mlx-router` CLI entrypoint with `pip install -e .`.
-
-### 3. Point your clients at one URL
+### 4. Point your clients at one URL
 
 **OpenAI SDK / compatible tools:**
 ```bash
@@ -101,7 +139,7 @@ curl -i http://127.0.0.1:11234/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{"model":"default","messages":[{"role":"user","content":"Hello cluster"}]}'
 ```
-The response includes `X-DS41-Group: S1` (or whichever backend was picked). Subsequent turns in that conversation automatically return to the same backend to reuse its warm KV cache.
+The response includes `X-DS41-Group: S1` (or whichever backend was picked). Subsequent turns in that conversation automatically return to the same backend to reuse its warm KV cache. Pass `X-DS41-Pin-Group: S2` to pin a benchmark or batch job to one backend (unknown names return `400`; unreachable pinned backends fail closed with `503`).
 
 Open **`http://127.0.0.1:11234/dashboard`** to watch your cluster live.
 
@@ -109,15 +147,14 @@ Open **`http://127.0.0.1:11234/dashboard`** to watch your cluster live.
 
 ## Live Cluster Dashboard
 
-`mlx-router` ships a built-in, four-tab dashboard at `/dashboard` (`GET /` redirects there) with light/dark theme support and isolated per-panel error banners.
+`mlx-router` embeds a four-tab dashboard directly inside the binary at `/dashboard` (`GET /` redirects there) with light/dark theme support, strict safe-DOM rendering (`createElement`/`textContent` only—zero `innerHTML`), and isolated per-panel error banners.
 
-### Per-Backend Live Telemetry (`Backends`)
-Live decode & prefill throughput computed from `mlx-serve`'s live token gauges over an 8 s window (so rates read accurately mid-stream instead of dropping to zero until a request completes), alongside running/waiting queue depth, GPU utilization, memory footprint, 5-minute TTFT `p50`/`p90`, prefix-cache hit rate, and active sessions:
+- **Overview**: Cluster KPIs, **Cluster Control & TB5 RDMA** strip (live TP1/TP4 mode, `SwitchController` state & `up_blocker`, `AdmissionQueue` waiters, RDMA vs. relay transfer count, volume, GB/s, stage latency breakdown, `Mover` & `ProgressWatchdog` counters, borrowed/draining boxes), `1m`/`5m`/`1h` latency windows, 60-minute traffic chart, and per-backend cards.
+- **Backends**: Live decode & prefill throughput computed over an 8 s window from `mlx-serve`'s live token gauges (so rates stay accurate mid-stream), running/waiting queues, GPU %, memory footprint, 5-minute TTFT `p50`/`p90`, prefix-cache hit rate, and active sessions:
 
 ![mlx-router Backends tab showing live decode/prefill charts, running/waiting queues, GPU and memory curves, TTFT p50/p90, and cache hit rate](docs/images/dashboard-backends.png)
 
-### Live Request Feed & Direct-to-Server Visibility (`Requests`)
-Watch every inflight and finished request across the cluster—including cached vs. total prompt tokens, TTFT, total duration, sticky session key, `moved from <group>` re-homing events, and expandable 500-character prompt tails that stay open across refreshes. Below the router table, **Direct to mlx-serve** surfaces requests that hit a backend directly without going through the router (for example, local evals or benchmark harnesses):
+- **Requests**: Every inflight and finished request across the cluster—cached vs. total prompt tokens, TTFT, duration, sticky session key, `moved from <group>` re-homing events, expandable 500-char prompt tails kept open across refreshes, plus **Direct to mlx-serve** requests that bypassed the router:
 
 ![mlx-router Requests tab showing live inflight requests, sticky cache hits, moved-from notes, expanded prompt tail, and direct-to-server requests](docs/images/dashboard-requests.png)
 
@@ -125,37 +162,29 @@ Watch every inflight and finished request across the cluster—including cached 
 
 ## Optional: Built-in 128×64 Cluster Display & Hardware Mirroring
 
-When `"display": {"enabled": true}` is configured, `mlx-router` also drives a 128×64 cluster status board directly in the **Display** tab—and can optionally mirror live frames to a [pixoticker](https://github.com/STRML/pixoticker) LED matrix relay or any ESP32 driver accepting raw RGB888 over HTTP (`POST <url>/frame?fmt=888`).
+When `"display": {"enabled": true}` is configured, `mlx-router` drives a pure-Rust 128×64 cluster status board in the **Display** tab (byte-for-byte identical across all 60 golden `.rgb` fixtures) and can mirror live frames to a [pixoticker](https://github.com/STRML/pixoticker) LED matrix relay or any ESP32 driver accepting raw RGB888 over HTTP (`POST <url>/frame?fmt=888`).
 
 ![mlx-router Display tab showing all five 128x64 pixel layouts across 4 Studios, mirror controls, and live node telemetry](docs/images/dashboard-display.png)
 
-- **Five layouts**: `rows`, `cols`, `quad`, `spark`, and `focus` (click any tile to pin it, or toggle **Auto** to rotate every `rotate_s` seconds).
-- **Sampler + agent telemetry**: Works out of the box from `mlx-router`'s own `/metrics.json` sampler, and upgrades seamlessly when [`pixostat` (`board/agent.py`)](docs/agent-setup.md#2-pixostat-node-telemetry-agents-boardagentpy) posts per-Mac GPU temp, system watts, CPU %, and tensor-parallel worker state to `POST /ingest`.
-- **Night dimming & learned peaks**: `display.dim` (`"HH:MM-HH:MM@LEVEL[:FLOOR]"`, evaluated in `display.tz`) dims mirrored hardware frames at night while keeping dashboard previews full brightness. Learned rate peaks, pinned layout, and mirror state persist atomically in `display.state_file`.
-
----
-
-## Lightweight by Design
-
-- **Python 3.9+ standard library only at runtime** — Runs directly on macOS stock `/usr/bin/python3` (3.9.6) as well as Python 3.12+ with zero `pip` runtime dependencies, no Pillow required at runtime, no frontend build step, and no external CDN assets.
-- **Strict configuration validation** — Unknown keys fail fast at startup with their exact dotted path (`unknown config key: display.mirror.foo`), preventing silent typos in production.
-- **Graceful persistence** — `SIGTERM` / `SIGINT` cleanly flushes both `sticky.file` (preserving warm routing across router restarts) and `display.state_file`.
+- **Five layouts**: `rows`, `cols`, `quad`, `spark`, and `focus` (click any tile to pin, or toggle **Auto** to rotate every `rotate_s` seconds).
+- **Sampler + agent telemetry**: Works out of the box from `/metrics.json` sampling, and upgrades seamlessly when [`pixostat` (`board/agent.py`)](docs/agent-setup.md#2-pixostat-node-telemetry-agents-boardagentpy) posts GPU temp, system watts, CPU %, and TP worker `follows` state to `POST /ingest`.
+- **Night dimming & learned peaks**: `display.dim` (`"HH:MM-HH:MM@LEVEL[:FLOOR]"`, evaluated via thread-safe `jiff` IANA timezones in `display.tz`) dims mirrored hardware frames at night while keeping dashboard previews full brightness. Learned rate peaks, pinned layout, and mirror state persist atomically (`0600`) in `display.state_file`.
 
 ---
 
 ## CLI & Configuration Reference
 
 ```text
-python3 -m mlx_router [-c CONFIG] [--check] [--version]
+mlx-router [-c CONFIG] [--check] [--version]
 ```
 
 | Flag | Description |
 |---|---|
 | `-c`, `--config PATH` | Path to JSON configuration file (required unless `--version`). |
-| `--check` | Validate config strictly, print backend count & bind address, and exit `0` (`2` on error). |
+| `--check` | Validate config strictly (rejecting unknown keys with dotted paths), verify secrets, and exit `0` (`2` on error). |
 | `--version` | Print `mlx-router <version>` and exit `0`. |
 
-All configuration keys with their defaults (from [`mlx_router/config.py`](mlx_router/config.py)):
+Full configuration schema with defaults (from [`src/config.rs`](src/config.rs)):
 
 ```json
 {
@@ -204,13 +233,64 @@ All configuration keys with their defaults (from [`mlx_router/config.py`](mlx_ro
       "url": null,
       "key_file": null
     }
+  },
+  "cluster": {
+    "enabled": false,
+    "layout_dir": "~/.mlx-router/layout",
+    "internal_key_file": "~/.mlx-router/internal_key",
+    "members": null,
+    "node_addrs": {
+      "studio1": "127.0.0.1",
+      "studio2": "10.254.12.2",
+      "studio3": "10.254.13.3",
+      "studio4": "10.254.14.4"
+    },
+    "rdma_links": [
+      {"a": "studio1", "a_dev": "rdma_en2",  "a_ip": "10.254.12.1", "b": "studio2", "b_dev": "rdma_en2",  "b_ip": "10.254.12.2"},
+      {"a": "studio1", "a_dev": "rdma_en13", "a_ip": "10.254.13.1", "b": "studio3", "b_dev": "rdma_en13", "b_ip": "10.254.13.3"},
+      {"a": "studio1", "a_dev": "rdma_en3",  "a_ip": "10.254.14.1", "b": "studio4", "b_dev": "rdma_en13", "b_ip": "10.254.14.4"},
+      {"a": "studio2", "a_dev": "rdma_en4",  "a_ip": "10.254.23.2", "b": "studio3", "b_dev": "rdma_en2",  "b_ip": "10.254.23.3"},
+      {"a": "studio2", "a_dev": "rdma_en3",  "a_ip": "10.254.24.2", "b": "studio4", "b_dev": "rdma_en2",  "b_ip": "10.254.24.4"},
+      {"a": "studio3", "a_dev": "rdma_en4",  "a_ip": "10.254.34.3", "b": "studio4", "b_dev": "rdma_en3",  "b_ip": "10.254.34.4"}
+    ],
+    "window_ports": [11311, 11312, 11313, 11314],
+    "peer_fetch": {
+      "enabled": true,
+      "transport": "auto",
+      "timeout_s": 30,
+      "offer_grace_ms": 5000,
+      "min_bytes_per_s": 1000000
+    },
+    "mover": {
+      "enabled": true,
+      "interval_s": 5,
+      "max_concurrent": 1
+    },
+    "switcher": {
+      "enabled": true,
+      "leader": "S1",
+      "up_stable_s": 10,
+      "calm_s": 30,
+      "backoff_s": 60,
+      "hold_max_s": 4.5,
+      "down_drain_s": 60,
+      "recover_hold_s": 120,
+      "recover_hold_max": 32,
+      "tp4_floor_mib": 16384
+    },
+    "watchdog": {
+      "enabled": true,
+      "poll_s": 15,
+      "stall_s": 120,
+      "prefill_stall_s": 300
+    }
   }
 }
 ```
 
-- **Router API key precedence**: Non-empty env var named by `api_key_env` → stripped contents of `api_key_file` → `None`. Secrets are never printed to logs, URLs, `/stats.json`, or unauthenticated `/display/state.json`.
-- **`backends[].box` & `mem_total_gb`**: Links each backend to `GET /metrics.json?node=<box>` and fallback display metrics.
-- **`request_log.path`**: Optional `0600` JSONL log (rotates to `.1` above `max_mb`) that seeds `/requests.json` on startup.
+- **Router API key precedence**: Non-empty env var named by `api_key_env` → stripped contents of `api_key_file` → `None`. Secrets (`api_key`, `internal_key`, `ingest_key`, `mirror.key_file`) are never printed to logs, URLs, `/stats.json`, or unauthenticated `/display/state.json`.
+- **Atomic `0600` persistence**: `requests.jsonl` (rotates to `.1` above `max_mb`), `sticky.file`, `display.state_file`, and `layout_dir/switch.n` are written atomically with mode `0600`. `SIGTERM` / `SIGINT` cleanly drains and flushes `sticky.file` and `display.state_file`.
+- **Layout control files (`cluster.layout_dir`)**: Plain filesystem markers (`switch.on`, `fetch.on`, `drain.<box>`, `borrow.<box>`, `restart.<box>`, `switch.n`) match `ds41-tp2x2.sh` directly with zero split-brain.
 
 ---
 
@@ -221,17 +301,17 @@ Protected inspection and control routes use **feed auth**:
 - **Remote peers** must send `Authorization: Bearer <router-key>` or `X-Api-Key: <router-key>` (constant-time). Without a configured router key, only loopback is admitted.
 
 > [!WARNING]
-> **Same-host reverse proxy caveat:** Feed auth checks the TCP peer address (`client_address[0]`) and ignores `X-Forwarded-For`. Fronting `mlx-router` with nginx, Caddy, or Tailscale Serve on the **same host** makes every external caller arrive from `127.0.0.1`/`::1` (loopback). See [docs/deploy.md](docs/deploy.md#3-reverse-proxy-caveats-x-forwarded-for-warning) for safe deployment patterns.
+> **Same-host reverse proxy caveat:** Feed auth checks the raw TCP peer address and ignores `X-Forwarded-For`. Fronting `mlx-router` with nginx, Caddy, or Tailscale Serve on the **same host** makes every external caller arrive from `127.0.0.1`/`::1` (loopback). See [docs/deploy.md](docs/deploy.md#3-reverse-proxy-caveats-x-forwarded-for-warning) for safe deployment patterns.
 
 | Method & Path | Auth | Behavior |
 |---|---|---|
 | `GET /` | open | `302` redirect to `/dashboard`. |
 | `GET /health` | open | `200 {"status":"ok"}` when any backend answers `/health`, else `503`. |
-| `GET /stats.json` | open | Cluster uptime, sticky keys/sessions, `1m`/`5m`/`1h` windows, `series_1h`, per-backend counters. |
+| `GET /stats.json`, `GET /router.json` | open | Cluster uptime, sticky keys/sessions, `1m`/`5m`/`1h` windows, `series_1h`, per-backend counters, and `cluster` telemetry when enabled. |
 | `GET /backends.json` | open | Live sampler snapshot (`latest`, `series`, `window_5m`, `sessions`). Never includes `recent_requests`. |
 | `GET /requests.json?limit=N` | feed auth | `{now, inflight, recent, seeded, direct}` with bounded `prompt_tail` and direct-to-server rows. |
-| `GET /metrics.json?node=BOX` | open (partial) | Proxies `/metrics.json` for backend `BOX` (`404` unknown, `503` down); strips `recent_requests` unless feed auth. |
-| `GET /dashboard`, `/dashboard/<file>` | open | Serves static dashboard assets (`html`, `js`, `css`); path traversal returns `404`. |
+| `GET /metrics.json?node=BOX` | open (partial) | Proxies `/metrics.json` for backend `BOX` (`404` unknown / `follows` on TP worker, `503` down); strips `recent_requests` unless feed auth. |
+| `GET /dashboard`, `/dashboard/<file>` | open | Serves embedded dashboard assets (`html`, `js`, `css`); path traversal returns `404`. |
 | `GET /display/state.json` | open (partial) | Display state & mirror status (`mirror.url` & `mirror.last_error` only with feed auth). |
 | `GET /display/frame.png?layout=` | open | 128×64 undimmed PNG (`400` invalid layout). |
 | `GET /display/frame.rgb?layout=` | open | Raw 24,576-byte undimmed RGB888 frame. |
@@ -240,28 +320,33 @@ Protected inspection and control routes use **feed auth**:
 | `POST /layout` | `X-Api-Key` == ingest key | Alias of `/display/select` for pixoticker scripts (refused if no ingest key configured). |
 | `POST /ingest` | `X-Api-Key` == ingest key | Accepts `pixostat` agent telemetry JSON (refused if no ingest key configured). |
 | `/display/*`, `/ingest`, `/layout` (display off) | — | Always `404`, **never forwarded** to backends. |
-| `/v1/cache*`, `/v1/internal*` | — | Always `404`, **never forwarded** to backends. |
+| `/v1/cache*`, `/v1/internal*` | — | Always `404`, **never forwarded** to backends (used only by router ↔ `mlx-serve` with `internal_key`). |
 | Any other path | backend auth | Forwarded to selected backend with `X-DS41-Request-Id` and response `X-DS41-Group`. |
 
 ---
 
 ## Guides & Documentation
 
+- **[v2 Architecture & Direct TB5 RDMA Spec](docs/plan-v2.md)** — Full Rust crate architecture, direct TB5 RDMA control protocol (`offer` / `pull` / `DELETE` unpin / `quiesce`), 3-tier admission hold budgets, and `mlx-serve` hardware kill tests.
 - **[Agent Setup Guide](docs/agent-setup.md)** — Connecting Claude Code, Cursor, OpenAI/Anthropic SDKs, setting up `pixostat` (`board/agent.py`) Mac LaunchDaemons, and a complete automated setup runbook.
-- **[Production Deployment Guide](docs/deploy.md)** — `0600` secret files, macOS `launchd` service plist, reverse-proxy security rules, shadow deployment alongside `ds41-router.py`, and ESP32/pixoticker relay mirroring.
+- **[Production Deployment Guide](docs/deploy.md)** — `0600` secret files (`api_key`, `internal_key`, `ingest_key`, `relay_key`), macOS `launchd` service plist, reverse-proxy security rules, shadow deployment alongside `ds41-router.py`, and ESP32/pixoticker relay mirroring.
 - **[Example Configuration](examples/router.json)** — Two-Studio starter config with request logging, night dimming, and relay mirroring.
-- **[Architecture & Contracts](docs/plan.md)** — Module boundaries, schemas, and verification gates.
+- **[v1 Design & HTTP Contracts](docs/plan.md)** — Original module boundaries, schemas, and golden display specs.
 
 ---
 
 ## Development & Testing
 
 ```bash
-# Run full suite on macOS stock Python 3.9
+# Rust lint (including await_holding_lock) + full Rust unit test suite (123 tests, incl. 60/60 golden display fixtures)
+cargo clippy --all-targets -- -D warnings -W clippy::await_holding_lock
+cargo test
+
+# Build release binary and run black-box v1 E2E + v2 TB5 RDMA / SwitchController conformance tests
+cargo build --release
+ROUTER_BIN=./target/release/mlx-router python3 -m unittest \
+  tests/test_e2e.py tests/conformance/test_cluster_e2e.py tests/test_dashboard_static.py -v
+
+# Run full Python reference suite (macOS stock Python 3.9 or Python 3.12+)
 /usr/bin/python3 -m unittest discover -s tests -v
-
-# Run full suite on Python 3.12+
-python3.12 -m unittest discover -s tests -v
 ```
-
-The test suite covers unit tests, 60 byte-for-byte golden display parity fixtures (regenerable via `tests/fixtures/display/make_golden.py` using Pillow), static + Node VM dashboard checks, and live subprocess E2E tests.

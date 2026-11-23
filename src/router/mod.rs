@@ -1,0 +1,2569 @@
+//! Sticky conversation routing, backend health probing, refusal re-homing, and traffic windows.
+
+pub mod sticky;
+pub mod windows;
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Bytes;
+use hyper::header;
+use hyper::Request;
+use hyper_util::rt::TokioIo;
+use indexmap::IndexMap;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use tokio::net::TcpStream;
+
+use crate::types::{unix_now_s, BackendSpec, ClusterApi, NoopCluster, PromptCredit};
+use sticky::StickyStore;
+use windows::{Series1h, TrafficRecord, HISTORY_MAX};
+
+pub const CONNECT_S: f64 = 5.0;
+pub const DOWN_S: f64 = 30.0;
+pub const PROBE_TIMEOUT_S: f64 = 0.5;
+pub const PROBE_TTL_S: f64 = 3.0;
+pub const SESSION_S: f64 = 600.0;
+pub const ACTIVE_S: f64 = 120.0;
+pub const PROMPT_CREDIT_S: f64 = 300.0;
+pub const CONV_PER_KEY: usize = 8;
+
+pub const MEMORY_REFUSAL_REASONS: &[&str] = &["memory_refused", "no_memory", "import_no_room"];
+
+pub const GENERATION_PATHS: &[&str] = &[
+    "/v1/chat/completions",
+    "/v1/completions",
+    "/v1/messages",
+    "/v1/responses",
+];
+
+pub const CHAT_CACHE_FIELDS: &[&str] = &[
+    "model",
+    "tools",
+    "tool_choice",
+    "response_format",
+    "enable_thinking",
+    "reasoning_effort",
+    "reasoning_budget_tokens",
+    "chat_template_kwargs",
+    "continue_final_message",
+    "kv_quant",
+    "ablation",
+    "modalities",
+];
+
+pub type ClockFn = Arc<dyn Fn() -> f64 + Send + Sync>;
+
+/// Abstract health prober so tests can inject deterministic health responses without sockets.
+#[async_trait]
+pub trait HealthProber: Send + Sync {
+    async fn probe(&self, backend: &BackendSpec) -> bool;
+}
+
+/// Default HTTP `/health` prober.
+#[derive(Debug, Default)]
+pub struct HttpHealthProber {
+    pub timeout: Duration,
+}
+
+#[async_trait]
+impl HealthProber for HttpHealthProber {
+    async fn probe(&self, backend: &BackendSpec) -> bool {
+        let timeout = if self.timeout.is_zero() {
+            Duration::from_secs(3)
+        } else {
+            self.timeout
+        };
+        probe_health(backend, timeout).await
+    }
+}
+
+/// Live state and counters for a single configured backend.
+#[derive(Debug, Clone)]
+pub struct BackendState {
+    pub spec: BackendSpec,
+    pub inflight: u64,
+    pub routed: u64,
+    pub failed: u64,
+    pub cut: u64,
+    pub refused: u64,
+    pub s2xx: u64,
+    pub s4xx: u64,
+    pub s5xx: u64,
+    pub bytes_in: u64,
+    pub bytes_out: u64,
+    pub down_until: f64,
+    pub probe_until: Option<f64>,
+    pub probe_ok: bool,
+    pub unready_count: u64,
+    pub cooldown_count: u64,
+}
+
+impl BackendState {
+    pub fn new(spec: BackendSpec) -> Self {
+        Self {
+            spec,
+            inflight: 0,
+            routed: 0,
+            failed: 0,
+            cut: 0,
+            refused: 0,
+            s2xx: 0,
+            s4xx: 0,
+            s5xx: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            down_until: 0.0,
+            probe_until: None,
+            probe_ok: true,
+            unready_count: 0,
+            cooldown_count: 0,
+        }
+    }
+}
+
+/// Per-session message-chain checkpoint tracked inside `ConvEntry`.
+#[derive(Debug, Clone)]
+pub struct SessionEntry {
+    pub count: usize,
+    pub tip: String,
+    pub parent_tip: String,
+}
+
+#[derive(Debug, Clone)]
+struct PromptCreditEntry {
+    credit: PromptCredit,
+    ts: f64,
+}
+
+#[derive(Debug, Default)]
+struct ConvEntry {
+    sids: IndexMap<String, SessionEntry>,
+    sent: Option<String>,
+    tagged: IndexMap<String, ()>,
+    prompts: HashMap<String, HashMap<String, PromptCreditEntry>>,
+}
+
+/// Metadata persisted in `<sticky.file>.meta`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct KeyMeta {
+    pub last: f64,
+    pub tokens: Option<u64>,
+    pub group: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
+}
+
+/// All mutable routing state protected by a single non-reentrant `Mutex<RouterCore>`.
+pub struct RouterCore {
+    pub backends: Vec<BackendState>,
+    pub table: IndexMap<String, String>,
+    pub sessions: IndexMap<String, (f64, String)>,
+    pub key_meta: IndexMap<String, KeyMeta>,
+    pub key_meta_generation: u64,
+    pub key_refusals: IndexMap<String, HashSet<String>>,
+    convs: IndexMap<String, ConvEntry>,
+    pub records: VecDeque<TrafficRecord>,
+    pub total_bytes_in: u64,
+    pub total_bytes_out: u64,
+    pub credit_gen: u64,
+    pub generating: usize,
+    pub generating_peak: usize,
+    sticky_size: usize,
+    history_size: usize,
+}
+
+impl RouterCore {
+    fn new(specs: Vec<BackendSpec>, sticky_size: usize, history_size: usize) -> Self {
+        Self {
+            backends: specs.into_iter().map(BackendState::new).collect(),
+            table: IndexMap::new(),
+            sessions: IndexMap::new(),
+            key_meta: IndexMap::new(),
+            key_meta_generation: 0,
+            key_refusals: IndexMap::new(),
+            convs: IndexMap::new(),
+            records: VecDeque::with_capacity(history_size.min(1024)),
+            total_bytes_in: 0,
+            total_bytes_out: 0,
+            credit_gen: 1,
+            generating: 0,
+            generating_peak: 0,
+            sticky_size,
+            history_size,
+        }
+    }
+
+    fn next_credit_gen(&mut self) -> u64 {
+        let g = self.credit_gen;
+        self.credit_gen = self.credit_gen.wrapping_add(1).max(1);
+        g
+    }
+
+    pub fn backend_mut(&mut self, name: &str) -> Option<&mut BackendState> {
+        self.backends.iter_mut().find(|b| b.spec.name == name)
+    }
+
+    pub fn backend(&self, name: &str) -> Option<&BackendState> {
+        self.backends.iter().find(|b| b.spec.name == name)
+    }
+
+    pub fn prune_sessions_locked(&mut self, now: f64) {
+        while !self.sessions.is_empty() {
+            let expired = self
+                .sessions
+                .first()
+                .map(|(_, (ts, _))| now - *ts > SESSION_S || self.sessions.len() > self.sticky_size)
+                .unwrap_or(false);
+            if !expired {
+                break;
+            }
+            self.sessions.shift_remove_index(0);
+        }
+    }
+
+    pub fn prune_records_locked(&mut self, now: f64) {
+        while let Some(front) = self.records.front() {
+            if now - front.ts <= 3600.0 {
+                break;
+            }
+            self.records.pop_front();
+        }
+    }
+
+    pub fn active_sessions_locked(&self, now: f64) -> HashMap<String, usize> {
+        let mut counts: HashMap<String, usize> =
+            self.backends.iter().map(|b| (b.spec.name.clone(), 0)).collect();
+        for (ts, name) in self.sessions.values() {
+            if now - *ts <= ACTIVE_S {
+                if let Some(c) = counts.get_mut(name) {
+                    *c += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    pub fn lightest_locked(
+        &self,
+        candidate_indices: &[usize],
+        now: f64,
+    ) -> Option<usize> {
+        let active = self.active_sessions_locked(now);
+        candidate_indices
+            .iter()
+            .copied()
+            .min_by_key(|&idx| {
+                let b = &self.backends[idx];
+                let act = active.get(&b.spec.name).copied().unwrap_or(0);
+                (act, b.inflight, b.routed)
+            })
+    }
+
+    pub fn candidates_locked(
+        &self,
+        skip: &HashSet<String>,
+        strict_live: bool,
+        pin_group: Option<&str>,
+        drained: &HashSet<String>,
+        now: f64,
+    ) -> Vec<usize> {
+        self.candidates_with_admits_locked(
+            skip,
+            strict_live,
+            pin_group,
+            drained,
+            &HashSet::new(),
+            now,
+        )
+    }
+
+    pub fn candidates_with_admits_locked(
+        &self,
+        skip: &HashSet<String>,
+        strict_live: bool,
+        pin_group: Option<&str>,
+        drained: &HashSet<String>,
+        non_admitting: &HashSet<String>,
+        now: f64,
+    ) -> Vec<usize> {
+        let live: Vec<usize> = self
+            .backends
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| !skip.contains(&b.spec.name) && !non_admitting.contains(&b.spec.name))
+            .map(|(i, _)| i)
+            .collect();
+
+        let up: Vec<usize> = live
+            .iter()
+            .copied()
+            .filter(|&i| self.backends[i].down_until <= now)
+            .collect();
+
+        let undrained: Vec<usize> = up
+            .iter()
+            .copied()
+            .filter(|&i| !drained.contains(&self.backends[i].spec.name))
+            .collect();
+
+        // Pinned group and strict/switcher modes are fail-closed if down, drained, or non-admitting.
+        let strict = strict_live || pin_group.is_some();
+        let eligible = if strict || !undrained.is_empty() {
+            undrained
+        } else if !up.is_empty() {
+            up
+        } else {
+            live
+        };
+
+        match pin_group {
+            Some(pin) => eligible
+                .into_iter()
+                .filter(|&i| self.backends[i].spec.name == pin)
+                .collect(),
+            None => eligible,
+        }
+    }
+
+    pub fn pick_locked(
+        &mut self,
+        key: Option<&str>,
+        live_indices: &[usize],
+        now: f64,
+    ) -> (Option<BackendSpec>, Option<BackendSpec>) {
+        let prev_name = key.and_then(|k| self.table.get(k).cloned());
+        let prev = prev_name
+            .as_deref()
+            .and_then(|pn| self.backend(pn))
+            .map(|b| b.spec.clone());
+
+        if live_indices.is_empty() {
+            return (None, prev);
+        }
+
+        let chosen_idx = prev_name
+            .as_deref()
+            .and_then(|pn| {
+                live_indices
+                    .iter()
+                    .copied()
+                    .find(|&i| self.backends[i].spec.name == pn)
+            })
+            .or_else(|| {
+                if key.is_some() {
+                    self.lightest_locked(live_indices, now)
+                } else {
+                    live_indices
+                        .iter()
+                        .copied()
+                        .min_by_key(|&i| (self.backends[i].inflight, self.backends[i].routed))
+                }
+            });
+
+        let Some(idx) = chosen_idx else {
+            return (None, prev);
+        };
+
+        let chosen_name = self.backends[idx].spec.name.clone();
+        if let Some(k) = key {
+            self.table.shift_remove(k);
+            self.table.insert(k.to_string(), chosen_name.clone());
+            while self.table.len() > self.sticky_size {
+                self.table.shift_remove_index(0);
+            }
+            self.sessions.shift_remove(k);
+            self.sessions.insert(k.to_string(), (now, chosen_name));
+            self.prune_sessions_locked(now);
+        }
+        self.backends[idx].inflight += 1;
+        (Some(self.backends[idx].spec.clone()), prev)
+    }
+
+    pub fn mark_down_locked(&mut self, name: &str, now: f64) -> bool {
+        let Some(b) = self.backend_mut(name) else {
+            return false;
+        };
+        let deadline = now + DOWN_S;
+        if deadline <= now.max(b.down_until) {
+            return false;
+        }
+        if b.down_until <= now {
+            b.unready_count += 1;
+            b.cooldown_count += 1;
+        }
+        b.down_until = deadline;
+        b.probe_until = None;
+        b.probe_ok = false;
+        true
+    }
+
+    pub fn export_sid_locked(&self, key: &str) -> Option<String> {
+        if let Some(entry) = self.convs.get(key) {
+            if let Some(sent) = &entry.sent {
+                return Some(sent.clone());
+            }
+        }
+        self.key_meta.get(key).and_then(|m| m.sid.clone())
+    }
+
+    fn touch_conv_locked(&mut self, key: &str) -> &mut ConvEntry {
+        if !self.convs.contains_key(key) {
+            self.convs.insert(key.to_string(), ConvEntry::default());
+        } else {
+            let entry = self.convs.shift_remove(key).unwrap();
+            self.convs.insert(key.to_string(), entry);
+        }
+        while self.convs.len() > self.sticky_size.max(1) {
+            self.convs.shift_remove_index(0);
+        }
+        self.convs.get_mut(key).unwrap()
+    }
+}
+
+/// RAII inflight slot guard for `PeerFetch` / `Mover` / proxy requests.
+pub struct InflightGuard {
+    router: Arc<Router>,
+    backend_name: String,
+    active: bool,
+}
+
+impl InflightGuard {
+    /// Disarm without decrementing (only if caller manually released).
+    pub fn disarm(&mut self) {
+        self.active = false;
+    }
+
+    pub fn backend_name(&self) -> &str {
+        &self.backend_name
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.router.release_inflight(&self.backend_name);
+        }
+    }
+}
+
+/// RAII guard tracking concurrent active generation requests for TP4 step-down peak detection.
+pub struct GenerationGuard {
+    router: Arc<Router>,
+    active: bool,
+}
+
+impl GenerationGuard {
+    /// Disarm without decrementing (only if caller manually ended).
+    pub fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for GenerationGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.router.end_generation();
+        }
+    }
+}
+
+pub type RequestLogStatsFn = Arc<dyn Fn() -> Option<Value> + Send + Sync>;
+
+/// Sticky prefix-cache router using a single non-reentrant `Mutex<RouterCore>`.
+pub struct Router {
+    core: Mutex<RouterCore>,
+    probe_locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
+    title: String,
+    api_key: Option<String>,
+    probe_ttl: f64,
+    sticky_size: usize,
+    clock: ClockFn,
+    prober: Arc<dyn HealthProber>,
+    start_time: f64,
+    start_mono: f64,
+    sticky_store: Mutex<Option<Arc<StickyStore>>>,
+    request_log_stats_fn: Mutex<Option<RequestLogStatsFn>>,
+}
+
+/// Builder for `Router`.
+pub struct RouterBuilder {
+    specs: Vec<BackendSpec>,
+    title: String,
+    api_key: Option<String>,
+    probe_ttl: f64,
+    sticky_size: usize,
+    history_size: usize,
+    clock: ClockFn,
+    prober: Arc<dyn HealthProber>,
+}
+
+impl RouterBuilder {
+    pub fn title(mut self, title: impl Into<String>) -> Self {
+        self.title = title.into();
+        self
+    }
+
+    pub fn api_key(mut self, key: Option<String>) -> Self {
+        self.api_key = key;
+        self
+    }
+
+    pub fn probe_ttl(mut self, ttl: f64) -> Self {
+        self.probe_ttl = ttl;
+        self
+    }
+
+    pub fn sticky_size(mut self, size: usize) -> Self {
+        self.sticky_size = size;
+        self
+    }
+
+    pub fn history_size(mut self, size: usize) -> Self {
+        self.history_size = size;
+        self
+    }
+
+    pub fn clock(mut self, clock: ClockFn) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn prober(mut self, prober: Arc<dyn HealthProber>) -> Self {
+        self.prober = prober;
+        self
+    }
+
+    pub fn build(self) -> Arc<Router> {
+        let probe_locks = self
+            .specs
+            .iter()
+            .map(|s| (s.name.clone(), Arc::new(tokio::sync::Mutex::new(()))))
+            .collect();
+        let start_mono = (self.clock)();
+        Arc::new(Router {
+            core: Mutex::new(RouterCore::new(
+                self.specs,
+                self.sticky_size,
+                self.history_size,
+            )),
+            probe_locks,
+            title: self.title,
+            api_key: self.api_key,
+            probe_ttl: self.probe_ttl,
+            sticky_size: self.sticky_size,
+            clock: self.clock,
+            prober: self.prober,
+            start_time: round3_val(unix_now_s()),
+            start_mono,
+            sticky_store: Mutex::new(None),
+            request_log_stats_fn: Mutex::new(None),
+        })
+    }
+}
+
+impl Router {
+    /// Start building a `Router` from `BackendSpec` descriptors.
+    pub fn builder(specs: Vec<BackendSpec>) -> RouterBuilder {
+        RouterBuilder {
+            specs,
+            title: "mlx-router".to_string(),
+            api_key: None,
+            probe_ttl: PROBE_TTL_S,
+            sticky_size: 4096,
+            history_size: HISTORY_MAX,
+            clock: Arc::new(unix_now_s),
+            prober: Arc::new(HttpHealthProber::default()),
+        }
+    }
+
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    pub fn api_key(&self) -> Option<&str> {
+        self.api_key.as_deref()
+    }
+
+    pub fn sticky_size(&self) -> usize {
+        self.sticky_size
+    }
+
+    pub fn now(&self) -> f64 {
+        (self.clock)()
+    }
+
+    /// Attach a `StickyStore` so `/stats.json` includes `"sticky"`.
+    pub fn set_sticky_store(&self, store: Arc<StickyStore>) {
+        *self.sticky_store.lock().expect("sticky_store mutex poisoned") = Some(store);
+    }
+
+    /// Attach an optional request log stats callback for `/stats.json["request_log"]`.
+    pub fn set_request_log_stats_fn(&self, f: Arc<dyn Fn() -> Option<Value> + Send + Sync>) {
+        *self
+            .request_log_stats_fn
+            .lock()
+            .expect("request_log_stats_fn mutex poisoned") = Some(f);
+    }
+
+    /// Snapshot configured backend names.
+    pub fn backend_names(&self) -> HashSet<String> {
+        let core = self.core.lock().expect("router core poisoned");
+        core.backends.iter().map(|b| b.spec.name.clone()).collect()
+    }
+
+    /// Snapshot all configured `BackendSpec` descriptors in order.
+    pub fn backend_specs(&self) -> Vec<BackendSpec> {
+        let core = self.core.lock().expect("router core poisoned");
+        core.backends.iter().map(|b| b.spec.clone()).collect()
+    }
+
+    /// Look up a backend by its `box_name`.
+    pub fn backend_by_box(&self, box_name: &str) -> Option<BackendSpec> {
+        if box_name.is_empty() {
+            return None;
+        }
+        let core = self.core.lock().expect("router core poisoned");
+        core.backends
+            .iter()
+            .find(|b| b.spec.box_name == box_name)
+            .map(|b| b.spec.clone())
+    }
+
+    /// Look up a backend by its group `name`.
+    pub fn backend_by_name(&self, name: &str) -> Option<BackendSpec> {
+        let core = self.core.lock().expect("router core poisoned");
+        core.backend(name).map(|b| b.spec.clone())
+    }
+
+    /// Check if `name` is a configured backend group.
+    pub fn has_backend(&self, name: &str) -> bool {
+        let core = self.core.lock().expect("router core poisoned");
+        core.backend(name).is_some()
+    }
+
+    /// Snapshot per-backend inflight counts.
+    pub fn inflight_snapshot(&self) -> BTreeMap<String, u64> {
+        let core = self.core.lock().expect("router core poisoned");
+        core.backends
+            .iter()
+            .map(|b| (b.spec.name.clone(), b.inflight))
+            .collect()
+    }
+
+    /// Total inflight requests across all backends.
+    pub fn total_inflight(&self) -> u64 {
+        let core = self.core.lock().expect("router core poisoned");
+        core.backends.iter().map(|b| b.inflight).sum()
+    }
+
+    /// Acquire an inflight slot on backend `name` (used by `PeerFetch`/`Mover`).
+    pub fn acquire_inflight(&self, name: &str) -> bool {
+        let mut core = self.core.lock().expect("router core poisoned");
+        if let Some(b) = core.backend_mut(name) {
+            b.inflight += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Release an inflight slot on backend `name`.
+    pub fn release_inflight(&self, name: &str) -> bool {
+        let mut core = self.core.lock().expect("router core poisoned");
+        if let Some(b) = core.backend_mut(name) {
+            b.inflight = b.inflight.saturating_sub(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// RAII inflight guard for `PeerFetch` / `Mover` / cluster tasks.
+    pub fn inflight_guard(self: &Arc<Self>, name: &str) -> Option<InflightGuard> {
+        if self.acquire_inflight(name) {
+            Some(InflightGuard {
+                router: Arc::clone(self),
+                backend_name: name.to_string(),
+                active: true,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Wrap an inflight slot already acquired by `pick_route` into an RAII `InflightGuard`.
+    pub fn wrap_acquired_inflight(self: &Arc<Self>, name: &str) -> InflightGuard {
+        InflightGuard {
+            router: Arc::clone(self),
+            backend_name: name.to_string(),
+            active: true,
+        }
+    }
+
+    /// Alias matching v1 `router.done(b)`.
+    pub fn done(&self, name: &str) {
+        let _ = self.release_inflight(name);
+    }
+
+    /// Increment active generation counter and update peak concurrency since last `take_generation_peak`.
+    pub fn begin_generation(&self) {
+        let mut core = self.core.lock().expect("router core poisoned");
+        core.generating = core.generating.saturating_add(1);
+        core.generating_peak = core.generating_peak.max(core.generating);
+    }
+
+    /// Decrement active generation counter.
+    pub fn end_generation(&self) {
+        let mut core = self.core.lock().expect("router core poisoned");
+        core.generating = core.generating.saturating_sub(1);
+    }
+
+    /// RAII guard for active generation concurrency tracking.
+    pub fn generation_guard(self: &Arc<Self>) -> GenerationGuard {
+        self.begin_generation();
+        GenerationGuard {
+            router: Arc::clone(self),
+            active: true,
+        }
+    }
+
+    /// Return peak concurrent generation requests since the last call, resetting `generating_peak = generating`.
+    pub fn take_generation_peak(&self) -> usize {
+        let mut core = self.core.lock().expect("router core poisoned");
+        let peak = core.generating_peak;
+        core.generating_peak = core.generating;
+        peak
+    }
+
+    /// True if backend `name` is currently in down cooldown (`down_until > now`).
+    pub fn is_down(&self, name: &str) -> bool {
+        let now = self.now();
+        let core = self.core.lock().expect("router core poisoned");
+        core.backend(name).is_some_and(|b| b.down_until > now)
+    }
+
+    /// Atomically flip sticky ownership of `key` from `src` to `dst` under `Mutex<RouterCore>`.
+    /// Updates `table`, `sessions`, and `key_meta[key].group` iff `table.get(key) == Some(src)`.
+    pub fn flip_sticky_key(&self, key: &str, src: &str, dst: &str) -> bool {
+        let mut core = self.core.lock().expect("router core poisoned");
+        if core.table.get(key).map(String::as_str) != Some(src) {
+            return false;
+        }
+        if let Some(entry) = core.table.get_mut(key) {
+            *entry = dst.to_string();
+        }
+        if let Some((_, grp)) = core.sessions.get_mut(key) {
+            *grp = dst.to_string();
+        }
+        if let Some(meta) = core.key_meta.get_mut(key) {
+            meta.group = dst.to_string();
+            core.key_meta_generation += 1;
+        }
+        true
+    }
+
+    /// Mark backend `name` down for `DOWN_S` seconds (e.g. from `ProgressWatchdog`).
+    pub fn mark_down(&self, name: &str) -> bool {
+        let now = self.now();
+        let mut core = self.core.lock().expect("router core poisoned");
+        core.mark_down_locked(name, now)
+    }
+
+    /// Record a connection failure and mark backend down for `DOWN_S`.
+    pub fn failed(&self, name: &str) -> (u64, bool) {
+        let now = self.now();
+        let mut core = self.core.lock().expect("router core poisoned");
+        if let Some(b) = core.backend_mut(name) {
+            b.failed += 1;
+        }
+        let established = core.mark_down_locked(name, now);
+        let unready = core.backend(name).map(|b| b.unready_count).unwrap_or(0);
+        (unready, established)
+    }
+
+    pub fn proxied(&self, name: &str) {
+        let mut core = self.core.lock().expect("router core poisoned");
+        if let Some(b) = core.backend_mut(name) {
+            b.routed += 1;
+        }
+    }
+
+    pub fn status(&self, name: &str, code: u16) {
+        let mut core = self.core.lock().expect("router core poisoned");
+        if let Some(b) = core.backend_mut(name) {
+            if (200..300).contains(&code) {
+                b.s2xx += 1;
+            } else if (400..500).contains(&code) {
+                b.s4xx += 1;
+            } else if (500..600).contains(&code) {
+                b.s5xx += 1;
+            }
+        }
+    }
+
+    pub fn cut(&self, name: &str) {
+        let mut core = self.core.lock().expect("router core poisoned");
+        if let Some(b) = core.backend_mut(name) {
+            b.cut += 1;
+        }
+    }
+
+    pub fn refused(&self, name: &str) {
+        let mut core = self.core.lock().expect("router core poisoned");
+        if let Some(b) = core.backend_mut(name) {
+            b.refused += 1;
+        }
+    }
+
+    /// Pick a route, updating sticky table + session LRU and incrementing `chosen.inflight`.
+    pub fn pick_route(
+        &self,
+        key: Option<&str>,
+        skip: &HashSet<String>,
+        strict_live: bool,
+        pin_group: Option<&str>,
+        drained_groups: &[String],
+    ) -> (Option<BackendSpec>, Option<BackendSpec>) {
+        let now = self.now();
+        let drained: HashSet<String> = drained_groups.iter().cloned().collect();
+        let mut core = self.core.lock().expect("router core poisoned");
+        let live = core.candidates_locked(skip, strict_live, pin_group, &drained, now);
+        core.pick_locked(key, &live, now)
+    }
+
+    /// Convenience helper collecting drained and non-admitting groups from `ClusterApi` outside `RouterCore` lock.
+    pub fn pick_route_with_cluster(
+        &self,
+        key: Option<&str>,
+        skip: &HashSet<String>,
+        strict_live: bool,
+        pin_group: Option<&str>,
+        cluster: &dyn ClusterApi,
+    ) -> (Option<BackendSpec>, Option<BackendSpec>) {
+        let drained: HashSet<String> = self.collect_drained_from(cluster).into_iter().collect();
+        let non_admitting = self.collect_non_admitting_from(cluster);
+        let strict = strict_live || cluster.switcher_active();
+        let now = self.now();
+        let mut core = self.core.lock().expect("router core poisoned");
+        let live = core.candidates_with_admits_locked(
+            skip,
+            strict,
+            pin_group,
+            &drained,
+            &non_admitting,
+            now,
+        );
+        core.pick_locked(key, &live, now)
+    }
+
+    /// Collect non-admitting backend names from `ClusterApi` without holding `RouterCore`.
+    pub fn collect_non_admitting_from(&self, cluster: &dyn ClusterApi) -> HashSet<String> {
+        let names: Vec<String> = {
+            let core = self.core.lock().expect("router core poisoned");
+            core.backends.iter().map(|b| b.spec.name.clone()).collect()
+        };
+        names
+            .into_iter()
+            .filter(|n| !cluster.admits(n))
+            .collect()
+    }
+
+    /// Collect drained backend names from `ClusterApi` without holding `RouterCore`.
+    pub fn collect_drained_from(&self, cluster: &dyn ClusterApi) -> Vec<String> {
+        let names: Vec<String> = {
+            let core = self.core.lock().expect("router core poisoned");
+            core.backends.iter().map(|b| b.spec.name.clone()).collect()
+        };
+        names
+            .into_iter()
+            .filter(|n| cluster.is_drained(n))
+            .collect()
+    }
+
+    /// Assign or continue a session id along `messages` + `variant` hash chain.
+    pub fn assign_session(
+        &self,
+        key: &str,
+        messages: &[Value],
+        variant: Option<&IndexMap<String, String>>,
+    ) -> String {
+        let chain = message_chain(messages, variant);
+        let count = chain.len() - 1;
+        let mut core = self.core.lock().expect("router core poisoned");
+        let entry = core.touch_conv_locked(key);
+
+        let sid = continued_session(&entry.sids, &chain).unwrap_or_else(|| {
+            if entry.sids.is_empty() {
+                key.to_string()
+            } else {
+                format!("{key}.{}", uuid_hex_8())
+            }
+        });
+
+        let session_entry = SessionEntry {
+            count,
+            tip: chain[count].clone(),
+            parent_tip: chain[count.saturating_sub(1)].clone(),
+        };
+        entry.sids.shift_remove(&sid);
+        entry.sids.insert(sid.clone(), session_entry);
+        while entry.sids.len() > CONV_PER_KEY {
+            if let Some((evicted, _)) = entry.sids.shift_remove_index(0) {
+                entry.prompts.remove(&evicted);
+            }
+        }
+        sid
+    }
+
+    pub fn tag_sent(&self, key: &str, sid: &str) {
+        let mut core = self.core.lock().expect("router core poisoned");
+        let entry = core.touch_conv_locked(key);
+        entry.sent = Some(sid.to_string());
+        entry.tagged.shift_remove(sid);
+        entry.tagged.insert(sid.to_string(), ());
+        while entry.tagged.len() > CONV_PER_KEY {
+            entry.tagged.shift_remove_index(0);
+        }
+    }
+
+    pub fn fetch_sid(&self, key: &str, sid: Option<&str>) -> String {
+        let core = self.core.lock().expect("router core poisoned");
+        if let Some(s) = sid {
+            if let Some(entry) = core.convs.get(key) {
+                if entry.tagged.contains_key(s) {
+                    return s.to_string();
+                }
+            }
+        }
+        core.export_sid_locked(key)
+            .or_else(|| sid.map(String::from))
+            .unwrap_or_else(|| key.to_string())
+    }
+
+    /// Return current `PromptCredit` for `(key, sid, box_name)` if valid and unexpired.
+    pub fn prompt_credit(&self, key: &str, sid: &str, box_name: &str) -> Option<PromptCredit> {
+        let now = self.now();
+        let core = self.core.lock().expect("router core poisoned");
+        let entry = core.convs.get(key)?;
+        let p = entry.prompts.get(sid)?.get(box_name)?;
+        let age = now - p.ts;
+        if (0.0..PROMPT_CREDIT_S).contains(&age) {
+            Some(p.credit)
+        } else {
+            None
+        }
+    }
+
+    pub fn uncached_prompt_tokens(
+        &self,
+        key: &str,
+        sid: &str,
+        box_name: &str,
+        tokens: usize,
+    ) -> usize {
+        let credited = self
+            .prompt_credit(key, sid, box_name)
+            .map(|c| c.tokens)
+            .unwrap_or(0);
+        tokens.saturating_sub(credited)
+    }
+
+    /// Record estimated prompt residency on `box_name` with a fresh monotonic `credit_gen`.
+    pub fn remember_prompt(&self, key: &str, sid: &str, box_name: &str, tokens: usize) {
+        let now = self.now();
+        let mut core = self.core.lock().expect("router core poisoned");
+        let gen = core.next_credit_gen();
+        let Some(entry) = core.convs.get_mut(key) else {
+            return;
+        };
+        if !entry.sids.contains_key(sid) {
+            return;
+        }
+        let prompts = entry.prompts.entry(sid.to_string()).or_default();
+        let existing = prompts
+            .get(box_name)
+            .filter(|e| (0.0..PROMPT_CREDIT_S).contains(&(now - e.ts)))
+            .map(|e| e.credit.tokens)
+            .unwrap_or(0);
+        if tokens >= existing {
+            prompts.insert(
+                box_name.to_string(),
+                PromptCreditEntry {
+                    credit: PromptCredit { tokens, gen },
+                    ts: now,
+                },
+            );
+        }
+    }
+
+    /// Propagate a `PromptCredit` across a peer KV-cache import ONLY if `credit.gen` still matches `src_box`.
+    pub fn remember_imported_prompt(
+        &self,
+        key: &str,
+        sid: &str,
+        src_box: &str,
+        dst_box: &str,
+        expected: PromptCredit,
+    ) -> bool {
+        let now = self.now();
+        let mut core = self.core.lock().expect("router core poisoned");
+        let gen = core.next_credit_gen();
+        let Some(entry) = core.convs.get_mut(key) else {
+            return false;
+        };
+        if !entry.sids.contains_key(sid) {
+            return false;
+        }
+        let Some(prompts) = entry.prompts.get_mut(sid) else {
+            return false;
+        };
+        let Some(src_entry) = prompts.get(src_box).cloned() else {
+            return false;
+        };
+        let age = now - src_entry.ts;
+        if !(0.0..PROMPT_CREDIT_S).contains(&age) || src_entry.credit != expected || expected.tokens == 0
+        {
+            return false;
+        }
+        let dst_existing = prompts
+            .get(dst_box)
+            .filter(|e| (0.0..PROMPT_CREDIT_S).contains(&(now - e.ts)))
+            .map(|e| e.credit.tokens)
+            .unwrap_or(0);
+        if expected.tokens > dst_existing {
+            prompts.insert(
+                dst_box.to_string(),
+                PromptCreditEntry {
+                    credit: PromptCredit {
+                        tokens: expected.tokens,
+                        gen,
+                    },
+                    ts: src_entry.ts,
+                },
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Invalidate prompt credits for the given box names (called on restart, drain, or TP switch).
+    pub fn invalidate_prompt_credit(&self, boxes: &[&str]) {
+        if boxes.is_empty() {
+            return;
+        }
+        let mut core = self.core.lock().expect("router core poisoned");
+        core.next_credit_gen();
+        for entry in core.convs.values_mut() {
+            for prompts in entry.prompts.values_mut() {
+                for &b in boxes {
+                    prompts.remove(b);
+                }
+            }
+        }
+    }
+
+    pub fn export_sid(&self, key: &str) -> Option<String> {
+        let core = self.core.lock().expect("router core poisoned");
+        core.export_sid_locked(key)
+    }
+
+    pub fn record_key_usage(&self, key: &str, group: &str, usage: Option<&Value>) {
+        let mut core = self.core.lock().expect("router core poisoned");
+        let prior_tokens = core.key_meta.get(key).and_then(|m| m.tokens);
+        let tokens = if let Some(Value::Object(u)) = usage {
+            let mut sum = 0u64;
+            let mut any = false;
+            let in_tok = u
+                .get("prompt_tokens")
+                .or_else(|| u.get("input_tokens"))
+                .and_then(|v| v.as_u64());
+            let out_tok = u
+                .get("completion_tokens")
+                .or_else(|| u.get("output_tokens"))
+                .and_then(|v| v.as_u64());
+            for tok in [in_tok, out_tok].into_iter().flatten() {
+                sum += tok;
+                any = true;
+            }
+            if any {
+                Some(sum)
+            } else {
+                prior_tokens
+            }
+        } else {
+            prior_tokens
+        };
+        let sid = core.export_sid_locked(key);
+        let meta = KeyMeta {
+            last: unix_now_s(),
+            tokens,
+            group: group.to_string(),
+            sid,
+        };
+        core.key_meta.shift_remove(key);
+        core.key_meta.insert(key.to_string(), meta);
+        while core.key_meta.len() > core.sticky_size {
+            core.key_meta.shift_remove_index(0);
+        }
+        core.key_meta_generation += 1;
+    }
+
+    pub fn rehome_after_refusal(
+        &self,
+        key: Option<&str>,
+        backend_name: &str,
+        drained_groups: &[String],
+    ) -> Option<BackendSpec> {
+        let key = key?;
+        let now = self.now();
+        let drained: HashSet<String> = drained_groups.iter().cloned().collect();
+        let mut core = self.core.lock().expect("router core poisoned");
+
+        let mut refused = core.key_refusals.shift_remove(key).unwrap_or_default();
+        refused.insert(backend_name.to_string());
+        core.key_refusals.insert(key.to_string(), refused.clone());
+        while core.key_refusals.len() > core.sticky_size {
+            core.key_refusals.shift_remove_index(0);
+        }
+
+        let live = core.candidates_locked(&refused, true, None, &drained, now);
+        let chosen_idx = core.lightest_locked(&live, now)?;
+        let chosen_spec = core.backends[chosen_idx].spec.clone();
+
+        core.table.shift_remove(key);
+        core.table.insert(key.to_string(), chosen_spec.name.clone());
+        while core.table.len() > core.sticky_size {
+            core.table.shift_remove_index(0);
+        }
+        if let Some((ts, _)) = core.sessions.shift_remove(key) {
+            core.sessions.insert(key.to_string(), (ts, chosen_spec.name.clone()));
+        }
+        if let Some(meta) = core.key_meta.get_mut(key) {
+            meta.group = chosen_spec.name.clone();
+            core.key_meta_generation += 1;
+        }
+        Some(chosen_spec)
+    }
+
+    pub fn clear_refusals(&self, key: Option<&str>) {
+        let Some(k) = key else {
+            return;
+        };
+        let mut core = self.core.lock().expect("router core poisoned");
+        core.key_refusals.shift_remove(k);
+    }
+
+    pub fn restore_after_all_refused(&self, key: Option<&str>, sticky_prev: Option<&str>) {
+        let Some(k) = key else {
+            return;
+        };
+        let mut core = self.core.lock().expect("router core poisoned");
+        if let Some(prev) = sticky_prev {
+            core.table.shift_remove(k);
+            core.table.insert(k.to_string(), prev.to_string());
+            while core.table.len() > core.sticky_size {
+                core.table.shift_remove_index(0);
+            }
+            if let Some((ts, _)) = core.sessions.shift_remove(k) {
+                core.sessions.insert(k.to_string(), (ts, prev.to_string()));
+            }
+        } else {
+            core.table.shift_remove(k);
+            core.sessions.shift_remove(k);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record(
+        &self,
+        backend_name: Option<&str>,
+        is_error: bool,
+        ttfb_ms: Option<f64>,
+        duration_ms: Option<f64>,
+        bytes_in: u64,
+        bytes_out: u64,
+        ts: Option<f64>,
+    ) {
+        let now = ts.unwrap_or_else(|| self.now());
+        let mut core = self.core.lock().expect("router core poisoned");
+        core.prune_records_locked(now);
+        core.total_bytes_in += bytes_in;
+        core.total_bytes_out += bytes_out;
+        if let Some(name) = backend_name {
+            if let Some(b) = core.backend_mut(name) {
+                b.bytes_in += bytes_in;
+                b.bytes_out += bytes_out;
+            }
+        }
+        if core.records.len() >= core.history_size {
+            core.records.pop_front();
+        }
+        core.records.push_back(TrafficRecord {
+            ts: now,
+            backend: backend_name.map(String::from),
+            is_error,
+            ttfb_ms: ttfb_ms.map(windows::round2),
+            duration_ms: duration_ms.map(windows::round2),
+            bytes_in,
+            bytes_out,
+        });
+    }
+
+    /// Probe reachability of one backend using TTL cache and per-backend async lock.
+    /// NEVER holds `Mutex<RouterCore>` across `.await`.
+    pub async fn reachable(&self, name: &str) -> bool {
+        if let Some(cached) = self.cached_reach(name) {
+            return cached;
+        }
+        let Some(probe_lock) = self.probe_locks.get(name) else {
+            return false;
+        };
+        let _guard = probe_lock.lock().await;
+        if let Some(cached) = self.cached_reach(name) {
+            return cached;
+        }
+        let spec = {
+            let core = self.core.lock().expect("router core poisoned");
+            core.backend(name).map(|b| b.spec.clone())
+        };
+        let Some(spec) = spec else {
+            return false;
+        };
+        let ok = self.prober.probe(&spec).await;
+
+        let now = self.now();
+        let mut core = self.core.lock().expect("router core poisoned");
+        if let Some(b) = core.backend_mut(name) {
+            if b.down_until > now {
+                b.probe_until = None;
+                b.probe_ok = false;
+                return false;
+            }
+            b.probe_ok = ok;
+            b.probe_until = Some(now + self.probe_ttl);
+        }
+        ok
+    }
+
+    fn cached_reach(&self, name: &str) -> Option<bool> {
+        let now = self.now();
+        let core = self.core.lock().expect("router core poisoned");
+        let b = core.backend(name)?;
+        if b.down_until > now {
+            return Some(false);
+        }
+        if let Some(until) = b.probe_until {
+            if now < until {
+                return Some(b.probe_ok);
+            }
+        }
+        None
+    }
+
+    /// Probe `/health` across all backends (returns `true` if any backend responds 200).
+    pub async fn any_healthy(&self) -> bool {
+        let specs = self.backend_specs();
+        for spec in specs {
+            if self.prober.probe(&spec).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Build `/router.json` payload.
+    pub fn report(&self, cluster: &dyn ClusterApi) -> Value {
+        let drained = self.collect_drained_from(cluster);
+        let drained_set: HashSet<String> = drained.into_iter().collect();
+        let (mode, n) = cluster.layout_mode_n();
+        let cluster_snap = cluster.cluster_stats();
+
+        let (keys, mut groups_map) = {
+            let now = self.now();
+            let core = self.core.lock().expect("router core poisoned");
+            let mut gm = Map::new();
+            for b in &core.backends {
+                let mut g = Map::new();
+                g.insert("inflight".into(), Value::from(b.inflight));
+                g.insert("routed".into(), Value::from(b.routed));
+                g.insert("failed".into(), Value::from(b.failed));
+                g.insert("cut".into(), Value::from(b.cut));
+                g.insert("refused".into(), Value::from(b.refused));
+                g.insert("s2xx".into(), Value::from(b.s2xx));
+                g.insert("s4xx".into(), Value::from(b.s4xx));
+                g.insert("s5xx".into(), Value::from(b.s5xx));
+                g.insert(
+                    "drained".into(),
+                    Value::from(drained_set.contains(&b.spec.name)),
+                );
+                g.insert("down".into(), Value::from(b.down_until > now));
+                g.insert("at".into(), Value::from(b.spec.addr()));
+                g.insert("box".into(), Value::from(b.spec.box_name.clone()));
+                gm.insert(b.spec.name.clone(), Value::Object(g));
+            }
+            (core.table.len(), gm)
+        };
+
+        if mode == "tp4" {
+            let leader_inflight = cluster_snap
+                .get("leader")
+                .and_then(|v| v.as_str())
+                .and_then(|l| groups_map.get(l))
+                .or_else(|| groups_map.values().next())
+                .and_then(|g| g.get("inflight"))
+                .and_then(|v| v.as_u64());
+            if let Some(linf) = leader_inflight {
+                for g in groups_map.values_mut() {
+                    if let Some(obj) = g.as_object_mut() {
+                        obj.insert("inflight".into(), Value::from(linf));
+                    }
+                }
+            }
+        }
+
+        let mut out = Map::new();
+        out.insert("keys".into(), Value::from(keys));
+        out.insert("groups".into(), Value::Object(groups_map));
+        out.insert(
+            "layout".into(),
+            serde_json::json!({"mode": mode, "N": n}),
+        );
+        if !cluster_snap.is_null() {
+            out.insert("cluster".into(), cluster_snap);
+        }
+        Value::Object(out)
+    }
+
+    /// Build `/stats.json` payload (exact v1 schema + `"layout"` + optional `"cluster"`).
+    /// NEVER emits secrets (`api_key`, etc.).
+    pub async fn stats(&self, cluster: &dyn ClusterApi) -> Value {
+        let drained: HashSet<String> = self.collect_drained_from(cluster).into_iter().collect();
+        let layout_stats = cluster.layout_stats();
+        let cluster_stats = cluster.cluster_stats();
+
+        struct BackendSnap {
+            name: String,
+            at: String,
+            box_name: String,
+            inflight: u64,
+            routed: u64,
+            failed: u64,
+            cut: u64,
+            refused: u64,
+            s2xx: u64,
+            s4xx: u64,
+            s5xx: u64,
+            down: bool,
+            bytes_in: u64,
+            bytes_out: u64,
+            sessions: usize,
+        }
+
+        let (now, keys_n, sess_total, tot_in, tot_out, recs, snaps) = {
+            let now = self.now();
+            let mut core = self.core.lock().expect("router core poisoned");
+            core.prune_records_locked(now);
+            core.prune_sessions_locked(now);
+
+            let recs: Vec<TrafficRecord> = core.records.iter().cloned().collect();
+            let keys_n = core.table.len();
+            let sess_total = core.sessions.len();
+            let mut sess_by_group: HashMap<String, usize> =
+                core.backends.iter().map(|b| (b.spec.name.clone(), 0)).collect();
+            for (_, grp) in core.sessions.values() {
+                if let Some(c) = sess_by_group.get_mut(grp) {
+                    *c += 1;
+                }
+            }
+
+            let snaps: Vec<BackendSnap> = core
+                .backends
+                .iter()
+                .map(|b| BackendSnap {
+                    name: b.spec.name.clone(),
+                    at: b.spec.addr(),
+                    box_name: b.spec.box_name.clone(),
+                    inflight: b.inflight,
+                    routed: b.routed,
+                    failed: b.failed,
+                    cut: b.cut,
+                    refused: b.refused,
+                    s2xx: b.s2xx,
+                    s4xx: b.s4xx,
+                    s5xx: b.s5xx,
+                    down: b.down_until > now,
+                    bytes_in: b.bytes_in,
+                    bytes_out: b.bytes_out,
+                    sessions: sess_by_group.get(&b.spec.name).copied().unwrap_or(0),
+                })
+                .collect();
+
+            (
+                now,
+                keys_n,
+                sess_total,
+                core.total_bytes_in,
+                core.total_bytes_out,
+                recs,
+                snaps,
+            )
+        };
+
+        let mut reach_map = HashMap::with_capacity(snaps.len());
+        for s in &snaps {
+            let ok = if s.down {
+                false
+            } else {
+                self.reachable(&s.name).await
+            };
+            reach_map.insert(s.name.clone(), ok);
+        }
+
+        let mut by_group: HashMap<&str, Vec<TrafficRecord>> = snaps
+            .iter()
+            .map(|s| (s.name.as_str(), Vec::new()))
+            .collect();
+        for r in &recs {
+            if let Some(bname) = r.backend.as_deref() {
+                if let Some(vec) = by_group.get_mut(bname) {
+                    vec.push(r.clone());
+                }
+            }
+        }
+
+        let mut groups = Map::new();
+        for s in &snaps {
+            let down = s.down || !reach_map.get(&s.name).copied().unwrap_or(false);
+            let is_drained = drained.contains(&s.name);
+            let is_borrowed = layout_stats
+                .get(&s.name)
+                .and_then(|v| v.get("borrowed"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let state = if is_borrowed {
+                "borrowed"
+            } else if is_drained {
+                "drained"
+            } else if down {
+                "down"
+            } else {
+                "serving"
+            };
+            let grecs = by_group.get(s.name.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+            let g_windows = windows_for_export(grecs, now);
+            let g_series = windows::summarize_series(grecs, now);
+
+            let mut g = Map::new();
+            g.insert("inflight".into(), Value::from(s.inflight));
+            g.insert("routed".into(), Value::from(s.routed));
+            g.insert("failed".into(), Value::from(s.failed));
+            g.insert("cut".into(), Value::from(s.cut));
+            g.insert("refused".into(), Value::from(s.refused));
+            g.insert("s2xx".into(), Value::from(s.s2xx));
+            g.insert("s4xx".into(), Value::from(s.s4xx));
+            g.insert("s5xx".into(), Value::from(s.s5xx));
+            g.insert("down".into(), Value::from(down));
+            g.insert("state".into(), Value::from(state));
+            g.insert("at".into(), Value::from(s.at.clone()));
+            g.insert("box".into(), Value::from(s.box_name.clone()));
+            g.insert("sessions".into(), Value::from(s.sessions));
+            g.insert("bytes_in".into(), Value::from(s.bytes_in));
+            g.insert("bytes_out".into(), Value::from(s.bytes_out));
+            g.insert("windows".into(), g_windows);
+            g.insert("series_1h".into(), serde_json::to_value(g_series).unwrap_or(Value::Null));
+            groups.insert(s.name.clone(), Value::Object(g));
+        }
+
+        let tot_windows = windows_for_export(&recs, now);
+        let tot_series: Series1h = windows::summarize_series(&recs, now);
+        let mut total = Map::new();
+        total.insert(
+            "inflight".into(),
+            Value::from(snaps.iter().map(|s| s.inflight).sum::<u64>()),
+        );
+        total.insert(
+            "routed".into(),
+            Value::from(snaps.iter().map(|s| s.routed).sum::<u64>()),
+        );
+        total.insert(
+            "failed".into(),
+            Value::from(snaps.iter().map(|s| s.failed).sum::<u64>()),
+        );
+        total.insert(
+            "cut".into(),
+            Value::from(snaps.iter().map(|s| s.cut).sum::<u64>()),
+        );
+        total.insert(
+            "refused".into(),
+            Value::from(snaps.iter().map(|s| s.refused).sum::<u64>()),
+        );
+        total.insert(
+            "s2xx".into(),
+            Value::from(snaps.iter().map(|s| s.s2xx).sum::<u64>()),
+        );
+        total.insert(
+            "s4xx".into(),
+            Value::from(snaps.iter().map(|s| s.s4xx).sum::<u64>()),
+        );
+        total.insert(
+            "s5xx".into(),
+            Value::from(snaps.iter().map(|s| s.s5xx).sum::<u64>()),
+        );
+        total.insert("bytes_in".into(), Value::from(tot_in));
+        total.insert("bytes_out".into(), Value::from(tot_out));
+        total.insert("windows".into(), tot_windows);
+        total.insert(
+            "series_1h".into(),
+            serde_json::to_value(tot_series).unwrap_or(Value::Null),
+        );
+
+        let mut out = Map::new();
+        out.insert("title".into(), Value::from(self.title.clone()));
+        out.insert("keys".into(), Value::from(keys_n));
+        out.insert("sessions".into(), Value::from(sess_total));
+        out.insert("start_time".into(), Value::from(self.start_time));
+        out.insert(
+            "uptime_s".into(),
+            Value::from(round3_val((now - self.start_mono).max(0.0))),
+        );
+        out.insert("total".into(), Value::Object(total));
+        out.insert("groups".into(), Value::Object(groups));
+        out.insert("layout".into(), layout_stats);
+        if !cluster_stats.is_null() {
+            out.insert("cluster".into(), cluster_stats);
+        }
+
+        let sticky_snap = self
+            .sticky_store
+            .lock()
+            .expect("sticky_store mutex poisoned")
+            .as_ref()
+            .map(|s| s.stats());
+        if let Some(st) = sticky_snap {
+            out.insert("sticky".into(), serde_json::to_value(st).unwrap_or(Value::Null));
+        }
+
+        let req_log_snap = self
+            .request_log_stats_fn
+            .lock()
+            .expect("request_log_stats_fn mutex poisoned")
+            .as_ref()
+            .and_then(|f| f());
+        if let Some(rl) = req_log_snap {
+            out.insert("request_log".into(), rl);
+        }
+
+        Value::Object(out)
+    }
+
+    /// Stats helper for pure v1 callers using `NoopCluster`.
+    pub async fn stats_v1(&self) -> Value {
+        self.stats(&NoopCluster).await
+    }
+
+    // --- StickyStore internal helpers ---
+
+    pub(crate) fn sticky_table_snapshot(&self) -> Vec<(String, String)> {
+        let core = self.core.lock().expect("router core poisoned");
+        core.table
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    pub(crate) fn replace_sticky_table(&self, table: IndexMap<String, String>) {
+        let mut core = self.core.lock().expect("router core poisoned");
+        core.table = table;
+    }
+
+    pub(crate) fn key_meta_snapshot(&self) -> (u64, IndexMap<String, KeyMeta>) {
+        let core = self.core.lock().expect("router core poisoned");
+        (core.key_meta_generation, core.key_meta.clone())
+    }
+
+    pub(crate) fn replace_key_meta(&self, meta: IndexMap<String, KeyMeta>) {
+        let mut core = self.core.lock().expect("router core poisoned");
+        core.key_meta = meta;
+        core.key_meta_generation = 0;
+    }
+}
+
+// Re-export tiny helper for windows JSON formatting without breaking `windows.rs` cleanliness.
+mod windows_ext {
+    use serde_json::Value;
+    use super::windows::{windows_for, TrafficRecord, WindowSummary};
+    use indexmap::IndexMap;
+
+    pub fn round3_val(v: f64) -> f64 {
+        (v * 1000.0).round() / 1000.0
+    }
+
+    pub fn windows_for_export(recs: &[TrafficRecord], now: f64) -> Value {
+        let map: IndexMap<String, WindowSummary> = windows_for(recs, now);
+        serde_json::to_value(map).unwrap_or(Value::Null)
+    }
+}
+use windows_ext::{round3_val, windows_for_export};
+
+// --- HTTP Health & Metrics Helpers ---
+
+/// Probe `GET /health` on `backend` with `timeout`. Returns `true` iff status == 200.
+pub async fn probe_health(backend: &BackendSpec, timeout: Duration) -> bool {
+    if backend.scheme != "http" {
+        return false;
+    }
+    let addr = backend.addr();
+    let res = tokio::time::timeout(timeout, async {
+        let stream = TcpStream::connect(&addr).await.ok()?;
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .ok()?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method("GET")
+            .uri("/health")
+            .header(header::HOST, &addr)
+            .header(header::CONNECTION, "close")
+            .body(Empty::<Bytes>::new())
+            .ok()?;
+        let resp = sender.send_request(req).await.ok()?;
+        let ok = resp.status().as_u16() == 200;
+        let _ = resp.into_body().collect().await;
+        Some(ok)
+    })
+    .await;
+    matches!(res, Ok(Some(true)))
+}
+
+/// Fetch `GET /metrics.json` from `backend`, injecting `Authorization: Bearer <api_key>` when configured.
+/// Returns `(status, body_bytes, content_type)`, or `(502, [], "application/json")` on connection/timeout error.
+pub async fn fetch_metrics(
+    backend: &BackendSpec,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> (u16, Vec<u8>, String) {
+    if backend.scheme != "http" {
+        return (502, Vec::new(), "application/json".to_string());
+    }
+    let addr = backend.addr();
+    let res = tokio::time::timeout(timeout, async {
+        let stream = TcpStream::connect(&addr).await.ok()?;
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .ok()?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut builder = Request::builder()
+            .method("GET")
+            .uri("/metrics.json")
+            .header(header::HOST, &addr)
+            .header(header::CONNECTION, "close");
+        if let Some(key) = api_key {
+            if !key.is_empty() {
+                builder = builder.header(header::AUTHORIZATION, format!("Bearer {key}"));
+            }
+        }
+        let req = builder.body(Empty::<Bytes>::new()).ok()?;
+        let resp = sender.send_request(req).await.ok()?;
+        let status = resp.status().as_u16();
+        let ctype = resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/json")
+            .to_string();
+        let collected = resp.into_body().collect().await.ok()?.to_bytes().to_vec();
+        Some((status, collected, ctype))
+    })
+    .await;
+
+    match res {
+        Ok(Some(tuple)) => tuple,
+        _ => (502, Vec::new(), "application/json".to_string()),
+    }
+}
+
+// --- Hashing, Parsing & Memory-Refusal Helpers ---
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    hex::encode(h.finalize())
+}
+
+static UUID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn uuid_hex_8() -> String {
+    let n = UUID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let ts = (unix_now_s() * 1_000_000.0) as u64;
+    let mixed = ts ^ (n.wrapping_mul(0x9e3779b97f4a7c15));
+    format!("{:08x}", (mixed ^ (mixed >> 32)) as u32)
+}
+
+/// Extract text from OpenAI/Anthropic `content` (string or list of `{"text": ...}` blocks).
+pub fn text_of(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => {
+            let mut out = String::new();
+            for item in items {
+                if let Some(obj) = item.as_object() {
+                    if let Some(Value::String(t)) = obj.get("text") {
+                        out.push_str(t);
+                    }
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+/// Derive the sticky conversation key from a decoded JSON request and optional `messages`.
+pub fn conversation_key_of(req: &Value, msgs: Option<&Value>) -> Option<String> {
+    let seed = if let Some(Value::Array(arr)) = msgs {
+        let mut system = String::new();
+        let mut first_user = String::new();
+        let mut found_user = false;
+        for m in arr {
+            let Some(obj) = m.as_object() else {
+                continue;
+            };
+            let role = obj.get("role").and_then(|v| v.as_str());
+            if role == Some("system") {
+                system.push_str(&text_of(obj.get("content")));
+            } else if !found_user && role == Some("user") {
+                first_user = text_of(obj.get("content"));
+                found_user = true;
+            }
+        }
+        format!("{system}\0{first_user}")
+    } else {
+        let p = match req.get("prompt") {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Bool(b)) => {
+                if *b {
+                    "True".to_string()
+                } else {
+                    "False".to_string()
+                }
+            }
+            Some(other) => other.to_string(),
+        };
+        p.chars().take(4096).collect()
+    };
+
+    if seed.trim_matches('\0').is_empty() {
+        None
+    } else {
+        Some(sha256_hex(seed.as_bytes()))
+    }
+}
+
+/// Parse a POST request body into `(sticky_key, messages, decoded_request)`.
+pub fn parse_request(body: &[u8]) -> (Option<String>, Option<Vec<Value>>, Option<Value>) {
+    let Ok(req) = serde_json::from_slice::<Value>(body) else {
+        return (None, None, None);
+    };
+    if !req.is_object() {
+        return (None, None, None);
+    }
+    let msgs_val = req.get("messages");
+    let messages = match msgs_val {
+        Some(Value::Array(arr)) if arr.iter().all(|m| m.is_object()) => Some(arr.clone()),
+        _ => None,
+    };
+    let key = conversation_key_of(&req, msgs_val);
+    (key, messages, Some(req))
+}
+
+/// Parse a POST request body into `(sticky_key, messages)`.
+pub fn parse_conversation(body: &[u8]) -> (Option<String>, Option<Vec<Value>>) {
+    let (key, messages, _) = parse_request(body);
+    (key, messages)
+}
+
+/// Extract only the sticky conversation key from a POST request body.
+pub fn conversation_key(body: &[u8]) -> Option<String> {
+    parse_conversation(body).0
+}
+
+fn skip_json_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\r' | b'\n') {
+        pos += 1;
+    }
+    pos
+}
+
+fn scan_json_string(bytes: &[u8], start: usize) -> Result<usize, String> {
+    if start >= bytes.len() || bytes[start] != b'"' {
+        return Err("expected string".into());
+    }
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => return Ok(i + 1),
+            b'\\' => {
+                i += 1;
+                if i >= bytes.len() {
+                    return Err("unterminated escape".into());
+                }
+                if bytes[i] == b'u' {
+                    if i + 4 >= bytes.len() {
+                        return Err("truncated unicode escape".into());
+                    }
+                    i += 5;
+                } else {
+                    i += 1;
+                }
+            }
+            c if c < 0x20 => return Err("unescaped control char".into()),
+            _ => i += 1,
+        }
+    }
+    Err("unterminated string".into())
+}
+
+fn scan_json_value(s: &str, start: usize, depth: usize) -> Result<usize, String> {
+    if depth > 256 {
+        return Err("recursion limit".into());
+    }
+    let bytes = s.as_bytes();
+    if start >= bytes.len() {
+        return Err("unexpected EOF".into());
+    }
+    match bytes[start] {
+        b'"' => scan_json_string(bytes, start),
+        b'{' => {
+            let mut pos = skip_json_ws(bytes, start + 1);
+            if pos < bytes.len() && bytes[pos] == b'}' {
+                return Ok(pos + 1);
+            }
+            loop {
+                pos = skip_json_ws(bytes, pos);
+                pos = scan_json_string(bytes, pos)?;
+                pos = skip_json_ws(bytes, pos);
+                if pos >= bytes.len() || bytes[pos] != b':' {
+                    return Err("expected ':'".into());
+                }
+                pos = skip_json_ws(bytes, pos + 1);
+                pos = scan_json_value(s, pos, depth + 1)?;
+                pos = skip_json_ws(bytes, pos);
+                if pos >= bytes.len() {
+                    return Err("unterminated object".into());
+                }
+                match bytes[pos] {
+                    b',' => pos += 1,
+                    b'}' => return Ok(pos + 1),
+                    _ => return Err("expected ',' or '}'".into()),
+                }
+            }
+        }
+        b'[' => {
+            let mut pos = skip_json_ws(bytes, start + 1);
+            if pos < bytes.len() && bytes[pos] == b']' {
+                return Ok(pos + 1);
+            }
+            loop {
+                pos = skip_json_ws(bytes, pos);
+                pos = scan_json_value(s, pos, depth + 1)?;
+                pos = skip_json_ws(bytes, pos);
+                if pos >= bytes.len() {
+                    return Err("unterminated array".into());
+                }
+                match bytes[pos] {
+                    b',' => pos += 1,
+                    b']' => return Ok(pos + 1),
+                    _ => return Err("expected ',' or ']'".into()),
+                }
+            }
+        }
+        b't' => {
+            if bytes[start..].starts_with(b"true") {
+                Ok(start + 4)
+            } else {
+                Err("invalid literal".into())
+            }
+        }
+        b'f' => {
+            if bytes[start..].starts_with(b"false") {
+                Ok(start + 5)
+            } else {
+                Err("invalid literal".into())
+            }
+        }
+        b'n' => {
+            if bytes[start..].starts_with(b"null") {
+                Ok(start + 4)
+            } else {
+                Err("invalid literal".into())
+            }
+        }
+        b'-' | b'0'..=b'9' => {
+            let mut i = start;
+            if bytes[i] == b'-' {
+                i += 1;
+            }
+            if i >= bytes.len() || !bytes[i].is_ascii_digit() {
+                return Err("invalid number".into());
+            }
+            if bytes[i] == b'0' {
+                i += 1;
+            } else {
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+                if i >= bytes.len() || !bytes[i].is_ascii_digit() {
+                    return Err("invalid fraction".into());
+                }
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+                i += 1;
+                if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+                    i += 1;
+                }
+                if i >= bytes.len() || !bytes[i].is_ascii_digit() {
+                    return Err("invalid exponent".into());
+                }
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            Ok(i)
+        }
+        _ => Err("unexpected token".into()),
+    }
+}
+
+/// Exact byte scanner preserving raw JSON text & schema key order for `CHAT_CACHE_FIELDS`.
+pub fn raw_cache_variant(body: &[u8]) -> Result<IndexMap<String, String>, String> {
+    let text = std::str::from_utf8(body).map_err(|e| e.to_string())?;
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let bytes = text.as_bytes();
+    let mut pos = skip_json_ws(bytes, 0);
+    if pos >= bytes.len() || bytes[pos] != b'{' {
+        return Err("expected '{'".into());
+    }
+    pos += 1;
+
+    let mut fields: HashMap<String, String> = HashMap::new();
+    loop {
+        pos = skip_json_ws(bytes, pos);
+        if pos >= bytes.len() {
+            return Err("unexpected EOF".into());
+        }
+        if bytes[pos] == b'}' {
+            break;
+        }
+        let key_end = scan_json_string(bytes, pos)?;
+        let field_name: String = serde_json::from_str(&text[pos..key_end])
+            .map_err(|e| format!("invalid key string: {e}"))?;
+        pos = skip_json_ws(bytes, key_end);
+        if pos >= bytes.len() || bytes[pos] != b':' {
+            return Err("expected ':'".into());
+        }
+        let val_start = skip_json_ws(bytes, pos + 1);
+        let val_end = scan_json_value(text, val_start, 0)?;
+        if CHAT_CACHE_FIELDS.contains(&field_name.as_str()) {
+            fields.insert(field_name, text[val_start..val_end].to_string());
+        }
+        pos = skip_json_ws(bytes, val_end);
+        if pos >= bytes.len() {
+            return Err("unexpected EOF after value".into());
+        }
+        if bytes[pos] == b',' {
+            pos += 1;
+        } else if bytes[pos] == b'}' {
+            break;
+        } else {
+            return Err("expected ',' or '}'".into());
+        }
+    }
+
+    let mut out = IndexMap::new();
+    for &field in CHAT_CACHE_FIELDS {
+        if let Some(v) = fields.remove(field) {
+            out.insert(field.to_string(), v);
+        }
+    }
+    Ok(out)
+}
+
+/// Extract chat cache variant fields, falling back to `serde_json` decode if raw scan fails.
+pub fn chat_cache_variant(body: &[u8]) -> IndexMap<String, String> {
+    if let Ok(v) = raw_cache_variant(body) {
+        return v;
+    }
+    let Ok(Value::Object(req)) = serde_json::from_slice::<Value>(body) else {
+        return IndexMap::new();
+    };
+    let mut out = IndexMap::new();
+    for &field in CHAT_CACHE_FIELDS {
+        if let Some(val) = req.get(field) {
+            if let Ok(s) = serde_json::to_string(val) {
+                out.insert(field.to_string(), s);
+            }
+        }
+    }
+    out
+}
+
+/// Returns `Some("ablation")` when request asks for non-null/non-false ablation (TP1-only).
+pub fn tp1_only_reason(variant: &IndexMap<String, String>) -> Option<&'static str> {
+    let asked = variant.get("ablation").map(|s| s.trim()).unwrap_or("null");
+    if asked == "null" || asked == "false" {
+        None
+    } else {
+        Some("ablation")
+    }
+}
+
+fn sort_json_keys(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut sorted: BTreeMap<&str, Value> = BTreeMap::new();
+            for (k, val) in map {
+                sorted.insert(k.as_str(), sort_json_keys(val));
+            }
+            let mut out = Map::with_capacity(sorted.len());
+            for (k, val) in sorted {
+                out.insert(k.to_string(), val);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(sort_json_keys).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Compute cumulative SHA-256 hash chain matching `ds41-router.py:3792-3799`:
+/// insertion-order `variant` seed + sorted-key message JSON blobs.
+pub fn message_chain(
+    messages: &[Value],
+    variant: Option<&IndexMap<String, String>>,
+) -> Vec<String> {
+    let seed_hash = match variant {
+        Some(v) if !v.is_empty() => {
+            let seed = serde_json::to_string(v).unwrap_or_default();
+            sha256_hex(seed.as_bytes())
+        }
+        _ => String::new(),
+    };
+
+    let mut chain = Vec::with_capacity(messages.len() + 1);
+    chain.push(seed_hash);
+    for m in messages {
+        let sorted = sort_json_keys(m);
+        let blob = serde_json::to_string(&sorted).unwrap_or_default();
+        let prev = chain.last().expect("chain non-empty");
+        let combined = format!("{prev}{blob}");
+        chain.push(sha256_hex(combined.as_bytes()));
+    }
+    chain
+}
+
+/// Find the most recent matching session id along `chain`.
+pub fn continued_session(
+    sids: &IndexMap<String, SessionEntry>,
+    chain: &[String],
+) -> Option<String> {
+    let length = chain.len().saturating_sub(1);
+    for (sid, entry) in sids.iter().rev() {
+        if entry.count <= length && chain[entry.count] == entry.tip {
+            return Some(sid.clone());
+        }
+    }
+    None
+}
+
+fn text_is_memory_refusal(text: &str) -> bool {
+    text.contains("does not fit in GPU memory")
+        || (text.contains("requires ~") && text.contains("GPU memory but only"))
+}
+
+fn obj_is_memory_refusal(v: &Value) -> bool {
+    let Some(obj) = v.as_object() else {
+        return false;
+    };
+    let err = obj.get("error");
+    if let Some(Value::String(s)) = err {
+        return text_is_memory_refusal(s);
+    }
+    let target = match err {
+        Some(Value::Object(e)) => e,
+        _ if !obj.contains_key("choices") => obj,
+        _ => return false,
+    };
+    let reason = if target.contains_key("reason") {
+        target.get("reason")
+    } else {
+        obj.get("reason")
+    };
+    if let Some(r) = reason {
+        if !r.is_null() {
+            return r
+                .as_str()
+                .map(|s| MEMORY_REFUSAL_REASONS.contains(&s))
+                .unwrap_or(false);
+        }
+    }
+    target
+        .get("message")
+        .and_then(|m| m.as_str())
+        .map(text_is_memory_refusal)
+        .unwrap_or(false)
+}
+
+/// Return true when a backend buffered JSON body or SSE stream tail indicates GPU memory refusal.
+pub fn is_memory_refusal(body: &[u8], is_stream: bool) -> bool {
+    if body.is_empty() {
+        return false;
+    }
+    if is_stream {
+        let text = String::from_utf8_lossy(body);
+        let payloads: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:").map(str::trim))
+            .collect();
+        for payload in payloads.into_iter().rev() {
+            if let Ok(obj) = serde_json::from_str::<Value>(payload) {
+                if obj_is_memory_refusal(&obj) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if let Ok(val) = serde_json::from_slice::<Value>(body) {
+        obj_is_memory_refusal(&val)
+    } else {
+        let text = String::from_utf8_lossy(body);
+        text.contains("\"reason\":\"memory_refused\"") || text_is_memory_refusal(&text)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    pub fn make_spec(name: &str, port: u16, box_name: &str) -> BackendSpec {
+        BackendSpec {
+            name: name.to_string(),
+            url: format!("http://127.0.0.1:{port}"),
+            scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            box_name: box_name.to_string(),
+            mem_total_gb: Some(256.0),
+        }
+    }
+
+    pub struct StaticProber {
+        pub up: Arc<Mutex<HashMap<String, bool>>>,
+        pub calls: Arc<Mutex<HashMap<String, usize>>>,
+    }
+
+    impl StaticProber {
+        pub fn new(initial: &[(&str, bool)]) -> Arc<Self> {
+            let mut up = HashMap::new();
+            let mut calls = HashMap::new();
+            for &(n, ok) in initial {
+                up.insert(n.to_string(), ok);
+                calls.insert(n.to_string(), 0);
+            }
+            Arc::new(Self {
+                up: Arc::new(Mutex::new(up)),
+                calls: Arc::new(Mutex::new(calls)),
+            })
+        }
+    }
+
+    #[async_trait]
+    impl HealthProber for StaticProber {
+        async fn probe(&self, backend: &BackendSpec) -> bool {
+            let mut c = self.calls.lock().unwrap();
+            *c.entry(backend.name.clone()).or_insert(0) += 1;
+            let u = self.up.lock().unwrap();
+            *u.get(&backend.name).unwrap_or(&false)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+
+    #[test]
+    fn test_conversation_key_and_raw_cache_variant() {
+        let body1 = br#"{"model":"ds41","messages":[{"role":"system","content":"be concise"},{"role":"user","content":"hello"}]}"#;
+        let body2 = br#"{"model":"ds41","messages":[{"role":"system","content":"be concise"},{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"next"}]}"#;
+        let k1 = conversation_key(body1);
+        let k2 = conversation_key(body2);
+        assert!(k1.is_some());
+        assert_eq!(k1, k2);
+
+        assert!(conversation_key(br#"{"messages":[]}"#).is_none());
+        assert!(conversation_key(b"not-json").is_none());
+        assert!(conversation_key(br#"{"prompt":"complete me"}"#).is_some());
+
+        // Exact raw whitespace + nested key order preserved!
+        let raw_body = br#"{"tools": [ {"b": 1, "a": 2} ], "model": "ds41", "extra": 99}"#;
+        let variant = raw_cache_variant(raw_body).unwrap();
+        let keys: Vec<&String> = variant.keys().collect();
+        assert_eq!(keys, vec!["model", "tools"]);
+        assert_eq!(variant["model"], "\"ds41\"");
+        assert_eq!(variant["tools"], "[ {\"b\": 1, \"a\": 2} ]");
+
+        // UTF-8 BOM + escaped key
+        let bom_body = "\u{FEFF}{\"mo\\u0064el\": \"x\", \"ablation\": true}".as_bytes();
+        let v_bom = raw_cache_variant(bom_body).unwrap();
+        assert_eq!(v_bom["model"], "\"x\"");
+        assert_eq!(tp1_only_reason(&v_bom), Some("ablation"));
+    }
+
+    #[test]
+    fn test_message_chain_parity_with_python() {
+        // Verify exact SHA-256 chain parity against Python's json.dumps behavior:
+        // seed: '{"model":"ds41","tools":[{"b":1,"a":2}]}'
+        // msg0: '{"content":"hi","role":"user"}' (sorted keys!)
+        let mut variant = IndexMap::new();
+        variant.insert("model".to_string(), "\"ds41\"".to_string());
+        variant.insert("tools".to_string(), "[{\"b\":1,\"a\":2}]".to_string());
+        let msgs = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let chain = message_chain(&msgs, Some(&variant));
+        assert_eq!(chain.len(), 2);
+
+        let expected_seed = sha256_hex(br#"{"model":"\"ds41\"","tools":"[{\"b\":1,\"a\":2}]"}"#);
+        assert_eq!(chain[0], expected_seed);
+        let expected_tip = sha256_hex(format!("{expected_seed}{{\"content\":\"hi\",\"role\":\"user\"}}").as_bytes());
+        assert_eq!(chain[1], expected_tip);
+    }
+
+    #[test]
+    fn test_assign_session_and_branching() {
+        let r = Router::builder(vec![make_spec("A", 11301, "s1")]).build();
+        let t1 = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let t2 = vec![
+            serde_json::json!({"role": "user", "content": "hi"}),
+            serde_json::json!({"role": "assistant", "content": "hey"}),
+            serde_json::json!({"role": "user", "content": "q2"}),
+        ];
+        let branch = vec![
+            serde_json::json!({"role": "user", "content": "hi"}),
+            serde_json::json!({"role": "assistant", "content": "hey"}),
+            serde_json::json!({"role": "user", "content": "alt"}),
+        ];
+        let key = conversation_key_of(&Value::Null, Some(&Value::Array(t1.clone()))).unwrap();
+        let mut variant = IndexMap::new();
+        variant.insert("model".to_string(), "\"m\"".to_string());
+
+        let sid1 = r.assign_session(&key, &t1, Some(&variant));
+        let sid2 = r.assign_session(&key, &t2, Some(&variant));
+        assert_eq!(sid1, sid2);
+
+        let sid_b = r.assign_session(&key, &branch, Some(&variant));
+        assert_ne!(sid_b, sid1);
+        assert!(sid_b.starts_with(&(key + ".")));
+    }
+
+    #[test]
+    fn test_is_memory_refusal_cases() {
+        assert!(is_memory_refusal(
+            br#"{"error":{"message":"short","reason":"memory_refused"}}"#,
+            false
+        ));
+        assert!(is_memory_refusal(
+            br#"{"error":{"message":"requires ~8000MB GPU memory but only ~4000MB is available"}}"#,
+            false
+        ));
+        assert!(is_memory_refusal(
+            br#"{"error":{"message":"This prompt (100 tokens) does not fit in GPU memory"}}"#,
+            false
+        ));
+        assert!(!is_memory_refusal(
+            br#"{"error":{"message":"Server ran out of GPU memory during this request."}}"#,
+            false
+        ));
+        assert!(!is_memory_refusal(
+            br#"{"error":"Server ran out of GPU memory during this request."}"#,
+            false
+        ));
+        assert!(!is_memory_refusal(
+            b"Server ran out of GPU memory during this request.",
+            false
+        ));
+        assert!(!is_memory_refusal(
+            br#"{"error":{"message":"requires GPU memory","reason":"other"}}"#,
+            false
+        ));
+        assert!(is_memory_refusal(
+            b"data: {\"error\":{\"message\":\"x\",\"reason\":\"memory_refused\"}}\n\n",
+            true
+        ));
+        assert!(!is_memory_refusal(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"GPU memory\"}}]}\n\n",
+            true
+        ));
+    }
+
+    #[test]
+    fn test_prompt_credit_gen_prevents_aba() {
+        let now = Arc::new(Mutex::new(1000.0));
+        let now_c = Arc::clone(&now);
+        let r = Router::builder(vec![
+            make_spec("A", 11301, "studio1"),
+            make_spec("B", 11302, "studio2"),
+        ])
+        .clock(Arc::new(move || *now_c.lock().unwrap()))
+        .build();
+
+        let t1 = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let key = "conv-aba";
+        let sid = r.assign_session(key, &t1, None);
+        r.remember_prompt(key, &sid, "studio1", 5000);
+        let c1 = r.prompt_credit(key, &sid, "studio1").unwrap();
+        assert_eq!(c1.tokens, 5000);
+
+        // Invalidate studio1 and re-remember with same token count -> new gen!
+        r.invalidate_prompt_credit(&["studio1"]);
+        assert!(r.prompt_credit(key, &sid, "studio1").is_none());
+        r.remember_prompt(key, &sid, "studio1", 5000);
+        let c2 = r.prompt_credit(key, &sid, "studio1").unwrap();
+        assert_ne!(c1.gen, c2.gen);
+
+        // Stale c1 MUST NOT be imported into studio2!
+        assert!(!r.remember_imported_prompt(key, &sid, "studio1", "studio2", c1));
+        assert!(r.prompt_credit(key, &sid, "studio2").is_none());
+
+        // Fresh c2 succeeds!
+        assert!(r.remember_imported_prompt(key, &sid, "studio1", "studio2", c2));
+        assert_eq!(
+            r.prompt_credit(key, &sid, "studio2").map(|c| c.tokens),
+            Some(5000)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stats_and_probe_cache() {
+        let now = Arc::new(Mutex::new(100.0));
+        let now_c = Arc::clone(&now);
+        let prober = StaticProber::new(&[("A", false), ("B", true)]);
+
+        let r = Router::builder(vec![
+            make_spec("A", 11301, "studio1"),
+            make_spec("B", 11302, "studio2"),
+        ])
+        .title("Test Cluster")
+        .history_size(20)
+        .clock(Arc::new(move || *now_c.lock().unwrap()))
+        .prober(prober.clone())
+        .build();
+
+        let st = r.stats(&NoopCluster).await;
+        assert_eq!(st["title"], "Test Cluster");
+        assert_eq!(st["groups"]["A"]["down"], true);
+        assert_eq!(st["groups"]["A"]["state"], "down");
+        assert_eq!(st["groups"]["B"]["down"], false);
+        assert_eq!(st["groups"]["B"]["state"], "serving");
+        assert_eq!(prober.calls.lock().unwrap()["A"], 1);
+        assert_eq!(prober.calls.lock().unwrap()["B"], 1);
+
+        // Within probe TTL -> cached!
+        prober.up.lock().unwrap().insert("A".into(), true);
+        *now.lock().unwrap() = 101.5;
+        let st2 = r.stats(&NoopCluster).await;
+        assert_eq!(st2["groups"]["A"]["down"], true);
+        assert_eq!(prober.calls.lock().unwrap()["A"], 1);
+
+        // Past probe TTL -> re-probed!
+        *now.lock().unwrap() = 100.0 + PROBE_TTL_S + 0.1;
+        let st3 = r.stats(&NoopCluster).await;
+        assert_eq!(st3["groups"]["A"]["down"], false);
+        assert_eq!(prober.calls.lock().unwrap()["A"], 2);
+
+        // failed() marks down immediately
+        *now.lock().unwrap() += 0.5;
+        r.failed("A");
+        let st4 = r.stats(&NoopCluster).await;
+        assert_eq!(st4["groups"]["A"]["down"], true);
+        assert_eq!(st4["groups"]["A"]["failed"], 1);
+    }
+
+    #[test]
+    fn test_pick_route_sticky_least_inflight_drain_and_report() {
+        let specs = vec![
+            make_spec("A", 11301, "studio1"),
+            make_spec("B", 11302, "studio2"),
+        ];
+        let r = Router::builder(specs).build();
+
+        // First key picks A; while A is inflight, second key picks B!
+        let (b1, p1) = r.pick_route(Some("k1"), &Default::default(), false, None, &[]);
+        assert_eq!(b1.as_ref().unwrap().name, "A");
+        assert!(p1.is_none());
+
+        let (b2, _) = r.pick_route(Some("k2"), &Default::default(), false, None, &[]);
+        assert_eq!(b2.as_ref().unwrap().name, "B");
+
+        // Sticky hit returns k1 to A even while A is inflight.
+        let (b1_again, prev1) = r.pick_route(Some("k1"), &Default::default(), false, None, &[]);
+        assert_eq!(b1_again.as_ref().unwrap().name, "A");
+        assert_eq!(prev1.as_ref().unwrap().name, "A");
+        r.done("A");
+        r.done("A");
+        r.done("B");
+
+        // Draining A moves k1 off A onto B!
+        let drained = vec!["A".to_string()];
+        let (b1_drained, prev_d) =
+            r.pick_route(Some("k1"), &Default::default(), false, None, &drained);
+        assert_eq!(b1_drained.as_ref().unwrap().name, "B");
+        assert_eq!(prev_d.as_ref().unwrap().name, "A");
+        r.done("B");
+
+        // Pinned to drained A fails closed (None).
+        let (pinned_none, _) =
+            r.pick_route(Some("k1"), &Default::default(), false, Some("A"), &drained);
+        assert!(pinned_none.is_none());
+
+        // report() includes keys, groups, and layout
+        let rep = r.report(&NoopCluster);
+        assert_eq!(rep["keys"], 2);
+        assert_eq!(rep["layout"]["mode"], "tp1");
+        assert_eq!(rep["groups"]["A"]["box"], "studio1");
+    }
+
+    #[tokio::test]
+    async fn test_flip_sticky_key_generation_peak_and_strict_admits() {
+        let specs = vec![
+            make_spec("S1", 11301, "studio1"),
+            make_spec("S2", 11302, "studio2"),
+        ];
+        let r = Router::builder(specs)
+            .prober(StaticProber::new(&[("S1", true), ("S2", true)]))
+            .build();
+
+        // 1. flip_sticky_key atomic update of table, sessions, and key_meta
+        let (b1, _) = r.pick_route(Some("k1"), &Default::default(), false, None, &[]);
+        assert_eq!(b1.unwrap().name, "S1");
+        r.done("S1");
+        let (b2, _) = r.pick_route(Some("k2"), &Default::default(), false, None, &[]);
+        assert_eq!(b2.unwrap().name, "S2");
+        r.done("S2");
+        r.record_key_usage("k1", "S1", Some(&serde_json::json!({"prompt_tokens": 10, "completion_tokens": 5})));
+        let (gen_before, meta_before) = r.key_meta_snapshot();
+        assert_eq!(meta_before["k1"].group, "S1");
+
+        // Wrong src returns false and leaves table untouched
+        assert!(!r.flip_sticky_key("k1", "S2", "S1"));
+        assert!(r.flip_sticky_key("k1", "S1", "S2"));
+
+        let table: HashMap<String, String> = r.sticky_table_snapshot().into_iter().collect();
+        assert_eq!(table.get("k1").map(String::as_str), Some("S2"));
+        assert_eq!(table.get("k2").map(String::as_str), Some("S2"));
+        let (gen_after, meta_after) = r.key_meta_snapshot();
+        assert_eq!(meta_after["k1"].group, "S2");
+        assert!(gen_after > gen_before);
+        let st = r.stats(&NoopCluster).await;
+        assert_eq!(st["groups"]["S1"]["sessions"], 0);
+        assert_eq!(st["groups"]["S2"]["sessions"], 2);
+
+        // 2. Generation peak tracking & reset
+        assert_eq!(r.take_generation_peak(), 0);
+        {
+            let _g1 = r.generation_guard();
+            let _g2 = r.generation_guard();
+        }
+        assert_eq!(r.take_generation_peak(), 2);
+        assert_eq!(r.take_generation_peak(), 0);
+        let g3 = r.generation_guard();
+        assert_eq!(r.take_generation_peak(), 1);
+        assert_eq!(r.take_generation_peak(), 1);
+        drop(g3);
+        assert_eq!(r.take_generation_peak(), 1);
+        assert_eq!(r.take_generation_peak(), 0);
+
+        // 3. switcher_active + !admits NEVER falls back to TP4 follower or drained/down boxes
+        struct StrictCluster {
+            admitted: HashSet<String>,
+            drained: HashSet<String>,
+        }
+        #[async_trait]
+        impl ClusterApi for StrictCluster {
+            fn is_drained(&self, name: &str) -> bool {
+                self.drained.contains(name)
+            }
+            fn admits(&self, name: &str) -> bool {
+                self.admitted.contains(name)
+            }
+            fn switcher_active(&self) -> bool {
+                true
+            }
+        }
+        let cluster_tp4_follower_only = StrictCluster {
+            admitted: HashSet::from(["S1".to_string()]),
+            drained: HashSet::from(["S2".to_string()]),
+        };
+        r.mark_down("S1");
+        let (chosen, _) = r.pick_route_with_cluster(
+            Some("k1"),
+            &Default::default(),
+            false,
+            None,
+            &cluster_tp4_follower_only,
+        );
+        assert!(chosen.is_none(), "must never fall back to TP4 follower S2 when S1 is down");
+    }
+
+    #[test]
+    fn test_record_key_usage_none_and_rehome_syncs_key_meta_group() {
+        let specs = vec![
+            make_spec("S1", 11311, "studio1"),
+            make_spec("S2", 11312, "studio2"),
+        ];
+        let r = Router::builder(specs)
+            .prober(StaticProber::new(&[("S1", true), ("S2", true)]))
+            .build();
+        let req_bytes = br#"{"messages":[{"role":"user","content":"stream without usage"}]}"#;
+        let (key, msgs) = parse_conversation(req_bytes);
+        let key = key.expect("conversation key");
+        let msgs = msgs.expect("messages");
+        let sid = r.assign_session(&key, &msgs, None);
+        r.tag_sent(&key, &sid);
+        assert_eq!(r.export_sid(&key).as_deref(), Some(sid.as_str()));
+
+        // Recording usage=None (standard OpenAI SSE stream without include_usage) still populates key_meta
+        r.record_key_usage(&key, "S1", None);
+        let (gen1, meta1) = r.key_meta_snapshot();
+        let m1 = meta1.get(&key).expect("key_meta populated on usage=None");
+        assert_eq!(m1.group, "S1");
+        assert_eq!(m1.sid.as_deref(), Some(sid.as_str()));
+
+        // Re-homing after SSE refusal updates key_meta[key].group and bumps generation
+        let rehomed = r.rehome_after_refusal(Some(&key), "S1", &[]).expect("rehomed");
+        assert_eq!(rehomed.name, "S2");
+        let (gen2, meta2) = r.key_meta_snapshot();
+        assert!(gen2 > gen1);
+        assert_eq!(meta2.get(&key).unwrap().group, "S2");
+    }
+}

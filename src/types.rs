@@ -1,0 +1,528 @@
+//! Canonical shared types and trait boundaries pinned in V2-U0 so V2-U1..V2-U8 compile cleanly in parallel.
+
+use std::collections::{BTreeMap, HashMap};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use http::HeaderMap;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Current Unix timestamp in seconds (f64).
+pub fn unix_now_s() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Configuration types matching docs/plan.md §4 + docs/plan-v2.md §5.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AppConfig {
+    pub listen: String,
+    pub title: String,
+    pub api_key_env: Option<String>,
+    pub api_key_file: Option<String>,
+    pub read_timeout_s: f64,
+    pub probe_ttl_s: f64,
+    pub backends: Vec<BackendConfig>,
+    pub sticky: StickyConfig,
+    pub request_log: RequestLogConfig,
+    pub feed: FeedConfig,
+    pub sampler: SamplerConfig,
+    pub display: DisplayConfig,
+    pub cluster: ClusterConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BackendConfig {
+    pub name: String,
+    pub url: String,
+    pub box_name: String,
+    pub mem_total_gb: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StickyConfig {
+    pub table_size: usize,
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RequestLogConfig {
+    pub path: Option<String>,
+    pub max_mb: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FeedConfig {
+    pub size: usize,
+    pub prompt_tail_chars: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SamplerConfig {
+    pub interval_s: f64,
+    pub history: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DisplayConfig {
+    pub enabled: bool,
+    pub nodes: Vec<String>,
+    pub layout: String,
+    pub rotate_s: f64,
+    pub ttl_s: f64,
+    pub ingest_key_file: Option<String>,
+    pub state_file: Option<String>,
+    pub dim: Option<String>,
+    pub tz: String,
+    pub mirror: MirrorConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MirrorConfig {
+    pub enabled: bool,
+    pub url: Option<String>,
+    pub key_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClusterConfig {
+    pub enabled: bool,
+    pub layout_dir: String,
+    pub internal_key_file: Option<String>,
+    pub members: BTreeMap<String, Vec<String>>,
+    pub node_addrs: BTreeMap<String, String>,
+    pub rdma_links: Vec<RdmaLinkConfig>,
+    pub window_ports: Vec<u16>,
+    pub peer_fetch: PeerFetchConfig,
+    pub mover: MoverConfig,
+    pub switcher: SwitcherConfig,
+    pub watchdog: WatchdogConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RdmaLinkConfig {
+    pub a: String,
+    pub a_dev: String,
+    pub a_ip: String,
+    pub b: String,
+    pub b_dev: String,
+    pub b_ip: String,
+}
+
+impl RdmaLinkConfig {
+    /// Returns `(src_dev, src_ip, dst_dev, dst_ip)` if this link connects `src_box` and `dst_box`.
+    pub fn match_pair(&self, src_box: &str, dst_box: &str) -> Option<(&str, &str, &str, &str)> {
+        if self.a == src_box && self.b == dst_box {
+            Some((&self.a_dev, &self.a_ip, &self.b_dev, &self.b_ip))
+        } else if self.b == src_box && self.a == dst_box {
+            Some((&self.b_dev, &self.b_ip, &self.a_dev, &self.a_ip))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportMode {
+    Auto,
+    Rdma,
+    Relay,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PeerFetchConfig {
+    pub enabled: bool,
+    pub transport: TransportMode,
+    pub timeout_s: f64,
+    pub offer_grace_ms: u64,
+    pub min_bytes_per_s: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MoverConfig {
+    pub enabled: bool,
+    pub interval_s: f64,
+    pub max_concurrent: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SwitcherConfig {
+    pub enabled: bool,
+    pub leader: Option<String>,
+    pub up_stable_s: f64,
+    pub calm_s: f64,
+    pub backoff_s: f64,
+    pub hold_max_s: f64,
+    pub down_drain_s: f64,
+    pub recover_hold_s: f64,
+    pub recover_hold_max: usize,
+    pub tp4_floor_mib: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WatchdogConfig {
+    pub enabled: bool,
+    pub poll_s: f64,
+    pub stall_s: f64,
+    pub prefill_stall_s: f64,
+}
+
+/// Immutable endpoint descriptor shared across router, sampler, direct cache, and cluster modules.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BackendSpec {
+    pub name: String,
+    pub url: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub box_name: String,
+    pub mem_total_gb: Option<f64>,
+}
+
+impl BackendSpec {
+    pub fn from_config(cfg: &BackendConfig) -> Result<Self, String> {
+        let parsed = url::Url::parse(&cfg.url)
+            .map_err(|e| format!("invalid backend url {:?}: {}", cfg.url, e))?;
+        let scheme = parsed.scheme().to_string();
+        if scheme != "http" && scheme != "https" {
+            return Err(format!("unsupported scheme {:?} in {:?}", scheme, cfg.url));
+        }
+        let host = parsed
+            .host_str()
+            .ok_or_else(|| format!("missing host in {:?}", cfg.url))?
+            .to_string();
+        let port = parsed
+            .port_or_known_default()
+            .ok_or_else(|| format!("missing port in {:?}", cfg.url))?;
+        Ok(Self {
+            name: cfg.name.clone(),
+            url: cfg.url.clone(),
+            scheme,
+            host,
+            port,
+            box_name: cfg.box_name.clone(),
+            mem_total_gb: cfg.mem_total_gb,
+        })
+    }
+
+    pub fn addr(&self) -> String {
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// Metrics returned by `SamplerApi::node_metrics(box)` for `DisplayService` (docs/plan.md §6).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NodeMetrics {
+    pub fetched_at: Option<f64>,
+    pub ok: bool,
+    pub gpu_pct: Option<f64>,
+    pub mem_gb: Option<f64>,
+    pub mem_total_gb: Option<f64>,
+    pub decode_tps: Option<f64>,
+    pub prefill_tps: Option<f64>,
+    pub decode_last: Option<f64>,
+    pub prefill_last: Option<f64>,
+    pub decode_last_age: Option<f64>,
+    pub prefill_last_age: Option<f64>,
+    pub busy: bool,
+}
+
+/// Raw progress counters exposed by `SamplerApi` for `ProgressWatchdog` (Carbon finding #6).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RawProgressCounters {
+    pub fetched_at: f64,
+    pub inflight: u64,
+    pub prefilling: u64,
+    pub progress_sum: u64,
+}
+
+/// Sampler boundary implemented by V2-U4 (`src/sampler.rs`), consumed by V2-U2 (`proxy`), V2-U5 (`display`), and V2-U7 (`watchdog`).
+pub trait SamplerApi: Send + Sync {
+    fn snapshot(&self) -> Value;
+    fn node_metrics(&self, box_name: &str) -> Option<NodeMetrics>;
+    fn raw_progress(&self, backend_name: &str) -> Option<RawProgressCounters>;
+}
+
+/// Display boundary implemented by V2-U5 (`src/display/service.rs`), consumed by V2-U2 (`proxy`).
+pub trait DisplayApi: Send + Sync {
+    fn layouts(&self) -> Vec<&'static str>;
+    fn state(&self, private: bool) -> Value;
+    fn frame_rgb(&self, layout: Option<&str>) -> Result<Vec<u8>, String>;
+    fn frame_png(&self, layout: Option<&str>) -> Result<Vec<u8>, String>;
+    fn select(&self, layout: &str) -> Result<Value, String>;
+    fn set_mirror(&self, enabled: bool) -> Value;
+    fn ingest(&self, payload: &Value) -> Result<(), String>;
+    fn ingest_key(&self) -> Option<String>;
+}
+
+/// Direct TB5 RDMA offer / pull wire payloads (docs/plan-v2.md §3.3).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RdmaRegion {
+    pub addr: u64,
+    pub rkey: u32,
+    pub len: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RdmaOffer {
+    pub transfer_id: String,
+    pub build_id: String,
+    pub byte_len: u64,
+    pub import_peak: Option<u64>,
+    pub token_count: Option<u64>,
+    pub rdma_dev: String,
+    #[serde(default)]
+    pub qp_mode: Option<String>,
+    #[serde(default)]
+    pub gid: Option<String>,
+    #[serde(default)]
+    pub qpn: Option<u32>,
+    #[serde(default)]
+    pub psn: Option<u32>,
+    #[serde(default)]
+    pub regions: Vec<RdmaRegion>,
+    #[serde(default)]
+    pub metadata_b64: Option<String>,
+    pub expires_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RdmaPullResult {
+    pub status: String,
+    pub bytes: u64,
+    pub rdma_ms: Option<f64>,
+    pub attach_ms: Option<f64>,
+}
+
+/// Outcome of a single peer KV-cache fetch attempt (RDMA or Relay).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerFetchResult {
+    pub ok: bool,
+    pub transport: String,
+    pub stage: Option<String>,
+    pub outcome: String,
+    pub message: String,
+    pub bytes: u64,
+    pub offer_ms: Option<f64>,
+    pub transfer_ms: Option<f64>,
+    pub attach_ms: Option<f64>,
+    pub total_ms: f64,
+    /// True for terminal errors (import_no_room, cache_miss, 422, 409, mixed_build, deadline) that MUST NOT fall back.
+    pub terminal: bool,
+    /// True if dst reported memory refusal (import_no_room / 507 / memory_refused).
+    pub memory_refused: bool,
+    /// True if dst reported duplicate session (409) -> Mover flips mapping.
+    pub duplicate: bool,
+}
+
+/// Normalized `/v1/internal/mode` report from a backend (ds41-router.py:2800-2822).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModeReport {
+    pub mode: String,
+    pub n: u64,
+    pub high_water: u64,
+    pub state: String,
+    pub role: String,
+    pub peers: u64,
+    pub progress: Option<u64>,
+    pub quarantined: bool,
+    pub admitting: bool,
+    pub in_flight: u64,
+    pub stalled_ms: u64,
+    pub failure: String,
+    pub failure_rank: Option<i64>,
+    pub clock_ms: Option<i64>,
+    pub room_mib: Option<u64>,
+    pub build_id: Option<String>,
+    pub cache_rdma: bool,
+}
+
+/// Abstract internal HTTP client (`/v1/internal/*`) implemented by V2-U7, shared with V2-U6 (`PeerFetch` fresh build_id).
+#[async_trait]
+pub trait InternalApi: Send + Sync {
+    async fn call(
+        &self,
+        backend: &BackendSpec,
+        method: &str,
+        path: &str,
+        payload: Option<&Value>,
+        timeout: Duration,
+    ) -> (u16, Option<Value>, Option<String>);
+
+    fn current_key(&self) -> Option<String>;
+}
+
+/// Abstract cache transfer transport implemented by V2-U6 (`RdmaTransport`, `RelayTransport`, `AutoTransport`).
+#[async_trait]
+pub trait CacheTransport: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    async fn transfer(
+        &self,
+        src: &BackendSpec,
+        dst: &BackendSpec,
+        session_key: &str,
+        auth_headers: &HeaderMap,
+        deadline: tokio::time::Instant,
+    ) -> PeerFetchResult;
+}
+
+/// Cluster hooks consumed by V2-U2 (`proxy`/`router`) and implemented by V2-U6/V2-U7 (`cluster`).
+#[async_trait]
+pub trait ClusterApi: Send + Sync {
+    /// Scan layout_dir drains/borrows (called on `/router.json` and periodically).
+    fn scan_drains(&self) {}
+
+    /// Returns `(mode, N)` e.g. `("tp1", 0)` or `("tp4", 4)`.
+    fn layout_mode_n(&self) -> (String, u64) {
+        ("tp1".to_string(), 0)
+    }
+
+    /// True if backend is drained or borrowed.
+    fn is_drained(&self, _backend_name: &str) -> bool {
+        false
+    }
+
+    /// Name of the TP4 leader backend, if switching is enabled.
+    fn leader_name(&self) -> Option<String> {
+        None
+    }
+
+    /// True if backend is allowed to admit requests (`SwitchController::admits`).
+    fn admits(&self, _backend_name: &str) -> bool {
+        true
+    }
+
+    /// True if cluster switching is active (strict admission: never fall back to drained/down/non-admitting).
+    fn switcher_active(&self) -> bool {
+        false
+    }
+
+    /// Borrow metadata map per backend for `/stats.json["layout"]`.
+    fn layout_stats(&self) -> Value {
+        Value::Object(serde_json::Map::new())
+    }
+
+    /// Cluster summary `{mode, N, boxes, switch, mover, peer_fetch}` for `/stats.json["cluster"]`.
+    fn cluster_stats(&self) -> Value {
+        Value::Null
+    }
+
+    /// Wait for admission during a TP1 <-> TP4 switch (returns `held_ms` or error reason).
+    async fn wait_admission(
+        &self,
+        _prompt_tokens: usize,
+        _uncached_tokens: usize,
+        _tp1_only: Option<&str>,
+        _cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+        _max_wait: Duration,
+    ) -> Result<u64, String> {
+        Ok(0)
+    }
+
+    /// True if cluster is switching or recovering and can hold requests for recovery.
+    fn should_hold_recovery(&self) -> bool {
+        false
+    }
+
+    /// Wait in Tier-3 recovery hold (`ReqKind::Recovery`).
+    async fn wait_recovery(
+        &self,
+        _cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Result<u64, String> {
+        Err("no_recovery".to_string())
+    }
+
+    /// Notify cluster Mover that a sticky-key request started.
+    fn begin_key_request(&self, _key: &str, _exportable: bool) {}
+
+    /// Notify cluster Mover that a sticky-key request finished.
+    fn finish_key_request(&self, _key: &str) {}
+
+    /// True if peer cache fetch is currently enabled (`fetch.on` + config + TP1 mode).
+    fn fetch_enabled(&self) -> bool {
+        false
+    }
+
+    /// Execute or join a single-flight peer KV-cache fetch from `src` to `dst`.
+    async fn peer_fetch(
+        &self,
+        _key: &str,
+        _sid: &str,
+        _src: &BackendSpec,
+        _dst: &BackendSpec,
+        _auth_headers: &HeaderMap,
+    ) -> Option<PeerFetchResult> {
+        None
+    }
+
+    /// Resolve `/metrics.json?node=<box>` for TP workers (`404 follows`) or borrowed `window_ports`.
+    async fn node_metrics_override(&self, _box_name: &str) -> Option<(u16, Vec<u8>, String)> {
+        None
+    }
+
+    /// Notify switcher that the TP4 leader stalled (from `ProgressWatchdog`).
+    fn leader_stalled(&self, _reason: &str) {}
+}
+
+/// No-op cluster controller used when `cluster.enabled == false` (pure v1 mode).
+#[derive(Debug, Default)]
+pub struct NoopCluster;
+
+#[async_trait]
+impl ClusterApi for NoopCluster {}
+
+/// Prompt credit with monotonic generation to prevent ABA bugs on invalidation (Carbon finding #6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptCredit {
+    pub tokens: usize,
+    pub gen: u64,
+}
+
+/// Feed snapshot payload returned by `GET /requests.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedSnapshot {
+    pub inflight: Vec<Value>,
+    pub recent: Vec<Value>,
+    pub seeded: usize,
+}
+
+/// Direct rows report per backend returned inside `/requests.json["direct"]`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectReport {
+    pub at: String,
+    pub available: bool,
+    pub note: String,
+    pub rows: Vec<Value>,
+    pub via_router: usize,
+    pub total: usize,
+}
+
+/// Simple route table metadata mirroring v1 `proxy.ROUTES`.
+pub fn canonical_routes() -> HashMap<&'static str, &'static [&'static str]> {
+    let mut m: HashMap<&'static str, &'static [&'static str]> = HashMap::new();
+    m.insert("/", &["GET"]);
+    m.insert("/health", &["GET"]);
+    m.insert("/router.json", &["GET"]);
+    m.insert("/stats.json", &["GET"]);
+    m.insert("/requests.json", &["GET"]);
+    m.insert("/backends.json", &["GET"]);
+    m.insert("/metrics.json", &["GET"]);
+    m.insert("/dashboard", &["GET"]);
+    m.insert("/display/state.json", &["GET"]);
+    m.insert("/display/frame.png", &["GET"]);
+    m.insert("/display/frame.rgb", &["GET"]);
+    m.insert("/display/select", &["POST"]);
+    m.insert("/display/mirror", &["POST"]);
+    m.insert("/layout", &["POST"]);
+    m.insert("/ingest", &["POST"]);
+    m
+}

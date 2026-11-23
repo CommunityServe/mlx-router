@@ -13,29 +13,31 @@ mkdir -p ~/.mlx-router
 chmod 700 ~/.mlx-router
 ```
 
-Generate separate random keys for the router API, pixostat `/ingest`, and the pixoticker relay:
+Generate separate random keys for the router API, cluster internal control (`mlx-serve` `/v1/internal/*` & `/v1/cache/rdma/*`), pixostat `/ingest`, and the pixoticker relay:
 
 ```bash
 openssl rand -hex 24 > ~/.mlx-router/api_key
+openssl rand -hex 24 > ~/.mlx-router/internal_key
 openssl rand -hex 24 > ~/.pxt_ingest_key
 openssl rand -hex 24 > ~/.pxt_relay_key
-chmod 600 ~/.mlx-router/api_key ~/.pxt_ingest_key ~/.pxt_relay_key
+chmod 600 ~/.mlx-router/api_key ~/.mlx-router/internal_key ~/.pxt_ingest_key ~/.pxt_relay_key
 ```
 
 Notes:
 - Configure `"api_key_file": "~/.mlx-router/api_key"` (or set the `MLX_ROUTER_API_KEY` environment variable when `api_key_env` is used).
+- When `"cluster": {"enabled": true}` is active, configure `"cluster": {"internal_key_file": "~/.mlx-router/internal_key"}` matching the `mlx-serve` internal secret on every Studio (reloaded dynamically by `mtime` without restarting the router).
 - `POST /ingest` and `POST /layout` **refuse all requests (`401`)** when `display.ingest_key_file` is unset or unreadable—even from loopback.
-- `request_log.path` files are created by `mlx-router` with mode `0600`.
+- `request_log.path`, `sticky.file`, `display.state_file`, and `layout_dir/switch.n` are written atomically with mode `0600`.
 - Validate your config before loading the service:
   ```bash
-  /usr/bin/python3 -m mlx_router -c ~/.mlx-router/router.json --check
+  ./target/release/mlx-router -c ~/.mlx-router/router.json --check
   ```
 
 ---
 
 ## 2. macOS `launchd` service (Mac Studio)
 
-`mlx-router` requires only Python 3.9+ standard library modules and runs directly under Xcode's `/usr/bin/python3` (3.9.6) or Homebrew Python 3.12+.
+Build the single Rust binary (`cargo build --release`) and install it (e.g. `/usr/local/bin/mlx-router`, ~5 MB, ~6 MB RSS). If you only need the standalone v1 Python proxy without cluster switching or TB5 RDMA, you can alternatively point `ProgramArguments` at `/usr/bin/python3 -m mlx_router`.
 
 Create `~/Library/LaunchAgents/com.local.mlx-router.plist`:
 
@@ -49,16 +51,10 @@ Create `~/Library/LaunchAgents/com.local.mlx-router.plist`:
 
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/bin/python3</string>
-    <string>-m</string>
-    <string>mlx_router</string>
+    <string>/usr/local/bin/mlx-router</string>
     <string>-c</string>
     <string>/Users/YOUR_USER/.mlx-router/router.json</string>
   </array>
-
-  <!-- Optional if installed editable or running from a git checkout -->
-  <key>WorkingDirectory</key>
-  <string>/Users/YOUR_USER/src/mlx-router</string>
 
   <key>RunAtLoad</key>
   <true/>

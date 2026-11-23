@@ -42,6 +42,17 @@
     <main>
       <section id="panel-overview" class="tab-panel is-active" role="tabpanel">
         <div class="kpi-grid" id="overview-kpis"></div>
+        <section class="card cluster-card" id="overview-cluster-card" hidden>
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Cluster Control &amp; TB5 RDMA</h2>
+              <div class="card-sub" id="overview-cluster-meta">Cluster state, KV-cache transfers, and mover/watchdog</div>
+            </div>
+            <div class="cluster-badges" id="overview-cluster-badges"></div>
+          </div>
+          <div class="cluster-grid" id="overview-cluster-body"></div>
+          <div class="card-foot" id="overview-cluster-foot" hidden></div>
+        </section>
         <section class="card">
           <div class="card-head">
             <div>

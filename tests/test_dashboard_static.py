@@ -363,6 +363,7 @@ let reqCall = 0;
 let displayEnabled = false;
 let displayLayout = "auto";
 let mirrorEnabled = false;
+let clusterPayload = null;
 let posted = [];
 const fetchCalls = [];
 
@@ -372,7 +373,7 @@ async function fakeFetch(url, opts) {
     return {
       ok: true, status: 200,
       async json() {
-        return {
+        const base = {
           title: "Studio Router Test",
           keys: 3, sessions: 2, uptime_s: 125,
           total: {
@@ -394,6 +395,10 @@ async function fakeFetch(url, opts) {
             },
           },
         };
+        if (clusterPayload !== null) {
+          base.cluster = clusterPayload;
+        }
+        return base;
       },
     };
   }
@@ -508,9 +513,12 @@ sandbox.window.document = sandbox.document;
   vm.runInNewContext(appCode, sandbox);
   await new Promise(r => setTimeout(r, 30));
 
-  // Overview updated title and KPIs
+  // Overview updated title and KPIs; cluster card hidden when stats.cluster omitted
   assert.strictEqual(sandbox.document.title, "Studio Router Test");
   assert.strictEqual(byId.get("router-title").textContent, "Studio Router Test");
+  const clusterCard = byId.get("overview-cluster-card");
+  assert(clusterCard, "expected overview-cluster-card element");
+  assert.strictEqual(clusterCard.hidden, true, "cluster card must be hidden when stats.cluster omitted");
 
   // 401 prompted API key without crashing despite SecurityError on sessionStorage
   assert.strictEqual(byId.get("req-key-prompt-btn").hidden, false);
@@ -568,6 +576,140 @@ sandbox.window.document = sandbox.document;
   // Toggle theme
   await byId.get("theme-toggle").trigger("click");
   assert.strictEqual(rootEl.getAttribute("data-theme"), "light");
+
+  // Cluster card stays hidden when cluster.enabled is false
+  clusterPayload = { enabled: false, mode: "tp1", N: 1 };
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(clusterCard.hidden, true, "cluster card must be hidden when cluster.enabled is false");
+
+  // Cluster card renders TP4, RDMA transfers, Mover/Watchdog, layout, and escapes XSS safely
+  clusterPayload = {
+    enabled: true,
+    mode: "tp4",
+    N: 4,
+    state: "tp4",
+    leader: "S1",
+    up_blocker: "<script>alert(1)</script> blocked",
+    transport: "auto",
+    rdma_links: 6,
+    switcher: {
+      mode: "tp4",
+      N: 4,
+      state: "tp4",
+      leader: "S1",
+      switches_up: 3,
+      switches_down: 1,
+      aborts: 0,
+      on: true,
+      boxes: { studio1: { mode: "tp4", state: "idle" } },
+    },
+    admission: {
+      holding: true,
+      down_draining: false,
+      waiters: 3,
+      recovery_waiters: 1,
+    },
+    peer_fetch: {
+      transport: "auto",
+      rdma_links: 6,
+      total: 10,
+      imported: 9,
+      rdma: 7,
+      relay: 2,
+      fallback: 1,
+      failed: 1,
+      refused: 0,
+      bytes_total: 8589934592,
+      active: 1,
+      gb_per_s: 7.85,
+      last: {
+        src: "S1",
+        dst: "S2",
+        transport: "rdma",
+        bytes: 1073741824,
+        gb_per_s: 8.1,
+        stage_ms: { offer: 4, transfer: 120, attach: 3, total: 127 },
+        outcome: "imported",
+      },
+    },
+    mover: {
+      enabled: true,
+      queued: 2,
+      moved: 5,
+      parked: 1,
+      evacuations: 1,
+      failed: { import_no_room: 1 },
+      dropped: 0,
+    },
+    watchdog: {
+      enabled: true,
+      stalls: 1,
+      restarts: 2,
+    },
+    layout: {
+      S1: { borrowed: false, drained: false },
+      S2: { borrowed: true, drained: false },
+      S3: { borrowed: false, drained: true },
+    },
+  };
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(clusterCard.hidden, false, "cluster card must be visible when cluster.enabled is true");
+  const clBody = byId.get("overview-cluster-body");
+  const clBadges = byId.get("overview-cluster-badges");
+  const clFoot = byId.get("overview-cluster-foot");
+  const clMeta = byId.get("overview-cluster-meta");
+  const clText = clBody.textContent + " " + clBadges.textContent + " " + clFoot.textContent + " " + clMeta.textContent;
+  assert(clText.includes("TP4"), "expected TP4 mode in cluster card");
+  assert(clText.includes("N=4"), "expected N=4 in cluster card");
+  assert(clText.includes("up 3"), "expected switches_up in cluster card");
+  assert(clText.includes("Admission Queue"), "expected Admission Queue label in cluster card");
+  assert(clText.includes("holding yes"), "expected admission holding state");
+  assert(clText.includes("3 waiters"), "expected admission waiters count");
+  assert(clText.includes("1 recovery"), "expected admission recovery_waiters count");
+  assert(clText.includes("rdma 7"), "expected RDMA transfer count");
+  assert(clText.includes("relay 2"), "expected relay transfer count");
+  assert(clText.includes("7.85 GB/s"), "expected RDMA throughput");
+  assert(clText.includes("8.10 GB/s"), "expected last transfer gb_per_s");
+  assert(clText.includes("127ms"), "expected last transfer stage_ms total");
+  assert(clText.includes("off 4ms/xfer 120ms/att 3ms"), "expected last transfer stage_ms breakdown");
+  assert(clText.includes("S1→S2"), "expected last transfer src->dst");
+  assert(clText.includes("1.0 GB"), "expected last transfer bytes");
+  assert(clText.includes("imported"), "expected last transfer outcome");
+  assert(clText.includes("6 RDMA links"), "expected RDMA link count");
+  assert(clText.includes("1 active"), "expected active transfer / mover count");
+  assert(clText.includes("5 moved"), "expected mover moved count");
+  assert(clText.includes("1 stalled"), "expected watchdog stalled count");
+  assert(clText.includes("2 restarted"), "expected watchdog restarted count");
+  assert(clText.includes("S2"), "expected borrowed box S2");
+  assert(clText.includes("S3"), "expected draining box S3");
+  assert(clText.includes("<script>alert(1)</script>"), "expected literal escaped blocker text");
+  assert.strictEqual(clBody.querySelectorAll("script").length, 0, "must not create script elements");
+  assert.strictEqual(clFoot.hidden, false, "cluster footer should be visible when boxes present");
+
+  // Admission queue non-holding state renders cleanly
+  clusterPayload.admission = { holding: false, down_draining: false, waiters: 0, recovery_waiters: 0 };
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const clTextNoHold = clBody.textContent;
+  assert(clTextNoHold.includes("holding no"), "expected holding no when admission.holding is false");
+  assert(clTextNoHold.includes("0 waiters"), "expected 0 waiters");
+  assert(clTextNoHold.includes("0 recovery"), "expected 0 recovery");
+
+  // Minimal cluster payload with missing sub-objects (including missing admission) must not throw
+  clusterPayload = { enabled: true };
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(clusterCard.hidden, false, "minimal enabled cluster must render without throwing");
+  assert(clBody.textContent.includes("Admission Queue"), "expected Admission Queue row on minimal cluster");
+  assert.strictEqual(clFoot.hidden, true, "cluster footer should hide when no boxes present");
+
+  // Reset clusterPayload null and verify hidden again
+  clusterPayload = null;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(clusterCard.hidden, true, "cluster card must hide again when stats.cluster omitted");
 })();
 """
         proc = subprocess.run(

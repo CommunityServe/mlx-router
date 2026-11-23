@@ -413,6 +413,295 @@
     tableEl.replaceChildren(thead, tbody);
   }
 
+  function numOr(v, fallback) {
+    if (v == null || v === "") return fallback;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
+  function sumObjCounts(v) {
+    if (v == null) return 0;
+    if (typeof v === "number") return Number.isFinite(v) ? v : 0;
+    if (typeof v === "object" && !Array.isArray(v)) {
+      let sum = 0;
+      for (const val of Object.values(v)) {
+        const n = Number(val);
+        if (Number.isFinite(n)) sum += n;
+      }
+      return sum;
+    }
+    return 0;
+  }
+
+  function fmtThroughput(gbps, mbps, bps) {
+    if (gbps != null && Number.isFinite(Number(gbps)) && Number(gbps) > 0) {
+      const g = Number(gbps);
+      return g >= 1 ? g.toFixed(2) + " GB/s" : (g * 1024).toFixed(1) + " MB/s";
+    }
+    if (mbps != null && Number.isFinite(Number(mbps)) && Number(mbps) > 0) {
+      const m = Number(mbps);
+      return m >= 1024 ? (m / 1024).toFixed(2) + " GB/s" : m.toFixed(1) + " MB/s";
+    }
+    if (bps != null && Number.isFinite(Number(bps)) && Number(bps) > 0) {
+      const g = Number(bps) / (1024 * 1024 * 1024);
+      return g >= 1 ? g.toFixed(2) + " GB/s" : (Number(bps) / (1024 * 1024)).toFixed(1) + " MB/s";
+    }
+    return "—";
+  }
+
+  function kvRow(label, value) {
+    return el("div", { className: "cluster-kv" }, [
+      el("span", { className: "cluster-kv-k", textContent: label }),
+      el("span", { className: "cluster-kv-v", textContent: value }),
+    ]);
+  }
+
+  function clusterBadgeCls(val) {
+    const s = String(val || "").toLowerCase();
+    if (s === "tp4") return "st-tp4";
+    if (s === "rdma" || s === "serving" || s === "ok" || s === "active") return "st-ok";
+    if (s === "failed" || s === "stalled" || s === "down" || s === "err" || s === "error") return "st-err";
+    return "st-warn";
+  }
+
+  function collectLayoutBoxes(lay) {
+    const borrowed = new Set();
+    const draining = new Set();
+    if (!lay || typeof lay !== "object") return { borrowed: [], draining: [] };
+
+    if (Array.isArray(lay.borrowed)) {
+      for (const b of lay.borrowed) if (b) borrowed.add(String(b));
+    }
+    if (Array.isArray(lay.draining)) {
+      for (const b of lay.draining) if (b) draining.add(String(b));
+    }
+    if (Array.isArray(lay.drained)) {
+      for (const b of lay.drained) if (b) draining.add(String(b));
+    }
+
+    const mapObj = (lay.boxes && typeof lay.boxes === "object" && !Array.isArray(lay.boxes)) ? lay.boxes : lay;
+    for (const [k, v] of Object.entries(mapObj)) {
+      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+      if (v.borrowed) borrowed.add(k);
+      if (v.drained || v.draining) draining.add(k);
+    }
+    return {
+      borrowed: Array.from(borrowed).sort(),
+      draining: Array.from(draining).sort(),
+    };
+  }
+
+  function renderClusterStrip(d) {
+    const card = document.getElementById("overview-cluster-card");
+    if (!card) return;
+    const cl = d && typeof d.cluster === "object" ? d.cluster : null;
+    if (!cl || !cl.enabled) {
+      card.hidden = true;
+      return;
+    }
+    card.hidden = false;
+
+    const sw = (cl.switcher && typeof cl.switcher === "object") ? cl.switcher : ((cl.switch && typeof cl.switch === "object") ? cl.switch : {});
+    const adm = (cl.admission && typeof cl.admission === "object") ? cl.admission : null;
+    const pf = (cl.peer_fetch && typeof cl.peer_fetch === "object") ? cl.peer_fetch : {};
+    const mv = (cl.mover && typeof cl.mover === "object") ? cl.mover : {};
+    const wd = (cl.watchdog && typeof cl.watchdog === "object") ? cl.watchdog : {};
+    const lay = (cl.layout && typeof cl.layout === "object") ? cl.layout : ((d.layout && typeof d.layout === "object") ? d.layout : {});
+
+    const modeRaw = String(cl.mode || sw.mode || "tp1").toLowerCase();
+    const modeLabel = modeRaw.toUpperCase();
+    const nVal = cl.N != null ? cl.N : (sw.N != null ? sw.N : (cl.n != null ? cl.n : sw.n));
+    const swState = String(cl.state || sw.state || "idle");
+    const leader = cl.leader != null ? cl.leader : sw.leader;
+    const upBlocker = cl.up_blocker != null ? cl.up_blocker : sw.up_blocker;
+    const switchesUp = numOr(sw.switches_up != null ? sw.switches_up : cl.switches_up, 0);
+    const switchesDown = numOr(sw.switches_down != null ? sw.switches_down : cl.switches_down, 0);
+    const aborts = numOr(sw.aborts != null ? sw.aborts : cl.aborts, 0);
+    const transport = String(pf.transport || cl.transport || "auto");
+
+    const metaEl = document.getElementById("overview-cluster-meta");
+    if (metaEl) {
+      const parts = ["N=" + (nVal != null ? nVal : 0)];
+      if (leader) parts.push("leader " + String(leader));
+      if (sw.on != null) parts.push("switch " + (sw.on ? "on" : "off"));
+      metaEl.textContent = parts.join(" · ");
+    }
+
+    const badgesEl = document.getElementById("overview-cluster-badges");
+    if (badgesEl) {
+      badgesEl.replaceChildren(
+        el("span", { className: "badge " + clusterBadgeCls(modeRaw), textContent: modeLabel }),
+        el("span", { className: "badge " + clusterBadgeCls(swState), textContent: swState }),
+        el("span", { className: "badge " + clusterBadgeCls(transport), textContent: transport })
+      );
+    }
+
+    // Pane 1: TP Mode & Switcher
+    const admHolding = adm ? (adm.holding === true || adm.holding === "yes" || adm.holding === "true") : false;
+    const admText = adm
+      ? ("holding " + (admHolding ? (adm.down_draining ? "yes (draining)" : "yes") : "no") +
+        " · " + numOr(adm.waiters, 0) + " waiters · " + numOr(adm.recovery_waiters, 0) + " recovery")
+      : "—";
+    const swRows = [
+      kvRow("Mode / N", modeLabel + " (N=" + (nVal != null ? nVal : 0) + ")"),
+      kvRow("State", swState),
+      kvRow("Leader", leader ? String(leader) : "—"),
+      kvRow("Switches", "up " + switchesUp + " · down " + switchesDown + " · abort " + aborts),
+      kvRow("Admission Queue", admText),
+    ];
+    const swChildren = [
+      el("div", { className: "cluster-pane-head" }, [
+        el("span", { className: "cluster-pane-title", textContent: "TP Mode & Switcher" }),
+        el("span", { className: "badge " + clusterBadgeCls(modeRaw), textContent: modeLabel }),
+      ]),
+      el("div", { className: "cluster-kv-list" }, swRows),
+    ];
+    if (upBlocker) {
+      swChildren.push(el("div", { className: "cluster-blocker", textContent: "up_blocker: " + String(upBlocker) }));
+    }
+    const swPane = el("div", { className: "cluster-pane" }, swChildren);
+
+    // Pane 2: KV-Cache Transfers (TB5 RDMA / Relay)
+    const rdmaLinksRaw = pf.rdma_links != null ? pf.rdma_links : cl.rdma_links;
+    const rdmaLinks = Array.isArray(rdmaLinksRaw) ? rdmaLinksRaw.length : (rdmaLinksRaw != null ? numOr(rdmaLinksRaw, null) : null);
+    const rdmaCount = numOr(pf.rdma, 0);
+    const relayCount = numOr(pf.relay, 0);
+    const completedPf = numOr(pf.imported != null ? pf.imported : (pf.completed != null ? pf.completed : pf.total), rdmaCount + relayCount);
+    const fallbackPf = numOr(pf.fallback, 0);
+    const bytesPf = numOr(pf.bytes_total != null ? pf.bytes_total : pf.bytes, 0);
+    const activePf = numOr(pf.active != null ? pf.active : (pf.inflight != null ? pf.inflight : pf.in_flight), 0);
+    const failedPf = numOr(pf.failed != null ? pf.failed : pf.failures, 0);
+    const refusedPf = pf.refused != null ? numOr(pf.refused, 0) : (pf.refusals != null ? numOr(pf.refusals, 0) : null);
+
+    const lastTx = (pf.last && typeof pf.last === "object") ? pf.last
+      : (pf.last_transfer && typeof pf.last_transfer === "object") ? pf.last_transfer
+      : (Array.isArray(pf.recent) && pf.recent.length && typeof pf.recent[0] === "object" ? pf.recent[0] : null);
+
+    let lastRateStr = fmtThroughput(
+      pf.gb_per_s != null ? pf.gb_per_s : (lastTx && lastTx.gb_per_s),
+      pf.mb_per_s != null ? pf.mb_per_s : (lastTx && lastTx.mb_per_s),
+      pf.bytes_per_s != null ? pf.bytes_per_s : (pf.throughput_bps != null ? pf.throughput_bps : (lastTx && lastTx.bytes_per_s))
+    );
+    if (lastRateStr === "—" && lastTx && lastTx.bytes > 0) {
+      const ms = numOr(lastTx.total_ms != null ? lastTx.total_ms : (lastTx.stage_ms && lastTx.stage_ms.total), 0);
+      if (ms > 0) {
+        lastRateStr = fmtThroughput(null, null, (Number(lastTx.bytes) * 1000) / ms);
+      }
+    }
+
+    const pfChildren = [
+      el("div", { className: "cluster-pane-head" }, [
+        el("span", { className: "cluster-pane-title", textContent: "KV-Cache Transfers (TB5)" }),
+        el("span", { className: "badge " + clusterBadgeCls(transport), textContent: transport }),
+      ]),
+      el("div", { className: "cluster-kv-list" }, [
+        kvRow("Transport / Links", transport + (rdmaLinks != null ? " · " + rdmaLinks + " RDMA links" : "")),
+        kvRow("Completed", completedPf + " (rdma " + rdmaCount + " · relay " + relayCount + (fallbackPf ? " · fb " + fallbackPf : "") + ")"),
+        kvRow("Volume / Rate", fmtBytes(bytesPf) + " · " + lastRateStr),
+        kvRow("In-flight / Fail", activePf + " active · " + failedPf + " fail" + (refusedPf != null ? " · " + refusedPf + " refused" : "")),
+      ]),
+    ];
+    if (lastTx) {
+      const route = (lastTx.src || "?") + "→" + (lastTx.dst || "?");
+      const txParts = ["last: " + route];
+      if (lastTx.transport) txParts.push(String(lastTx.transport));
+      if (lastTx.bytes != null) txParts.push(fmtBytes(numOr(lastTx.bytes, 0)));
+      const txRate = fmtThroughput(lastTx.gb_per_s, lastTx.mb_per_s, lastTx.bytes_per_s);
+      if (txRate !== "—") txParts.push(txRate);
+      if (lastTx.stage_ms != null && typeof lastTx.stage_ms === "object") {
+        const totalMs = lastTx.stage_ms.total != null ? lastTx.stage_ms.total : lastTx.total_ms;
+        const stageBits = [];
+        if (lastTx.stage_ms.offer != null && Number.isFinite(Number(lastTx.stage_ms.offer))) {
+          stageBits.push("off " + fmtMs(Number(lastTx.stage_ms.offer)));
+        }
+        if (lastTx.stage_ms.transfer != null && Number.isFinite(Number(lastTx.stage_ms.transfer))) {
+          stageBits.push("xfer " + fmtMs(Number(lastTx.stage_ms.transfer)));
+        }
+        if (lastTx.stage_ms.attach != null && Number.isFinite(Number(lastTx.stage_ms.attach))) {
+          stageBits.push("att " + fmtMs(Number(lastTx.stage_ms.attach)));
+        }
+        if (totalMs != null && Number.isFinite(Number(totalMs))) {
+          txParts.push(fmtMs(Number(totalMs)) + (stageBits.length ? " (" + stageBits.join("/") + ")" : ""));
+        } else if (stageBits.length) {
+          txParts.push(stageBits.join("/"));
+        }
+      } else if (lastTx.stage_ms != null && Number.isFinite(Number(lastTx.stage_ms))) {
+        txParts.push(fmtMs(Number(lastTx.stage_ms)));
+      } else if (lastTx.total_ms != null && Number.isFinite(Number(lastTx.total_ms))) {
+        txParts.push(fmtMs(Number(lastTx.total_ms)));
+      }
+      if (lastTx.outcome) txParts.push(String(lastTx.outcome));
+      pfChildren.push(el("div", { className: "cluster-detail", textContent: txParts.join(" · ") }));
+    } else if (pf.failed_by_stage && typeof pf.failed_by_stage === "object") {
+      const stageEntries = Object.entries(pf.failed_by_stage).filter(([, v]) => numOr(v, 0) > 0);
+      if (stageEntries.length) {
+        pfChildren.push(el("div", {
+          className: "cluster-detail",
+          textContent: "failed stages: " + stageEntries.map(([k, v]) => k + "=" + v).join(", "),
+        }));
+      }
+    }
+    const pfPane = el("div", { className: "cluster-pane" }, pfChildren);
+
+    // Pane 3: Mover & Watchdog
+    const mvActive = numOr(mv.active != null ? mv.active : mv.queued, 0);
+    const mvCompleted = numOr(mv.moved != null ? mv.moved : mv.completed, 0);
+    const mvParked = numOr(mv.parked, 0);
+    const mvEvac = numOr(mv.evacuations, 0);
+    const mvFail = sumObjCounts(mv.failed) + numOr(mv.dropped, 0);
+    const wdStalled = numOr(wd.stalled != null ? wd.stalled : (wd.stalls != null ? wd.stalls : wd.stall_count), 0);
+    const wdRestarted = numOr(
+      wd.restarted != null ? wd.restarted
+        : (wd.restarts != null ? wd.restarts
+          : (wd.restarts_ordered != null ? wd.restarts_ordered : sw.restarts_ordered)),
+      0
+    );
+    const layBoxes = collectLayoutBoxes(lay);
+    const borrowedStr = layBoxes.borrowed.length ? layBoxes.borrowed.join(", ") : "none";
+    const drainingStr = layBoxes.draining.length ? layBoxes.draining.join(", ") : "none";
+    const wdStatus = wdStalled > 0 ? "stalled" : (mv.enabled === false && wd.enabled === false ? "disabled" : "ok");
+
+    const mvPane = el("div", { className: "cluster-pane" }, [
+      el("div", { className: "cluster-pane-head" }, [
+        el("span", { className: "cluster-pane-title", textContent: "Mover & Watchdog" }),
+        el("span", { className: "badge " + clusterBadgeCls(wdStatus), textContent: wdStatus }),
+      ]),
+      el("div", { className: "cluster-kv-list" }, [
+        kvRow("Mover (act / done)", mvActive + " active · " + mvCompleted + " moved" + (mvParked ? " · " + mvParked + " parked" : "")),
+        kvRow("Evac / Failures", mvEvac + " evac · " + mvFail + " fail"),
+        kvRow("Watchdog", wdStalled + " stalled · " + wdRestarted + " restarted"),
+        kvRow("Borrowed / Draining", borrowedStr + " / " + drainingStr),
+      ]),
+    ]);
+
+    const bodyEl = document.getElementById("overview-cluster-body");
+    if (bodyEl) {
+      bodyEl.replaceChildren(swPane, pfPane, mvPane);
+    }
+
+    const footEl = document.getElementById("overview-cluster-foot");
+    if (footEl) {
+      const boxes = (sw.boxes && typeof sw.boxes === "object") ? sw.boxes : ((cl.boxes && typeof cl.boxes === "object") ? cl.boxes : null);
+      const boxEntries = boxes ? Object.entries(boxes).sort((a, b) => a[0].localeCompare(b[0])) : [];
+      if (boxEntries.length) {
+        const boxSummaries = boxEntries.map(([name, info]) => {
+          const b = info && typeof info === "object" ? info : {};
+          const m = b.mode || "?";
+          const s = b.state || (b.poll_ok === false ? "unreachable" : "?");
+          return name + ": " + m + "/" + s;
+        });
+        footEl.replaceChildren(
+          el("span", { textContent: "Boxes: " + boxSummaries.join(" · ") }),
+          el("span", { textContent: "Borrowed: " + borrowedStr + " · Draining: " + drainingStr })
+        );
+        footEl.hidden = false;
+      } else {
+        footEl.replaceChildren();
+        footEl.hidden = true;
+      }
+    }
+  }
+
   function renderOverview(d) {
     lastStats = d;
     const title = d.title || "mlx-router";
@@ -441,6 +730,8 @@
         makeTile("Traffic Out / In", fmtBytes(t.bytes_out || 0), "in " + fmtBytes(t.bytes_in || 0))
       );
     }
+
+    renderClusterStrip(d);
 
     const winTbl = document.getElementById("overview-windows-table");
     if (winTbl) {

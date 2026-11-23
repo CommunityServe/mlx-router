@@ -1,0 +1,3103 @@
+//! HTTP/1.1 proxy, route table, static dashboard serving, auth, and streaming relay.
+
+pub mod relay;
+
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use bytes::Bytes;
+use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::Incoming;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+use crate::router::{
+    chat_cache_variant, fetch_metrics, is_memory_refusal, parse_request, tp1_only_reason,
+    GenerationGuard, InflightGuard, Router, CONNECT_S, GENERATION_PATHS,
+};
+use crate::types::{unix_now_s, BackendSpec, ClusterApi, DisplayApi, NoopCluster, SamplerApi};
+use relay::{
+    build_buffered_response, build_log_entry, empty_body, full_body, is_hop_header,
+    peek_client_gone, read_buffered_400, start_streaming_relay, Buffered400, ProxyBody,
+    RelayOutcome, UsageTail, PIN_GROUP_HEADER, REQUEST_ID_HEADER, SESSION_KEY_HEADER,
+};
+
+pub const FEED_MAX: usize = 1000;
+pub const FEED_DEFAULT_LIMIT: usize = 200;
+pub const PROMPT_TAIL_CHARS_DEFAULT: usize = 500;
+const MAX_CONTROL_JSON_BYTES: usize = 1048576;
+
+const DASHBOARD_INDEX_HTML: &[u8] = include_bytes!("../../mlx_router/dashboard/index.html");
+const DASHBOARD_APP_JS: &[u8] = include_bytes!("../../mlx_router/dashboard/app.js");
+const DASHBOARD_STYLE_CSS: &[u8] = include_bytes!("../../mlx_router/dashboard/style.css");
+
+static REQ_ID_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_request_id() -> String {
+    let seq = REQ_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = (unix_now_s() * 1_000_000_000.0) as u64;
+    let mut h = Sha256::new();
+    h.update(nanos.to_le_bytes());
+    h.update(seq.to_le_bytes());
+    let digest = h.finalize();
+    hex::encode(&digest[..8])
+}
+
+/// Feed, request log, and direct-row boundary wired by V2-U8 (with an in-memory default here).
+#[async_trait]
+pub trait FeedApi: Send + Sync {
+    fn begin(&self, rid: &str, row: Value);
+    fn update(&self, rid: &str, patch: Value);
+    fn finish(&self, rid: &str, entry: Value);
+    fn end(&self, rid: &str);
+    fn write_log(&self, entry: &Value);
+    fn request_log_stats(&self) -> Option<Value> {
+        None
+    }
+    async fn requests_report(&self, limit: usize) -> Value;
+    fn extract_prompt_tail(&self, req: Option<&Value>, limit: usize) -> Option<String>;
+}
+
+/// Standalone in-memory `FeedApi` implementation used when V2-U3 is not wired yet.
+pub struct InMemoryFeed {
+    max_size: usize,
+    inner: Mutex<InMemoryFeedInner>,
+}
+
+struct InMemoryFeedInner {
+    inflight: BTreeMap<String, Value>,
+    recent: VecDeque<Value>,
+}
+
+impl InMemoryFeed {
+    pub fn new(max_size: usize) -> Self {
+        Self {
+            max_size,
+            inner: Mutex::new(InMemoryFeedInner {
+                inflight: BTreeMap::new(),
+                recent: VecDeque::with_capacity(max_size.min(1024)),
+            }),
+        }
+    }
+}
+
+impl Default for InMemoryFeed {
+    fn default() -> Self {
+        Self::new(FEED_MAX)
+    }
+}
+
+#[async_trait]
+impl FeedApi for InMemoryFeed {
+    fn begin(&self, rid: &str, row: Value) {
+        let mut inner = self.inner.lock().expect("in-memory feed poisoned");
+        inner.inflight.insert(rid.to_string(), row);
+    }
+
+    fn update(&self, rid: &str, patch: Value) {
+        let mut inner = self.inner.lock().expect("in-memory feed poisoned");
+        if let (Some(Value::Object(row)), Value::Object(p)) = (inner.inflight.get_mut(rid), patch) {
+            for (k, v) in p {
+                row.insert(k, v);
+            }
+        }
+    }
+
+    fn finish(&self, rid: &str, entry: Value) {
+        let mut inner = self.inner.lock().expect("in-memory feed poisoned");
+        inner.inflight.remove(rid);
+        if self.max_size > 0 {
+            if inner.recent.len() >= self.max_size {
+                inner.recent.pop_front();
+            }
+            inner.recent.push_back(entry);
+        }
+    }
+
+    fn end(&self, rid: &str) {
+        let mut inner = self.inner.lock().expect("in-memory feed poisoned");
+        inner.inflight.remove(rid);
+    }
+
+    fn write_log(&self, _entry: &Value) {}
+
+    async fn requests_report(&self, limit: usize) -> Value {
+        let now = unix_now_s();
+        let (live, recent) = {
+            let inner = self.inner.lock().expect("in-memory feed poisoned");
+            let mut live: Vec<Value> = inner
+                .inflight
+                .values()
+                .map(|row| {
+                    let mut cloned = row.clone();
+                    if let Some(obj) = cloned.as_object_mut() {
+                        let ts_start = obj.get("ts_start").and_then(|v| v.as_f64()).unwrap_or(now);
+                        let age = ((now - ts_start) * 10.0).round() / 10.0;
+                        obj.insert("age_s".into(), Value::from(age));
+                    }
+                    cloned
+                })
+                .collect();
+            live.sort_by(|a, b| {
+                let ta = a.get("ts_start").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let tb = b.get("ts_start").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                ta.total_cmp(&tb)
+            });
+            let recent: Vec<Value> = inner.recent.iter().rev().take(limit).cloned().collect();
+            (live, recent)
+        };
+        serde_json::json!({
+            "now": (now * 1000.0).round() / 1000.0,
+            "inflight": live,
+            "recent": recent,
+            "seeded": 0,
+            "direct": {},
+        })
+    }
+
+    fn extract_prompt_tail(&self, req: Option<&Value>, limit: usize) -> Option<String> {
+        let obj = req?.as_object()?;
+        if limit == 0 {
+            return None;
+        }
+        let raw = obj
+            .get("messages")
+            .and_then(|m| m.as_array())
+            .and_then(|arr| arr.last())
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_str())
+            .or_else(|| obj.get("prompt").and_then(|p| p.as_str()))?;
+        let chars: Vec<char> = raw.chars().collect();
+        let start = chars.len().saturating_sub(limit);
+        let tail: String = chars[start..].iter().collect();
+        if tail.is_empty() {
+            None
+        } else {
+            Some(tail)
+        }
+    }
+}
+
+/// Shared state held by the Hyper HTTP/1.1 proxy server.
+pub struct ProxyState {
+    pub router: Arc<Router>,
+    pub sampler: Option<Arc<dyn SamplerApi>>,
+    pub display: Option<Arc<dyn DisplayApi>>,
+    pub cluster: Arc<dyn ClusterApi>,
+    pub feed: Arc<dyn FeedApi>,
+    pub read_timeout: Duration,
+    pub prompt_tail_chars: usize,
+}
+
+impl ProxyState {
+    pub fn new(router: Arc<Router>) -> Self {
+        Self {
+            router,
+            sampler: None,
+            display: None,
+            cluster: Arc::new(NoopCluster),
+            feed: Arc::new(InMemoryFeed::default()),
+            read_timeout: Duration::from_secs(3600),
+            prompt_tail_chars: PROMPT_TAIL_CHARS_DEFAULT,
+        }
+    }
+
+    pub fn with_sampler(mut self, sampler: Arc<dyn SamplerApi>) -> Self {
+        self.sampler = Some(sampler);
+        self
+    }
+
+    pub fn with_display(mut self, display: Arc<dyn DisplayApi>) -> Self {
+        self.display = Some(display);
+        self
+    }
+
+    pub fn with_cluster(mut self, cluster: Arc<dyn ClusterApi>) -> Self {
+        self.cluster = cluster;
+        self
+    }
+
+    pub fn with_feed(mut self, feed: Arc<dyn FeedApi>) -> Self {
+        self.feed = feed;
+        self
+    }
+
+    pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
+        self.read_timeout = timeout;
+        self
+    }
+
+    pub fn with_prompt_tail_chars(mut self, chars: usize) -> Self {
+        self.prompt_tail_chars = chars;
+        self
+    }
+}
+
+// --- Auth, URL Path Classification & Helpers ---
+
+pub fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
+}
+
+pub fn check_api_key(offered: Option<&str>, expected: Option<&str>) -> bool {
+    let (Some(a), Some(b)) = (offered, expected) else {
+        return false;
+    };
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
+pub fn feed_allowed(client_ip: IpAddr, headers: &HeaderMap, api_key: Option<&str>) -> bool {
+    if is_loopback_ip(client_ip) {
+        return true;
+    }
+    let Some(expected) = api_key else {
+        return false;
+    };
+    let bearer = headers
+        .get(http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            if s.len() >= 7 && s[..7].eq_ignore_ascii_case("bearer ") {
+                Some(s[7..].trim())
+            } else {
+                None
+            }
+        });
+    let x_api_key = headers
+        .get("x-api-key")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    check_api_key(bearer, Some(expected)) || check_api_key(x_api_key, Some(expected))
+}
+
+pub fn metrics_for_caller(data: &[u8], allowed: bool) -> Vec<u8> {
+    if allowed {
+        return data.to_vec();
+    }
+    let Ok(mut val) = serde_json::from_slice::<Value>(data) else {
+        return data.to_vec();
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return data.to_vec();
+    };
+    if obj.remove("recent_requests").is_none() {
+        return data.to_vec();
+    }
+    serde_json::to_vec(obj).unwrap_or_else(|_| data.to_vec())
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn posix_normpath(path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
+}
+
+fn extract_raw_path(raw_uri: &str) -> &str {
+    let trimmed = if raw_uri.len() >= 7 && raw_uri[..7].eq_ignore_ascii_case("http://") {
+        raw_uri[7..]
+            .find('/')
+            .map(|i| &raw_uri[7 + i..])
+            .unwrap_or("/")
+    } else if raw_uri.len() >= 8 && raw_uri[..8].eq_ignore_ascii_case("https://") {
+        raw_uri[8..]
+            .find('/')
+            .map(|i| &raw_uri[8 + i..])
+            .unwrap_or("/")
+    } else {
+        raw_uri
+    };
+    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    no_frag.split('?').next().unwrap_or(no_frag)
+}
+
+pub fn is_under(raw_uri: &str, root: &str) -> bool {
+    let target = extract_raw_path(raw_uri);
+    let decoded = percent_decode(target).to_ascii_lowercase();
+    let collapsed = format!("/{}", decoded.trim_start_matches('/'));
+    let norm = posix_normpath(&collapsed);
+    let root_slash = format!("{root}/");
+    collapsed == root || collapsed.starts_with(&root_slash) || norm == root || norm.starts_with(&root_slash)
+}
+
+pub fn is_cache_path(raw_uri: &str) -> bool {
+    is_under(raw_uri, "/v1/cache")
+}
+
+pub fn is_internal_path(raw_uri: &str) -> bool {
+    is_under(raw_uri, "/v1/internal")
+}
+
+pub fn is_display_path(raw_uri: &str) -> bool {
+    is_under(raw_uri, "/display") || is_under(raw_uri, "/layout") || is_under(raw_uri, "/ingest")
+}
+
+pub fn is_browser_asset(path: &str) -> bool {
+    matches!(path, "/favicon" | "/robots.txt" | "/dashboard/favicon.ico")
+        || path.starts_with("/favicon.")
+        || path.starts_with("/apple-touch-icon")
+        || path.starts_with("/.well-known/")
+}
+
+fn parse_query_params(raw_uri: &str) -> Vec<(String, String)> {
+    let Some((_, q)) = raw_uri.split_once('?') else {
+        return Vec::new();
+    };
+    let q = q.split('#').next().unwrap_or(q);
+    q.split('&')
+        .filter(|p| !p.is_empty())
+        .map(|pair| match pair.split_once('=') {
+            Some((k, v)) => (
+                percent_decode(&k.replace('+', " ")),
+                percent_decode(&v.replace('+', " ")),
+            ),
+            None => (percent_decode(&pair.replace('+', " ")), String::new()),
+        })
+        .collect()
+}
+
+fn query_param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.as_str())
+        .filter(|v| !v.is_empty())
+}
+
+fn json_reply(status: StatusCode, body: &[u8]) -> Response<ProxyBody> {
+    Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::CONTENT_LENGTH, body.len().to_string())
+        .body(full_body(Bytes::copy_from_slice(body)))
+        .expect("valid json reply")
+}
+
+fn json_reply_close(status: StatusCode, body: &[u8]) -> Response<ProxyBody> {
+    Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::CONTENT_LENGTH, body.len().to_string())
+        .header(http::header::CONNECTION, "close")
+        .body(full_body(Bytes::copy_from_slice(body)))
+        .expect("valid json close reply")
+}
+
+fn json_value_reply(status: StatusCode, val: &Value) -> Response<ProxyBody> {
+    let bytes = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+    json_reply(status, &bytes)
+}
+
+fn bytes_reply(status: StatusCode, body: &'static [u8], ctype: &'static str) -> Response<ProxyBody> {
+    Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, ctype)
+        .header(http::header::CONTENT_LENGTH, body.len().to_string())
+        .body(full_body(Bytes::from_static(body)))
+        .expect("valid static reply")
+}
+
+fn vec_reply(status: StatusCode, body: Vec<u8>, ctype: &str) -> Response<ProxyBody> {
+    Response::builder()
+        .status(status)
+        .header(http::header::CONTENT_TYPE, ctype)
+        .header(http::header::CONTENT_LENGTH, body.len().to_string())
+        .body(full_body(Bytes::from(body)))
+        .expect("valid vec reply")
+}
+
+fn not_found_reply() -> Response<ProxyBody> {
+    json_reply(StatusCode::NOT_FOUND, br#"{"error":"not found"}"#)
+}
+
+fn method_not_allowed_reply(allowed: &[&str]) -> Response<ProxyBody> {
+    Response::builder()
+        .status(StatusCode::METHOD_NOT_ALLOWED)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::ALLOW, allowed.join(", "))
+        .header(http::header::CONTENT_LENGTH, "31")
+        .body(full_body(Bytes::from_static(
+            br#"{"error":"method not allowed"}"#,
+        )))
+        .expect("valid 405 reply")
+}
+
+fn route_allowed_methods(path: &str) -> Option<&'static [&'static str]> {
+    match path {
+        "/" | "/health" | "/router.json" | "/stats.json" | "/requests.json" | "/backends.json"
+        | "/metrics.json" | "/dashboard" | "/display/state.json" | "/display/frame.png"
+        | "/display/frame.rgb" => Some(&["GET"]),
+        "/display/select" | "/display/mirror" | "/layout" | "/ingest" => Some(&["POST"]),
+        _ => None,
+    }
+}
+
+fn serve_dashboard(path: &str) -> Response<ProxyBody> {
+    if path == "/dashboard" || path == "/dashboard/" {
+        return bytes_reply(StatusCode::OK, DASHBOARD_INDEX_HTML, "text/html; charset=utf-8");
+    }
+    let Some(raw_rel) = path.strip_prefix("/dashboard/") else {
+        return not_found_reply();
+    };
+    if raw_rel.contains('\\') || raw_rel.contains('\0') {
+        return not_found_reply();
+    }
+    let rel = percent_decode(raw_rel);
+    if rel.contains('\\') || rel.contains('\0') || rel.starts_with('/') {
+        return not_found_reply();
+    }
+    if rel
+        .split('/')
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return not_found_reply();
+    }
+    match rel.as_str() {
+        "index.html" => bytes_reply(StatusCode::OK, DASHBOARD_INDEX_HTML, "text/html; charset=utf-8"),
+        "app.js" => bytes_reply(
+            StatusCode::OK,
+            DASHBOARD_APP_JS,
+            "application/javascript; charset=utf-8",
+        ),
+        "style.css" => bytes_reply(StatusCode::OK, DASHBOARD_STYLE_CSS, "text/css; charset=utf-8"),
+        "favicon.ico" => Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(empty_body())
+            .expect("valid 204"),
+        _ => not_found_reply(),
+    }
+}
+
+async fn read_json_control_body(
+    req: Request<Incoming>,
+) -> Result<Map<String, Value>, Box<Response<ProxyBody>>> {
+    if req.headers().contains_key(http::header::TRANSFER_ENCODING) {
+        return Err(Box::new(json_reply_close(
+            StatusCode::BAD_REQUEST,
+            br#"{"error":"chunked body not supported"}"#,
+        )));
+    }
+    let cl = req
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    let Some(cl) = cl else {
+        return Err(Box::new(json_reply(
+            StatusCode::BAD_REQUEST,
+            br#"{"error":"invalid content length"}"#,
+        )));
+    };
+    if cl == 0 || cl > MAX_CONTROL_JSON_BYTES {
+        if cl > MAX_CONTROL_JSON_BYTES {
+            return Err(Box::new(json_reply_close(
+                StatusCode::BAD_REQUEST,
+                br#"{"error":"invalid content length"}"#,
+            )));
+        }
+        return Err(Box::new(json_reply(
+            StatusCode::BAD_REQUEST,
+            br#"{"error":"invalid content length"}"#,
+        )));
+    }
+    let Ok(collected) = req.into_body().collect().await else {
+        return Err(Box::new(json_reply(
+            StatusCode::BAD_REQUEST,
+            br#"{"error":"invalid json"}"#,
+        )));
+    };
+    let bytes = collected.to_bytes();
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return Err(Box::new(json_reply(
+            StatusCode::BAD_REQUEST,
+            br#"{"error":"invalid json"}"#,
+        )));
+    };
+    match val {
+        Value::Object(map) => Ok(map),
+        _ => Err(Box::new(json_reply(
+            StatusCode::BAD_REQUEST,
+            br#"{"error":"expected json object"}"#,
+        ))),
+    }
+}
+
+fn ingest_key_ok(headers: &HeaderMap, display: &dyn DisplayApi) -> bool {
+    let offered = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+    let expected = display.ingest_key();
+    check_api_key(offered, expected.as_deref())
+}
+
+async fn handle_display_route(
+    req: Request<Incoming>,
+    path: &str,
+    params: &[(String, String)],
+    client_ip: IpAddr,
+    state: &ProxyState,
+) -> Response<ProxyBody> {
+    let Some(display) = state.display.as_ref() else {
+        return not_found_reply();
+    };
+    let method = req.method().clone();
+    let is_feed_caller = feed_allowed(client_ip, req.headers(), state.router.api_key());
+
+    if method == Method::GET {
+        match path {
+            "/display/state.json" => {
+                let st = display.state(is_feed_caller);
+                return json_value_reply(StatusCode::OK, &st);
+            }
+            "/display/frame.png" => {
+                let layout = query_param(params, "layout");
+                return match display.frame_png(layout) {
+                    Ok(bytes) => vec_reply(StatusCode::OK, bytes, "image/png"),
+                    Err(err) => json_value_reply(
+                        StatusCode::BAD_REQUEST,
+                        &serde_json::json!({"error": err}),
+                    ),
+                };
+            }
+            "/display/frame.rgb" => {
+                let layout = query_param(params, "layout");
+                return match display.frame_rgb(layout) {
+                    Ok(bytes) => vec_reply(StatusCode::OK, bytes, "application/octet-stream"),
+                    Err(err) => json_value_reply(
+                        StatusCode::BAD_REQUEST,
+                        &serde_json::json!({"error": err}),
+                    ),
+                };
+            }
+            _ => {
+                if let Some(allowed) = route_allowed_methods(path) {
+                    return method_not_allowed_reply(allowed);
+                }
+                return not_found_reply();
+            }
+        }
+    }
+
+    if method == Method::POST {
+        match path {
+            "/display/select" | "/layout" => {
+                let authorized = if path == "/display/select" {
+                    is_feed_caller || ingest_key_ok(req.headers(), display.as_ref())
+                } else {
+                    ingest_key_ok(req.headers(), display.as_ref())
+                };
+                if !authorized {
+                    return json_reply(StatusCode::UNAUTHORIZED, br#"{"error":"unauthorized"}"#);
+                }
+                let payload = match read_json_control_body(req).await {
+                    Ok(p) => p,
+                    Err(resp) => return *resp,
+                };
+                let Some(layout) = payload.get("layout").and_then(|v| v.as_str()) else {
+                    return json_reply(
+                        StatusCode::BAD_REQUEST,
+                        br#"{"error":"expected string layout"}"#,
+                    );
+                };
+                return match display.select(layout) {
+                    Ok(res) => json_value_reply(StatusCode::OK, &res),
+                    Err(err) => json_value_reply(
+                        StatusCode::BAD_REQUEST,
+                        &serde_json::json!({"error": err}),
+                    ),
+                };
+            }
+            "/display/mirror" => {
+                if !is_feed_caller {
+                    return json_reply(StatusCode::UNAUTHORIZED, br#"{"error":"unauthorized"}"#);
+                }
+                let payload = match read_json_control_body(req).await {
+                    Ok(p) => p,
+                    Err(resp) => return *resp,
+                };
+                let Some(enabled) = payload.get("enabled").and_then(|v| v.as_bool()) else {
+                    return json_reply(
+                        StatusCode::BAD_REQUEST,
+                        br#"{"error":"expected boolean enabled"}"#,
+                    );
+                };
+                return json_value_reply(StatusCode::OK, &display.set_mirror(enabled));
+            }
+            "/ingest" => {
+                if !ingest_key_ok(req.headers(), display.as_ref()) {
+                    return json_reply(StatusCode::UNAUTHORIZED, br#"{"error":"unauthorized"}"#);
+                }
+                let payload = match read_json_control_body(req).await {
+                    Ok(p) => p,
+                    Err(resp) => return *resp,
+                };
+                return match display.ingest(&Value::Object(payload)) {
+                    Ok(()) => json_reply(StatusCode::OK, br#"{"ok":true}"#),
+                    Err(err) => json_value_reply(
+                        StatusCode::BAD_REQUEST,
+                        &serde_json::json!({"error": err}),
+                    ),
+                };
+            }
+            _ => {
+                if let Some(allowed) = route_allowed_methods(path) {
+                    return method_not_allowed_reply(allowed);
+                }
+                return not_found_reply();
+            }
+        }
+    }
+
+    if let Some(allowed) = route_allowed_methods(path) {
+        method_not_allowed_reply(allowed)
+    } else {
+        not_found_reply()
+    }
+}
+
+async fn handle_node_metrics(
+    node: &str,
+    allowed: bool,
+    state: &ProxyState,
+) -> Response<ProxyBody> {
+    if let Some((code, data, ctype)) = state.cluster.node_metrics_override(node).await {
+        let filtered = if code == 200 {
+            metrics_for_caller(&data, allowed)
+        } else {
+            data
+        };
+        return vec_reply(
+            StatusCode::from_u16(code).unwrap_or(StatusCode::OK),
+            filtered,
+            &ctype,
+        );
+    }
+
+    let Some(backend) = state.router.backend_by_box(node) else {
+        return json_value_reply(
+            StatusCode::NOT_FOUND,
+            &serde_json::json!({"error": "unknown node", "node": node}),
+        );
+    };
+    let (status, data, ctype) =
+        fetch_metrics(&backend, state.router.api_key(), Duration::from_secs(2)).await;
+    if status == 502 {
+        return json_value_reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &serde_json::json!({"error": "down", "node": node}),
+        );
+    }
+    let filtered = metrics_for_caller(&data, allowed);
+    vec_reply(
+        StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+        filtered,
+        &ctype,
+    )
+}
+
+fn build_fetch_auth_headers(
+    req_headers: &HeaderMap,
+    client_ip: IpAddr,
+    api_key: Option<&str>,
+    rid: &str,
+) -> HeaderMap {
+    let mut out = HeaderMap::new();
+    if let Some(auth) = req_headers.get(http::header::AUTHORIZATION) {
+        out.insert(http::header::AUTHORIZATION, auth.clone());
+    }
+    if let Some(xk) = req_headers.get("x-api-key") {
+        if let Ok(name) = HeaderName::from_bytes(b"x-api-key") {
+            out.insert(name, xk.clone());
+        }
+    }
+    if !out.contains_key(http::header::AUTHORIZATION) && !out.contains_key("x-api-key") {
+        if let (Some(key), true) = (api_key, is_loopback_ip(client_ip)) {
+            if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {key}")) {
+                out.insert(http::header::AUTHORIZATION, hv);
+            }
+        }
+    }
+    if let Ok(hv) = HeaderValue::from_str(rid) {
+        out.insert(HeaderName::from_static("x-ds41-request-id"), hv);
+    }
+    out
+}
+
+fn sha256_prefix16(key: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(key.as_bytes());
+    hex::encode(&h.finalize()[..8])
+}
+
+struct ClientGoneMonitor {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ClientGoneMonitor {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn spawn_client_gone_monitor(
+    stream: Option<&Arc<TcpStream>>,
+) -> (
+    Option<tokio::sync::oneshot::Receiver<()>>,
+    Option<ClientGoneMonitor>,
+) {
+    let Some(s) = stream else {
+        return (None, None);
+    };
+    if peek_client_gone(s) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(());
+        return (Some(rx), None);
+    }
+    let s = Arc::clone(s);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut tx = Some(tx);
+        loop {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if peek_client_gone(&s) {
+                if let Some(sender) = tx.take() {
+                    let _ = sender.send(());
+                }
+                break;
+            }
+            if tx.as_ref().is_some_and(|t| t.is_closed()) {
+                break;
+            }
+        }
+    });
+    (Some(rx), Some(ClientGoneMonitor { task }))
+}
+
+struct KeyRequestGuard {
+    cluster: Arc<dyn ClusterApi>,
+    key: String,
+}
+
+impl Drop for KeyRequestGuard {
+    fn drop(&mut self) {
+        self.cluster.finish_key_request(&self.key);
+    }
+}
+
+/// Core HTTP request handler invoked by `serve_listener`.
+/// Returning `Err(...)` aborts the TCP connection before headers commit (used for truncated buffered 400).
+pub async fn handle_request(
+    req: Request<Incoming>,
+    client_ip: IpAddr,
+    state: Arc<ProxyState>,
+) -> std::io::Result<Response<ProxyBody>> {
+    handle_request_with_stream(req, client_ip, state, None).await
+}
+
+async fn handle_request_with_stream(
+    req: Request<Incoming>,
+    client_ip: IpAddr,
+    state: Arc<ProxyState>,
+    peek_stream: Option<Arc<TcpStream>>,
+) -> std::io::Result<Response<ProxyBody>> {
+    let raw_uri = req.uri().to_string();
+    let method = req.method().clone();
+    let path = extract_raw_path(&raw_uri).to_string();
+    let params = parse_query_params(&raw_uri);
+
+    // Block /v1/cache* and /v1/internal* unconditionally.
+    if is_cache_path(&raw_uri) || is_internal_path(&raw_uri) {
+        return Ok(not_found_reply());
+    }
+
+    // Display routes (/display/*, /layout, /ingest).
+    if is_display_path(&raw_uri) {
+        return Ok(handle_display_route(req, &path, &params, client_ip, &state).await);
+    }
+
+    // Known local GET routes.
+    if method == Method::GET {
+        match path.as_str() {
+            "/" => {
+                return Ok(Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(http::header::LOCATION, "/dashboard")
+                    .header(http::header::CONTENT_LENGTH, "0")
+                    .body(empty_body())
+                    .expect("valid 302"));
+            }
+            "/health" => {
+                if state.router.any_healthy().await {
+                    return Ok(json_reply(StatusCode::OK, br#"{"status":"ok"}"#));
+                }
+                return Ok(json_reply(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    br#"{"status":"no backend"}"#,
+                ));
+            }
+            "/router.json" => {
+                state.cluster.scan_drains();
+                let report = state.router.report(state.cluster.as_ref());
+                return Ok(json_value_reply(StatusCode::OK, &report));
+            }
+            "/stats.json" => {
+                let stats = state.router.stats(state.cluster.as_ref()).await;
+                return Ok(json_value_reply(StatusCode::OK, &stats));
+            }
+            "/requests.json" => {
+                if !feed_allowed(client_ip, req.headers(), state.router.api_key()) {
+                    return Ok(json_reply(
+                        StatusCode::UNAUTHORIZED,
+                        br#"{"error":"/requests.json needs the router API key (Authorization: Bearer or x-api-key)"}"#,
+                    ));
+                }
+                let limit = query_param(&params, "limit")
+                    .and_then(|s| s.parse::<isize>().ok())
+                    .map(|v| v.clamp(0, FEED_MAX as isize) as usize)
+                    .unwrap_or(FEED_DEFAULT_LIMIT);
+                let report = state.feed.requests_report(limit).await;
+                return Ok(json_value_reply(StatusCode::OK, &report));
+            }
+            "/backends.json" => {
+                let Some(sampler) = state.sampler.as_ref() else {
+                    return Ok(json_reply(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        br#"{"error":"sampler unavailable"}"#,
+                    ));
+                };
+                return Ok(json_value_reply(StatusCode::OK, &sampler.snapshot()));
+            }
+            "/dashboard" => return Ok(serve_dashboard("/dashboard")),
+            _ if path.starts_with("/dashboard/") => return Ok(serve_dashboard(&path)),
+            _ if is_browser_asset(&path) => {
+                return Ok(Response::builder()
+                    .status(StatusCode::NO_CONTENT)
+                    .body(empty_body())
+                    .expect("valid 204"));
+            }
+            "/metrics.json" => {
+                if let Some(node) = query_param(&params, "node") {
+                    let allowed = feed_allowed(client_ip, req.headers(), state.router.api_key());
+                    return Ok(handle_node_metrics(node, allowed, &state).await);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(allowed) = route_allowed_methods(&path) {
+        if !allowed.iter().any(|&m| m == method.as_str()) {
+            return Ok(method_not_allowed_reply(allowed));
+        }
+    }
+
+    // Read request body for POST (rejecting Transfer-Encoding chunked POSTs).
+    let (parts, incoming_body) = req.into_parts();
+    if method == Method::POST && parts.headers.contains_key(http::header::TRANSFER_ENCODING) {
+        return Ok(json_reply_close(
+            StatusCode::BAD_REQUEST,
+            br#"{"error":"chunked request body not supported"}"#,
+        ));
+    }
+
+    let declared_cl = if method == Method::POST {
+        match parts.headers.get(http::header::CONTENT_LENGTH) {
+            None => Some(0usize),
+            Some(v) => match v.to_str().ok().and_then(|s| s.trim().parse::<usize>().ok()) {
+                Some(n) => Some(n),
+                None => {
+                    return Ok(json_reply_close(
+                        StatusCode::BAD_REQUEST,
+                        br#"{"error":"invalid content length"}"#,
+                    ));
+                }
+            },
+        }
+    } else {
+        None
+    };
+    let _ = declared_cl;
+
+    let body_bytes: Bytes = match incoming_body.collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(_) => {
+            return Ok(json_reply_close(
+                StatusCode::BAD_REQUEST,
+                br#"{"error":"failed reading request body"}"#,
+            ));
+        }
+    };
+
+    // Start request tracking in feed.
+    let rid = next_request_id();
+    let ts_start = unix_now_s();
+    let ua: String = parts
+        .headers
+        .get(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .chars()
+        .take(64)
+        .collect();
+    let client_ip_str = client_ip.to_string();
+    let inflight_snap = state.router.inflight_snapshot();
+    let (mode, n_val) = state.cluster.layout_mode_n();
+
+    state.feed.begin(
+        &rid,
+        serde_json::json!({
+            "id": rid,
+            "ts_start": ts_start,
+            "method": method.as_str(),
+            "path": path,
+            "group": Value::Null,
+            "key": Value::Null,
+            "client": client_ip_str,
+            "ua": ua,
+        }),
+    );
+
+    struct FeedCleanupGuard {
+        feed: Arc<dyn FeedApi>,
+        rid: String,
+        active: bool,
+    }
+    impl Drop for FeedCleanupGuard {
+        fn drop(&mut self) {
+            if self.active {
+                self.feed.end(&self.rid);
+            }
+        }
+    }
+    let mut feed_guard = FeedCleanupGuard {
+        feed: Arc::clone(&state.feed),
+        rid: rid.clone(),
+        active: true,
+    };
+
+    let (key, messages, decoded_req) = if method == Method::POST {
+        parse_request(&body_bytes)
+    } else {
+        (None, None, None)
+    };
+    let tail_str = if method == Method::POST {
+        let t = state
+            .feed
+            .extract_prompt_tail(decoded_req.as_ref(), state.prompt_tail_chars);
+        state
+            .feed
+            .update(&rid, serde_json::json!({"prompt_tail": t}));
+        t
+    } else {
+        None
+    };
+
+    let pin_group = parts
+        .headers
+        .get(PIN_GROUP_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    if let Some(ref pg) = pin_group {
+        if !state.router.has_backend(pg) {
+            let reply_bytes = br#"{"error":"unknown pinned group"}"#;
+            let dur_ms = (unix_now_s() - ts_start) * 1000.0;
+            let key_hash = key.as_deref().map(sha256_prefix16);
+            let mut entry = build_log_entry(
+                &rid,
+                method.as_str(),
+                &client_ip_str,
+                &ua,
+                ts_start,
+                unix_now_s(),
+                None,
+                dur_ms,
+                Some(400),
+                true,
+                false,
+                false,
+                body_bytes.len() as u64,
+                reply_bytes.len() as u64,
+                &path,
+                key_hash.as_deref(),
+                None,
+                None,
+                &inflight_snap,
+                false,
+                Some("unknown pinned group"),
+                None,
+                &mode,
+                n_val,
+                0,
+                "none",
+                None,
+            );
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert(
+                    "prompt_tail".into(),
+                    tail_str.clone().map(Value::from).unwrap_or(Value::Null),
+                );
+            }
+            state.feed.finish(&rid, entry.clone());
+            if method == Method::POST {
+                state.feed.write_log(&entry);
+            }
+            feed_guard.active = false;
+            return Ok(json_reply(StatusCode::BAD_REQUEST, reply_bytes));
+        }
+    }
+
+    let key_hash = key.as_deref().map(sha256_prefix16);
+    if let Some(ref kh) = key_hash {
+        state.feed.update(&rid, serde_json::json!({"key": kh}));
+    }
+
+    let is_chat = method == Method::POST && path == "/v1/chat/completions";
+    let is_generation = method == Method::POST && GENERATION_PATHS.contains(&path.as_str());
+    let prompt_tokens = if is_generation {
+        body_bytes.len().div_ceil(4)
+    } else {
+        0
+    };
+    let variant = if is_generation {
+        chat_cache_variant(&body_bytes)
+    } else {
+        Default::default()
+    };
+    let tp1_only = tp1_only_reason(&variant);
+
+    let session_id = match (is_chat, key.as_deref(), messages.as_deref()) {
+        (true, Some(k), Some(msgs)) => Some(state.router.assign_session(k, msgs, Some(&variant))),
+        (_, Some(k), _) => Some(k.to_string()),
+        _ => None,
+    };
+
+    // Wait for cluster admission if switching is active.
+    let mut held_ms = if is_generation {
+        let uncached_est = match (
+            is_chat,
+            key.as_deref(),
+            session_id.as_deref(),
+            state.cluster.leader_name(),
+        ) {
+            (true, Some(k), Some(sid), Some(leader)) => state
+                .router
+                .backend_by_name(&leader)
+                .map(|lb| {
+                    state
+                        .router
+                        .uncached_prompt_tokens(k, sid, &lb.box_name, prompt_tokens)
+                })
+                .unwrap_or(prompt_tokens),
+            _ => prompt_tokens,
+        };
+        let t_wait = state.router.now();
+        let (cancel_rx, _cancel_guard) = spawn_client_gone_monitor(peek_stream.as_ref());
+        match state
+            .cluster
+            .wait_admission(
+                prompt_tokens,
+                uncached_est,
+                tp1_only,
+                cancel_rx,
+                Duration::from_secs(120),
+            )
+            .await
+        {
+            Ok(ms) => ms,
+            Err(reason) => {
+                let err_body = serde_json::to_vec(
+                    &serde_json::json!({"error": "no backend reachable", "reason": reason}),
+                )
+                .unwrap_or_default();
+                let dur_ms = (state.router.now() - t_wait) * 1000.0;
+                let client_gone = reason == "client_gone";
+                state.router.record(
+                    None,
+                    true,
+                    None,
+                    Some(dur_ms),
+                    body_bytes.len() as u64,
+                    err_body.len() as u64,
+                    None,
+                );
+                let mut entry = build_log_entry(
+                    &rid,
+                    method.as_str(),
+                    &client_ip_str,
+                    &ua,
+                    ts_start,
+                    unix_now_s(),
+                    None,
+                    dur_ms,
+                    Some(503),
+                    true,
+                    false,
+                    client_gone,
+                    body_bytes.len() as u64,
+                    err_body.len() as u64,
+                    &path,
+                    key_hash.as_deref(),
+                    None,
+                    None,
+                    &inflight_snap,
+                    false,
+                    Some(&reason),
+                    None,
+                    &mode,
+                    n_val,
+                    0,
+                    "none",
+                    None,
+                );
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert(
+                        "prompt_tail".into(),
+                        tail_str.clone().map(Value::from).unwrap_or(Value::Null),
+                    );
+                }
+                state.feed.finish(&rid, entry.clone());
+                if method == Method::POST {
+                    state.feed.write_log(&entry);
+                }
+                feed_guard.active = false;
+                return Ok(Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .header(http::header::RETRY_AFTER, "1")
+                    .header(http::header::CONTENT_LENGTH, err_body.len().to_string())
+                    .body(full_body(Bytes::from(err_body)))
+                    .expect("valid 503"));
+            }
+        }
+    } else {
+        0
+    };
+
+    let t0 = state.router.now();
+    let mut skip: HashSet<String> = HashSet::new();
+    let mut sticky_prev: Option<BackendSpec> = None;
+    let mut first_route = true;
+    let mut last_refusal: Option<(BackendSpec, HeaderMap, Bytes)> = None;
+    let mut can_fetch = is_chat;
+    let mut moved_from: Option<String> = None;
+    let mut fetch_note = String::from("none");
+    let mut fetch_ms: Option<f64> = None;
+    let mut gen_guard: Option<GenerationGuard> = if is_generation {
+        Some(state.router.generation_guard())
+    } else {
+        None
+    };
+    let mut key_guard: Option<KeyRequestGuard> = None;
+    let mut recovery_zero_retries: usize = 0;
+
+    loop {
+        if key_guard.is_none() {
+            if let Some(ref k) = key {
+                state.cluster.begin_key_request(k, is_chat);
+                key_guard = Some(KeyRequestGuard {
+                    cluster: Arc::clone(&state.cluster),
+                    key: k.clone(),
+                });
+            }
+        }
+        if is_generation && gen_guard.is_none() {
+            gen_guard = Some(state.router.generation_guard());
+        }
+        let strict_live = last_refusal.is_some();
+        let (chosen, prev) = state.router.pick_route_with_cluster(
+            key.as_deref(),
+            &skip,
+            strict_live,
+            pin_group.as_deref(),
+            state.cluster.as_ref(),
+        );
+        if first_route {
+            sticky_prev = prev.clone();
+            first_route = false;
+        }
+        if moved_from.is_none() {
+            if let (Some(ref sp), Some(ref ch)) = (&sticky_prev, &chosen) {
+                if sp.name != ch.name {
+                    moved_from = Some(sp.name.clone());
+                }
+            }
+        }
+
+        let Some(backend) = chosen else {
+            if let Some((rb, rhdrs, rbody)) = last_refusal {
+                state
+                    .router
+                    .restore_after_all_refused(key.as_deref(), sticky_prev.as_ref().map(|b| b.name.as_str()));
+                state.router.proxied(&rb.name);
+                state.router.status(&rb.name, 400);
+                let ttfb_ms = (state.router.now() - t0) * 1000.0;
+                let dur_ms = ttfb_ms;
+                state.router.record(
+                    Some(&rb.name),
+                    true,
+                    Some(ttfb_ms),
+                    Some(dur_ms),
+                    body_bytes.len() as u64,
+                    rbody.len() as u64,
+                    None,
+                );
+                let mut utail = UsageTail::new(false);
+                utail.feed(&rbody);
+                let usage = utail.usage();
+                let mut entry = build_log_entry(
+                    &rid,
+                    method.as_str(),
+                    &client_ip_str,
+                    &ua,
+                    ts_start,
+                    unix_now_s(),
+                    Some(ttfb_ms),
+                    dur_ms,
+                    Some(400),
+                    true,
+                    false,
+                    false,
+                    body_bytes.len() as u64,
+                    rbody.len() as u64,
+                    &path,
+                    key_hash.as_deref(),
+                    Some(&rb.name),
+                    None,
+                    &inflight_snap,
+                    true,
+                    None,
+                    usage.as_ref(),
+                    &mode,
+                    n_val,
+                    held_ms,
+                    &fetch_note,
+                    fetch_ms,
+                );
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert(
+                        "prompt_tail".into(),
+                        tail_str.clone().map(Value::from).unwrap_or(Value::Null),
+                    );
+                }
+                state.feed.finish(&rid, entry.clone());
+                if method == Method::POST {
+                    state.feed.write_log(&entry);
+                }
+                feed_guard.active = false;
+                return Ok(build_buffered_response(
+                    StatusCode::BAD_REQUEST,
+                    &rhdrs,
+                    &rb.name,
+                    rbody,
+                    false,
+                ));
+            }
+
+            let mut failure_reason: Option<String> = None;
+            let mut client_gone = false;
+            if is_generation
+                && pin_group.is_none()
+                && skip.is_empty()
+                && state.cluster.should_hold_recovery()
+            {
+                key_guard = None;
+                gen_guard = None;
+                let (cancel_rx, _cancel_guard) = spawn_client_gone_monitor(peek_stream.as_ref());
+                match state.cluster.wait_recovery(cancel_rx).await {
+                    Ok(ms) => {
+                        held_ms = held_ms.saturating_add(ms);
+                        if ms == 0 {
+                            recovery_zero_retries += 1;
+                        } else {
+                            recovery_zero_retries = 0;
+                        }
+                        if recovery_zero_retries <= 2 {
+                            continue;
+                        }
+                    }
+                    Err(reason) if reason == "no_recovery" => {}
+                    Err(reason) => {
+                        client_gone = reason == "client_gone";
+                        failure_reason = Some(reason);
+                    }
+                }
+            }
+
+            let err_bytes = match failure_reason {
+                Some(ref r) => serde_json::to_vec(
+                    &serde_json::json!({"error": "no backend reachable", "reason": r}),
+                )
+                .unwrap_or_else(|_| br#"{"error":"no backend reachable"}"#.to_vec()),
+                None => br#"{"error":"no backend reachable"}"#.to_vec(),
+            };
+            let dur_ms = (state.router.now() - t0) * 1000.0;
+            state.router.record(
+                None,
+                true,
+                None,
+                Some(dur_ms),
+                body_bytes.len() as u64,
+                err_bytes.len() as u64,
+                None,
+            );
+            let mut entry = build_log_entry(
+                &rid,
+                method.as_str(),
+                &client_ip_str,
+                &ua,
+                ts_start,
+                unix_now_s(),
+                None,
+                dur_ms,
+                Some(503),
+                true,
+                false,
+                client_gone,
+                body_bytes.len() as u64,
+                err_bytes.len() as u64,
+                &path,
+                key_hash.as_deref(),
+                None,
+                moved_from.as_deref(),
+                &inflight_snap,
+                false,
+                failure_reason.as_deref(),
+                None,
+                &mode,
+                n_val,
+                held_ms,
+                &fetch_note,
+                fetch_ms,
+            );
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert(
+                    "prompt_tail".into(),
+                    tail_str.clone().map(Value::from).unwrap_or(Value::Null),
+                );
+            }
+            state.feed.finish(&rid, entry.clone());
+            if method == Method::POST {
+                state.feed.write_log(&entry);
+            }
+            feed_guard.active = false;
+
+            let mut rb = Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .header(http::header::CONTENT_LENGTH, err_bytes.len().to_string());
+            if is_generation {
+                rb = rb.header(http::header::RETRY_AFTER, "1");
+            }
+            return Ok(rb
+                .body(full_body(Bytes::from(err_bytes)))
+                .expect("valid 503"));
+        };
+
+        // RAII inflight guard for the slot already acquired by pick_route_with_cluster!
+        let inflight_guard = InflightGuardDisarmer::new(
+            Some(state.router.wrap_acquired_inflight(&backend.name)),
+            Arc::clone(&state.router),
+            backend.name.clone(),
+        );
+
+        // Peer KV-cache fetch when moving sticky key off a previous backend.
+        if can_fetch {
+            if let (Some(k), Some(ref src)) = (key.as_deref(), &prev) {
+                if src.name != backend.name && state.cluster.fetch_enabled() {
+                    let sid = state.router.fetch_sid(k, session_id.as_deref());
+                    let credit = state.router.prompt_credit(k, &sid, &src.box_name);
+                    let auth_hdrs = build_fetch_auth_headers(
+                        &parts.headers,
+                        client_ip,
+                        state.router.api_key(),
+                        &rid,
+                    );
+                    if let Some(res) = state
+                        .cluster
+                        .peer_fetch(k, &sid, src, &backend, &auth_hdrs)
+                        .await
+                    {
+                        fetch_ms = Some(res.total_ms);
+                        if res.ok {
+                            fetch_note = "imported".to_string();
+                            if let Some(cr) = credit {
+                                state.router.remember_imported_prompt(
+                                    k,
+                                    &sid,
+                                    &src.box_name,
+                                    &backend.box_name,
+                                    cr,
+                                );
+                            }
+                        } else if res.outcome.starts_with("skipped:") {
+                            fetch_note = res.outcome.clone();
+                        } else {
+                            fetch_note = format!("failed:{}", res.stage.as_deref().unwrap_or("fetch"));
+                        }
+                    }
+                }
+            }
+        }
+        can_fetch = false;
+
+        // Connect to backend with CONNECT_S timeout.
+        if backend.scheme != "http" {
+            state.router.failed(&backend.name);
+            skip.insert(backend.name.clone());
+            drop(inflight_guard);
+            continue;
+        }
+
+        let addr = backend.addr();
+        let connect_res = tokio::time::timeout(
+            Duration::from_secs_f64(CONNECT_S),
+            TcpStream::connect(&addr),
+        )
+        .await;
+        let stream = match connect_res {
+            Ok(Ok(s)) => {
+                let _ = s.set_nodelay(true);
+                s
+            }
+            _ => {
+                state.router.failed(&backend.name);
+                skip.insert(backend.name.clone());
+                drop(inflight_guard);
+                continue;
+            }
+        };
+
+        let Ok((mut sender, conn)) =
+            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
+        else {
+            state.router.failed(&backend.name);
+            skip.insert(backend.name.clone());
+            drop(inflight_guard);
+            continue;
+        };
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        // Build outgoing request headers.
+        let path_and_query = parts
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or(path.as_str());
+        let mut req_builder = Request::builder()
+            .method(method.clone())
+            .uri(path_and_query)
+            .header(http::header::HOST, &addr);
+
+        let mut has_auth = false;
+        for (hk, hv) in &parts.headers {
+            let lower = hk.as_str().to_ascii_lowercase();
+            if is_hop_header(&lower) || lower == "x-ds41-request-id" {
+                continue;
+            }
+            if lower == "authorization" || lower == "x-api-key" {
+                has_auth = true;
+            }
+            req_builder = req_builder.header(hk, hv);
+        }
+
+        if !has_auth && is_loopback_ip(client_ip) {
+            if let Some(api_key) = state.router.api_key() {
+                if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {api_key}")) {
+                    req_builder = req_builder.header(http::header::AUTHORIZATION, hv);
+                }
+            }
+        }
+
+        if let (Some(k), true) = (key.as_deref(), is_chat) {
+            let sid = session_id.as_deref().unwrap_or(k);
+            if let Ok(hv) = HeaderValue::from_str(sid) {
+                req_builder = req_builder.header(SESSION_KEY_HEADER, hv);
+            }
+        }
+
+        if let Ok(hv) = HeaderValue::from_str(&rid) {
+            req_builder = req_builder.header(REQUEST_ID_HEADER, hv);
+        }
+        state
+            .feed
+            .update(&rid, serde_json::json!({"group": backend.name}));
+
+        if !body_bytes.is_empty() {
+            req_builder = req_builder.header(http::header::CONTENT_LENGTH, body_bytes.len().to_string());
+        } else if method == Method::POST {
+            req_builder = req_builder.header(http::header::CONTENT_LENGTH, "0");
+        }
+
+        let out_req = req_builder
+            .body(Full::new(body_bytes.clone()))
+            .expect("valid outgoing request");
+
+        if let (Some(k), true) = (key.as_deref(), is_chat) {
+            state
+                .router
+                .tag_sent(k, session_id.as_deref().unwrap_or(k));
+        }
+
+        // Wait for upstream response headers with read_timeout.
+        let resp_res = tokio::time::timeout(state.read_timeout, sender.send_request(out_req)).await;
+        let upstream_resp = match resp_res {
+            Ok(Ok(r)) => r,
+            Err(_) => {
+                // Read timeout -> 504
+                let err_bytes = serde_json::to_vec(
+                    &serde_json::json!({"error": format!("group {}: read timeout", backend.name)}),
+                )
+                .unwrap_or_default();
+                state.router.status(&backend.name, 504);
+                let dur_ms = (state.router.now() - t0) * 1000.0;
+                state.router.record(
+                    Some(&backend.name),
+                    true,
+                    None,
+                    Some(dur_ms),
+                    body_bytes.len() as u64,
+                    err_bytes.len() as u64,
+                    None,
+                );
+                let mut entry = build_log_entry(
+                    &rid,
+                    method.as_str(),
+                    &client_ip_str,
+                    &ua,
+                    ts_start,
+                    unix_now_s(),
+                    None,
+                    dur_ms,
+                    Some(504),
+                    true,
+                    false,
+                    false,
+                    body_bytes.len() as u64,
+                    err_bytes.len() as u64,
+                    &path,
+                    key_hash.as_deref(),
+                    Some(&backend.name),
+                    moved_from.as_deref(),
+                    &inflight_snap,
+                    false,
+                    None,
+                    None,
+                    &mode,
+                    n_val,
+                    held_ms,
+                    &fetch_note,
+                    fetch_ms,
+                );
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert(
+                        "prompt_tail".into(),
+                        tail_str.clone().map(Value::from).unwrap_or(Value::Null),
+                    );
+                }
+                state.feed.finish(&rid, entry.clone());
+                if method == Method::POST {
+                    state.feed.write_log(&entry);
+                }
+                feed_guard.active = false;
+                drop(inflight_guard);
+                return Ok(json_reply(StatusCode::GATEWAY_TIMEOUT, &err_bytes));
+            }
+            Ok(Err(e)) => {
+                // Upstream IO/HTTP error after request sent -> 502 (never replay!)
+                let err_bytes = serde_json::to_vec(
+                    &serde_json::json!({"error": format!("group {}: {e}", backend.name)}),
+                )
+                .unwrap_or_default();
+                state.router.status(&backend.name, 502);
+                let dur_ms = (state.router.now() - t0) * 1000.0;
+                state.router.record(
+                    Some(&backend.name),
+                    true,
+                    None,
+                    Some(dur_ms),
+                    body_bytes.len() as u64,
+                    err_bytes.len() as u64,
+                    None,
+                );
+                let mut entry = build_log_entry(
+                    &rid,
+                    method.as_str(),
+                    &client_ip_str,
+                    &ua,
+                    ts_start,
+                    unix_now_s(),
+                    None,
+                    dur_ms,
+                    Some(502),
+                    true,
+                    false,
+                    false,
+                    body_bytes.len() as u64,
+                    err_bytes.len() as u64,
+                    &path,
+                    key_hash.as_deref(),
+                    Some(&backend.name),
+                    moved_from.as_deref(),
+                    &inflight_snap,
+                    false,
+                    None,
+                    None,
+                    &mode,
+                    n_val,
+                    held_ms,
+                    &fetch_note,
+                    fetch_ms,
+                );
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert(
+                        "prompt_tail".into(),
+                        tail_str.clone().map(Value::from).unwrap_or(Value::Null),
+                    );
+                }
+                state.feed.finish(&rid, entry.clone());
+                if method == Method::POST {
+                    state.feed.write_log(&entry);
+                }
+                feed_guard.active = false;
+                drop(inflight_guard);
+                return Ok(json_reply(StatusCode::BAD_GATEWAY, &err_bytes));
+            }
+        };
+
+        let status = upstream_resp.status();
+        let (up_parts, up_body) = upstream_resp.into_parts();
+
+        // Special handling for 400: buffer completely to check memory refusal vs truncated 400.
+        if status == StatusCode::BAD_REQUEST {
+            match read_buffered_400(up_parts.headers, up_body, state.read_timeout).await {
+                Buffered400::Truncated => {
+                    state.router.proxied(&backend.name);
+                    state.router.status(&backend.name, 400);
+                    state.router.cut(&backend.name);
+                    let dur_ms = (state.router.now() - t0) * 1000.0;
+                    state.router.record(
+                        Some(&backend.name),
+                        true,
+                        None,
+                        Some(dur_ms),
+                        body_bytes.len() as u64,
+                        0,
+                        None,
+                    );
+                    let mut entry = build_log_entry(
+                        &rid,
+                        method.as_str(),
+                        &client_ip_str,
+                        &ua,
+                        ts_start,
+                        unix_now_s(),
+                        None,
+                        dur_ms,
+                        None,
+                        true,
+                        true,
+                        false,
+                        body_bytes.len() as u64,
+                        0,
+                        &path,
+                        key_hash.as_deref(),
+                        Some(&backend.name),
+                        moved_from.as_deref(),
+                        &inflight_snap,
+                        false,
+                        None,
+                        None,
+                        &mode,
+                        n_val,
+                        held_ms,
+                        &fetch_note,
+                        fetch_ms,
+                    );
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert(
+                            "prompt_tail".into(),
+                            tail_str.clone().map(Value::from).unwrap_or(Value::Null),
+                        );
+                    }
+                    state.feed.finish(&rid, entry.clone());
+                    if method == Method::POST {
+                        state.feed.write_log(&entry);
+                    }
+                    feed_guard.active = false;
+                    drop(inflight_guard);
+                    // Return Err BEFORE headers commit so hyper aborts the TCP socket immediately.
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "upstream 400 body truncated before headers committed",
+                    ));
+                }
+                Buffered400::Complete { headers, body } => {
+                    if is_memory_refusal(&body, false) {
+                        state.router.refused(&backend.name);
+                        last_refusal = Some((backend.clone(), headers, body));
+                        skip.insert(backend.name.clone());
+                        drop(inflight_guard);
+                        continue;
+                    }
+                    state.router.proxied(&backend.name);
+                    state.router.status(&backend.name, 400);
+                    let ttfb_ms = (state.router.now() - t0) * 1000.0;
+                    let dur_ms = ttfb_ms;
+                    state.router.record(
+                        Some(&backend.name),
+                        true,
+                        Some(ttfb_ms),
+                        Some(dur_ms),
+                        body_bytes.len() as u64,
+                        body.len() as u64,
+                        None,
+                    );
+                    let mut utail = UsageTail::new(false);
+                    utail.feed(&body);
+                    let usage = utail.usage();
+                    let mut entry = build_log_entry(
+                        &rid,
+                        method.as_str(),
+                        &client_ip_str,
+                        &ua,
+                        ts_start,
+                        unix_now_s(),
+                        Some(ttfb_ms),
+                        dur_ms,
+                        Some(400),
+                        true,
+                        false,
+                        false,
+                        body_bytes.len() as u64,
+                        body.len() as u64,
+                        &path,
+                        key_hash.as_deref(),
+                        Some(&backend.name),
+                        moved_from.as_deref(),
+                        &inflight_snap,
+                        false,
+                        None,
+                        usage.as_ref(),
+                        &mode,
+                        n_val,
+                        held_ms,
+                        &fetch_note,
+                        fetch_ms,
+                    );
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert(
+                            "prompt_tail".into(),
+                            tail_str.clone().map(Value::from).unwrap_or(Value::Null),
+                        );
+                    }
+                    state.feed.finish(&rid, entry.clone());
+                    if method == Method::POST {
+                        state.feed.write_log(&entry);
+                    }
+                    feed_guard.active = false;
+                    drop(inflight_guard);
+                    return Ok(build_buffered_response(
+                        StatusCode::BAD_REQUEST,
+                        &headers,
+                        &backend.name,
+                        body,
+                        false,
+                    ));
+                }
+            }
+        }
+
+        // All other status codes: stream through RelayBody!
+        state.router.proxied(&backend.name);
+        state.router.status(&backend.name, status.as_u16());
+
+        let router_c = Arc::clone(&state.router);
+        let cluster_c = Arc::clone(&state.cluster);
+        let feed_c = Arc::clone(&state.feed);
+        let backend_c = backend.clone();
+        let key_c = key.clone();
+        let key_hash_c = key_hash.clone();
+        let sid_c = session_id.clone();
+        let rid_c = rid.clone();
+        let method_str = method.as_str().to_string();
+        let path_c = path.clone();
+        let client_ip_c = client_ip_str.clone();
+        let ua_c = ua.clone();
+        let tail_str_c = tail_str.clone();
+        let moved_from_c = moved_from.clone();
+        let fetch_note_c = fetch_note.clone();
+        let bytes_in_len = body_bytes.len() as u64;
+        let is_post = method == Method::POST;
+        let status_u16 = status.as_u16();
+        // Transfer ownership of feed_guard, inflight_guard, gen_guard, and key_guard into the streaming finalizer!
+        feed_guard.active = false;
+        let held_inflight = inflight_guard.take();
+        let held_gen = gen_guard.take();
+        let held_key = key_guard.take();
+
+        let on_finish = Box::new(move |outcome: RelayOutcome| {
+            let usage = outcome.tail.usage();
+            let stream_refused =
+                status_u16 == 200 && outcome.tail.is_stream && outcome.tail.refused();
+            if stream_refused {
+                router_c.refused(&backend_c.name);
+                let drained = router_c.collect_drained_from(cluster_c.as_ref());
+                router_c.rehome_after_refusal(key_c.as_deref(), &backend_c.name, &drained);
+            } else {
+                if let Some(ref k) = key_c {
+                    router_c.record_key_usage(k, &backend_c.name, usage.as_ref());
+                }
+                if (200..300).contains(&status_u16) && !outcome.was_cut {
+                    if let Some(ref k) = key_c {
+                        router_c.clear_refusals(Some(k));
+                        if is_chat {
+                            if let Some(ref sid) = sid_c {
+                                router_c.remember_prompt(k, sid, &backend_c.box_name, prompt_tokens);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let is_err = status_u16 >= 400 || outcome.was_cut || stream_refused;
+            router_c.record(
+                Some(&backend_c.name),
+                is_err,
+                outcome.ttfb_ms,
+                Some(outcome.duration_ms),
+                bytes_in_len,
+                outcome.bytes_out,
+                None,
+            );
+
+            let mut entry = build_log_entry(
+                &rid_c,
+                &method_str,
+                &client_ip_c,
+                &ua_c,
+                ts_start,
+                unix_now_s(),
+                outcome.ttfb_ms,
+                outcome.duration_ms,
+                Some(status_u16),
+                is_err,
+                outcome.was_cut,
+                outcome.client_gone,
+                bytes_in_len,
+                outcome.bytes_out,
+                &path_c,
+                key_hash_c.as_deref(),
+                Some(&backend_c.name),
+                moved_from_c.as_deref(),
+                &inflight_snap,
+                stream_refused,
+                None,
+                usage.as_ref(),
+                &mode,
+                n_val,
+                held_ms,
+                &fetch_note_c,
+                fetch_ms,
+            );
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert(
+                    "prompt_tail".into(),
+                    tail_str_c.map(Value::from).unwrap_or(Value::Null),
+                );
+            }
+            feed_c.finish(&rid_c, entry.clone());
+            if is_post {
+                feed_c.write_log(&entry);
+            }
+            drop(held_inflight);
+            drop(held_gen);
+            drop(held_key);
+        });
+
+        let response = start_streaming_relay(
+            Arc::clone(&state.router),
+            backend,
+            &up_parts.headers,
+            up_body,
+            state.read_timeout,
+            t0,
+            status,
+            on_finish,
+        );
+        return Ok(response);
+    }
+}
+
+struct InflightGuardDisarmer {
+    guard: Option<InflightGuard>,
+    _router: Arc<Router>,
+    _name: String,
+}
+
+impl InflightGuardDisarmer {
+    fn new(guard: Option<InflightGuard>, router: Arc<Router>, name: String) -> Self {
+        Self {
+            guard,
+            _router: router,
+            _name: name,
+        }
+    }
+
+    fn take(mut self) -> Option<InflightGuard> {
+        self.guard.take()
+    }
+}
+
+/// Serve HTTP/1.1 connections on `listener` until `shutdown` becomes `true`.
+pub async fn serve_listener(
+    listener: TcpListener,
+    state: Arc<ProxyState>,
+    mut shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    let mut conns = tokio::task::JoinSet::new();
+
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, peer_addr)) => {
+                        let _ = stream.set_nodelay(true);
+                        let peek_stream = socket2::SockRef::from(&stream)
+                            .try_clone()
+                            .ok()
+                            .and_then(|sock| {
+                                let std_s: std::net::TcpStream = sock.into();
+                                std_s.set_nonblocking(true).ok()?;
+                                TcpStream::from_std(std_s).ok()
+                            })
+                            .map(Arc::new);
+                        let state_c = Arc::clone(&state);
+                        let mut shutdown_c = shutdown.clone();
+                        conns.spawn(async move {
+                            let client_ip = peer_addr.ip();
+                            let io = TokioIo::new(stream);
+                            let svc = service_fn(move |req: Request<Incoming>| {
+                                let st = Arc::clone(&state_c);
+                                let ps = peek_stream.clone();
+                                async move { handle_request_with_stream(req, client_ip, st, ps).await }
+                            });
+                            let conn = hyper::server::conn::http1::Builder::new()
+                                .preserve_header_case(true)
+                                .title_case_headers(false)
+                                .serve_connection(io, svc);
+                            tokio::pin!(conn);
+                            tokio::select! {
+                                _ = conn.as_mut() => {}
+                                _ = shutdown_c.changed() => {
+                                    conn.as_mut().graceful_shutdown();
+                                    let _ = tokio::time::timeout(Duration::from_secs(2), conn.as_mut()).await;
+                                }
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        // Transient accept errors shouldn't crash the listener unless fatal.
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::Interrupted
+                        ) {
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
+        // Reap finished connection tasks opportunistically.
+        while conns.try_join_next().is_some() {}
+    }
+
+    // Drain active connections briefly on shutdown.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !conns.is_empty() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            conns.abort_all();
+            break;
+        }
+        let _ = tokio::time::timeout(deadline - now, conns.join_next()).await;
+    }
+
+    Ok(())
+}
+
+/// Helper to bind a loopback test listener on `127.0.0.1:0` and return `(SocketAddr, JoinHandle)`.
+pub async fn spawn_test_server(
+    state: Arc<ProxyState>,
+) -> (SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = watch::channel(false);
+    let handle = tokio::spawn(async move {
+        let _ = serve_listener(listener, state, rx).await;
+    });
+    (addr, tx, handle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::router::test_support::{make_spec, StaticProber};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct FakeSampler;
+    impl SamplerApi for FakeSampler {
+        fn snapshot(&self) -> Value {
+            serde_json::json!({"now": 1.0, "interval_s": 1, "backends": {}})
+        }
+        fn node_metrics(&self, _box_name: &str) -> Option<crate::types::NodeMetrics> {
+            None
+        }
+        fn raw_progress(&self, _backend_name: &str) -> Option<crate::types::RawProgressCounters> {
+            None
+        }
+    }
+
+    struct FakeDisplay {
+        ingest_key: Mutex<Option<String>>,
+        last_private: Mutex<Vec<bool>>,
+    }
+    impl FakeDisplay {
+        fn new(key: Option<&str>) -> Self {
+            Self {
+                ingest_key: Mutex::new(key.map(String::from)),
+                last_private: Mutex::new(Vec::new()),
+            }
+        }
+    }
+    impl DisplayApi for FakeDisplay {
+        fn layouts(&self) -> Vec<&'static str> {
+            vec!["rows", "cols"]
+        }
+        fn state(&self, private: bool) -> Value {
+            self.last_private.lock().unwrap().push(private);
+            let mut m = serde_json::json!({"enabled": false});
+            if private {
+                m["url"] = Value::from("http://relay.local/frame");
+            }
+            serde_json::json!({"layouts": ["rows", "cols"], "layout": "auto", "mirror": m})
+        }
+        fn frame_rgb(&self, layout: Option<&str>) -> Result<Vec<u8>, String> {
+            if layout == Some("bad") {
+                return Err("unknown layout".into());
+            }
+            Ok(vec![1u8; 128 * 64 * 3])
+        }
+        fn frame_png(&self, layout: Option<&str>) -> Result<Vec<u8>, String> {
+            if layout == Some("bad") {
+                return Err("unknown layout".into());
+            }
+            Ok(b"\x89PNG\r\n\x1a\nfake".to_vec())
+        }
+        fn select(&self, layout: &str) -> Result<Value, String> {
+            if !matches!(layout, "auto" | "rows" | "cols") {
+                return Err("bad layout".into());
+            }
+            Ok(serde_json::json!({"layout": layout}))
+        }
+        fn set_mirror(&self, enabled: bool) -> Value {
+            serde_json::json!({"enabled": enabled})
+        }
+        fn ingest(&self, payload: &Value) -> Result<(), String> {
+            if payload.get("node").is_none() {
+                return Err("missing node".into());
+            }
+            Ok(())
+        }
+        fn ingest_key(&self) -> Option<String> {
+            self.ingest_key.lock().unwrap().clone()
+        }
+    }
+
+    struct MockCluster {
+        drained: Mutex<HashSet<String>>,
+        worker_follow: Option<(String, String)>,
+    }
+    #[async_trait]
+    impl ClusterApi for MockCluster {
+        fn is_drained(&self, backend_name: &str) -> bool {
+            self.drained.lock().unwrap().contains(backend_name)
+        }
+        fn layout_stats(&self) -> Value {
+            serde_json::json!({"A": {"borrowed": false, "drained": false}})
+        }
+        fn cluster_stats(&self) -> Value {
+            serde_json::json!({"mode": "tp1", "N": 0})
+        }
+        async fn node_metrics_override(&self, box_name: &str) -> Option<(u16, Vec<u8>, String)> {
+            if let Some((ref worker, ref leader)) = self.worker_follow {
+                if box_name == worker {
+                    let body = serde_json::to_vec(
+                        &serde_json::json!({"error": "worker", "node": worker, "follows": leader}),
+                    )
+                    .unwrap();
+                    return Some((404, body, "application/json".into()));
+                }
+            }
+            None
+        }
+    }
+
+    async fn http_send(
+        addr: SocketAddr,
+        method: &str,
+        uri: &str,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+    ) -> Result<(u16, HeaderMap, Vec<u8>), String> {
+        let stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .map_err(|e| e.to_string())?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut b = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(http::header::HOST, addr.to_string());
+        for &(k, v) in headers {
+            b = b.header(k, v);
+        }
+        let payload = body.map(Bytes::copy_from_slice).unwrap_or_default();
+        if body.is_some() {
+            b = b.header(http::header::CONTENT_LENGTH, payload.len().to_string());
+            if !headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            {
+                b = b.header(http::header::CONTENT_TYPE, "application/json");
+            }
+        }
+        let req = b.body(Full::new(payload)).map_err(|e| e.to_string())?;
+        let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
+        let status = resp.status().as_u16();
+        let hdrs = resp.headers().clone();
+        let collected = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| format!("body read error: {e}"))?;
+        Ok((status, hdrs, collected.to_bytes().to_vec()))
+    }
+
+    /// Minimal programmable HTTP/1.1 stub backend using raw TCP for exact cut/refusal/delay behavior.
+    struct StubBackend {
+        addr: SocketAddr,
+        mode: Arc<Mutex<String>>,
+        seen_paths: Arc<Mutex<Vec<(String, String)>>>,
+        last_req_id: Arc<Mutex<Option<String>>>,
+        shutdown_tx: watch::Sender<bool>,
+    }
+
+    impl StubBackend {
+        async fn start(tag: &'static str, require_key: Option<&'static str>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mode = Arc::new(Mutex::new("ok".to_string()));
+            let seen_paths = Arc::new(Mutex::new(Vec::new()));
+            let last_req_id = Arc::new(Mutex::new(None));
+            let (tx, mut rx) = watch::channel(false);
+
+            let mode_c = Arc::clone(&mode);
+            let seen_c = Arc::clone(&seen_paths);
+            let rid_c = Arc::clone(&last_req_id);
+
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => {
+                            if *rx.borrow() { break; }
+                        }
+                        res = listener.accept() => {
+                            let Ok((mut sock, _)) = res else { break; };
+                            let mode_cc = Arc::clone(&mode_c);
+                            let seen_cc = Arc::clone(&seen_c);
+                            let rid_cc = Arc::clone(&rid_c);
+                            tokio::spawn(async move {
+                                let mut buf = vec![0u8; 65536];
+                                let Ok(n) = sock.read(&mut buf).await else { return; };
+                                if n == 0 { return; }
+                                let raw = String::from_utf8_lossy(&buf[..n]);
+                                let mut lines = raw.split("\r\n");
+                                let req_line = lines.next().unwrap_or("");
+                                let mut parts = req_line.split_whitespace();
+                                let meth = parts.next().unwrap_or("GET").to_string();
+                                let path = parts.next().unwrap_or("/").to_string();
+
+                                let mut auth_ok = require_key.is_none();
+                                for line in lines {
+                                    if line.is_empty() { break; }
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("x-ds41-request-id") {
+                                            *rid_cc.lock().unwrap() = Some(v.trim().to_string());
+                                        }
+                                        if let Some(rk) = require_key {
+                                            if k.eq_ignore_ascii_case("authorization")
+                                                && v.trim() == format!("Bearer {rk}")
+                                            {
+                                                auth_ok = true;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                if path == "/health" {
+                                    let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}").await;
+                                    return;
+                                }
+
+                                seen_cc.lock().unwrap().push((meth.clone(), path.clone()));
+
+                                if !auth_ok {
+                                    let _ = sock.write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 24\r\nConnection: close\r\n\r\n{\"error\":\"unauthorized\"}").await;
+                                    return;
+                                }
+
+                                if path == "/metrics.json" {
+                                    let body = serde_json::json!({
+                                        "group": tag,
+                                        "gauges": {"requests_running": 1},
+                                        "recent_requests": [{"prompt_tail": "secret-tail", "id": 1}]
+                                    }).to_string();
+                                    let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                                    let _ = sock.write_all(resp.as_bytes()).await;
+                                    return;
+                                }
+
+                                let cur_mode = mode_cc.lock().unwrap().clone();
+                                match cur_mode.as_str() {
+                                    "drop" => {
+                                        let _ = sock.shutdown().await;
+                                    }
+                                    "timeout" => {
+                                        tokio::time::sleep(Duration::from_millis(500)).await;
+                                    }
+                                    "cut" => {
+                                        // Declare Content-Length 100, send only 7 bytes, then close!
+                                        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\npartial").await;
+                                        let _ = sock.shutdown().await;
+                                    }
+                                    "cut_400" => {
+                                        let _ = sock.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\npart").await;
+                                        let _ = sock.shutdown().await;
+                                    }
+                                    "refuse_400" => {
+                                        let body = r#"{"error":{"message":"admission declined","reason":"memory_refused"}}"#;
+                                        let resp = format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                                        let _ = sock.write_all(resp.as_bytes()).await;
+                                    }
+                                    "sse_refuse" => {
+                                        let sse = concat!(
+                                            "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+                                            "event: error\ndata: {\"error\":{\"message\":\"prefill declined\",\"reason\":\"memory_refused\"}}\n\n"
+                                        );
+                                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", sse.len(), sse);
+                                        let _ = sock.write_all(resp.as_bytes()).await;
+                                    }
+                                    "sse_ok" => {
+                                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                                        let _ = sock.write_all(resp.as_bytes()).await;
+                                        tokio::time::sleep(Duration::from_millis(25)).await;
+                                        let _ = sock.write_all(b"data: chunk1\n\n").await;
+                                        tokio::time::sleep(Duration::from_millis(25)).await;
+                                        let _ = sock.write_all(b"data: chunk2\n\n").await;
+                                    }
+                                    "hold_stream" => {
+                                        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await;
+                                        let _ = sock.write_all(b"data: first\n\n").await;
+                                        tokio::time::sleep(Duration::from_secs(2)).await;
+                                        let _ = sock.write_all(b"data: second\n\n").await;
+                                    }
+                                    _ => {
+                                        let body = serde_json::json!({
+                                            "group": tag,
+                                            "path": path,
+                                            "usage": {"prompt_tokens": 5, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": 2}}
+                                        }).to_string();
+                                        let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                                        let _ = sock.write_all(resp.as_bytes()).await;
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            });
+
+            Self {
+                addr,
+                mode,
+                seen_paths,
+                last_req_id,
+                shutdown_tx: tx,
+            }
+        }
+
+        fn stop(&self) {
+            let _ = self.shutdown_tx.send(true);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_routes_display_off_and_security_boundaries() {
+        let sa = StubBackend::start("A", None).await;
+        let sb = StubBackend::start("B", None).await;
+        let specs = vec![
+            make_spec("A", sa.addr.port(), "studio1"),
+            make_spec("B", sb.addr.port(), "studio2"),
+        ];
+        let router = Router::builder(specs)
+            .api_key(Some("router-secret".into()))
+            .prober(StaticProber::new(&[("A", true), ("B", true)]))
+            .build();
+        let state = Arc::new(ProxyState::new(Arc::clone(&router)));
+        let (addr, tx, handle) = spawn_test_server(state).await;
+
+        // GET / -> 302 /dashboard
+        let (st, hdrs, _) = http_send(addr, "GET", "/", &[], None).await.unwrap();
+        assert_eq!(st, 302);
+        assert_eq!(hdrs.get("location").unwrap(), "/dashboard");
+
+        // GET /health -> 200 {"status":"ok"}
+        let (st, _, raw) = http_send(addr, "GET", "/health", &[], None).await.unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap(), serde_json::json!({"status": "ok"}));
+
+        // GET /router.json and /stats.json (must not leak secret!)
+        let (st, _, raw) = http_send(addr, "GET", "/router.json", &[], None).await.unwrap();
+        assert_eq!(st, 200);
+        assert!(serde_json::from_slice::<Value>(&raw).unwrap().get("groups").is_some());
+
+        let (st, _, raw) = http_send(addr, "GET", "/stats.json", &[], None).await.unwrap();
+        assert_eq!(st, 200);
+        assert!(!String::from_utf8_lossy(&raw).contains("router-secret"));
+
+        // GET /backends.json when sampler is None -> 503
+        let (st, _, _) = http_send(addr, "GET", "/backends.json", &[], None).await.unwrap();
+        assert_eq!(st, 503);
+
+        // Embedded dashboard static files & strict traversal 404s
+        let (st, hdrs, raw) = http_send(addr, "GET", "/dashboard", &[], None).await.unwrap();
+        assert_eq!(st, 200);
+        assert!(hdrs["content-type"].to_str().unwrap().contains("text/html"));
+        assert!(!raw.is_empty());
+
+        let (st, hdrs, _) = http_send(addr, "GET", "/dashboard/app.js", &[], None).await.unwrap();
+        assert_eq!(st, 200);
+        assert!(hdrs["content-type"].to_str().unwrap().contains("javascript"));
+
+        let (st, hdrs, _) = http_send(addr, "GET", "/dashboard/style.css", &[], None).await.unwrap();
+        assert_eq!(st, 200);
+        assert!(hdrs["content-type"].to_str().unwrap().contains("text/css"));
+
+        for bad in [
+            "/dashboard/../proxy.py",
+            "/dashboard/%2e%2e/proxy.py",
+            "/dashboard/missing.js",
+            "/dashboard/sub\\file",
+        ] {
+            let (st, _, _) = http_send(addr, "GET", bad, &[], None).await.unwrap();
+            assert_eq!(st, 404, "bad path {bad}");
+        }
+
+        // /v1/cache* and /v1/internal* -> 404, never forwarded!
+        for (m, p) in [
+            ("GET", "/v1/cache/status"),
+            ("POST", "/v1/cache/rdma/offer"),
+            ("GET", "/v1/internal/mode"),
+            ("POST", "/v1/internal/mode"),
+            ("GET", "/%2e/v1/internal/mode"),
+        ] {
+            let (st, _, _) = http_send(addr, m, p, &[], Some(b"{}")).await.unwrap();
+            assert_eq!(st, 404, "{m} {p}");
+        }
+
+        // Display routes when display is None -> ALWAYS 404, never forwarded!
+        for (m, p) in [
+            ("GET", "/display/state.json"),
+            ("GET", "/display/frame.png"),
+            ("GET", "/display/frame.rgb"),
+            ("POST", "/display/select"),
+            ("POST", "/display/mirror"),
+            ("POST", "/layout"),
+            ("POST", "/ingest"),
+        ] {
+            let (st, _, _) = http_send(
+                addr,
+                m,
+                p,
+                &[("X-Api-Key", "ingest-secret")],
+                if m == "POST" { Some(br#"{"layout":"rows"}"#) } else { None },
+            )
+            .await
+            .unwrap();
+            assert_eq!(st, 404, "display off {m} {p}");
+        }
+
+        // Verify backends saw ZERO requests from any of the above!
+        assert!(sa.seen_paths.lock().unwrap().is_empty());
+        assert!(sb.seen_paths.lock().unwrap().is_empty());
+
+        // Pin group known + unknown
+        let (st, hdrs, _) = http_send(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("X-DS41-Pin-Group", "B")],
+            Some(br#"{"messages":[{"role":"user","content":"pin"}]}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(hdrs["x-ds41-group"].to_str().unwrap(), "B");
+        assert_eq!(sb.last_req_id.lock().unwrap().as_deref().map(str::len), Some(16));
+
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("X-DS41-Pin-Group", "UNKNOWN")],
+            Some(br#"{"messages":[{"role":"user","content":"bad-pin"}]}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 400);
+
+        // Reject Transfer-Encoding: chunked on POST with 400 + Connection: close
+        let mut raw_sock = TcpStream::connect(addr).await.unwrap();
+        raw_sock
+            .write_all(b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n")
+            .await
+            .unwrap();
+        let mut rbuf = vec![0u8; 4096];
+        let n = raw_sock.read(&mut rbuf).await.unwrap();
+        let rtxt = String::from_utf8_lossy(&rbuf[..n]);
+        assert!(rtxt.starts_with("HTTP/1.1 400"), "got {rtxt}");
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+        sa.stop();
+        sb.stop();
+    }
+
+    #[tokio::test]
+    async fn test_display_sampler_node_metrics_and_auth() {
+        let sa = StubBackend::start("A", Some("router-secret")).await;
+        let specs = vec![
+            make_spec("A", sa.addr.port(), "studio1"),
+        ];
+        let router = Router::builder(specs)
+            .api_key(Some("router-secret".into()))
+            .build();
+        let display = Arc::new(FakeDisplay::new(Some("ingest-secret")));
+        let cluster = Arc::new(MockCluster {
+            drained: Mutex::new(HashSet::new()),
+            worker_follow: Some(("studio2".into(), "studio1".into())),
+        });
+        let state = Arc::new(
+            ProxyState::new(Arc::clone(&router))
+                .with_sampler(Arc::new(FakeSampler))
+                .with_display(display.clone())
+                .with_cluster(cluster),
+        );
+        let (addr, tx, handle) = spawn_test_server(state).await;
+
+        // /backends.json
+        let (st, _, raw) = http_send(addr, "GET", "/backends.json", &[], None).await.unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap()["interval_s"], 1);
+
+        // /display/state.json (loopback -> private=true)
+        let (st, _, raw) = http_send(addr, "GET", "/display/state.json", &[], None).await.unwrap();
+        assert_eq!(st, 200);
+        assert!(serde_json::from_slice::<Value>(&raw).unwrap()["mirror"]["url"].is_string());
+
+        // /display/frame.png & /display/frame.rgb
+        let (st, hdrs, raw) = http_send(addr, "GET", "/display/frame.png?layout=rows", &[], None).await.unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(hdrs["content-type"], "image/png");
+        assert!(raw.starts_with(b"\x89PNG"));
+
+        let (st, _, _) = http_send(addr, "GET", "/display/frame.rgb?layout=bad", &[], None).await.unwrap();
+        assert_eq!(st, 400);
+
+        // /layout requires ingest key EVEN from loopback!
+        let (st, _, _) = http_send(addr, "POST", "/layout", &[], Some(br#"{"layout":"rows"}"#)).await.unwrap();
+        assert_eq!(st, 401);
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/layout",
+            &[("X-Api-Key", "ingest-secret")],
+            Some(br#"{"layout":"rows"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+
+        // /ingest with unset ingest_key -> 401
+        *display.ingest_key.lock().unwrap() = None;
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/ingest",
+            &[("X-Api-Key", "ingest-secret")],
+            Some(br#"{"node":"studio1"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 401);
+
+        // /metrics.json?node=studio1 (loopback preserves recent_requests), studio2 -> 404 worker follows, studio9 -> 404
+        let (st, _, raw) = http_send(addr, "GET", "/metrics.json?node=studio1", &[], None).await.unwrap();
+        assert_eq!(st, 200);
+        assert!(serde_json::from_slice::<Value>(&raw).unwrap().get("recent_requests").is_some());
+
+        let (st, _, raw) = http_send(addr, "GET", "/metrics.json?node=studio2", &[], None).await.unwrap();
+        assert_eq!(st, 404);
+        assert_eq!(serde_json::from_slice::<Value>(&raw).unwrap()["follows"], "studio1");
+
+        let (st, _, _) = http_send(addr, "GET", "/metrics.json?node=studio9", &[], None).await.unwrap();
+        assert_eq!(st, 404);
+
+        // Remote feed_allowed & metrics_for_caller stripping unit check
+        let remote_ip: IpAddr = "10.254.12.5".parse().unwrap();
+        assert!(!feed_allowed(remote_ip, &HeaderMap::new(), Some("router-secret")));
+        let stripped = metrics_for_caller(
+            br#"{"group":"A","recent_requests":[{"prompt_tail":"secret"}]}"#,
+            false,
+        );
+        assert!(!String::from_utf8_lossy(&stripped).contains("secret"));
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+        sa.stop();
+    }
+
+    #[tokio::test]
+    async fn test_refusal_retry_cut_and_client_gone() {
+        let sa = StubBackend::start("A", None).await;
+        let sb = StubBackend::start("B", None).await;
+        let specs = vec![
+            make_spec("A", sa.addr.port(), "studio1"),
+            make_spec("B", sb.addr.port(), "studio2"),
+        ];
+        let router = Router::builder(specs)
+            .prober(StaticProber::new(&[("A", true), ("B", true)]))
+            .build();
+        let state = Arc::new(ProxyState::new(Arc::clone(&router)));
+        let (addr, tx, handle) = spawn_test_server(state).await;
+
+        // 1. Pin to A and verify refusal retry falls over to B when unpinned
+        let (st, hdrs, _) = http_send(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(br#"{"messages":[{"role":"user","content":"conv-ref"}]}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+        let first_grp = hdrs["x-ds41-group"].to_str().unwrap().to_string();
+        let other_grp = if first_grp == "A" { "B" } else { "A" };
+        if first_grp == "A" {
+            *sa.mode.lock().unwrap() = "refuse_400".into();
+        } else {
+            *sb.mode.lock().unwrap() = "refuse_400".into();
+        }
+        let (st, hdrs, _) = http_send(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(br#"{"messages":[{"role":"user","content":"conv-ref"}]}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(hdrs["x-ds41-group"].to_str().unwrap(), other_grp);
+
+        // Both refuse -> returns 400 and restores sticky
+        *sa.mode.lock().unwrap() = "refuse_400".into();
+        *sb.mode.lock().unwrap() = "refuse_400".into();
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(br#"{"messages":[{"role":"user","content":"conv-ref"}]}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 400);
+        *sa.mode.lock().unwrap() = "ok".into();
+        *sb.mode.lock().unwrap() = "ok".into();
+
+        // 2. Deliberate streaming cut -> client gets error (connection aborted without 0\r\n\r\n)
+        *sa.mode.lock().unwrap() = "cut".into();
+        let res = http_send(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("X-DS41-Pin-Group", "A")],
+            Some(br#"{"messages":[{"role":"user","content":"cut-conv"}]}"#),
+        )
+        .await;
+        assert!(res.is_err(), "expected cut error, got {res:?}");
+        // Wait briefly for pump task to finish recording
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stats = router.stats(&NoopCluster).await;
+        assert_eq!(stats["groups"]["A"]["cut"], 1);
+        assert_eq!(stats["groups"]["A"]["inflight"], 0);
+
+        // 3. Truncated buffered 400 -> connection aborted before headers commit
+        *sa.mode.lock().unwrap() = "cut_400".into();
+        let res400 = http_send(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("X-DS41-Pin-Group", "A")],
+            Some(br#"{"messages":[{"role":"user","content":"cut400-conv"}]}"#),
+        )
+        .await;
+        assert!(res400.is_err(), "expected truncated 400 error");
+        let stats = router.stats(&NoopCluster).await;
+        assert_eq!(stats["groups"]["A"]["cut"], 2);
+        assert_eq!(stats["groups"]["A"]["inflight"], 0);
+
+        // 4. Client disconnect mid-stream (client_gone) MUST NOT increment cut!
+        *sa.mode.lock().unwrap() = "hold_stream".into();
+        {
+            let mut raw_sock = TcpStream::connect(addr).await.unwrap();
+            let payload = br#"{"messages":[{"role":"user","content":"gone-conv"}]}"#;
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nX-DS41-Pin-Group: A\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            );
+            raw_sock.write_all(req.as_bytes()).await.unwrap();
+            raw_sock.write_all(payload).await.unwrap();
+            let mut tmp = [0u8; 512];
+            let _ = raw_sock.read(&mut tmp).await.unwrap();
+            // Drop socket abruptly mid-stream!
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let stats = router.stats(&NoopCluster).await;
+        assert_eq!(stats["groups"]["A"]["cut"], 2, "client_gone must not increment cut");
+        assert_eq!(stats["groups"]["A"]["inflight"], 0);
+
+        // 5. Pinned group down -> fail-closed 503!
+        router.mark_down("A");
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("X-DS41-Pin-Group", "A")],
+            Some(br#"{"messages":[{"role":"user","content":"pin-down"}]}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 503);
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+        sa.stop();
+        sb.stop();
+    }
+
+    #[tokio::test]
+    async fn test_sse_refusal_rehome_502_504_and_requests_feed() {
+        let sa = StubBackend::start("A", None).await;
+        let sb = StubBackend::start("B", None).await;
+        let specs = vec![
+            make_spec("A", sa.addr.port(), "studio1"),
+            make_spec("B", sb.addr.port(), "studio2"),
+        ];
+        let router = Router::builder(specs)
+            .prober(StaticProber::new(&[("A", true), ("B", true)]))
+            .build();
+        let state = Arc::new(
+            ProxyState::new(Arc::clone(&router)).with_read_timeout(Duration::from_millis(120)),
+        );
+        let (addr, tx, handle) = spawn_test_server(state).await;
+
+        // 1. Seed sticky on A, then trigger SSE memory refusal -> re-homes next request to B!
+        let (st, hdrs, _) = http_send(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("X-DS41-Pin-Group", "A")],
+            Some(br#"{"messages":[{"role":"user","content":"sse-rehome"}]}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!((st, hdrs["x-ds41-group"].to_str().unwrap()), (200, "A"));
+
+        *sa.mode.lock().unwrap() = "sse_refuse".into();
+        let (st, hdrs, raw) = http_send(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(br#"{"messages":[{"role":"user","content":"sse-rehome"}],"stream":true}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!((st, hdrs["x-ds41-group"].to_str().unwrap()), (200, "A"));
+        assert!(String::from_utf8_lossy(&raw).contains("memory_refused"));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        *sa.mode.lock().unwrap() = "ok".into();
+
+        // Next turn now routes to B (re-homed!)
+        let (st, hdrs, _) = http_send(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[],
+            Some(br#"{"messages":[{"role":"user","content":"sse-rehome"}]}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!((st, hdrs["x-ds41-group"].to_str().unwrap()), (200, "B"));
+
+        // 2. Upstream drop after request sent -> 502, timeout -> 504
+        *sa.mode.lock().unwrap() = "drop".into();
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("X-DS41-Pin-Group", "A")],
+            Some(br#"{"messages":[{"role":"user","content":"drop-test"}]}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 502);
+
+        *sa.mode.lock().unwrap() = "timeout".into();
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("X-DS41-Pin-Group", "A")],
+            Some(br#"{"messages":[{"role":"user","content":"timeout-test"}]}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 504);
+        *sa.mode.lock().unwrap() = "ok".into();
+
+        // 3. Bare /metrics.json forwards to backend; /requests.json returns feed with prompt_tail
+        let (st, _, raw) = http_send(addr, "GET", "/metrics.json", &[], None).await.unwrap();
+        assert_eq!(st, 200);
+        assert!(serde_json::from_slice::<Value>(&raw).unwrap().get("gauges").is_some());
+
+        let (st, _, raw) = http_send(addr, "GET", "/requests.json?limit=5", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        let feed_json = serde_json::from_slice::<Value>(&raw).unwrap();
+        assert!(!feed_json["recent"].as_array().unwrap().is_empty());
+        assert_eq!(feed_json["recent"][0]["path"], "/metrics.json");
+        assert_eq!(feed_json["recent"][1]["prompt_tail"], "timeout-test");
+
+        let stats = router.stats(&NoopCluster).await;
+        assert_eq!(stats["groups"]["A"]["refused"], 1);
+        assert_eq!(stats["groups"]["A"]["s5xx"], 2);
+        assert_eq!(stats["groups"]["A"]["inflight"], 0);
+
+        // 4. Down backend on /metrics.json?node=studio2 returns 503
+        sb.stop();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let (st, _, _) = http_send(addr, "GET", "/metrics.json?node=studio2", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(st, 503);
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+        sa.stop();
+    }
+
+    #[tokio::test]
+    async fn test_ablation_uncached_key_hooks_dur_ms_recovery_and_client_gone() {
+        let sa = StubBackend::start("A", None).await;
+        let sb = StubBackend::start("B", None).await;
+        let specs = vec![
+            make_spec("A", sa.addr.port(), "studio1"),
+            make_spec("B", sb.addr.port(), "studio2"),
+        ];
+        let now_clk = Arc::new(Mutex::new(1000.0f64));
+        let now_c = Arc::clone(&now_clk);
+        let router = Router::builder(specs)
+            .clock(Arc::new(move || *now_c.lock().unwrap()))
+            .prober(StaticProber::new(&[("A", true), ("B", true)]))
+            .build();
+
+        struct RecordingCluster {
+            admitted: Mutex<HashSet<String>>,
+            hold_recovery: Mutex<bool>,
+            recovery_notify: Arc<tokio::sync::Notify>,
+            wait_calls: Mutex<Vec<(usize, usize, Option<String>)>>,
+            begin_calls: Mutex<Vec<(String, bool)>>,
+            finish_calls: Mutex<Vec<String>>,
+            fail_wait_admission: Mutex<Option<String>>,
+            clk: Arc<Mutex<f64>>,
+        }
+        #[async_trait]
+        impl ClusterApi for RecordingCluster {
+            fn leader_name(&self) -> Option<String> {
+                Some("A".to_string())
+            }
+            fn admits(&self, name: &str) -> bool {
+                self.admitted.lock().unwrap().contains(name)
+            }
+            fn switcher_active(&self) -> bool {
+                true
+            }
+            async fn wait_admission(
+                &self,
+                prompt_tokens: usize,
+                uncached_tokens: usize,
+                tp1_only: Option<&str>,
+                cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+                _max_wait: Duration,
+            ) -> Result<u64, String> {
+                self.wait_calls.lock().unwrap().push((
+                    prompt_tokens,
+                    uncached_tokens,
+                    tp1_only.map(String::from),
+                ));
+                let fail_reason = self.fail_wait_admission.lock().unwrap().clone();
+                if let Some(reason) = fail_reason {
+                    if reason == "wait_cancel" {
+                        if let Some(rx) = cancel_rx {
+                            let _ = rx.await;
+                            return Err("client_gone".to_string());
+                        }
+                    }
+                    *self.clk.lock().unwrap() += 0.05;
+                    return Err(reason);
+                }
+                Ok(0)
+            }
+            fn should_hold_recovery(&self) -> bool {
+                *self.hold_recovery.lock().unwrap()
+            }
+            async fn wait_recovery(
+                &self,
+                _cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+            ) -> Result<u64, String> {
+                if !*self.hold_recovery.lock().unwrap() {
+                    return Err("no_recovery".to_string());
+                }
+                self.recovery_notify.notified().await;
+                Ok(25)
+            }
+            fn begin_key_request(&self, key: &str, exportable: bool) {
+                self.begin_calls.lock().unwrap().push((key.to_string(), exportable));
+            }
+            fn finish_key_request(&self, key: &str) {
+                self.finish_calls.lock().unwrap().push(key.to_string());
+            }
+        }
+
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let cluster = Arc::new(RecordingCluster {
+            admitted: Mutex::new(HashSet::from(["A".to_string()])),
+            hold_recovery: Mutex::new(false),
+            recovery_notify: notify.clone(),
+            wait_calls: Mutex::new(Vec::new()),
+            begin_calls: Mutex::new(Vec::new()),
+            finish_calls: Mutex::new(Vec::new()),
+            fail_wait_admission: Mutex::new(None),
+            clk: now_clk.clone(),
+        });
+
+        let state = Arc::new(ProxyState::new(Arc::clone(&router)).with_cluster(cluster.clone()));
+        let (addr, tx, handle) = spawn_test_server(state).await;
+
+        // 1. Ablation request passes Some("ablation") and triggers begin/finish key hooks.
+        let body_ablation = br#"{"ablation":true,"messages":[{"role":"user","content":"ablate-only"}]}"#;
+        let (st, hdrs, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(body_ablation))
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(hdrs["x-ds41-group"].to_str().unwrap(), "A");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        {
+            let wc = cluster.wait_calls.lock().unwrap();
+            assert_eq!(wc[0].2.as_deref(), Some("ablation"));
+            assert_eq!(wc[0].0, wc[0].1);
+            assert_eq!(cluster.begin_calls.lock().unwrap().len(), 1);
+            assert!(cluster.begin_calls.lock().unwrap()[0].1);
+            assert_eq!(cluster.finish_calls.lock().unwrap().len(), 1);
+        }
+
+        // 2. Turn 1 -> Turn 2 on same conversation benefits from leader prompt credit -> uncached < prompt_tokens!
+        let body1 = br#"{"messages":[{"role":"user","content":"credit-turn-1"}]}"#;
+        let (st, hdrs, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(body1))
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(hdrs["x-ds41-group"].to_str().unwrap(), "A");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let body2 = br#"{"messages":[{"role":"user","content":"credit-turn-1"},{"role":"assistant","content":"ok"},{"role":"user","content":"turn-2"}]}"#;
+        let (st, _, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(body2))
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        {
+            let wc = cluster.wait_calls.lock().unwrap();
+            assert!(wc[2].1 < wc[2].0, "uncached={} should be < prompt={}", wc[2].1, wc[2].0);
+            assert_eq!(wc[2].2, None);
+        }
+
+        // 3. Wait admission error logs nonzero dur_ms!
+        *cluster.fail_wait_admission.lock().unwrap() = Some("hold_timeout".to_string());
+        let (st, _, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(body2))
+            .await
+            .unwrap();
+        assert_eq!(st, 503);
+        let (_, _, raw_req) = http_send(addr, "GET", "/requests.json?limit=1", &[], None)
+            .await
+            .unwrap();
+        let req_json = serde_json::from_slice::<Value>(&raw_req).unwrap();
+        assert!(req_json["recent"][0]["dur_ms"].as_f64().unwrap() >= 40.0);
+        *cluster.fail_wait_admission.lock().unwrap() = None;
+
+        // 4. Recovery hold: no admitted backend -> holds in wait_recovery -> opens A and wakes -> 200!
+        cluster.admitted.lock().unwrap().clear();
+        *cluster.hold_recovery.lock().unwrap() = true;
+        let fut = http_send(addr, "POST", "/v1/chat/completions", &[], Some(body2));
+        tokio::pin!(fut);
+        tokio::select! {
+            _ = &mut fut => panic!("should be parked in wait_recovery"),
+            _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+        }
+        cluster.admitted.lock().unwrap().insert("A".to_string());
+        *cluster.hold_recovery.lock().unwrap() = false;
+        notify.notify_waiters();
+        let (st, hdrs, _) = fut.await.unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(hdrs["x-ds41-group"].to_str().unwrap(), "A");
+
+        // 5. Client disconnect while held in wait_admission cleanly cancels and clears inflight,
+        //    and peek_client_gone monitor fires cancel_rx on AdmissionQueue.
+        *cluster.fail_wait_admission.lock().unwrap() = Some("wait_cancel".to_string());
+        {
+            let mut raw_sock = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body2.len()
+            );
+            raw_sock.write_all(req.as_bytes()).await.unwrap();
+            raw_sock.write_all(body2).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(raw_sock);
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let (_, _, raw_req) = http_send(addr, "GET", "/requests.json?limit=1", &[], None)
+            .await
+            .unwrap();
+        let req_json = serde_json::from_slice::<Value>(&raw_req).unwrap();
+        assert_eq!(req_json["inflight"], serde_json::json!([]));
+
+        // Verify spawn_client_gone_monitor (peek_client_gone) wires TCP EOF into cancel_rx -> client_gone
+        let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let probe_addr = probe_listener.local_addr().unwrap();
+        let client_sock = TcpStream::connect(probe_addr).await.unwrap();
+        let (server_sock, _) = probe_listener.accept().await.unwrap();
+        let server_arc = Arc::new(server_sock);
+        let (cancel_rx, _monitor_guard) = spawn_client_gone_monitor(Some(&server_arc));
+        let q = crate::cluster::admission::AdmissionQueue::new(1.0, 2.0, 5.0, 4).unwrap();
+        q.begin_hold();
+        drop(client_sock);
+        let res = q
+            .wait_with_prompt(crate::cluster::admission::ReqKind::Switch, None, cancel_rx)
+            .await;
+        assert_eq!(res, Err("client_gone".to_string()));
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+        sa.stop();
+        sb.stop();
+    }
+}

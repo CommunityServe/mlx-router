@@ -1,0 +1,4052 @@
+//! Direct TB5 RDMA + Relay peer KV-cache transfer and single-flight dedup (owned by V2-U6).
+
+use std::collections::HashMap;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use bytes::{BufMut, Bytes, BytesMut};
+use http::{HeaderMap, Request};
+use http_body::Frame;
+use http_body_util::{BodyExt, Full};
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use serde_json::{json, Map, Value};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+
+use crate::types::{
+    BackendSpec, CacheTransport, InternalApi, PeerFetchConfig, PeerFetchResult, RdmaLinkConfig,
+    RdmaOffer, RdmaPullResult, TransportMode,
+};
+
+/// TCP connect timeout per peer-fetch leg (matches `ds41-router.py` `CONNECT_S`).
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Fresh `/v1/internal/mode` probe timeout cap (matches `ds41-router.py:1105`).
+pub const BUILD_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// 2 MB buffered relay chunk size (docs/plan-v2.md §2).
+pub const RELAY_BUF_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum wait cap base for single-flight followers (`FETCH_WAIT_MAX_S`).
+pub const FETCH_WAIT_MAX_S: f64 = 300.0;
+
+/// Grace added on top of `fetch_timeout` for single-flight followers (`FETCH_WAIT_GRACE_S`).
+pub const FETCH_WAIT_GRACE_S: f64 = 10.0;
+
+/// Independent timeout for Step 3 RDMA offer unpin (`DELETE /v1/cache/rdma/offer/{id}`).
+pub const UNPIN_TIMEOUT: Duration = Duration::from_secs(3);
+
+const MEMORY_REFUSAL_REASONS: &[&str] = &["memory_refused", "no_memory", "import_no_room"];
+
+/// Follower wait cap (`max(FETCH_WAIT_MAX_S, fetch_timeout + FETCH_WAIT_GRACE_S)`).
+pub fn fetch_wait_cap(fetch_timeout_s: f64) -> Duration {
+    Duration::from_secs_f64(FETCH_WAIT_MAX_S.max(fetch_timeout_s.max(0.0) + FETCH_WAIT_GRACE_S))
+}
+
+/// Returns `true` if `value` is a strictly positive ASCII decimal integer string.
+pub fn positive_decimal_header(value: Option<&str>) -> Option<String> {
+    let s = value?;
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let parsed: u128 = s.parse().ok()?;
+    if parsed > 0 {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+/// Validates a `/v1/internal/mode` JSON payload per `ds41-router.py:2808-2822` and extracts `(build_id, cache_rdma, mode)`.
+pub fn parse_fresh_mode_report(val: &Value) -> Option<(String, bool, String)> {
+    let obj = val.as_object()?;
+    let mode = obj.get("mode")?.as_str()?;
+    if mode != "tp1" && mode != "tp4" {
+        return None;
+    }
+    let state = obj.get("state")?.as_str()?;
+    if !matches!(
+        state,
+        "idle"
+            | "draining"
+            | "forming"
+            | "formed"
+            | "releasing"
+            | "released"
+            | "aborting"
+            | "aborted"
+    ) {
+        return None;
+    }
+    let role = obj.get("role")?.as_str()?;
+    if !matches!(role, "none" | "leader" | "follower") {
+        return None;
+    }
+    let n = obj.get("n")?.as_u64()?;
+    let high_water = obj.get("high_water")?.as_u64()?;
+    let _peers = obj.get("peers")?.as_u64()?;
+    let _in_flight = obj.get("in_flight")?.as_u64()?;
+    let _stalled_ms = obj.get("stalled_ms")?.as_u64()?;
+    if high_water < n {
+        return None;
+    }
+    let _quarantined = obj.get("quarantined")?.as_bool()?;
+    let _admitting = obj.get("admitting")?.as_bool()?;
+    let _failure = obj.get("failure")?.as_str()?;
+
+    let failure_rank = obj.get("failure_rank")?;
+    if !(failure_rank.is_null() || failure_rank.is_i64()) {
+        return None;
+    }
+    let progress = obj.get("progress")?;
+    if !(progress.is_null() || progress.is_i64()) {
+        return None;
+    }
+
+    let build_id = obj
+        .get("build_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "unknown")?
+        .to_string();
+    let cache_rdma = obj
+        .get("cache_rdma")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    Some((build_id, cache_rdma, mode.to_string()))
+}
+
+fn raw_build_label(val: Option<&Value>) -> String {
+    val.and_then(|v| v.get("build_id"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+fn text_is_memory_refusal(text: &str) -> bool {
+    text.contains("does not fit in GPU memory")
+        || (text.contains("requires ~") && text.contains("GPU memory but only"))
+}
+
+fn extract_error_reason_and_message(raw: &[u8]) -> (Option<String>, String) {
+    if raw.is_empty() {
+        return (None, String::new());
+    }
+    if let Ok(val) = serde_json::from_slice::<Value>(raw) {
+        if let Some(obj) = val.as_object() {
+            if let Some(err) = obj.get("error") {
+                if let Some(s) = err.as_str() {
+                    return (None, s.to_string());
+                }
+                if let Some(eobj) = err.as_object() {
+                    let reason = eobj
+                        .get("reason")
+                        .and_then(|v| {
+                            if v.is_null() {
+                                None
+                            } else if let Some(s) = v.as_str() {
+                                Some(s.to_string())
+                            } else {
+                                Some(v.to_string())
+                            }
+                        })
+                        .filter(|s| !s.is_empty());
+                    let detail = eobj
+                        .get("message")
+                        .and_then(|v| {
+                            if v.is_null() {
+                                None
+                            } else if let Some(s) = v.as_str() {
+                                Some(s.to_string())
+                            } else {
+                                Some(v.to_string())
+                            }
+                        })
+                        .filter(|s| !s.is_empty());
+                    let combined = match (&reason, &detail) {
+                        (Some(r), Some(d)) => format!("{r}: {d}"),
+                        (Some(r), None) => r.clone(),
+                        (None, Some(d)) => d.clone(),
+                        (None, None) => String::new(),
+                    };
+                    return (reason, combined);
+                }
+            }
+            if let Some(reason) = obj.get("reason").and_then(|v| v.as_str()) {
+                return (Some(reason.to_string()), reason.to_string());
+            }
+        }
+    }
+    let text = String::from_utf8_lossy(raw).trim().to_string();
+    (None, text)
+}
+
+fn is_memory_refusal_response(status: u16, reason: Option<&str>, message: &str, raw: &[u8]) -> bool {
+    if status == 507 {
+        return true;
+    }
+    if let Some(r) = reason {
+        if MEMORY_REFUSAL_REASONS.contains(&r) {
+            return true;
+        }
+    }
+    let first_tok = message.split(':').next().unwrap_or("").trim();
+    if MEMORY_REFUSAL_REASONS.contains(&first_tok) {
+        return true;
+    }
+    if text_is_memory_refusal(message) {
+        return true;
+    }
+    let raw_str = String::from_utf8_lossy(raw);
+    raw_str.contains("\"reason\":\"memory_refused\"")
+        || raw_str.contains("\"reason\":\"import_no_room\"")
+        || text_is_memory_refusal(&raw_str)
+}
+
+fn is_duplicate_409(status: u16, reason: Option<&str>, message: &str) -> bool {
+    if status != 409 {
+        return false;
+    }
+    if let Some(r) = reason {
+        if matches!(r, "duplicate" | "stale_or_duplicate" | "stale_duplicate") {
+            return true;
+        }
+    }
+    let lower = message.to_ascii_lowercase();
+    lower.contains("stale or duplicate") || lower.contains("duplicate")
+}
+
+#[derive(Debug, Clone)]
+enum BuildCheckError {
+    Connect,
+    Timeout,
+    Unsupported,
+    MixedBuild { msg: String },
+    Tp4Active { msg: String },
+}
+
+struct BuildGateOk {
+    build_id: String,
+    src_cache_rdma: bool,
+    dst_cache_rdma: bool,
+}
+
+async fn check_fresh_builds(
+    internal: &dyn InternalApi,
+    src: &BackendSpec,
+    dst: &BackendSpec,
+    deadline: tokio::time::Instant,
+    expected: Option<&str>,
+    require_tp1: bool,
+) -> Result<BuildGateOk, BuildCheckError> {
+    let now = tokio::time::Instant::now();
+    if now >= deadline {
+        return Err(BuildCheckError::Timeout);
+    }
+    let remaining = deadline.saturating_duration_since(now);
+    let probe_timeout = BUILD_PROBE_TIMEOUT.min(remaining);
+
+    let (src_res, dst_res) = tokio::join!(
+        internal.call(src, "GET", "/v1/internal/mode", None, probe_timeout),
+        internal.call(dst, "GET", "/v1/internal/mode", None, probe_timeout),
+    );
+
+    let (src_status, src_val, src_err) = src_res;
+    let (dst_status, dst_val, dst_err) = dst_res;
+
+    if src_err.as_deref() == Some("connect") {
+        return Err(BuildCheckError::Connect);
+    }
+    let after = tokio::time::Instant::now();
+    if (src_err.as_deref() == Some("timeout") || dst_err.as_deref() == Some("timeout"))
+        && (after >= deadline || probe_timeout < BUILD_PROBE_TIMEOUT)
+    {
+        return Err(BuildCheckError::Timeout);
+    }
+
+    if matches!(src_status, 404 | 501) || matches!(dst_status, 404 | 501) {
+        return Err(BuildCheckError::Unsupported);
+    }
+
+    let src_parsed = (src_status == 200)
+        .then(|| src_val.as_ref().and_then(parse_fresh_mode_report))
+        .flatten();
+    let dst_parsed = (dst_status == 200)
+        .then(|| dst_val.as_ref().and_then(parse_fresh_mode_report))
+        .flatten();
+
+    let src_label = src_parsed
+        .as_ref()
+        .map(|(id, _, _)| id.clone())
+        .unwrap_or_else(|| raw_build_label(src_val.as_ref()));
+    let dst_label = dst_parsed
+        .as_ref()
+        .map(|(id, _, _)| id.clone())
+        .unwrap_or_else(|| raw_build_label(dst_val.as_ref()));
+    let msg = format!(
+        "mixed build: {} {}, {} {}",
+        src.name, src_label, dst.name, dst_label
+    );
+
+    let (Some((src_id, src_rdma, src_mode)), Some((dst_id, dst_rdma, dst_mode))) =
+        (src_parsed, dst_parsed)
+    else {
+        return Err(BuildCheckError::MixedBuild {
+            msg: format!("{msg} (failed or stale mode poll)"),
+        });
+    };
+
+    if src_id != dst_id {
+        return Err(BuildCheckError::MixedBuild { msg });
+    }
+    if let Some(exp) = expected {
+        if src_id != exp {
+            return Err(BuildCheckError::MixedBuild {
+                msg: format!("{msg} (both were {exp} at export)"),
+            });
+        }
+    }
+    if require_tp1 && (src_mode != "tp1" || dst_mode != "tp1") {
+        return Err(BuildCheckError::Tp4Active {
+            msg: format!("rdma disabled in mode {src_mode}/{dst_mode}"),
+        });
+    }
+
+    Ok(BuildGateOk {
+        build_id: src_id,
+        src_cache_rdma: src_rdma,
+        dst_cache_rdma: dst_rdma,
+    })
+}
+
+tokio::task_local! {
+    static INFLIGHT_HOLD: Arc<dyn std::any::Any + Send + Sync>;
+}
+
+/// Async-safe RDMA offer pin guard (Carbon finding #1).
+///
+/// Once `POST /v1/cache/rdma/offer` returns a `transfer_id`, this guard guarantees that
+/// either `unpin_clean().await` / `unpin_unclean().await` sends `DELETE ?clean=1|0` inline,
+/// or `Drop` spawns a detached task with an independent 3 s timeout sending `DELETE ?clean=0`
+/// if the future is cancelled or exits uncleanly. An optional `inflight_hold` token keeps
+/// `Backend.inflight > 0` across both inline and detached unpin calls.
+struct OfferPinGuard {
+    src: BackendSpec,
+    transfer_id: String,
+    internal_key: String,
+    disarmed: bool,
+    inflight_hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl OfferPinGuard {
+    fn new(
+        src: BackendSpec,
+        transfer_id: String,
+        internal_key: String,
+        inflight_hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Self {
+        Self {
+            src,
+            transfer_id,
+            internal_key,
+            disarmed: false,
+            inflight_hold,
+        }
+    }
+
+    async fn unpin(&mut self, clean: bool) {
+        if self.disarmed {
+            return;
+        }
+        let _ = send_rdma_unpin(&self.src, &self.transfer_id, &self.internal_key, clean).await;
+        // Mark disarmed ONLY after the DELETE attempt completes, so cancellation
+        // mid-unpin still triggers the detached ?clean=0 Drop fallback with inflight_hold.
+        self.disarmed = true;
+    }
+
+    async fn unpin_clean(&mut self) {
+        self.unpin(true).await;
+    }
+
+    async fn unpin_unclean(&mut self) {
+        self.unpin(false).await;
+    }
+}
+
+impl Drop for OfferPinGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        self.disarmed = true;
+        let src = self.src.clone();
+        let transfer_id = self.transfer_id.clone();
+        let internal_key = self.internal_key.clone();
+        let inflight_hold = self.inflight_hold.take();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _hold = inflight_hold;
+                let _ = send_rdma_unpin(&src, &transfer_id, &internal_key, false).await;
+            });
+        }
+    }
+}
+
+fn is_pre_dma_pull_rejection(status: u16) -> bool {
+    matches!(status, 400 | 404 | 409 | 422 | 501 | 503 | 507)
+}
+
+fn encode_path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+async fn send_rdma_unpin(
+    src: &BackendSpec,
+    transfer_id: &str,
+    internal_key: &str,
+    clean: bool,
+) -> Result<(), ()> {
+    let clean_flag = if clean { "1" } else { "0" };
+    let path = format!(
+        "/v1/cache/rdma/offer/{}?clean={clean_flag}",
+        encode_path_segment(transfer_id)
+    );
+    let _ = post_json_http(
+        src,
+        "DELETE",
+        &path,
+        None,
+        Some(internal_key),
+        UNPIN_TIMEOUT,
+    )
+    .await;
+    Ok(())
+}
+
+#[derive(Debug)]
+enum HttpCallErr {
+    Connect,
+    Timeout,
+    Io(String),
+}
+
+async fn post_json_http(
+    backend: &BackendSpec,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    bearer_key: Option<&str>,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), HttpCallErr> {
+    let addr = backend.addr();
+    let payload_bytes = match body {
+        Some(v) => serde_json::to_vec(v).map_err(|e| HttpCallErr::Io(e.to_string()))?,
+        None => Vec::new(),
+    };
+
+    let fut = async {
+        let connect_dur = timeout.min(CONNECT_TIMEOUT);
+        let stream = match tokio::time::timeout(connect_dur, TcpStream::connect(&addr)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(_)) => return Err(HttpCallErr::Connect),
+            Err(_) => return Err(HttpCallErr::Timeout),
+        };
+        let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| HttpCallErr::Io(e.to_string()))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("Host", &addr)
+            .header("Connection", "close");
+        if body.is_some() {
+            builder = builder
+                .header("Content-Type", "application/json")
+                .header("Content-Length", payload_bytes.len());
+        }
+        if let Some(key) = bearer_key {
+            builder = builder.header("Authorization", format!("Bearer {key}"));
+        }
+        let req = builder
+            .body(Full::new(Bytes::from(payload_bytes)))
+            .map_err(|e| HttpCallErr::Io(e.to_string()))?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| HttpCallErr::Io(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| HttpCallErr::Io(e.to_string()))?
+            .to_bytes()
+            .to_vec();
+        Ok((status, bytes))
+    };
+
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(res) => res,
+        Err(_) => Err(HttpCallErr::Timeout),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_result(
+    ok: bool,
+    transport: &str,
+    stage: Option<&str>,
+    outcome: &str,
+    message: String,
+    bytes: u64,
+    offer_ms: Option<f64>,
+    transfer_ms: Option<f64>,
+    attach_ms: Option<f64>,
+    total_ms: f64,
+    terminal: bool,
+    memory_refused: bool,
+    duplicate: bool,
+) -> PeerFetchResult {
+    PeerFetchResult {
+        ok,
+        transport: transport.to_string(),
+        stage: stage.map(ToString::to_string),
+        outcome: outcome.to_string(),
+        message,
+        bytes,
+        offer_ms,
+        transfer_ms,
+        attach_ms,
+        total_ms,
+        terminal,
+        memory_refused,
+        duplicate,
+    }
+}
+
+fn elapsed_ms(t0: Instant) -> f64 {
+    (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0
+}
+
+/// Optional callback invoked when a peer-fetch leg encounters a TCP connect failure.
+pub type BackendFailureHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Optional structured JSON event sink for `PeerFetchCoordinator`.
+pub type PeerFetchLogFn = Arc<dyn Fn(Value) + Send + Sync>;
+
+/// Direct TB5 RDMA transport implementing `docs/plan-v2.md` §3.3.
+pub struct RdmaTransport {
+    rdma_links: Vec<RdmaLinkConfig>,
+    internal: Option<Arc<dyn InternalApi>>,
+    offer_grace_ms: u64,
+    on_backend_failed: Option<BackendFailureHook>,
+}
+
+impl RdmaTransport {
+    pub fn new(
+        rdma_links: Vec<RdmaLinkConfig>,
+        internal: Option<Arc<dyn InternalApi>>,
+        offer_grace_ms: u64,
+    ) -> Self {
+        Self {
+            rdma_links,
+            internal,
+            offer_grace_ms,
+            on_backend_failed: None,
+        }
+    }
+
+    pub fn with_failure_hook(mut self, hook: BackendFailureHook) -> Self {
+        self.on_backend_failed = Some(hook);
+        self
+    }
+
+    fn mark_failed(&self, backend_name: &str) {
+        if let Some(ref cb) = self.on_backend_failed {
+            cb(backend_name);
+        }
+    }
+}
+
+#[async_trait]
+impl CacheTransport for RdmaTransport {
+    fn name(&self) -> &'static str {
+        "rdma"
+    }
+
+    async fn transfer(
+        &self,
+        src: &BackendSpec,
+        dst: &BackendSpec,
+        session_key: &str,
+        _auth_headers: &HeaderMap,
+        deadline: tokio::time::Instant,
+    ) -> PeerFetchResult {
+        let t0 = Instant::now();
+
+        let Some((src_dev, _src_ip, dst_dev, _dst_ip)) = self
+            .rdma_links
+            .iter()
+            .find_map(|l| l.match_pair(&src.box_name, &dst.box_name))
+            .map(|(sd, si, dd, di)| {
+                (
+                    sd.to_string(),
+                    si.to_string(),
+                    dd.to_string(),
+                    di.to_string(),
+                )
+            })
+        else {
+            return make_result(
+                false,
+                "rdma",
+                Some("offer"),
+                "rdma_no_link",
+                format!("no rdma_links entry for {} -> {}", src.box_name, dst.box_name),
+                0,
+                None,
+                None,
+                None,
+                elapsed_ms(t0),
+                false,
+                false,
+                false,
+            );
+        };
+
+        let Some(ref internal) = self.internal else {
+            return make_result(
+                false,
+                "rdma",
+                Some("offer"),
+                "rdma_no_internal_key",
+                "internal client unavailable".to_string(),
+                0,
+                None,
+                None,
+                None,
+                elapsed_ms(t0),
+                false,
+                false,
+                false,
+            );
+        };
+
+        let Some(internal_key) = internal.current_key() else {
+            return make_result(
+                false,
+                "rdma",
+                Some("offer"),
+                "rdma_no_internal_key",
+                "internal key missing".to_string(),
+                0,
+                None,
+                None,
+                None,
+                elapsed_ms(t0),
+                false,
+                false,
+                false,
+            );
+        };
+
+        // Fresh build_id + cache_rdma gate before Step 1 (Offer).
+        let gate = match check_fresh_builds(internal.as_ref(), src, dst, deadline, None, true).await
+        {
+            Ok(g) => g,
+            Err(BuildCheckError::Connect) => {
+                self.mark_failed(&src.name);
+                return make_result(
+                    false,
+                    "rdma",
+                    Some("export"),
+                    "export_connect_error",
+                    String::new(),
+                    0,
+                    Some(elapsed_ms(t0)),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(BuildCheckError::Timeout) => {
+                return make_result(
+                    false,
+                    "rdma",
+                    Some("export"),
+                    "export_timeout",
+                    "fetch deadline exceeded".to_string(),
+                    0,
+                    Some(elapsed_ms(t0)),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(BuildCheckError::Unsupported) => {
+                return make_result(
+                    false,
+                    "rdma",
+                    Some("offer"),
+                    "rdma_unsupported",
+                    "internal mode endpoint unsupported".to_string(),
+                    0,
+                    None,
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    false,
+                    false,
+                    false,
+                );
+            }
+            Err(BuildCheckError::Tp4Active { msg }) => {
+                return make_result(
+                    false,
+                    "rdma",
+                    Some("offer"),
+                    "rdma_tp4_active",
+                    msg,
+                    0,
+                    None,
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(BuildCheckError::MixedBuild { msg }) => {
+                return make_result(
+                    false,
+                    "rdma",
+                    Some("export"),
+                    "mixed_build",
+                    msg,
+                    0,
+                    None,
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+        };
+
+        if !gate.src_cache_rdma || !gate.dst_cache_rdma {
+            return make_result(
+                false,
+                "rdma",
+                Some("offer"),
+                "rdma_unsupported",
+                "cache_rdma=false on endpoint".to_string(),
+                0,
+                None,
+                None,
+                None,
+                elapsed_ms(t0),
+                false,
+                false,
+                false,
+            );
+        }
+
+        // Step 1: POST src:/v1/cache/rdma/offer
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return make_result(
+                false,
+                "rdma",
+                Some("offer"),
+                "offer_timeout",
+                "fetch deadline exceeded".to_string(),
+                0,
+                Some(elapsed_ms(t0)),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            );
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let pull_deadline_ms = (rem.as_millis() as u64).max(1);
+        let expires_ms = pull_deadline_ms.saturating_add(self.offer_grace_ms);
+        let offer_body = json!({
+            "session_key": session_key,
+            "dst_box": dst.box_name,
+            "rdma_dev": src_dev,
+            "expires_ms": expires_ms,
+        });
+
+        let offer_resp = post_json_http(
+            src,
+            "POST",
+            "/v1/cache/rdma/offer",
+            Some(&offer_body),
+            Some(&internal_key),
+            rem,
+        )
+        .await;
+        let offer_ms = elapsed_ms(t0);
+
+        let (offer_status, offer_bytes) = match offer_resp {
+            Ok(pair) => pair,
+            Err(HttpCallErr::Connect) => {
+                self.mark_failed(&src.name);
+                return make_result(
+                    false,
+                    "rdma",
+                    Some("offer"),
+                    "offer_connect_error",
+                    String::new(),
+                    0,
+                    Some(offer_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(HttpCallErr::Timeout) => {
+                return make_result(
+                    false,
+                    "rdma",
+                    Some("offer"),
+                    "offer_timeout",
+                    "offer deadline exceeded".to_string(),
+                    0,
+                    Some(offer_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(HttpCallErr::Io(e)) => {
+                return make_result(
+                    false,
+                    "rdma",
+                    Some("offer"),
+                    "offer_error",
+                    e,
+                    0,
+                    Some(offer_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+        };
+
+        if offer_status == 204 {
+            return make_result(
+                false,
+                "rdma",
+                Some("offer"),
+                "cache_miss",
+                "session not cached on source".to_string(),
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            );
+        }
+
+        if offer_status != 200 {
+            let (reason, msg) = extract_error_reason_and_message(&offer_bytes);
+            if offer_status == 404 {
+                if reason.as_deref() == Some("cache_miss") {
+                    return make_result(
+                        false,
+                        "rdma",
+                        Some("offer"),
+                        "cache_miss",
+                        msg,
+                        0,
+                        Some(offer_ms),
+                        None,
+                        None,
+                        elapsed_ms(t0),
+                        true,
+                        false,
+                        false,
+                    );
+                }
+                // Route-level 404 without cache_miss -> unmodified mlx-serve -> fallback-eligible!
+                return make_result(
+                    false,
+                    "rdma",
+                    Some("offer"),
+                    "offer_404",
+                    msg,
+                    0,
+                    Some(offer_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    false,
+                    false,
+                    false,
+                );
+            }
+            let fallback_eligible = matches!(offer_status, 501 | 503);
+            return make_result(
+                false,
+                "rdma",
+                Some("offer"),
+                &format!("offer_{offer_status}"),
+                msg,
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                !fallback_eligible,
+                false,
+                false,
+            );
+        }
+
+        let offer: RdmaOffer = match serde_json::from_slice(&offer_bytes) {
+            Ok(o) => o,
+            Err(e) => {
+                return make_result(
+                    false,
+                    "rdma",
+                    Some("offer"),
+                    "offer_bad_json",
+                    e.to_string(),
+                    0,
+                    Some(offer_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+        };
+
+        // Hold OfferPinGuard immediately once Step 1 succeeds, retaining any coordinator inflight token.
+        let inflight_hold = INFLIGHT_HOLD.try_with(Arc::clone).ok();
+        let mut pin_guard = OfferPinGuard::new(
+            src.clone(),
+            offer.transfer_id.clone(),
+            internal_key.clone(),
+            inflight_hold,
+        );
+
+        if offer.build_id != gate.build_id {
+            pin_guard.unpin_clean().await;
+            return make_result(
+                false,
+                "rdma",
+                Some("offer"),
+                "mixed_build",
+                format!(
+                    "offer build_id {} != expected {}",
+                    offer.build_id, gate.build_id
+                ),
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            );
+        }
+
+        // Fresh build_id gate before Step 2 (Pull).
+        if let Err(err) = check_fresh_builds(
+            internal.as_ref(),
+            src,
+            dst,
+            deadline,
+            Some(&gate.build_id),
+            true,
+        )
+        .await
+        {
+            pin_guard.unpin_clean().await;
+            let (stage, outcome, msg) = match err {
+                BuildCheckError::Connect => {
+                    self.mark_failed(&src.name);
+                    ("export", "export_connect_error", String::new())
+                }
+                BuildCheckError::Timeout => (
+                    "import",
+                    "import_timeout",
+                    "fetch deadline exceeded".to_string(),
+                ),
+                BuildCheckError::MixedBuild { msg } => ("import", "mixed_build", msg),
+                BuildCheckError::Tp4Active { msg } => ("import", "rdma_tp4_active", msg),
+                BuildCheckError::Unsupported => {
+                    ("import", "mixed_build", "mode endpoint unsupported".to_string())
+                }
+            };
+            return make_result(
+                false,
+                "rdma",
+                Some(stage),
+                outcome,
+                msg,
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            );
+        }
+
+        // Step 2: POST dst:/v1/cache/rdma/pull
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            // Deadline elapsed: await ?clean=0 inline while holding inflight (Drop fallback if cancelled).
+            pin_guard.unpin_unclean().await;
+            return make_result(
+                false,
+                "rdma",
+                Some("pull"),
+                "pull_timeout",
+                "fetch deadline exceeded".to_string(),
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            );
+        }
+        let pull_rem = deadline.saturating_duration_since(now);
+        let pull_rem_ms = (pull_rem.as_millis() as u64).max(1);
+        let pull_body = json!({
+            "transfer_id": offer.transfer_id,
+            "session_key": session_key,
+            "src_box": src.box_name,
+            "rdma_dev": dst_dev,
+            "deadline_ms": pull_rem_ms,
+            "offer": offer,
+        });
+
+        let pull_resp = post_json_http(
+            dst,
+            "POST",
+            "/v1/cache/rdma/pull",
+            Some(&pull_body),
+            Some(&internal_key),
+            pull_rem,
+        )
+        .await;
+
+        let (pull_status, pull_bytes) = match pull_resp {
+            Ok(pair) => pair,
+            Err(HttpCallErr::Timeout) => {
+                // Unclean timeout: await ?clean=0 inline while holding inflight.
+                pin_guard.unpin_unclean().await;
+                return make_result(
+                    false,
+                    "rdma",
+                    Some("pull"),
+                    "pull_timeout",
+                    "pull deadline exceeded".to_string(),
+                    0,
+                    Some(offer_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(HttpCallErr::Connect) => {
+                self.mark_failed(&dst.name);
+                pin_guard.unpin_unclean().await;
+                return make_result(
+                    false,
+                    "rdma",
+                    Some("pull"),
+                    "pull_error",
+                    "pull connect error".to_string(),
+                    0,
+                    Some(offer_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(HttpCallErr::Io(_)) => {
+                // Unclean transport failure: await ?clean=0 inline while holding inflight.
+                pin_guard.unpin_unclean().await;
+                return make_result(
+                    false,
+                    "rdma",
+                    Some("pull"),
+                    "pull_error",
+                    "pull transport error".to_string(),
+                    0,
+                    Some(offer_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+        };
+
+        if pull_status == 200 {
+            let pull_res: RdmaPullResult = match serde_json::from_slice(&pull_bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    // Malformed/truncated 200 JSON may mean DMA already ran on dst: quarantine on src!
+                    pin_guard.unpin_unclean().await;
+                    return make_result(
+                        false,
+                        "rdma",
+                        Some("pull"),
+                        "pull_bad_json",
+                        e.to_string(),
+                        0,
+                        Some(offer_ms),
+                        None,
+                        None,
+                        elapsed_ms(t0),
+                        true,
+                        false,
+                        false,
+                    );
+                }
+            };
+            pin_guard.unpin_clean().await;
+            return make_result(
+                true,
+                "rdma",
+                None,
+                "imported",
+                String::new(),
+                pull_res.bytes,
+                Some(offer_ms),
+                pull_res.rdma_ms,
+                pull_res.attach_ms,
+                elapsed_ms(t0),
+                false,
+                false,
+                false,
+            );
+        }
+
+        // Send clean=1 ONLY on known pre-DMA rejection status codes; send clean=0 on 500/502/504/other 5xx.
+        if is_pre_dma_pull_rejection(pull_status) {
+            pin_guard.unpin_clean().await;
+        } else {
+            pin_guard.unpin_unclean().await;
+        }
+        let (reason, msg) = extract_error_reason_and_message(&pull_bytes);
+
+        if is_memory_refusal_response(pull_status, reason.as_deref(), &msg, &pull_bytes) {
+            let outcome = if reason.as_deref() == Some("import_no_room") {
+                "import_no_room".to_string()
+            } else {
+                format!("pull_{pull_status}")
+            };
+            return make_result(
+                false,
+                "rdma",
+                Some("pull"),
+                &outcome,
+                msg,
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                true,
+                false,
+            );
+        }
+
+        if pull_status == 409 && reason.as_deref() == Some("mixed_build") {
+            return make_result(
+                false,
+                "rdma",
+                Some("pull"),
+                "mixed_build",
+                msg,
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            );
+        }
+
+        if is_duplicate_409(pull_status, reason.as_deref(), &msg) {
+            return make_result(
+                false,
+                "rdma",
+                Some("pull"),
+                "pull_409",
+                msg,
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                true,
+            );
+        }
+
+        if matches!(pull_status, 404 | 501 | 503) && reason.as_deref() != Some("cache_miss") {
+            return make_result(
+                false,
+                "rdma",
+                Some("pull"),
+                &format!("pull_{pull_status}"),
+                msg,
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                false,
+                false,
+                false,
+            );
+        }
+
+        make_result(
+            false,
+            "rdma",
+            Some("pull"),
+            &format!("pull_{pull_status}"),
+            msg,
+            0,
+            Some(offer_ms),
+            None,
+            None,
+            elapsed_ms(t0),
+            true,
+            false,
+            false,
+        )
+    }
+}
+
+struct ChannelBody {
+    rx: mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>,
+}
+
+impl http_body::Body for ChannelBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+/// Relay HTTP KV-cache transfer porting `ds41-router.py` `run_peer_fetch` with 2 MB buffers
+/// and concurrent early-status detection via `tokio::select!`.
+pub struct RelayTransport {
+    internal: Option<Arc<dyn InternalApi>>,
+    min_bytes_per_s: u64,
+    on_backend_failed: Option<BackendFailureHook>,
+}
+
+impl RelayTransport {
+    pub fn new(internal: Option<Arc<dyn InternalApi>>, min_bytes_per_s: u64) -> Self {
+        Self {
+            internal,
+            min_bytes_per_s,
+            on_backend_failed: None,
+        }
+    }
+
+    pub fn with_failure_hook(mut self, hook: BackendFailureHook) -> Self {
+        self.on_backend_failed = Some(hook);
+        self
+    }
+
+    fn mark_failed(&self, backend_name: &str) {
+        if let Some(ref cb) = self.on_backend_failed {
+            cb(backend_name);
+        }
+    }
+}
+
+fn append_auth_headers(
+    mut builder: http::request::Builder,
+    auth_headers: &HeaderMap,
+) -> http::request::Builder {
+    for (name, val) in auth_headers {
+        let lower = name.as_str().to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailers"
+                | "transfer-encoding"
+                | "upgrade"
+                | "host"
+                | "content-length"
+                | "content-type"
+                | "x-cache-export"
+                | "x-session-key"
+                | "x-cache-deadline-ms"
+                | "x-cache-import-peak"
+                | "x-ds41-pin-group"
+        ) {
+            continue;
+        }
+        builder = builder.header(name.clone(), val.clone());
+    }
+    builder
+}
+
+async fn read_body_limited(
+    body: hyper::body::Incoming,
+    limit: usize,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>, &'static str> {
+    let mut body = body;
+    let mut out = Vec::new();
+    while out.len() < limit {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err("timeout");
+        }
+        let rem = deadline.saturating_duration_since(now);
+        match tokio::time::timeout(rem, body.frame()).await {
+            Ok(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    let take = (limit - out.len()).min(data.len());
+                    out.extend_from_slice(&data[..take]);
+                }
+            }
+            Ok(Some(Err(_))) => return Err("io"),
+            Ok(None) => break,
+            Err(_) => return Err("timeout"),
+        }
+    }
+    Ok(out)
+}
+
+fn import_error_result(
+    status: u16,
+    body_bytes: &[u8],
+    relayed: u64,
+    export_ms: f64,
+    relay_ms: f64,
+    import_ms: Option<f64>,
+    t0: Instant,
+) -> PeerFetchResult {
+    let (reason, msg) = extract_error_reason_and_message(body_bytes);
+    let mem = is_memory_refusal_response(status, reason.as_deref(), &msg, body_bytes);
+    let dup = is_duplicate_409(status, reason.as_deref(), &msg);
+    make_result(
+        false,
+        "relay",
+        Some("import"),
+        &format!("import_{status}"),
+        msg,
+        relayed,
+        Some(export_ms),
+        Some(relay_ms),
+        import_ms,
+        elapsed_ms(t0),
+        true,
+        mem,
+        dup,
+    )
+}
+
+#[async_trait]
+impl CacheTransport for RelayTransport {
+    fn name(&self) -> &'static str {
+        "relay"
+    }
+
+    async fn transfer(
+        &self,
+        src: &BackendSpec,
+        dst: &BackendSpec,
+        session_key: &str,
+        auth_headers: &HeaderMap,
+        mut deadline: tokio::time::Instant,
+    ) -> PeerFetchResult {
+        let t0 = Instant::now();
+
+        // 1. Fresh build_id check before export (when internal client configured).
+        let mut expected_build: Option<String> = None;
+        if let Some(ref internal) = self.internal {
+            match check_fresh_builds(internal.as_ref(), src, dst, deadline, None, false).await {
+                Ok(g) => expected_build = Some(g.build_id),
+                Err(BuildCheckError::Connect) => {
+                    self.mark_failed(&src.name);
+                    return make_result(
+                        false,
+                        "relay",
+                        Some("export"),
+                        "export_connect_error",
+                        String::new(),
+                        0,
+                        Some(elapsed_ms(t0)),
+                        None,
+                        None,
+                        elapsed_ms(t0),
+                        true,
+                        false,
+                        false,
+                    );
+                }
+                Err(BuildCheckError::Timeout) => {
+                    return make_result(
+                        false,
+                        "relay",
+                        Some("export"),
+                        "export_timeout",
+                        "fetch deadline exceeded".to_string(),
+                        0,
+                        Some(elapsed_ms(t0)),
+                        None,
+                        None,
+                        elapsed_ms(t0),
+                        true,
+                        false,
+                        false,
+                    );
+                }
+                Err(BuildCheckError::MixedBuild { msg }) => {
+                    return make_result(
+                        false,
+                        "relay",
+                        Some("export"),
+                        "mixed_build",
+                        msg,
+                        0,
+                        None,
+                        None,
+                        None,
+                        elapsed_ms(t0),
+                        true,
+                        false,
+                        false,
+                    );
+                }
+                Err(BuildCheckError::Unsupported)
+                | Err(BuildCheckError::Tp4Active { msg: _ }) => {
+                    let msg = format!("mixed build: {} unknown, {} unknown", src.name, dst.name);
+                    return make_result(
+                        false,
+                        "relay",
+                        Some("export"),
+                        "mixed_build",
+                        msg,
+                        0,
+                        None,
+                        None,
+                        None,
+                        elapsed_ms(t0),
+                        true,
+                        false,
+                        false,
+                    );
+                }
+            }
+        }
+
+        // 2. Open export on src: POST /v1/chat/completions (X-Cache-Export: 1).
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return make_result(
+                false,
+                "relay",
+                Some("export"),
+                "export_timeout",
+                "fetch deadline exceeded".to_string(),
+                0,
+                Some(elapsed_ms(t0)),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            );
+        }
+        let src_addr = src.addr();
+        let conn_timeout = CONNECT_TIMEOUT.min(deadline.saturating_duration_since(now));
+        let src_stream = match tokio::time::timeout(conn_timeout, TcpStream::connect(&src_addr)).await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(_)) => {
+                self.mark_failed(&src.name);
+                return make_result(
+                    false,
+                    "relay",
+                    Some("export"),
+                    "export_connect_error",
+                    String::new(),
+                    0,
+                    Some(elapsed_ms(t0)),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(_) => {
+                self.mark_failed(&src.name);
+                return make_result(
+                    false,
+                    "relay",
+                    Some("export"),
+                    "export_timeout",
+                    "export connect timeout".to_string(),
+                    0,
+                    Some(elapsed_ms(t0)),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+        };
+
+        let (mut src_sender, src_conn) = match http1::handshake(TokioIo::new(src_stream)).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                return make_result(
+                    false,
+                    "relay",
+                    Some("export"),
+                    "export_error",
+                    e.to_string(),
+                    0,
+                    Some(elapsed_ms(t0)),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+        };
+        tokio::spawn(async move {
+            let _ = src_conn.await;
+        });
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return make_result(
+                false,
+                "relay",
+                Some("export"),
+                "export_timeout",
+                "fetch deadline exceeded".to_string(),
+                0,
+                Some(elapsed_ms(t0)),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            );
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let export_deadline_ms = (rem.as_millis() as u64).max(1);
+        let export_body = Bytes::from_static(b"{}");
+        let mut req_builder = Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("Host", &src_addr)
+            .header("Content-Type", "application/json")
+            .header("Content-Length", export_body.len())
+            .header("X-Cache-Export", "1")
+            .header("X-Session-Key", session_key)
+            .header("X-Cache-Deadline-Ms", export_deadline_ms.to_string())
+            .header("Connection", "close");
+        req_builder = append_auth_headers(req_builder, auth_headers);
+        let export_req = match req_builder.body(Full::new(export_body)) {
+            Ok(r) => r,
+            Err(e) => {
+                return make_result(
+                    false,
+                    "relay",
+                    Some("export"),
+                    "export_error",
+                    e.to_string(),
+                    0,
+                    Some(elapsed_ms(t0)),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+        };
+
+        let src_resp = match tokio::time::timeout(rem, src_sender.send_request(export_req)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                return make_result(
+                    false,
+                    "relay",
+                    Some("export"),
+                    "export_error",
+                    e.to_string(),
+                    0,
+                    Some(elapsed_ms(t0)),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(_) => {
+                return make_result(
+                    false,
+                    "relay",
+                    Some("export"),
+                    "export_timeout",
+                    "export response timeout".to_string(),
+                    0,
+                    Some(elapsed_ms(t0)),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+        };
+
+        let export_ms = elapsed_ms(t0);
+        let export_status = src_resp.status().as_u16();
+        let import_peak = positive_decimal_header(
+            src_resp
+                .headers()
+                .get("x-cache-import-peak")
+                .and_then(|v| v.to_str().ok()),
+        );
+        let content_len = src_resp
+            .headers()
+            .get(http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+
+        if export_status != 200 {
+            let body = read_body_limited(src_resp.into_body(), 65536, deadline)
+                .await
+                .unwrap_or_default();
+            let (_, msg) = extract_error_reason_and_message(&body);
+            return make_result(
+                false,
+                "relay",
+                Some("export"),
+                &format!("export_{export_status}"),
+                msg,
+                0,
+                Some(export_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            );
+        }
+
+        let Some(export_len) = content_len.filter(|&n| n > 0) else {
+            return make_result(
+                false,
+                "relay",
+                Some("export"),
+                "export_bad_length",
+                "missing or zero Content-Length".to_string(),
+                0,
+                Some(export_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            );
+        };
+
+        // Scale transfer deadline by payload size.
+        if self.min_bytes_per_s > 0 {
+            deadline += Duration::from_secs_f64(export_len as f64 / self.min_bytes_per_s as f64);
+        }
+
+        // 3. Fresh build_id check before import.
+        if let (Some(ref internal), Some(ref exp_id)) = (&self.internal, &expected_build) {
+            match check_fresh_builds(
+                internal.as_ref(),
+                src,
+                dst,
+                deadline,
+                Some(exp_id.as_str()),
+                false,
+            )
+            .await
+            {
+                Ok(_) => {}
+                Err(BuildCheckError::Connect) => {
+                    self.mark_failed(&src.name);
+                    return make_result(
+                        false,
+                        "relay",
+                        Some("export"),
+                        "export_connect_error",
+                        String::new(),
+                        0,
+                        Some(export_ms),
+                        None,
+                        None,
+                        elapsed_ms(t0),
+                        true,
+                        false,
+                        false,
+                    );
+                }
+                Err(BuildCheckError::Timeout) => {
+                    return make_result(
+                        false,
+                        "relay",
+                        Some("import"),
+                        "import_timeout",
+                        "fetch deadline exceeded".to_string(),
+                        0,
+                        Some(export_ms),
+                        None,
+                        None,
+                        elapsed_ms(t0),
+                        true,
+                        false,
+                        false,
+                    );
+                }
+                Err(BuildCheckError::MixedBuild { msg }) => {
+                    return make_result(
+                        false,
+                        "relay",
+                        Some("import"),
+                        "mixed_build",
+                        msg,
+                        0,
+                        Some(export_ms),
+                        None,
+                        None,
+                        elapsed_ms(t0),
+                        true,
+                        false,
+                        false,
+                    );
+                }
+                Err(BuildCheckError::Unsupported) | Err(BuildCheckError::Tp4Active { .. }) => {
+                    return make_result(
+                        false,
+                        "relay",
+                        Some("import"),
+                        "mixed_build",
+                        "mode poll failed before import".to_string(),
+                        0,
+                        Some(export_ms),
+                        None,
+                        None,
+                        elapsed_ms(t0),
+                        true,
+                        false,
+                        false,
+                    );
+                }
+            }
+        }
+
+        // 4. Open import on dst: POST /v1/cache/import.
+        let t_relay = Instant::now();
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return make_result(
+                false,
+                "relay",
+                Some("import"),
+                "import_timeout",
+                "fetch deadline exceeded".to_string(),
+                0,
+                Some(export_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            );
+        }
+        let dst_addr = dst.addr();
+        let dst_conn_timeout = CONNECT_TIMEOUT.min(deadline.saturating_duration_since(now));
+        let dst_stream =
+            match tokio::time::timeout(dst_conn_timeout, TcpStream::connect(&dst_addr)).await {
+                Ok(Ok(s)) => s,
+                Ok(Err(_)) => {
+                    self.mark_failed(&dst.name);
+                    return make_result(
+                        false,
+                        "relay",
+                        Some("import"),
+                        "import_connect_error",
+                        String::new(),
+                        0,
+                        Some(export_ms),
+                        None,
+                        None,
+                        elapsed_ms(t0),
+                        true,
+                        false,
+                        false,
+                    );
+                }
+                Err(_) => {
+                    self.mark_failed(&dst.name);
+                    return make_result(
+                        false,
+                        "relay",
+                        Some("import"),
+                        "import_timeout",
+                        "import connect timeout".to_string(),
+                        0,
+                        Some(export_ms),
+                        None,
+                        None,
+                        elapsed_ms(t0),
+                        true,
+                        false,
+                        false,
+                    );
+                }
+            };
+
+        let (mut dst_sender, dst_conn) = match http1::handshake(TokioIo::new(dst_stream)).await {
+            Ok(pair) => pair,
+            Err(e) => {
+                return make_result(
+                    false,
+                    "relay",
+                    Some("import"),
+                    "import_error",
+                    e.to_string(),
+                    0,
+                    Some(export_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+        };
+        tokio::spawn(async move {
+            let _ = dst_conn.await;
+        });
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return make_result(
+                false,
+                "relay",
+                Some("import"),
+                "import_timeout",
+                "fetch deadline exceeded".to_string(),
+                0,
+                Some(export_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            );
+        }
+        let import_deadline_ms = (deadline.saturating_duration_since(now).as_millis() as u64).max(1);
+        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+
+        let mut imp_builder = Request::builder()
+            .method("POST")
+            .uri("/v1/cache/import")
+            .header("Host", &dst_addr)
+            .header("Content-Type", "application/octet-stream")
+            .header("Content-Length", export_len.to_string())
+            .header("X-Cache-Deadline-Ms", import_deadline_ms.to_string())
+            .header("X-Session-Key", session_key)
+            .header("Connection", "close");
+        if let Some(ref peak) = import_peak {
+            imp_builder = imp_builder.header("X-Cache-Import-Peak", peak);
+        }
+        imp_builder = append_auth_headers(imp_builder, auth_headers);
+        let imp_req = match imp_builder.body(ChannelBody { rx }) {
+            Ok(r) => r,
+            Err(e) => {
+                return make_result(
+                    false,
+                    "relay",
+                    Some("import"),
+                    "import_error",
+                    e.to_string(),
+                    0,
+                    Some(export_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+        };
+
+        let resp_fut = dst_sender.send_request(imp_req);
+        tokio::pin!(resp_fut);
+
+        // 5. Stream src -> dst in 2 MB chunks while concurrently checking early dst response!
+        let mut src_body = src_resp.into_body();
+        let mut buf = BytesMut::with_capacity(RELAY_BUF_BYTES.min(export_len as usize));
+        let mut relayed: u64 = 0;
+
+        loop {
+            let sleep = tokio::time::sleep_until(deadline);
+            tokio::pin!(sleep);
+
+            tokio::select! {
+                biased;
+                early = &mut resp_fut => {
+                    let relay_ms = elapsed_ms(t_relay);
+                    match early {
+                        Ok(resp) => {
+                            let status = resp.status().as_u16();
+                            let body = read_body_limited(resp.into_body(), 65536, deadline)
+                                .await
+                                .unwrap_or_default();
+                            if status == 200 && relayed >= export_len {
+                                return make_result(
+                                    true,
+                                    "relay",
+                                    None,
+                                    "imported",
+                                    String::new(),
+                                    relayed,
+                                    Some(export_ms),
+                                    Some(relay_ms),
+                                    Some(0.0),
+                                    elapsed_ms(t0),
+                                    false,
+                                    false,
+                                    false,
+                                );
+                            }
+                            return import_error_result(status, &body, relayed, export_ms, relay_ms, None, t0);
+                        }
+                        Err(e) => {
+                            return make_result(
+                                false,
+                                "relay",
+                                Some("import"),
+                                "import_error",
+                                e.to_string(),
+                                relayed,
+                                Some(export_ms),
+                                Some(relay_ms),
+                                None,
+                                elapsed_ms(t0),
+                                true,
+                                false,
+                                false,
+                            );
+                        }
+                    }
+                }
+                _ = &mut sleep => {
+                    return make_result(
+                        false,
+                        "relay",
+                        Some("relay"),
+                        "relay_timeout",
+                        "relay deadline exceeded".to_string(),
+                        relayed,
+                        Some(export_ms),
+                        Some(elapsed_ms(t_relay)),
+                        None,
+                        elapsed_ms(t0),
+                        true,
+                        false,
+                        false,
+                    );
+                }
+                frame_opt = src_body.frame() => {
+                    match frame_opt {
+                        Some(Ok(frame)) => {
+                            if let Some(data) = frame.data_ref() {
+                                if !data.is_empty() {
+                                    let mut slice = data.as_ref();
+                                    while !slice.is_empty() {
+                                        let space = RELAY_BUF_BYTES.saturating_sub(buf.len());
+                                        let take = space.min(slice.len());
+                                        buf.put_slice(&slice[..take]);
+                                        slice = &slice[take..];
+
+                                        if buf.len() >= RELAY_BUF_BYTES {
+                                            let chunk = buf.split().freeze();
+                                            let chunk_len = chunk.len() as u64;
+                                            if let Some(err_res) = send_chunk_or_early(
+                                                &tx,
+                                                &mut resp_fut,
+                                                chunk,
+                                                deadline,
+                                                relayed,
+                                                export_ms,
+                                                t_relay,
+                                                t0,
+                                            )
+                                            .await
+                                            {
+                                                return err_res;
+                                            }
+                                            relayed += chunk_len;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some(Err(e)) => {
+                            let outcome = if is_short_body_error(&e) {
+                                "relay_short"
+                            } else {
+                                "relay_error"
+                            };
+                            return make_result(
+                                false,
+                                "relay",
+                                Some("relay"),
+                                outcome,
+                                e.to_string(),
+                                relayed,
+                                Some(export_ms),
+                                Some(elapsed_ms(t_relay)),
+                                None,
+                                elapsed_ms(t0),
+                                true,
+                                false,
+                                false,
+                            );
+                        }
+                        None => {
+                            // EOF on src. Flush remaining buffer if any.
+                            if !buf.is_empty() {
+                                let chunk = buf.split().freeze();
+                                let chunk_len = chunk.len() as u64;
+                                if let Some(err_res) = send_chunk_or_early(
+                                    &tx,
+                                    &mut resp_fut,
+                                    chunk,
+                                    deadline,
+                                    relayed,
+                                    export_ms,
+                                    t_relay,
+                                    t0,
+                                )
+                                .await
+                                {
+                                    return err_res;
+                                }
+                                relayed += chunk_len;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let relay_ms = elapsed_ms(t_relay);
+        if relayed < export_len {
+            return make_result(
+                false,
+                "relay",
+                Some("relay"),
+                "relay_short",
+                format!("short export body: relayed {relayed} < {export_len}"),
+                relayed,
+                Some(export_ms),
+                Some(relay_ms),
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            );
+        }
+
+        // Close sender so dst knows body is complete, then await final import status.
+        drop(tx);
+        let t_import = Instant::now();
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return make_result(
+                false,
+                "relay",
+                Some("import"),
+                "import_timeout",
+                "import deadline exceeded".to_string(),
+                relayed,
+                Some(export_ms),
+                Some(relay_ms),
+                Some(elapsed_ms(t_import)),
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            );
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let resp = match tokio::time::timeout(rem, &mut resp_fut).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                return make_result(
+                    false,
+                    "relay",
+                    Some("import"),
+                    "import_error",
+                    e.to_string(),
+                    relayed,
+                    Some(export_ms),
+                    Some(relay_ms),
+                    Some(elapsed_ms(t_import)),
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(_) => {
+                return make_result(
+                    false,
+                    "relay",
+                    Some("import"),
+                    "import_timeout",
+                    "import response timeout".to_string(),
+                    relayed,
+                    Some(export_ms),
+                    Some(relay_ms),
+                    Some(elapsed_ms(t_import)),
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+        };
+
+        let status = resp.status().as_u16();
+        let body = match read_body_limited(resp.into_body(), 65536, deadline).await {
+            Ok(b) => b,
+            Err("timeout") => {
+                return make_result(
+                    false,
+                    "relay",
+                    Some("import"),
+                    "import_timeout",
+                    "import body timeout".to_string(),
+                    relayed,
+                    Some(export_ms),
+                    Some(relay_ms),
+                    Some(elapsed_ms(t_import)),
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(_) => {
+                return make_result(
+                    false,
+                    "relay",
+                    Some("import"),
+                    "import_error",
+                    "import body read error".to_string(),
+                    relayed,
+                    Some(export_ms),
+                    Some(relay_ms),
+                    Some(elapsed_ms(t_import)),
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+        };
+        let import_ms = elapsed_ms(t_import);
+
+        if status != 200 {
+            return import_error_result(
+                status,
+                &body,
+                relayed,
+                export_ms,
+                relay_ms,
+                Some(import_ms),
+                t0,
+            );
+        }
+
+        make_result(
+            true,
+            "relay",
+            None,
+            "imported",
+            String::new(),
+            relayed,
+            Some(export_ms),
+            Some(relay_ms),
+            Some(import_ms),
+            elapsed_ms(t0),
+            false,
+            false,
+            false,
+        )
+    }
+}
+
+fn is_short_body_error(err: &hyper::Error) -> bool {
+    if err.is_incomplete_message() {
+        return true;
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
+    while let Some(src) = cur {
+        if let Some(io_err) = src.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::UnexpectedEof {
+                return true;
+            }
+        }
+        cur = src.source();
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_chunk_or_early<F>(
+    tx: &mpsc::Sender<Result<Frame<Bytes>, std::io::Error>>,
+    resp_fut: &mut Pin<&mut F>,
+    chunk: Bytes,
+    deadline: tokio::time::Instant,
+    relayed: u64,
+    export_ms: f64,
+    t_relay: Instant,
+    t0: Instant,
+) -> Option<PeerFetchResult>
+where
+    F: std::future::Future<Output = Result<hyper::Response<hyper::body::Incoming>, hyper::Error>>,
+{
+    let send_fut = tx.send(Ok(Frame::data(chunk)));
+    let sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(send_fut, sleep);
+
+    tokio::select! {
+        biased;
+        early = &mut *resp_fut => {
+            let relay_ms = elapsed_ms(t_relay);
+            match early {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    let body = read_body_limited(resp.into_body(), 65536, deadline)
+                        .await
+                        .unwrap_or_default();
+                    Some(import_error_result(status, &body, relayed, export_ms, relay_ms, None, t0))
+                }
+                Err(e) => Some(make_result(
+                    false,
+                    "relay",
+                    Some("import"),
+                    "import_error",
+                    e.to_string(),
+                    relayed,
+                    Some(export_ms),
+                    Some(relay_ms),
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                )),
+            }
+        }
+        _ = &mut sleep => {
+            Some(make_result(
+                false,
+                "relay",
+                Some("import"),
+                "import_timeout",
+                "import send deadline exceeded".to_string(),
+                relayed,
+                Some(export_ms),
+                Some(elapsed_ms(t_relay)),
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            ))
+        }
+        send_res = &mut send_fut => {
+            if send_res.is_err() {
+                let relay_ms = elapsed_ms(t_relay);
+                // Channel closed because dst connection terminated; check if early response arrived.
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now()).min(Duration::from_millis(500));
+                if let Ok(Ok(resp)) = tokio::time::timeout(rem, &mut *resp_fut).await {
+                    let status = resp.status().as_u16();
+                    let body = read_body_limited(resp.into_body(), 65536, deadline)
+                        .await
+                        .unwrap_or_default();
+                    return Some(import_error_result(status, &body, relayed, export_ms, relay_ms, None, t0));
+                }
+                return Some(make_result(
+                    false,
+                    "relay",
+                    Some("import"),
+                    "import_error",
+                    "import stream closed".to_string(),
+                    relayed,
+                    Some(export_ms),
+                    Some(relay_ms),
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                ));
+            }
+            None
+        }
+    }
+}
+
+/// 2-tier transport ladder (`rdma` -> `relay` only on non-terminal RDMA unavailability in `Auto` mode).
+pub struct AutoTransport {
+    mode: TransportMode,
+    rdma: RdmaTransport,
+    relay: RelayTransport,
+}
+
+impl AutoTransport {
+    pub fn new(mode: TransportMode, rdma: RdmaTransport, relay: RelayTransport) -> Self {
+        Self { mode, rdma, relay }
+    }
+
+    pub fn from_config(
+        cfg: &PeerFetchConfig,
+        rdma_links: Vec<RdmaLinkConfig>,
+        internal: Option<Arc<dyn InternalApi>>,
+    ) -> Self {
+        let rdma = RdmaTransport::new(rdma_links, internal.clone(), cfg.offer_grace_ms);
+        let relay = RelayTransport::new(internal, cfg.min_bytes_per_s);
+        Self::new(cfg.transport, rdma, relay)
+    }
+
+    pub async fn transfer_with_meta(
+        &self,
+        src: &BackendSpec,
+        dst: &BackendSpec,
+        session_key: &str,
+        auth_headers: &HeaderMap,
+        deadline: tokio::time::Instant,
+    ) -> (PeerFetchResult, bool) {
+        match self.mode {
+            TransportMode::Relay => (
+                self.relay
+                    .transfer(src, dst, session_key, auth_headers, deadline)
+                    .await,
+                false,
+            ),
+            TransportMode::Rdma => (
+                self.rdma
+                    .transfer(src, dst, session_key, auth_headers, deadline)
+                    .await,
+                false,
+            ),
+            TransportMode::Auto => {
+                let rdma_res = self
+                    .rdma
+                    .transfer(src, dst, session_key, auth_headers, deadline)
+                    .await;
+                if rdma_res.ok || rdma_res.terminal {
+                    return (rdma_res, false);
+                }
+                let relay_res = self
+                    .relay
+                    .transfer(src, dst, session_key, auth_headers, deadline)
+                    .await;
+                (relay_res, true)
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl CacheTransport for AutoTransport {
+    fn name(&self) -> &'static str {
+        match self.mode {
+            TransportMode::Auto => "auto",
+            TransportMode::Rdma => "rdma",
+            TransportMode::Relay => "relay",
+        }
+    }
+
+    async fn transfer(
+        &self,
+        src: &BackendSpec,
+        dst: &BackendSpec,
+        session_key: &str,
+        auth_headers: &HeaderMap,
+        deadline: tokio::time::Instant,
+    ) -> PeerFetchResult {
+        self.transfer_with_meta(src, dst, session_key, auth_headers, deadline)
+            .await
+            .0
+    }
+}
+
+/// Optional hook for holding `Backend.inflight` across the entire transfer including Step 3 unpin.
+pub trait InflightTracker: Send + Sync {
+    fn acquire(&self, backend_name: &str);
+    fn release(&self, backend_name: &str);
+}
+
+struct InflightGuard {
+    tracker: Option<Arc<dyn InflightTracker>>,
+    backends: Vec<String>,
+}
+
+impl InflightGuard {
+    fn acquire(tracker: Option<&Arc<dyn InflightTracker>>, names: &[&str]) -> Self {
+        let mut acquired = Vec::new();
+        if let Some(t) = tracker {
+            for &name in names {
+                t.acquire(name);
+                acquired.push(name.to_string());
+            }
+        }
+        Self {
+            tracker: tracker.cloned(),
+            backends: acquired,
+        }
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        if let Some(ref t) = self.tracker {
+            for name in &self.backends {
+                t.release(name);
+            }
+        }
+    }
+}
+
+/// Result for a follower or leader calling `PeerFetchCoordinator`.
+#[derive(Debug, Clone)]
+pub enum FetchOutcome {
+    Leader(PeerFetchResult),
+    WaitedImported(PeerFetchResult),
+    WaitedFailed { stage: String, result: PeerFetchResult },
+    WaitedTimeout,
+}
+
+impl FetchOutcome {
+    pub fn is_imported(&self) -> bool {
+        match self {
+            FetchOutcome::Leader(r) | FetchOutcome::WaitedImported(r) => r.ok,
+            _ => false,
+        }
+    }
+
+    pub fn result(&self) -> Option<&PeerFetchResult> {
+        match self {
+            FetchOutcome::Leader(r)
+            | FetchOutcome::WaitedImported(r)
+            | FetchOutcome::WaitedFailed { result: r, .. } => Some(r),
+            FetchOutcome::WaitedTimeout => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct LastTransferStats {
+    src: String,
+    dst: String,
+    transport: String,
+    bytes: u64,
+    gb_per_s: Option<f64>,
+    stage_ms: Value,
+    outcome: String,
+}
+
+#[derive(Default)]
+struct PeerFetchTelemetry {
+    bytes_with_duration: u64,
+    secs_total: f64,
+    last: Option<LastTransferStats>,
+}
+
+fn compute_transfer_rates(bytes: u64, secs: f64) -> (Option<f64>, Option<f64>) {
+    if bytes == 0 || secs <= 0.0 {
+        return (None, None);
+    }
+    let bps = bytes as f64 / secs;
+    let gbps = (bytes as f64 / (1024.0 * 1024.0 * 1024.0)) / secs;
+    let bps_rounded = (bps * 100.0).round() / 100.0;
+    let gbps_rounded = (gbps * 1_000_000.0).round() / 1_000_000.0;
+    (
+        Some(if bps_rounded > 0.0 { bps_rounded } else { bps }),
+        Some(if gbps_rounded > 0.0 { gbps_rounded } else { gbps }),
+    )
+}
+
+#[derive(Default)]
+struct PeerFetchCounters {
+    total: AtomicU64,
+    imported: AtomicU64,
+    rdma: AtomicU64,
+    relay: AtomicU64,
+    fallback: AtomicU64,
+    failed: AtomicU64,
+    bytes_total: AtomicU64,
+    failed_by_stage: Mutex<HashMap<String, u64>>,
+    telemetry: Mutex<PeerFetchTelemetry>,
+}
+
+struct LeaderFlightCleanup {
+    key: String,
+    in_flight: Arc<Mutex<HashMap<String, watch::Sender<Option<PeerFetchResult>>>>>,
+    tx: watch::Sender<Option<PeerFetchResult>>,
+    finished: bool,
+    _inflight_guard: Arc<InflightGuard>,
+}
+
+impl Drop for LeaderFlightCleanup {
+    fn drop(&mut self) {
+        {
+            let mut guard = self.in_flight.lock().expect("in_flight mutex poisoned");
+            if let Some(existing) = guard.get(&self.key) {
+                if existing.same_channel(&self.tx) {
+                    guard.remove(&self.key);
+                }
+            }
+        }
+        if !self.finished {
+            let _ = self.tx.send(Some(make_result(
+                false,
+                "cancelled",
+                Some("export"),
+                "cancelled",
+                "leader fetch cancelled".to_string(),
+                0,
+                None,
+                None,
+                None,
+                0.0,
+                true,
+                false,
+                false,
+            )));
+        }
+    }
+}
+
+/// Single-flight per-key coordinator using `tokio::sync::watch` and tracking `/stats.json["cluster"]["peer_fetch"]`.
+pub struct PeerFetchCoordinator {
+    transport: Arc<AutoTransport>,
+    timeout_s: f64,
+    in_flight: Arc<Mutex<HashMap<String, watch::Sender<Option<PeerFetchResult>>>>>,
+    inflight_tracker: Option<Arc<dyn InflightTracker>>,
+    counters: PeerFetchCounters,
+    log_fn: Option<PeerFetchLogFn>,
+}
+
+impl PeerFetchCoordinator {
+    pub fn new(transport: Arc<AutoTransport>, timeout_s: f64) -> Self {
+        Self {
+            transport,
+            timeout_s,
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            inflight_tracker: None,
+            counters: PeerFetchCounters::default(),
+            log_fn: None,
+        }
+    }
+
+    pub fn with_inflight_tracker(mut self, tracker: Arc<dyn InflightTracker>) -> Self {
+        self.inflight_tracker = Some(tracker);
+        self
+    }
+
+    pub fn with_log_fn(mut self, log_fn: PeerFetchLogFn) -> Self {
+        self.log_fn = Some(log_fn);
+        self
+    }
+
+    /// Execute a single-flight transfer for `key` (`session_key` sent on wire) or join an active leader.
+    ///
+    /// When `hold_dst` is false (request-path), `src` inflight is acquired for the duration of the fetch;
+    /// when `hold_dst` is true (`Mover`), both `src` and `dst` inflight are acquired.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn fetch_or_wait(
+        &self,
+        key: &str,
+        session_key: &str,
+        src: &BackendSpec,
+        dst: &BackendSpec,
+        auth_headers: &HeaderMap,
+        timeout_override: Option<Duration>,
+        hold_dst: bool,
+    ) -> FetchOutcome {
+        let maybe_wait_rx = {
+            let mut guard = self.in_flight.lock().expect("in_flight mutex poisoned");
+            if let Some(tx) = guard.get(key) {
+                Some(tx.subscribe())
+            } else {
+                let (tx, _rx) = watch::channel(None);
+                guard.insert(key.to_string(), tx);
+                None
+            }
+        };
+
+        if let Some(mut rx) = maybe_wait_rx {
+            let cap = fetch_wait_cap(
+                timeout_override
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(self.timeout_s),
+            );
+            let wait_res = tokio::time::timeout(cap, rx.wait_for(|v| v.is_some())).await;
+            return match wait_res {
+                Ok(Ok(val_ref)) => {
+                    let res = val_ref.as_ref().expect("wait_for guarantees Some").clone();
+                    if res.ok {
+                        FetchOutcome::WaitedImported(res)
+                    } else {
+                        let stage = res.stage.clone().unwrap_or_else(|| "export".to_string());
+                        FetchOutcome::WaitedFailed { stage, result: res }
+                    }
+                }
+                Ok(Err(_)) | Err(_) => FetchOutcome::WaitedTimeout,
+            };
+        }
+
+        // Leader path.
+        let tx = {
+            let guard = self.in_flight.lock().expect("in_flight mutex poisoned");
+            guard
+                .get(key)
+                .cloned()
+                .expect("leader tx must exist in in_flight")
+        };
+
+        let inflight_guard = Arc::new(if hold_dst {
+            InflightGuard::acquire(self.inflight_tracker.as_ref(), &[&src.name, &dst.name])
+        } else {
+            InflightGuard::acquire(self.inflight_tracker.as_ref(), &[&src.name])
+        });
+
+        let mut cleanup = LeaderFlightCleanup {
+            key: key.to_string(),
+            in_flight: Arc::clone(&self.in_flight),
+            tx: tx.clone(),
+            finished: false,
+            _inflight_guard: Arc::clone(&inflight_guard),
+        };
+
+        self.counters.total.fetch_add(1, Ordering::Relaxed);
+        let dur = timeout_override.unwrap_or_else(|| Duration::from_secs_f64(self.timeout_s));
+        let deadline = tokio::time::Instant::now() + dur;
+        let wall_t0 = Instant::now();
+
+        let hold: Arc<dyn std::any::Any + Send + Sync> = inflight_guard;
+        let (res, fell_back) = INFLIGHT_HOLD
+            .scope(
+                hold,
+                self.transport
+                    .transfer_with_meta(src, dst, session_key, auth_headers, deadline),
+            )
+            .await;
+        let wall_secs = wall_t0.elapsed().as_secs_f64();
+
+        if fell_back {
+            self.counters.fallback.fetch_add(1, Ordering::Relaxed);
+        }
+        if res.ok {
+            self.counters.imported.fetch_add(1, Ordering::Relaxed);
+            self.counters
+                .bytes_total
+                .fetch_add(res.bytes, Ordering::Relaxed);
+            if res.transport == "rdma" {
+                self.counters.rdma.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.counters.relay.fetch_add(1, Ordering::Relaxed);
+            }
+        } else {
+            self.counters.failed.fetch_add(1, Ordering::Relaxed);
+            let stage = res.stage.as_deref().unwrap_or("export");
+            let mut stages = self
+                .counters
+                .failed_by_stage
+                .lock()
+                .expect("failed_by_stage mutex poisoned");
+            *stages.entry(stage.to_string()).or_insert(0) += 1;
+        }
+
+        let transfer_secs = if res.total_ms > 0.0 {
+            res.total_ms / 1000.0
+        } else {
+            wall_secs.max(1e-6)
+        };
+        let (_, last_gb_per_s) = compute_transfer_rates(res.bytes, transfer_secs);
+        let stage_ms = json!({
+            "offer": res.offer_ms,
+            "transfer": res.transfer_ms,
+            "attach": res.attach_ms,
+            "total": res.total_ms,
+        });
+        {
+            let mut tel = self
+                .counters
+                .telemetry
+                .lock()
+                .expect("telemetry mutex poisoned");
+            if res.ok && res.bytes > 0 {
+                tel.bytes_with_duration = tel.bytes_with_duration.saturating_add(res.bytes);
+                tel.secs_total += transfer_secs;
+            }
+            tel.last = Some(LastTransferStats {
+                src: src.name.clone(),
+                dst: dst.name.clone(),
+                transport: res.transport.clone(),
+                bytes: res.bytes,
+                gb_per_s: last_gb_per_s,
+                stage_ms,
+                outcome: res.outcome.clone(),
+            });
+        }
+
+        self.emit_log(key, src, dst, &res);
+
+        // Publish result to waiters, then drop cleanup (which removes key & releases inflight).
+        cleanup.finished = true;
+        let _ = tx.send(Some(res.clone()));
+        drop(cleanup);
+
+        FetchOutcome::Leader(res)
+    }
+
+    fn emit_log(&self, key: &str, src: &BackendSpec, dst: &BackendSpec, res: &PeerFetchResult) {
+        let Some(ref log_fn) = self.log_fn else {
+            return;
+        };
+        let gb_per_s = if res.bytes > 0 && res.total_ms > 0.0 {
+            let secs = res.total_ms / 1000.0;
+            Some(((res.bytes as f64 / (1024.0 * 1024.0 * 1024.0)) / secs * 1000.0).round() / 1000.0)
+        } else {
+            None
+        };
+        let stage_ms = json!({
+            "offer": res.offer_ms,
+            "transfer": res.transfer_ms,
+            "attach": res.attach_ms,
+            "total": res.total_ms,
+        });
+        log_fn(json!({
+            "event": "peer_fetch",
+            "key": key,
+            "src": src.name,
+            "dst": dst.name,
+            "transport": res.transport,
+            "bytes": res.bytes,
+            "stage_ms": stage_ms,
+            "gb_per_s": gb_per_s,
+            "outcome": res.outcome,
+        }));
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.in_flight
+            .lock()
+            .expect("in_flight mutex poisoned")
+            .len()
+    }
+
+    /// Snapshot for `/stats.json["cluster"]["peer_fetch"]`.
+    pub fn stats(&self) -> Value {
+        let stage_map = {
+            let stages = self
+                .counters
+                .failed_by_stage
+                .lock()
+                .expect("failed_by_stage mutex poisoned");
+            let mut map = Map::new();
+            for (k, v) in stages.iter() {
+                map.insert(k.clone(), json!(*v));
+            }
+            map
+        };
+        let (bytes_per_s, gb_per_s, last_val) = {
+            let tel = self
+                .counters
+                .telemetry
+                .lock()
+                .expect("telemetry mutex poisoned");
+            let (bps, gbps) = compute_transfer_rates(tel.bytes_with_duration, tel.secs_total);
+            let last_val = match tel.last {
+                Some(ref last) => json!({
+                    "src": last.src,
+                    "dst": last.dst,
+                    "transport": last.transport,
+                    "bytes": last.bytes,
+                    "gb_per_s": last.gb_per_s,
+                    "stage_ms": last.stage_ms,
+                    "outcome": last.outcome,
+                }),
+                None => Value::Null,
+            };
+            (bps, gbps, last_val)
+        };
+        json!({
+            "total": self.counters.total.load(Ordering::Relaxed),
+            "imported": self.counters.imported.load(Ordering::Relaxed),
+            "rdma": self.counters.rdma.load(Ordering::Relaxed),
+            "relay": self.counters.relay.load(Ordering::Relaxed),
+            "fallback": self.counters.fallback.load(Ordering::Relaxed),
+            "failed": self.counters.failed.load(Ordering::Relaxed),
+            "bytes_total": self.counters.bytes_total.load(Ordering::Relaxed),
+            "bytes_per_s": bytes_per_s,
+            "gb_per_s": gb_per_s,
+            "active": self.active_count(),
+            "failed_by_stage": Value::Object(stage_map),
+            "last": last_val,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::convert::Infallible;
+    use std::sync::atomic::AtomicBool;
+    use http::HeaderValue;
+    use hyper::server::conn::http1 as server_http1;
+    use hyper::service::service_fn;
+    use hyper::Response;
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    #[derive(Clone)]
+    struct MockInternal {
+        key: Option<String>,
+        src_mode: Arc<Mutex<(u16, Value, Option<String>)>>,
+        dst_mode: Arc<Mutex<(u16, Value, Option<String>)>>,
+        src_name: String,
+    }
+
+    impl MockInternal {
+        fn ok(build_id: &str, cache_rdma: bool, src_name: &str) -> Self {
+            let payload = json!({
+                "mode": "tp1",
+                "n": 0,
+                "high_water": 0,
+                "state": "idle",
+                "role": "none",
+                "peers": 0,
+                "in_flight": 0,
+                "stalled_ms": 0,
+                "quarantined": false,
+                "admitting": true,
+                "failure": "",
+                "failure_rank": null,
+                "progress": 0,
+                "build_id": build_id,
+                "cache_rdma": cache_rdma,
+            });
+            Self {
+                key: Some("internal-secret".to_string()),
+                src_mode: Arc::new(Mutex::new((200, payload.clone(), None))),
+                dst_mode: Arc::new(Mutex::new((200, payload, None))),
+                src_name: src_name.to_string(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl InternalApi for MockInternal {
+        async fn call(
+            &self,
+            backend: &BackendSpec,
+            _method: &str,
+            _path: &str,
+            _payload: Option<&Value>,
+            _timeout: Duration,
+        ) -> (u16, Option<Value>, Option<String>) {
+            let lock = if backend.name == self.src_name {
+                &self.src_mode
+            } else {
+                &self.dst_mode
+            };
+            let (st, val, err) = lock.lock().unwrap().clone();
+            (st, Some(val), err)
+        }
+
+        fn current_key(&self) -> Option<String> {
+            self.key.clone()
+        }
+    }
+
+    fn backend_spec(name: &str, port: u16, box_name: &str) -> BackendSpec {
+        BackendSpec {
+            name: name.to_string(),
+            url: format!("http://127.0.0.1:{port}"),
+            scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            box_name: box_name.to_string(),
+            mem_total_gb: None,
+        }
+    }
+
+    fn link_s1_s2() -> RdmaLinkConfig {
+        RdmaLinkConfig {
+            a: "studio1".to_string(),
+            a_dev: "rdma_en2".to_string(),
+            a_ip: "10.254.12.1".to_string(),
+            b: "studio2".to_string(),
+            b_dev: "rdma_en2".to_string(),
+            b_ip: "10.254.12.2".to_string(),
+        }
+    }
+
+    #[derive(Default)]
+    struct StubEvents {
+        unpins: Mutex<Vec<String>>,
+        exports: AtomicU64,
+        imports: AtomicU64,
+        rdma_pulls: AtomicU64,
+        auth_seen: Mutex<Vec<String>>,
+    }
+
+    async fn spawn_mock_backend<F, Fut>(handler: F) -> (u16, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Response<Full<Bytes>>> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req| {
+                        let h = Arc::clone(&handler);
+                        async move { Ok::<_, Infallible>(h(req).await) }
+                    });
+                    let _ = server_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    #[tokio::test]
+    async fn rdma_happy_path_offer_pull_and_clean_unpin() {
+        let src_events = Arc::new(StubEvents::default());
+        let src_ev = Arc::clone(&src_events);
+        let (src_port, src_task) = spawn_mock_backend(move |req| {
+            let ev = Arc::clone(&src_ev);
+            async move {
+                let path = req.uri().path().to_string();
+                let query = req.uri().query().unwrap_or("").to_string();
+                let auth = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                ev.auth_seen.lock().unwrap().push(auth);
+                let _ = req.into_body().collect().await;
+
+                if path == "/v1/cache/rdma/offer" {
+                    let body = json!({
+                        "transfer_id": "tx-1",
+                        "build_id": "b1",
+                        "byte_len": 4096,
+                        "import_peak": 5120,
+                        "token_count": 128,
+                        "rdma_dev": "rdma_en2",
+                        "qp_mode": "persistent",
+                        "regions": [{"addr": 4096, "rkey": 99, "len": 4096}],
+                        "expires_ms": 20000
+                    });
+                    return Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                        .unwrap();
+                }
+                if path == "/v1/cache/rdma/offer/tx-1" {
+                    ev.unpins.lock().unwrap().push(query);
+                    return Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from_static(b"{\"unpinned\":true}")))
+                        .unwrap();
+                }
+                Response::builder()
+                    .status(404)
+                    .body(Full::new(Bytes::from_static(b"{}")))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let dst_events = Arc::new(StubEvents::default());
+        let dst_ev = Arc::clone(&dst_events);
+        let (dst_port, dst_task) = spawn_mock_backend(move |req| {
+            let ev = Arc::clone(&dst_ev);
+            async move {
+                let path = req.uri().path().to_string();
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                if path == "/v1/cache/rdma/pull" {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    assert!(v.get("src_control_url").is_none());
+                    assert_eq!(v["rdma_dev"], "rdma_en2");
+                    ev.rdma_pulls.fetch_add(1, Ordering::SeqCst);
+                    return Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from_static(
+                            b"{\"status\":\"imported\",\"bytes\":4096,\"rdma_ms\":0.7,\"attach_ms\":0.2}",
+                        )))
+                        .unwrap();
+                }
+                Response::builder()
+                    .status(404)
+                    .body(Full::new(Bytes::from_static(b"{}")))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let internal: Arc<dyn InternalApi> = Arc::new(MockInternal::ok("b1", true, "S1"));
+        let transport = RdmaTransport::new(vec![link_s1_s2()], Some(internal), 5000);
+        let src = backend_spec("S1", src_port, "studio1");
+        let dst = backend_spec("S2", dst_port, "studio2");
+        let mut client_hdrs = HeaderMap::new();
+        client_hdrs.insert("authorization", HeaderValue::from_static("Bearer client-tok"));
+
+        let res = transport
+            .transfer(
+                &src,
+                &dst,
+                "sess-1",
+                &client_hdrs,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+
+        assert!(res.ok);
+        assert_eq!(res.transport, "rdma");
+        assert_eq!(res.outcome, "imported");
+        assert_eq!(res.bytes, 4096);
+        assert_eq!(dst_events.rdma_pulls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *src_events.unpins.lock().unwrap(),
+            vec!["clean=1".to_string()]
+        );
+        // Must use internal key, never client token!
+        assert!(src_events
+            .auth_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|h| h == "Bearer internal-secret"));
+
+        src_task.abort();
+        dst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rdma_terminal_outcomes_never_fall_back_to_relay() {
+        for (case_name, offer_status, offer_body, pull_status, pull_body, expect_mem) in [
+            (
+                "cache_miss",
+                404,
+                r#"{"error":{"reason":"cache_miss"}}"#,
+                200,
+                "{}",
+                false,
+            ),
+            (
+                "import_no_room",
+                200,
+                r#"{"transfer_id":"tx-1","build_id":"b1","byte_len":1024,"rdma_dev":"rdma_en2","expires_ms":10000}"#,
+                400,
+                r#"{"error":{"reason":"import_no_room"}}"#,
+                true,
+            ),
+            (
+                "mixed_build_on_pull",
+                200,
+                r#"{"transfer_id":"tx-1","build_id":"b1","byte_len":1024,"rdma_dev":"rdma_en2","expires_ms":10000}"#,
+                409,
+                r#"{"error":{"reason":"mixed_build"}}"#,
+                false,
+            ),
+        ] {
+            let src_ev = Arc::new(StubEvents::default());
+            let src_ev_c = Arc::clone(&src_ev);
+            let offer_body_s = offer_body.to_string();
+            let (src_port, src_task) = spawn_mock_backend(move |req| {
+                let ev = Arc::clone(&src_ev_c);
+                let ob = offer_body_s.clone();
+                async move {
+                    let path = req.uri().path().to_string();
+                    let _ = req.into_body().collect().await;
+                    if path == "/v1/cache/rdma/offer" {
+                        return Response::builder()
+                            .status(offer_status)
+                            .body(Full::new(Bytes::from(ob)))
+                            .unwrap();
+                    }
+                    if path.starts_with("/v1/cache/rdma/offer/") {
+                        ev.unpins.lock().unwrap().push("unpinned".to_string());
+                        return Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from_static(b"{}")))
+                            .unwrap();
+                    }
+                    // If relay were called, it would hit /v1/chat/completions!
+                    ev.exports.fetch_add(1, Ordering::SeqCst);
+                    Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from_static(b"relay-data")))
+                        .unwrap()
+                }
+            })
+            .await;
+
+            let pull_body_s = pull_body.to_string();
+            let (dst_port, dst_task) = spawn_mock_backend(move |req| {
+                let pb = pull_body_s.clone();
+                async move {
+                    let path = req.uri().path().to_string();
+                    let _ = req.into_body().collect().await;
+                    if path == "/v1/cache/rdma/pull" {
+                        return Response::builder()
+                            .status(pull_status)
+                            .body(Full::new(Bytes::from(pb)))
+                            .unwrap();
+                    }
+                    Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from_static(b"{}")))
+                        .unwrap()
+                }
+            })
+            .await;
+
+            let internal: Arc<dyn InternalApi> = Arc::new(MockInternal::ok("b1", true, "S1"));
+            let auto = AutoTransport::new(
+                TransportMode::Auto,
+                RdmaTransport::new(vec![link_s1_s2()], Some(internal.clone()), 5000),
+                RelayTransport::new(Some(internal), 50_000_000),
+            );
+            let src = backend_spec("S1", src_port, "studio1");
+            let dst = backend_spec("S2", dst_port, "studio2");
+
+            let (res, fell_back) = auto
+                .transfer_with_meta(
+                    &src,
+                    &dst,
+                    "sess",
+                    &HeaderMap::new(),
+                    tokio::time::Instant::now() + Duration::from_secs(5),
+                )
+                .await;
+            assert!(!res.ok, "{case_name}: expected failure");
+            assert!(res.terminal, "{case_name}: must be terminal");
+            assert!(!fell_back, "{case_name}: must NOT fall back to relay");
+            assert_eq!(res.memory_refused, expect_mem, "{case_name}");
+            assert_eq!(
+                src_ev.exports.load(Ordering::SeqCst),
+                0,
+                "{case_name}: relay export must never be called"
+            );
+
+            src_task.abort();
+            dst_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn rdma_unmodified_route_404_or_501_unpins_and_falls_back_to_relay() {
+        for status in [404u16, 501u16] {
+            let src_ev = Arc::new(StubEvents::default());
+            let src_ev_c = Arc::clone(&src_ev);
+            let (src_port, src_task) = spawn_mock_backend(move |req| {
+                let ev = Arc::clone(&src_ev_c);
+                async move {
+                    let path = req.uri().path().to_string();
+                    let _ = req.into_body().collect().await;
+                    if path == "/v1/cache/rdma/offer" {
+                        return Response::builder()
+                            .status(status)
+                            .body(Full::new(Bytes::from_static(b"{\"error\":\"not found\"}")))
+                            .unwrap();
+                    }
+                    if path == "/v1/chat/completions" {
+                        ev.exports.fetch_add(1, Ordering::SeqCst);
+                        return Response::builder()
+                            .status(200)
+                            .header("Content-Length", "11")
+                            .body(Full::new(Bytes::from_static(b"KV-ENVELOPE")))
+                            .unwrap();
+                    }
+                    Response::builder()
+                        .status(404)
+                        .body(Full::new(Bytes::from_static(b"{}")))
+                        .unwrap()
+                }
+            })
+            .await;
+
+            let dst_ev = Arc::new(StubEvents::default());
+            let dst_ev_c = Arc::clone(&dst_ev);
+            let (dst_port, dst_task) = spawn_mock_backend(move |req| {
+                let ev = Arc::clone(&dst_ev_c);
+                async move {
+                    let path = req.uri().path().to_string();
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    if path == "/v1/cache/import" {
+                        ev.imports.fetch_add(1, Ordering::SeqCst);
+                        assert_eq!(body.as_ref(), b"KV-ENVELOPE");
+                        return Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from_static(b"{\"status\":\"imported\"}")))
+                            .unwrap();
+                    }
+                    Response::builder()
+                        .status(404)
+                        .body(Full::new(Bytes::from_static(b"{}")))
+                        .unwrap()
+                }
+            })
+            .await;
+
+            let internal: Arc<dyn InternalApi> = Arc::new(MockInternal::ok("b1", true, "S1"));
+            let auto = AutoTransport::new(
+                TransportMode::Auto,
+                RdmaTransport::new(vec![link_s1_s2()], Some(internal.clone()), 5000),
+                RelayTransport::new(Some(internal), 50_000_000),
+            );
+            let src = backend_spec("S1", src_port, "studio1");
+            let dst = backend_spec("S2", dst_port, "studio2");
+
+            let (res, fell_back) = auto
+                .transfer_with_meta(
+                    &src,
+                    &dst,
+                    "sess",
+                    &HeaderMap::new(),
+                    tokio::time::Instant::now() + Duration::from_secs(5),
+                )
+                .await;
+            assert!(res.ok);
+            assert!(fell_back);
+            assert_eq!(res.transport, "relay");
+            assert_eq!(src_ev.exports.load(Ordering::SeqCst), 1);
+            assert_eq!(dst_ev.imports.load(Ordering::SeqCst), 1);
+
+            src_task.abort();
+            dst_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn rdma_cancelled_future_triggers_detached_drop_clean_zero_unpin() {
+        let unpin_notify = Arc::new(Notify::new());
+        let unpin_notify_c = Arc::clone(&unpin_notify);
+        let unpin_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let unpin_queries_c = Arc::clone(&unpin_queries);
+
+        let (src_port, src_task) = spawn_mock_backend(move |req| {
+            let unpin_notify = Arc::clone(&unpin_notify_c);
+            let unpin_queries = Arc::clone(&unpin_queries_c);
+            async move {
+                let path = req.uri().path().to_string();
+                let query = req.uri().query().unwrap_or("").to_string();
+                let _ = req.into_body().collect().await;
+                if path == "/v1/cache/rdma/offer" {
+                    let body = json!({
+                        "transfer_id": "tx-cancel",
+                        "build_id": "b1",
+                        "byte_len": 4096,
+                        "rdma_dev": "rdma_en2",
+                        "expires_ms": 20000
+                    });
+                    return Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                        .unwrap();
+                }
+                if path == "/v1/cache/rdma/offer/tx-cancel" {
+                    unpin_queries.lock().unwrap().push(query);
+                    unpin_notify.notify_one();
+                    return Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from_static(b"{}")))
+                        .unwrap();
+                }
+                Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+
+        let pull_entered = Arc::new(Notify::new());
+        let pull_entered_c = Arc::clone(&pull_entered);
+        let (dst_port, dst_task) = spawn_mock_backend(move |req| {
+            let entered = Arc::clone(&pull_entered_c);
+            async move {
+                let _ = req.into_body().collect().await;
+                entered.notify_one();
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Response::builder().status(200).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+
+        let internal: Arc<dyn InternalApi> = Arc::new(MockInternal::ok("b1", true, "S1"));
+        let rdma = RdmaTransport::new(vec![link_s1_s2()], Some(internal), 5000);
+        let src = backend_spec("S1", src_port, "studio1");
+        let dst = backend_spec("S2", dst_port, "studio2");
+        let empty_hdrs = HeaderMap::new();
+
+        {
+            let mut boxed = Box::pin(rdma.transfer(
+                &src,
+                &dst,
+                "sess",
+                &empty_hdrs,
+                tokio::time::Instant::now() + Duration::from_secs(10),
+            ));
+            tokio::select! {
+                _ = &mut boxed => panic!("should still be sleeping in pull"),
+                _ = pull_entered.notified() => {}
+            }
+        } // `boxed` dropped here -> OfferPinGuard::Drop spawns detached DELETE ?clean=0!
+
+        tokio::time::timeout(Duration::from_secs(2), unpin_notify.notified())
+            .await
+            .expect("Drop must spawn detached DELETE ?clean=0");
+        assert!(unpin_queries
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|q| q == "clean=0"));
+
+        src_task.abort();
+        dst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_early_refusal_short_export_and_timeout() {
+        // 1. Early 400 import_no_room while streaming 3 MB export.
+        let (src_port, src_task) = spawn_mock_backend(|req| async move {
+            let _ = req.into_body().collect().await;
+            let big = vec![b'Z'; 3 * 1024 * 1024];
+            Response::builder()
+                .status(200)
+                .header("Content-Length", big.len().to_string())
+                .header("X-Cache-Import-Peak", "999999")
+                .body(Full::new(Bytes::from(big)))
+                .unwrap()
+        })
+        .await;
+
+        let saw_peak = Arc::new(AtomicBool::new(false));
+        let saw_peak_c = Arc::clone(&saw_peak);
+        let (dst_port, dst_task) = spawn_mock_backend(move |req| {
+            let sp = Arc::clone(&saw_peak_c);
+            async move {
+                if req
+                    .headers()
+                    .get("x-cache-import-peak")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("999999")
+                {
+                    sp.store(true, Ordering::SeqCst);
+                }
+                // Respond immediately without reading body!
+                Response::builder()
+                    .status(400)
+                    .body(Full::new(Bytes::from_static(
+                        b"{\"error\":{\"reason\":\"import_no_room\"}}",
+                    )))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let relay = RelayTransport::new(None, 50_000_000);
+        let src = backend_spec("S1", src_port, "studio1");
+        let dst = backend_spec("S2", dst_port, "studio2");
+        let res = relay
+            .transfer(
+                &src,
+                &dst,
+                "sess-early",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+        assert!(!res.ok);
+        assert!(res.terminal);
+        assert!(res.memory_refused);
+        assert_eq!(res.outcome, "import_400");
+        assert!(saw_peak.load(Ordering::SeqCst));
+
+        // 2. Short export (raw TCP writes declared Content-Length 10000, sends only 100 bytes).
+        let short_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let short_port = short_listener.local_addr().unwrap().port();
+        let short_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut s, _)) = short_listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = s.write_all(&[b'A'; 100]).await;
+                let _ = s.shutdown().await;
+            }
+        });
+        let (dst2_port, dst2_task) = spawn_mock_backend(|req| async move {
+            let _ = req.into_body().collect().await;
+            Response::builder()
+                .status(200)
+                .body(Full::new(Bytes::from_static(b"{}")))
+                .unwrap()
+        })
+        .await;
+        let res_short = relay
+            .transfer(
+                &backend_spec("S1", short_port, "studio1"),
+                &backend_spec("S2", dst2_port, "studio2"),
+                "sess-short",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+        assert!(!res_short.ok);
+        assert_eq!(res_short.outcome, "relay_short", "res_short={res_short:?}");
+        assert_eq!(res_short.bytes, 0);
+
+        // 3. Deadline timeout on slow export.
+        let (slow_port, slow_task) = spawn_mock_backend(|req| async move {
+            let _ = req.into_body().collect().await;
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Response::builder()
+                .status(200)
+                .header("Content-Length", "5")
+                .body(Full::new(Bytes::from_static(b"hello")))
+                .unwrap()
+        })
+        .await;
+        let res_to = relay
+            .transfer(
+                &backend_spec("S1", slow_port, "studio1"),
+                &backend_spec("S2", dst2_port, "studio2"),
+                "sess-to",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_millis(80),
+            )
+            .await;
+        assert!(!res_to.ok);
+        assert_eq!(res_to.outcome, "export_timeout");
+
+        src_task.abort();
+        dst_task.abort();
+        short_task.abort();
+        dst2_task.abort();
+        slow_task.abort();
+    }
+
+    struct CountingTracker {
+        counts: Mutex<HashMap<String, usize>>,
+    }
+
+    impl CountingTracker {
+        fn new() -> Self {
+            Self {
+                counts: Mutex::new(HashMap::new()),
+            }
+        }
+        fn get(&self, name: &str) -> usize {
+            *self.counts.lock().unwrap().get(name).unwrap_or(&0)
+        }
+    }
+
+    impl InflightTracker for CountingTracker {
+        fn acquire(&self, backend_name: &str) {
+            *self.counts.lock().unwrap().entry(backend_name.to_string()).or_insert(0) += 1;
+        }
+        fn release(&self, backend_name: &str) {
+            let mut g = self.counts.lock().unwrap();
+            if let Some(v) = g.get_mut(backend_name) {
+                *v = v.saturating_sub(1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn coordinator_single_flight_leader_and_follower_wakeup_and_inflight_hold() {
+        let export_entered = Arc::new(Notify::new());
+        let export_proceed = Arc::new(Notify::new());
+        let export_entered_c = Arc::clone(&export_entered);
+        let export_proceed_c = Arc::clone(&export_proceed);
+        let exports = Arc::new(AtomicU64::new(0));
+        let exports_c = Arc::clone(&exports);
+
+        let (src_port, src_task) = spawn_mock_backend(move |req| {
+            let entered = Arc::clone(&export_entered_c);
+            let proceed = Arc::clone(&export_proceed_c);
+            let exps = Arc::clone(&exports_c);
+            async move {
+                let _ = req.into_body().collect().await;
+                exps.fetch_add(1, Ordering::SeqCst);
+                entered.notify_one();
+                proceed.notified().await;
+                Response::builder()
+                    .status(200)
+                    .header("Content-Length", "7")
+                    .body(Full::new(Bytes::from_static(b"KV-DATA")))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let imports = Arc::new(AtomicU64::new(0));
+        let imports_c = Arc::clone(&imports);
+        let (dst_port, dst_task) = spawn_mock_backend(move |req| {
+            let imps = Arc::clone(&imports_c);
+            async move {
+                let _ = req.into_body().collect().await;
+                imps.fetch_add(1, Ordering::SeqCst);
+                Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::from_static(b"{\"status\":\"imported\"}")))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let tracker = Arc::new(CountingTracker::new());
+        let auto = Arc::new(AutoTransport::new(
+            TransportMode::Relay,
+            RdmaTransport::new(vec![], None, 5000),
+            RelayTransport::new(None, 50_000_000),
+        ));
+        let coord = Arc::new(
+            PeerFetchCoordinator::new(auto, 5.0)
+                .with_inflight_tracker(Arc::clone(&tracker) as Arc<dyn InflightTracker>),
+        );
+
+        let src = backend_spec("S1", src_port, "studio1");
+        let dst = backend_spec("S2", dst_port, "studio2");
+
+        let c1 = Arc::clone(&coord);
+        let s1 = src.clone();
+        let d1 = dst.clone();
+        let leader_task = tokio::spawn(async move {
+            c1.fetch_or_wait("key-sf", "sid-sf", &s1, &d1, &HeaderMap::new(), None, false)
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), export_entered.notified())
+            .await
+            .expect("leader should enter export");
+        assert_eq!(tracker.get("S1"), 1);
+        assert_eq!(coord.active_count(), 1);
+
+        let c2 = Arc::clone(&coord);
+        let s2 = src.clone();
+        let d2 = dst.clone();
+        let follower_task = tokio::spawn(async move {
+            c2.fetch_or_wait("key-sf", "sid-sf", &s2, &d2, &HeaderMap::new(), None, false)
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        export_proceed.notify_one();
+
+        let (o1, o2) = tokio::join!(leader_task, follower_task);
+        let o1 = o1.unwrap();
+        let o2 = o2.unwrap();
+        assert!(matches!(o1, FetchOutcome::Leader(ref r) if r.ok));
+        assert!(matches!(o2, FetchOutcome::WaitedImported(ref r) if r.ok));
+        assert_eq!(exports.load(Ordering::SeqCst), 1);
+        assert_eq!(imports.load(Ordering::SeqCst), 1);
+        assert_eq!(tracker.get("S1"), 0);
+
+        let st = coord.stats();
+        assert_eq!(st["total"], 1);
+        assert_eq!(st["imported"], 1);
+        assert_eq!(st["relay"], 1);
+        assert_eq!(st["bytes_total"], 7);
+        assert!(st["bytes_per_s"].as_f64().is_some_and(|v| v > 0.0));
+        assert!(st["gb_per_s"].as_f64().is_some_and(|v| v > 0.0));
+        assert_eq!(st["last"]["src"], "S1");
+        assert_eq!(st["last"]["dst"], "S2");
+        assert_eq!(st["last"]["transport"], "relay");
+        assert_eq!(st["last"]["bytes"], 7);
+        assert_eq!(st["last"]["outcome"], "imported");
+        assert!(st["last"]["gb_per_s"].as_f64().is_some_and(|v| v > 0.0));
+        assert!(st["last"]["stage_ms"]["total"].is_number());
+
+        src_task.abort();
+        dst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rdma_inflight_held_across_delete_clean0_on_timeout_and_cancel() {
+        // 1. Pull timeout: inflight stays > 0 until inline DELETE ?clean=0 finishes.
+        let unpin_entered = Arc::new(Notify::new());
+        let unpin_proceed = Arc::new(Notify::new());
+        let unpin_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let unpin_entered_c = Arc::clone(&unpin_entered);
+        let unpin_proceed_c = Arc::clone(&unpin_proceed);
+        let unpin_queries_c = Arc::clone(&unpin_queries);
+        let (src_port, src_task) = spawn_mock_backend(move |req| {
+            let entered = Arc::clone(&unpin_entered_c);
+            let proceed = Arc::clone(&unpin_proceed_c);
+            let queries = Arc::clone(&unpin_queries_c);
+            async move {
+                let path = req.uri().path().to_string();
+                let query = req.uri().query().unwrap_or("").to_string();
+                let _ = req.into_body().collect().await;
+                if path == "/v1/cache/rdma/offer" {
+                    let body = json!({
+                        "transfer_id": "tx-barrier",
+                        "build_id": "b1",
+                        "byte_len": 4096,
+                        "rdma_dev": "rdma_en2",
+                        "expires_ms": 20000
+                    });
+                    return Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                        .unwrap();
+                }
+                if path == "/v1/cache/rdma/offer/tx-barrier" {
+                    queries.lock().unwrap().push(query);
+                    entered.notify_one();
+                    proceed.notified().await;
+                    return Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from_static(b"{\"unpinned\":true}")))
+                        .unwrap();
+                }
+                Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+
+        let pull_entered = Arc::new(Notify::new());
+        let pull_count = Arc::new(AtomicU64::new(0));
+        let pull_entered_c = Arc::clone(&pull_entered);
+        let pull_count_c = Arc::clone(&pull_count);
+        let (dst_port, dst_task) = spawn_mock_backend(move |req| {
+            let entered = Arc::clone(&pull_entered_c);
+            let cnt = Arc::clone(&pull_count_c);
+            async move {
+                let _ = req.into_body().collect().await;
+                if cnt.fetch_add(1, Ordering::SeqCst) == 1 {
+                    entered.notify_one();
+                }
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Response::builder().status(200).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+
+        let tracker = Arc::new(CountingTracker::new());
+        let internal: Arc<dyn InternalApi> = Arc::new(MockInternal::ok("b1", true, "S1"));
+        let auto = Arc::new(AutoTransport::new(
+            TransportMode::Rdma,
+            RdmaTransport::new(vec![link_s1_s2()], Some(internal.clone()), 5000),
+            RelayTransport::new(Some(internal), 50_000_000),
+        ));
+        let coord = Arc::new(
+            PeerFetchCoordinator::new(auto, 0.15)
+                .with_inflight_tracker(Arc::clone(&tracker) as Arc<dyn InflightTracker>),
+        );
+
+        let before_stats = coord.stats();
+        assert!(before_stats["last"].is_null());
+        assert!(before_stats["bytes_per_s"].is_null());
+        assert!(before_stats["gb_per_s"].is_null());
+
+        let src = backend_spec("S1", src_port, "studio1");
+        let dst = backend_spec("S2", dst_port, "studio2");
+
+        let c1 = Arc::clone(&coord);
+        let s1 = src.clone();
+        let d1 = dst.clone();
+        let timeout_task = tokio::spawn(async move {
+            c1.fetch_or_wait(
+                "key-to",
+                "sid-to",
+                &s1,
+                &d1,
+                &HeaderMap::new(),
+                Some(Duration::from_millis(120)),
+                true,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), unpin_entered.notified())
+            .await
+            .expect("pull timeout should trigger DELETE ?clean=0");
+        // Inflight MUST remain > 0 on both src and dst while DELETE ?clean=0 is running!
+        assert_eq!(tracker.get("S1"), 1);
+        assert_eq!(tracker.get("S2"), 1);
+
+        unpin_proceed.notify_one();
+        let out = timeout_task.await.unwrap();
+        assert!(!out.is_imported());
+        assert_eq!(out.result().unwrap().outcome, "pull_timeout");
+        assert_eq!(tracker.get("S1"), 0);
+        assert_eq!(tracker.get("S2"), 0);
+        assert_eq!(*unpin_queries.lock().unwrap(), vec!["clean=0".to_string()]);
+
+        let after_stats = coord.stats();
+        assert_eq!(after_stats["last"]["src"], "S1");
+        assert_eq!(after_stats["last"]["dst"], "S2");
+        assert_eq!(after_stats["last"]["transport"], "rdma");
+        assert_eq!(after_stats["last"]["outcome"], "pull_timeout");
+        assert!(after_stats["last"]["gb_per_s"].is_null());
+
+        // 2. Cancelled future: Drop detached DELETE ?clean=0 task still holds inflight!
+        unpin_queries.lock().unwrap().clear();
+        let empty_hdrs = HeaderMap::new();
+        {
+            let mut fut = Box::pin(coord.fetch_or_wait(
+                "key-cancel",
+                "sid-cancel",
+                &src,
+                &dst,
+                &empty_hdrs,
+                Some(Duration::from_secs(10)),
+                true,
+            ));
+            tokio::select! {
+                _ = &mut fut => panic!("should still be waiting on pull"),
+                _ = pull_entered.notified() => {}
+            }
+        } // Drop future mid-pull -> OfferPinGuard::drop spawns detached DELETE ?clean=0 holding Arc<InflightGuard>!
+
+        tokio::time::timeout(Duration::from_secs(2), unpin_entered.notified())
+            .await
+            .expect("cancelled future must spawn detached DELETE ?clean=0");
+        assert_eq!(tracker.get("S1"), 1, "src inflight must stay held during detached DELETE");
+        assert_eq!(tracker.get("S2"), 1, "dst inflight must stay held during detached DELETE");
+
+        unpin_proceed.notify_one();
+        for _ in 0..50 {
+            if tracker.get("S1") == 0 && tracker.get("S2") == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(tracker.get("S1"), 0);
+        assert_eq!(tracker.get("S2"), 0);
+        assert_eq!(*unpin_queries.lock().unwrap(), vec!["clean=0".to_string()]);
+
+        src_task.abort();
+        dst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rdma_pull_5xx_and_bad_json_send_clean0_while_pre_dma_rejections_send_clean1() {
+        for (case, pull_status, pull_body, expected_clean, expected_outcome) in [
+            ("pull_500", 500u16, r#"{"error":"internal"}"#, "clean=0", "pull_500"),
+            ("pull_502", 502u16, r#"bad gateway"#, "clean=0", "pull_502"),
+            ("pull_504", 504u16, r#"gateway timeout"#, "clean=0", "pull_504"),
+            ("pull_bad_json", 200u16, r#"{"status":"imported""#, "clean=0", "pull_bad_json"),
+            ("pull_404", 404u16, r#"{"error":"not found"}"#, "clean=1", "pull_404"),
+            (
+                "pull_409",
+                409u16,
+                r#"{"error":{"reason":"duplicate"}}"#,
+                "clean=1",
+                "pull_409",
+            ),
+            (
+                "pull_507",
+                507u16,
+                r#"{"error":{"reason":"import_no_room"}}"#,
+                "clean=1",
+                "import_no_room",
+            ),
+        ] {
+            let unpin_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+            let unpin_queries_c = Arc::clone(&unpin_queries);
+            let (src_port, src_task) = spawn_mock_backend(move |req| {
+                let queries = Arc::clone(&unpin_queries_c);
+                async move {
+                    let path = req.uri().path().to_string();
+                    let query = req.uri().query().unwrap_or("").to_string();
+                    let _ = req.into_body().collect().await;
+                    if path == "/v1/cache/rdma/offer" {
+                        let body = json!({
+                            "transfer_id": "tx-status",
+                            "build_id": "b1",
+                            "byte_len": 4096,
+                            "rdma_dev": "rdma_en2",
+                            "expires_ms": 20000
+                        });
+                        return Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                            .unwrap();
+                    }
+                    if path == "/v1/cache/rdma/offer/tx-status" {
+                        queries.lock().unwrap().push(query);
+                        return Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from_static(b"{}")))
+                            .unwrap();
+                    }
+                    Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+                }
+            })
+            .await;
+
+            let body_s = pull_body.to_string();
+            let (dst_port, dst_task) = spawn_mock_backend(move |req| {
+                let b = body_s.clone();
+                async move {
+                    let _ = req.into_body().collect().await;
+                    Response::builder()
+                        .status(pull_status)
+                        .body(Full::new(Bytes::from(b)))
+                        .unwrap()
+                }
+            })
+            .await;
+
+            let internal: Arc<dyn InternalApi> = Arc::new(MockInternal::ok("b1", true, "S1"));
+            let rdma = RdmaTransport::new(vec![link_s1_s2()], Some(internal), 5000);
+            let src = backend_spec("S1", src_port, "studio1");
+            let dst = backend_spec("S2", dst_port, "studio2");
+
+            let res = rdma
+                .transfer(
+                    &src,
+                    &dst,
+                    "sess",
+                    &HeaderMap::new(),
+                    tokio::time::Instant::now() + Duration::from_secs(5),
+                )
+                .await;
+            assert!(!res.ok, "{case}");
+            assert_eq!(res.outcome, expected_outcome, "{case}");
+            assert_eq!(
+                *unpin_queries.lock().unwrap(),
+                vec![expected_clean.to_string()],
+                "{case}"
+            );
+
+            src_task.abort();
+            dst_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn dst_connect_failures_mark_dst_failed_in_rdma_and_relay() {
+        // Reserve an unused port on localhost by binding and immediately dropping a listener.
+        let closed_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let unpin_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let unpin_queries_c = Arc::clone(&unpin_queries);
+        let (src_port, src_task) = spawn_mock_backend(move |req| {
+            let queries = Arc::clone(&unpin_queries_c);
+            async move {
+                let path = req.uri().path().to_string();
+                let query = req.uri().query().unwrap_or("").to_string();
+                let _ = req.into_body().collect().await;
+                if path == "/v1/cache/rdma/offer" {
+                    let body = json!({
+                        "transfer_id": "tx-conn",
+                        "build_id": "b1",
+                        "byte_len": 4096,
+                        "rdma_dev": "rdma_en2",
+                        "expires_ms": 20000
+                    });
+                    return Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                        .unwrap();
+                }
+                if path == "/v1/cache/rdma/offer/tx-conn" {
+                    queries.lock().unwrap().push(query);
+                    return Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from_static(b"{}")))
+                        .unwrap();
+                }
+                if path == "/v1/chat/completions" {
+                    return Response::builder()
+                        .status(200)
+                        .header("Content-Length", "7")
+                        .body(Full::new(Bytes::from_static(b"KV-DATA")))
+                        .unwrap();
+                }
+                Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+
+        let failed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let failed_c = Arc::clone(&failed);
+        let hook: BackendFailureHook = Arc::new(move |name| {
+            failed_c.lock().unwrap().push(name.to_string());
+        });
+
+        let internal: Arc<dyn InternalApi> = Arc::new(MockInternal::ok("b1", true, "S1"));
+        let rdma = RdmaTransport::new(vec![link_s1_s2()], Some(internal.clone()), 5000)
+            .with_failure_hook(Arc::clone(&hook));
+        let relay = RelayTransport::new(Some(internal), 50_000_000).with_failure_hook(hook);
+
+        let src = backend_spec("S1", src_port, "studio1");
+        let dst = backend_spec("S2", closed_port, "studio2");
+
+        let r_rdma = rdma
+            .transfer(
+                &src,
+                &dst,
+                "sess-c1",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert_eq!(r_rdma.outcome, "pull_error");
+        assert_eq!(*unpin_queries.lock().unwrap(), vec!["clean=0".to_string()]);
+
+        let r_relay = relay
+            .transfer(
+                &src,
+                &dst,
+                "sess-c2",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert_eq!(r_relay.outcome, "import_connect_error");
+        assert_eq!(*failed.lock().unwrap(), vec!["S2".to_string(), "S2".to_string()]);
+
+        src_task.abort();
+    }
+}
