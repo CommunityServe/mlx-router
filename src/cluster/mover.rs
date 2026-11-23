@@ -736,6 +736,12 @@ impl Mover {
         let deadline = tokio::time::Instant::now() + budget;
         let key_set: HashSet<&str> = ordered_keys.iter().map(String::as_str).collect();
         loop {
+            // Register for pending_done BEFORE inspecting state.pending so notify_waiters()
+            // cannot fire in between and cause a lost wakeup until `deadline`.
+            let notified = self.pending_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let any_pending = {
                 let state = self.state.lock().expect("mover mutex poisoned");
                 key_set.iter().any(|k| state.pending.contains(*k))
@@ -747,7 +753,7 @@ impl Mover {
             if now >= deadline {
                 break;
             }
-            let _ = tokio::time::timeout(deadline.saturating_duration_since(now), self.pending_done.notified()).await;
+            let _ = tokio::time::timeout(deadline.saturating_duration_since(now), notified).await;
         }
 
         let moved = ordered_keys
@@ -1085,7 +1091,11 @@ impl Mover {
                     &src_spec,
                     &dst_spec,
                     &auth,
-                    Duration::from_secs_f64(timeout_s.max(0.001)),
+                    crate::util::safe_duration_secs(
+                        timeout_s,
+                        0.001,
+                        crate::util::MAX_SAFE_DURATION_SECS,
+                    ),
                 )
                 .await;
             tried.insert(dst_spec.name.clone());
@@ -1172,7 +1182,11 @@ impl Mover {
 
     /// Background `Mover` loop driven until `shutdown` signals `true`.
     pub async fn run(self: Arc<Self>, mut shutdown: watch::Receiver<bool>) {
-        let interval = Duration::from_secs_f64(self.config.interval_s.max(0.2));
+        let interval = crate::util::safe_duration_secs(
+            self.config.interval_s,
+            0.2,
+            crate::util::MAX_SAFE_DURATION_SECS,
+        );
         let mut scan_tick = tokio::time::interval(interval);
         scan_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let max_conc = self.config.max_concurrent.max(1);
@@ -1213,8 +1227,13 @@ impl Mover {
                         _ = shutdown.changed() => None,
                     };
                     let Some(permit) = permit else {
-                        // Put move back or let it drop cleanly on shutdown.
-                        let _ = self.enqueue(&mv.key, &mv.src, mv.dst.as_deref(), mv.kind, true);
+                        // Release pending and inflight reservations held for this popped move on shutdown.
+                        let _guard = ReservedInflightGuard::new(
+                            Arc::clone(&self.host),
+                            mv.src.clone(),
+                            mv.dst.clone(),
+                        );
+                        self.release_pending(&mv.key);
                         break;
                     };
                     let me = Arc::clone(&self);

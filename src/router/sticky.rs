@@ -1,12 +1,11 @@
 //! Atomic persistence for the router sticky conversation table and key metadata.
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
@@ -16,6 +15,20 @@ use super::{KeyMeta, Router};
 
 /// Default background save interval in seconds.
 pub const STICKY_SAVE_S: f64 = 60.0;
+const MAX_STICKY_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+fn read_bounded_file(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let f = File::open(path)?;
+    let mut buf = Vec::new();
+    let n = f.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if n as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "sticky file exceeds size cap",
+        ));
+    }
+    Ok(buf)
+}
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -92,6 +105,7 @@ pub struct StickyStore {
     path: PathBuf,
     save_interval_s: f64,
     inner: Mutex<StickyStoreInner>,
+    io_lock: Mutex<()>,
     condvar: Condvar,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -113,6 +127,7 @@ impl StickyStore {
             path: path.into(),
             save_interval_s,
             inner: Mutex::new(StickyStoreInner::default()),
+            io_lock: Mutex::new(()),
             condvar: Condvar::new(),
             thread: Mutex::new(None),
         })
@@ -130,7 +145,7 @@ impl StickyStore {
         let limit = self.router.sticky_size();
 
         let loaded_entries = (|| -> Result<IndexMap<String, String>, ()> {
-            let raw = fs::read(&self.path).map_err(|_| ())?;
+            let raw = read_bounded_file(&self.path, MAX_STICKY_FILE_BYTES).map_err(|_| ())?;
             let val: Value = serde_json::from_slice(&raw).map_err(|_| ())?;
             let obj = val.as_object().ok_or(())?;
             let mut entries = Vec::with_capacity(obj.len());
@@ -163,7 +178,7 @@ impl StickyStore {
 
         self.router.replace_sticky_table(table.clone());
 
-        if let Ok(meta_raw) = fs::read(self.meta_path()) {
+        if let Ok(meta_raw) = read_bounded_file(&self.meta_path(), MAX_STICKY_FILE_BYTES) {
             if let Ok(Value::Object(meta_obj)) = serde_json::from_slice::<Value>(&meta_raw) {
                 let mut parsed_meta: IndexMap<String, KeyMeta> = IndexMap::new();
                 for (k, v) in meta_obj {
@@ -218,6 +233,7 @@ impl StickyStore {
 
     /// Atomically persist the sticky table if changed (or if `force` is true).
     pub fn save(&self, force: bool) {
+        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let data = self.snapshot();
         {
             let guard = self.inner.lock().expect("sticky store mutex poisoned");
@@ -242,6 +258,7 @@ impl StickyStore {
 
     /// Atomically persist `.meta` if `key_meta_generation` changed (or if `force` is true).
     pub fn save_meta(&self, force: bool) {
+        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
         let (generation, data) = self.router.key_meta_snapshot();
         {
             let guard = self.inner.lock().expect("sticky store mutex poisoned");
@@ -273,7 +290,11 @@ impl StickyStore {
             inner.stop_requested = false;
         }
         let me = Arc::clone(self);
-        let interval = Duration::from_secs_f64(self.save_interval_s.max(0.05));
+        let interval = crate::util::safe_duration_secs(
+            self.save_interval_s,
+            0.05,
+            crate::util::MAX_SAFE_DURATION_SECS,
+        );
         let handle = thread::Builder::new()
             .name("sticky-save".into())
             .spawn(move || {

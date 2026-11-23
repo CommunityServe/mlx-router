@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::{Request, StatusCode};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Limited};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
@@ -276,14 +276,9 @@ pub fn remove_switch_on(layout_dir: &Path) -> std::io::Result<()> {
 /// Returns `true` if newly written, `false` if already pending or on write error.
 pub fn order_restart(layout_dir: &Path, box_name: &str, reason: &str, n: u64) -> bool {
     let path = layout_dir.join(format!("restart.{box_name}"));
-    match fs::metadata(&path) {
-        Ok(_) => return false,
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(_) => return false,
-    }
     let ts = unix_now_s() as u64;
     let body = format!("ts={ts}\nn={n}\nreason={reason}\n");
-    write_atomic(&path, &body, false, 0o644).is_ok()
+    crate::cluster::switcher::write_atomic_if_absent(&path, &body).unwrap_or(false)
 }
 
 /// Build `/stats.json["layout"][group]` object matching `ds41-router.py:2036-2044`.
@@ -407,7 +402,10 @@ impl WindowProber {
     }
 
     /// Probe `node_addrs[box_name]` across `window_ports`, caching result (including `None`) for 5 s.
+    /// Unknown `box_name` values not present in `node_addrs` return `None` immediately without
+    /// populating the cache (preventing unbounded memory growth from arbitrary `?node=` queries).
     pub async fn probe_window_server(&self, box_name: &str) -> Option<(u16, Vec<u8>, String)> {
+        let addr = self.node_addrs.get(box_name)?;
         let now = Instant::now();
         {
             let guard = self.cache.lock().expect("window cache mutex poisoned");
@@ -419,23 +417,23 @@ impl WindowProber {
         }
 
         let mut found = None;
-        if let Some(addr) = self.node_addrs.get(box_name) {
-            for &port in &self.window_ports {
-                let target = format_host_port(addr, port);
-                let (status, body, ctype) =
-                    fetch_metrics(&target, self.api_key.as_deref(), self.probe_timeout).await;
-                if status == StatusCode::OK.as_u16() {
-                    found = Some((status, body, ctype));
-                    break;
-                }
+        for &port in &self.window_ports {
+            let target = format_host_port(addr, port);
+            let (status, body, ctype) =
+                fetch_metrics(&target, self.api_key.as_deref(), self.probe_timeout).await;
+            if status == StatusCode::OK.as_u16() {
+                found = Some((status, body, ctype));
+                break;
             }
         }
 
+        let inserted_at = Instant::now();
         let mut guard = self.cache.lock().expect("window cache mutex poisoned");
+        guard.retain(|_, entry| inserted_at.saturating_duration_since(entry.fetched_at) < self.ttl);
         guard.insert(
             box_name.to_string(),
             WindowCacheEntry {
-                fetched_at: Instant::now(),
+                fetched_at: inserted_at,
                 hit: found.clone(),
             },
         );
@@ -560,7 +558,12 @@ async fn fetch_metrics(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/json")
             .to_string();
-        let body = resp.into_body().collect().await.ok()?.to_bytes().to_vec();
+        let body = Limited::new(resp.into_body(), 16 * 1024 * 1024)
+            .collect()
+            .await
+            .ok()?
+            .to_bytes()
+            .to_vec();
         Some((status, body, ctype))
     };
 

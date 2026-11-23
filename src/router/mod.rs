@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use http_body_util::{BodyExt, Empty};
+use futures_util::future::join_all;
+use futures_util::stream::{FuturesUnordered, StreamExt};
+use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
 use hyper::header;
 use hyper::Request;
@@ -1089,7 +1091,7 @@ impl Router {
                 .or_else(|| u.get("output_tokens"))
                 .and_then(|v| v.as_u64());
             for tok in [in_tok, out_tok].into_iter().flatten() {
-                sum += tok;
+                sum = sum.saturating_add(tok);
                 any = true;
             }
             if any {
@@ -1267,11 +1269,15 @@ impl Router {
         None
     }
 
-    /// Probe `/health` across all backends (returns `true` if any backend responds 200).
+    /// Probe `/health` across all backends concurrently (returns `true` as soon as any responds 200).
     pub async fn any_healthy(&self) -> bool {
         let specs = self.backend_specs();
-        for spec in specs {
-            if self.prober.probe(&spec).await {
+        let mut futs: FuturesUnordered<_> = specs
+            .into_iter()
+            .map(|spec| async move { self.prober.probe(&spec).await })
+            .collect();
+        while let Some(ok) = futs.next().await {
+            if ok {
                 return true;
             }
         }
@@ -1416,15 +1422,16 @@ impl Router {
             )
         };
 
-        let mut reach_map = HashMap::with_capacity(snaps.len());
-        for s in &snaps {
+        let reach_results = join_all(snaps.iter().map(|s| async move {
             let ok = if s.down {
                 false
             } else {
                 self.reachable(&s.name).await
             };
-            reach_map.insert(s.name.clone(), ok);
-        }
+            (s.name.clone(), ok)
+        }))
+        .await;
+        let reach_map: HashMap<String, bool> = reach_results.into_iter().collect();
 
         let mut by_group: HashMap<&str, Vec<TrafficRecord>> = snaps
             .iter()
@@ -1638,7 +1645,7 @@ pub async fn probe_health(backend: &BackendSpec, timeout: Duration) -> bool {
             .ok()?;
         let resp = sender.send_request(req).await.ok()?;
         let ok = resp.status().as_u16() == 200;
-        let _ = resp.into_body().collect().await;
+        let _ = Limited::new(resp.into_body(), 65536).collect().await;
         Some(ok)
     })
     .await;
@@ -1684,7 +1691,12 @@ pub async fn fetch_metrics(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/json")
             .to_string();
-        let collected = resp.into_body().collect().await.ok()?.to_bytes().to_vec();
+        let collected = Limited::new(resp.into_body(), 16 * 1024 * 1024)
+            .collect()
+            .await
+            .ok()?
+            .to_bytes()
+            .to_vec();
         Some((status, collected, ctype))
     })
     .await;
@@ -1822,8 +1834,10 @@ fn scan_json_string(bytes: &[u8], start: usize) -> Result<usize, String> {
                     return Err("unterminated escape".into());
                 }
                 if bytes[i] == b'u' {
-                    if i + 4 >= bytes.len() {
-                        return Err("truncated unicode escape".into());
+                    if i + 4 >= bytes.len()
+                        || !bytes[i + 1..i + 5].iter().all(u8::is_ascii_hexdigit)
+                    {
+                        return Err("invalid unicode escape".into());
                     }
                     i += 5;
                 } else {

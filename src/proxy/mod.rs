@@ -11,7 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
@@ -27,15 +27,17 @@ use crate::router::{
 };
 use crate::types::{unix_now_s, BackendSpec, ClusterApi, DisplayApi, NoopCluster, SamplerApi};
 use relay::{
-    build_buffered_response, build_log_entry, empty_body, full_body, is_hop_header,
-    peek_client_gone, read_buffered_400, start_streaming_relay, Buffered400, ProxyBody,
-    RelayOutcome, UsageTail, PIN_GROUP_HEADER, REQUEST_ID_HEADER, SESSION_KEY_HEADER,
+    build_buffered_response, build_log_entry, connection_hop_headers, empty_body, full_body,
+    is_hop_header, peek_client_gone, read_buffered_400, start_streaming_relay, Buffered400,
+    ProxyBody, RelayOutcome, UsageTail, PIN_GROUP_HEADER, REQUEST_ID_HEADER, SESSION_KEY_HEADER,
 };
 
 pub const FEED_MAX: usize = 1000;
 pub const FEED_DEFAULT_LIMIT: usize = 200;
 pub const PROMPT_TAIL_CHARS_DEFAULT: usize = 500;
 const MAX_CONTROL_JSON_BYTES: usize = 1048576;
+const CONTROL_BODY_TIMEOUT: Duration = Duration::from_secs(15);
+pub const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024 * 1024;
 
 const DASHBOARD_INDEX_HTML: &[u8] = include_bytes!("../../mlx_router/dashboard/index.html");
 const DASHBOARD_APP_JS: &[u8] = include_bytes!("../../mlx_router/dashboard/app.js");
@@ -454,9 +456,11 @@ fn bytes_reply(status: StatusCode, body: &'static [u8], ctype: &'static str) -> 
 }
 
 fn vec_reply(status: StatusCode, body: Vec<u8>, ctype: &str) -> Response<ProxyBody> {
+    let ct_hv = HeaderValue::from_str(ctype)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     Response::builder()
         .status(status)
-        .header(http::header::CONTENT_TYPE, ctype)
+        .header(http::header::CONTENT_TYPE, ct_hv)
         .header(http::header::CONTENT_LENGTH, body.len().to_string())
         .body(full_body(Bytes::from(body)))
         .expect("valid vec reply")
@@ -467,14 +471,13 @@ fn not_found_reply() -> Response<ProxyBody> {
 }
 
 fn method_not_allowed_reply(allowed: &[&str]) -> Response<ProxyBody> {
+    const BODY: &[u8] = br#"{"error":"method not allowed"}"#;
     Response::builder()
         .status(StatusCode::METHOD_NOT_ALLOWED)
         .header(http::header::CONTENT_TYPE, "application/json")
         .header(http::header::ALLOW, allowed.join(", "))
-        .header(http::header::CONTENT_LENGTH, "31")
-        .body(full_body(Bytes::from_static(
-            br#"{"error":"method not allowed"}"#,
-        )))
+        .header(http::header::CONTENT_LENGTH, BODY.len().to_string())
+        .body(full_body(Bytes::from_static(BODY)))
         .expect("valid 405 reply")
 }
 
@@ -484,6 +487,7 @@ fn route_allowed_methods(path: &str) -> Option<&'static [&'static str]> {
         | "/metrics.json" | "/dashboard" | "/display/state.json" | "/display/frame.png"
         | "/display/frame.rgb" => Some(&["GET"]),
         "/display/select" | "/display/mirror" | "/layout" | "/ingest" => Some(&["POST"]),
+        _ if path.starts_with("/dashboard/") => Some(&["GET"]),
         _ => None,
     }
 }
@@ -556,11 +560,25 @@ async fn read_json_control_body(
             br#"{"error":"invalid content length"}"#,
         )));
     }
-    let Ok(collected) = req.into_body().collect().await else {
-        return Err(Box::new(json_reply(
-            StatusCode::BAD_REQUEST,
-            br#"{"error":"invalid json"}"#,
-        )));
+    let collected = match tokio::time::timeout(
+        CONTROL_BODY_TIMEOUT,
+        Limited::new(req.into_body(), MAX_CONTROL_JSON_BYTES).collect(),
+    )
+    .await
+    {
+        Ok(Ok(c)) => c,
+        Ok(Err(_)) => {
+            return Err(Box::new(json_reply_close(
+                StatusCode::BAD_REQUEST,
+                br#"{"error":"invalid json"}"#,
+            )));
+        }
+        Err(_) => {
+            return Err(Box::new(json_reply_close(
+                StatusCode::REQUEST_TIMEOUT,
+                br#"{"error":"request body timeout"}"#,
+            )));
+        }
     };
     let bytes = collected.to_bytes();
     let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
@@ -856,6 +874,9 @@ async fn handle_request_with_stream(
 ) -> std::io::Result<Response<ProxyBody>> {
     let raw_uri = req.uri().to_string();
     let method = req.method().clone();
+    if method == Method::CONNECT {
+        return Ok(method_not_allowed_reply(&["GET", "POST", "HEAD"]));
+    }
     let path = extract_raw_path(&raw_uri).to_string();
     let params = parse_query_params(&raw_uri);
 
@@ -945,39 +966,59 @@ async fn handle_request_with_stream(
         }
     }
 
-    // Read request body for POST (rejecting Transfer-Encoding chunked POSTs).
+    // Read request body (rejecting chunked POST/PUT/PATCH and enforcing size + read timeout bounds).
     let (parts, incoming_body) = req.into_parts();
-    if method == Method::POST && parts.headers.contains_key(http::header::TRANSFER_ENCODING) {
+    if matches!(method, Method::POST | Method::PUT | Method::PATCH)
+        && parts.headers.contains_key(http::header::TRANSFER_ENCODING)
+    {
         return Ok(json_reply_close(
             StatusCode::BAD_REQUEST,
             br#"{"error":"chunked request body not supported"}"#,
         ));
     }
 
-    let declared_cl = if method == Method::POST {
-        match parts.headers.get(http::header::CONTENT_LENGTH) {
-            None => Some(0usize),
-            Some(v) => match v.to_str().ok().and_then(|s| s.trim().parse::<usize>().ok()) {
-                Some(n) => Some(n),
-                None => {
-                    return Ok(json_reply_close(
-                        StatusCode::BAD_REQUEST,
-                        br#"{"error":"invalid content length"}"#,
-                    ));
-                }
-            },
+    if let Some(cl_hdr) = parts.headers.get(http::header::CONTENT_LENGTH) {
+        let Some(cl) = cl_hdr
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        else {
+            return Ok(json_reply_close(
+                StatusCode::BAD_REQUEST,
+                br#"{"error":"invalid content length"}"#,
+            ));
+        };
+        if cl > MAX_REQUEST_BODY_BYTES {
+            return Ok(json_reply_close(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                br#"{"error":"request body too large"}"#,
+            ));
         }
-    } else {
-        None
-    };
-    let _ = declared_cl;
+    }
 
-    let body_bytes: Bytes = match incoming_body.collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(_) => {
+    let body_bytes: Bytes = match tokio::time::timeout(
+        state.read_timeout,
+        Limited::new(incoming_body, MAX_REQUEST_BODY_BYTES).collect(),
+    )
+    .await
+    {
+        Ok(Ok(c)) => c.to_bytes(),
+        Ok(Err(e)) => {
+            if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
+                return Ok(json_reply_close(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    br#"{"error":"request body too large"}"#,
+                ));
+            }
             return Ok(json_reply_close(
                 StatusCode::BAD_REQUEST,
                 br#"{"error":"failed reading request body"}"#,
+            ));
+        }
+        Err(_) => {
+            return Ok(json_reply_close(
+                StatusCode::REQUEST_TIMEOUT,
+                br#"{"error":"request body timeout"}"#,
             ));
         }
     };
@@ -1246,6 +1287,7 @@ async fn handle_request_with_stream(
     };
     let mut key_guard: Option<KeyRequestGuard> = None;
     let mut recovery_zero_retries: usize = 0;
+    let mut recovery_attempts: usize = 0;
 
     loop {
         if key_guard.is_none() {
@@ -1363,12 +1405,13 @@ async fn handle_request_with_stream(
                 match state.cluster.wait_recovery(cancel_rx).await {
                     Ok(ms) => {
                         held_ms = held_ms.saturating_add(ms);
+                        recovery_attempts += 1;
                         if ms == 0 {
                             recovery_zero_retries += 1;
                         } else {
                             recovery_zero_retries = 0;
                         }
-                        if recovery_zero_retries <= 2 {
+                        if recovery_zero_retries <= 2 && recovery_attempts <= 3 {
                             continue;
                         }
                     }
@@ -1469,11 +1512,78 @@ async fn handle_request_with_stream(
                         state.router.api_key(),
                         &rid,
                     );
-                    if let Some(res) = state
-                        .cluster
-                        .peer_fetch(k, &sid, src, &backend, &auth_hdrs)
-                        .await
-                    {
+                    let (mut fetch_cancel_rx, _fetch_monitor_guard) =
+                        spawn_client_gone_monitor(peek_stream.as_ref());
+                    let fetch_res = tokio::select! {
+                        biased;
+                        res = state.cluster.peer_fetch(k, &sid, src, &backend, &auth_hdrs) => Some(res),
+                        _ = async {
+                            if let Some(rx) = fetch_cancel_rx.as_mut() {
+                                let _ = rx.await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        }, if fetch_cancel_rx.is_some() => None,
+                    };
+                    drop(_fetch_monitor_guard);
+                    let Some(maybe_res) = fetch_res else {
+                        let dur_ms = (state.router.now() - t0) * 1000.0;
+                        state.router.record(
+                            Some(&backend.name),
+                            true,
+                            None,
+                            Some(dur_ms),
+                            body_bytes.len() as u64,
+                            0,
+                            None,
+                        );
+                        let mut entry = build_log_entry(
+                            &rid,
+                            method.as_str(),
+                            &client_ip_str,
+                            &ua,
+                            ts_start,
+                            unix_now_s(),
+                            None,
+                            dur_ms,
+                            None,
+                            true,
+                            false,
+                            true,
+                            body_bytes.len() as u64,
+                            0,
+                            &path,
+                            key_hash.as_deref(),
+                            Some(&backend.name),
+                            moved_from.as_deref(),
+                            &inflight_snap,
+                            false,
+                            Some("client_gone"),
+                            None,
+                            &mode,
+                            n_val,
+                            held_ms,
+                            "cancelled",
+                            None,
+                        );
+                        if let Some(obj) = entry.as_object_mut() {
+                            obj.insert(
+                                "prompt_tail".into(),
+                                tail_str.clone().map(Value::from).unwrap_or(Value::Null),
+                            );
+                        }
+                        state.feed.finish(&rid, entry.clone());
+                        if method == Method::POST {
+                            state.feed.write_log(&entry);
+                        }
+                        feed_guard.active = false;
+                        drop(inflight_guard);
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "client disconnected during peer fetch",
+                        ));
+                    };
+                    if let Some(res) = maybe_res {
                         fetch_ms = Some(res.total_ms);
                         if res.ok {
                             fetch_note = "imported".to_string();
@@ -1532,16 +1642,34 @@ async fn handle_request_with_stream(
             drop(inflight_guard);
             continue;
         };
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
+        struct ConnAbortGuard {
+            handle: Option<tokio::task::JoinHandle<()>>,
+        }
+        impl ConnAbortGuard {
+            fn take(mut self) -> Option<tokio::task::JoinHandle<()>> {
+                self.handle.take()
+            }
+        }
+        impl Drop for ConnAbortGuard {
+            fn drop(&mut self) {
+                if let Some(h) = self.handle.take() {
+                    h.abort();
+                }
+            }
+        }
+        let upstream_conn_guard = ConnAbortGuard {
+            handle: Some(tokio::spawn(async move {
+                let _ = conn.await;
+            })),
+        };
 
-        // Build outgoing request headers.
+        // Build outgoing request headers (stripping static + RFC 9110 dynamic Connection hop headers).
         let path_and_query = parts
             .uri
             .path_and_query()
             .map(|pq| pq.as_str())
             .unwrap_or(path.as_str());
+        let conn_hops = connection_hop_headers(&parts.headers);
         let mut req_builder = Request::builder()
             .method(method.clone())
             .uri(path_and_query)
@@ -1550,7 +1678,7 @@ async fn handle_request_with_stream(
         let mut has_auth = false;
         for (hk, hv) in &parts.headers {
             let lower = hk.as_str().to_ascii_lowercase();
-            if is_hop_header(&lower) || lower == "x-ds41-request-id" {
+            if is_hop_header(&lower) || conn_hops.contains(&lower) || lower == "x-ds41-request-id" {
                 continue;
             }
             if lower == "authorization" || lower == "x-api-key" {
@@ -1587,9 +1715,16 @@ async fn handle_request_with_stream(
             req_builder = req_builder.header(http::header::CONTENT_LENGTH, "0");
         }
 
-        let out_req = req_builder
-            .body(Full::new(body_bytes.clone()))
-            .expect("valid outgoing request");
+        let out_req = match req_builder.body(Full::new(body_bytes.clone())) {
+            Ok(r) => r,
+            Err(_) => {
+                drop(inflight_guard);
+                return Ok(json_reply_close(
+                    StatusCode::BAD_REQUEST,
+                    br#"{"error":"invalid request"}"#,
+                ));
+            }
+        };
 
         if let (Some(k), true) = (key.as_deref(), is_chat) {
             state
@@ -1597,8 +1732,124 @@ async fn handle_request_with_stream(
                 .tag_sent(k, session_id.as_deref().unwrap_or(k));
         }
 
-        // Wait for upstream response headers with read_timeout.
-        let resp_res = tokio::time::timeout(state.read_timeout, sender.send_request(out_req)).await;
+        // Wait for upstream response headers with read_timeout, cancelling immediately if client disconnects.
+        // Guard records `client_gone: true` both if `peek_client_gone` fires first AND if Hyper drops
+        // this request future directly on client TCP EOF.
+        struct PrefillCancelGuard<F: FnOnce()> {
+            on_cancel: Option<F>,
+        }
+        impl<F: FnOnce()> PrefillCancelGuard<F> {
+            fn disarm(&mut self) {
+                self.on_cancel = None;
+            }
+        }
+        impl<F: FnOnce()> Drop for PrefillCancelGuard<F> {
+            fn drop(&mut self) {
+                if let Some(f) = self.on_cancel.take() {
+                    f();
+                }
+            }
+        }
+
+        let record_prefill_client_gone = {
+            let router_c = Arc::clone(&state.router);
+            let feed_c = Arc::clone(&state.feed);
+            let rid_c = rid.clone();
+            let method_str = method.as_str().to_string();
+            let client_ip_c = client_ip_str.clone();
+            let ua_c = ua.clone();
+            let path_c = path.clone();
+            let key_hash_c = key_hash.clone();
+            let backend_name = backend.name.clone();
+            let moved_from_c = moved_from.clone();
+            let inflight_snap_c = inflight_snap.clone();
+            let mode_c = mode.clone();
+            let fetch_note_c = fetch_note.clone();
+            let tail_str_c = tail_str.clone();
+            let bytes_in_len = body_bytes.len() as u64;
+            let is_post = method == Method::POST;
+            move || {
+                let dur_ms = (router_c.now() - t0) * 1000.0;
+                router_c.record(
+                    Some(&backend_name),
+                    true,
+                    None,
+                    Some(dur_ms),
+                    bytes_in_len,
+                    0,
+                    None,
+                );
+                let mut entry = build_log_entry(
+                    &rid_c,
+                    &method_str,
+                    &client_ip_c,
+                    &ua_c,
+                    ts_start,
+                    unix_now_s(),
+                    None,
+                    dur_ms,
+                    None,
+                    true,
+                    false,
+                    true,
+                    bytes_in_len,
+                    0,
+                    &path_c,
+                    key_hash_c.as_deref(),
+                    Some(&backend_name),
+                    moved_from_c.as_deref(),
+                    &inflight_snap_c,
+                    false,
+                    Some("client_gone"),
+                    None,
+                    &mode_c,
+                    n_val,
+                    held_ms,
+                    &fetch_note_c,
+                    fetch_ms,
+                );
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert(
+                        "prompt_tail".into(),
+                        tail_str_c.map(Value::from).unwrap_or(Value::Null),
+                    );
+                }
+                feed_c.finish(&rid_c, entry.clone());
+                if is_post {
+                    feed_c.write_log(&entry);
+                }
+            }
+        };
+        let mut prefill_cancel_guard = PrefillCancelGuard {
+            on_cancel: Some(record_prefill_client_gone),
+        };
+
+        let (mut prefill_cancel_rx, _prefill_monitor_guard) =
+            spawn_client_gone_monitor(peek_stream.as_ref());
+        let resp_res = tokio::select! {
+            biased;
+            res = tokio::time::timeout(state.read_timeout, sender.send_request(out_req)) => Some(res),
+            _ = async {
+                if let Some(rx) = prefill_cancel_rx.as_mut() {
+                    let _ = rx.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            }, if prefill_cancel_rx.is_some() => None,
+        };
+        let Some(resp_res) = resp_res else {
+            // Client disconnected while waiting for upstream headers (e.g. during slow prefill).
+            drop(sender);
+            feed_guard.active = false;
+            drop(prefill_cancel_guard);
+            drop(inflight_guard);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "client disconnected before upstream headers",
+            ));
+        };
+        prefill_cancel_guard.disarm();
+        drop(_prefill_monitor_guard);
         let upstream_resp = match resp_res {
             Ok(Ok(r)) => r,
             Err(_) => {
@@ -1726,8 +1977,8 @@ async fn handle_request_with_stream(
         let status = upstream_resp.status();
         let (up_parts, up_body) = upstream_resp.into_parts();
 
-        // Special handling for 400: buffer completely to check memory refusal vs truncated 400.
-        if status == StatusCode::BAD_REQUEST {
+        // Special handling for 400 (non-HEAD): buffer completely to check memory refusal vs truncated 400.
+        if status == StatusCode::BAD_REQUEST && method != Method::HEAD {
             match read_buffered_400(up_parts.headers, up_body, state.read_timeout).await {
                 Buffered400::Truncated => {
                     state.router.proxied(&backend.name);
@@ -1978,9 +2229,11 @@ async fn handle_request_with_stream(
             backend,
             &up_parts.headers,
             up_body,
+            upstream_conn_guard.take(),
             state.read_timeout,
             t0,
             status,
+            method == Method::HEAD,
             on_finish,
         );
         return Ok(response);
@@ -2025,6 +2278,7 @@ pub async fn serve_listener(
                     break;
                 }
             }
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok((stream, peer_addr)) => {
@@ -2039,6 +2293,9 @@ pub async fn serve_listener(
                             })
                             .map(Arc::new);
                         let state_c = Arc::clone(&state);
+                        let header_timeout = state_c
+                            .read_timeout
+                            .clamp(Duration::from_millis(200), Duration::from_secs(30));
                         let mut shutdown_c = shutdown.clone();
                         conns.spawn(async move {
                             let client_ip = peer_addr.ip();
@@ -2051,6 +2308,8 @@ pub async fn serve_listener(
                             let conn = hyper::server::conn::http1::Builder::new()
                                 .preserve_header_case(true)
                                 .title_case_headers(false)
+                                .timer(hyper_util::rt::TokioTimer::new())
+                                .header_read_timeout(header_timeout)
                                 .serve_connection(io, svc);
                             tokio::pin!(conn);
                             tokio::select! {
@@ -2063,16 +2322,32 @@ pub async fn serve_listener(
                         });
                     }
                     Err(e) => {
-                        // Transient accept errors shouldn't crash the listener unless fatal.
+                        // Immediate retry for benign peer-level errors.
                         if matches!(
                             e.kind(),
                             std::io::ErrorKind::ConnectionAborted
                                 | std::io::ErrorKind::ConnectionReset
                                 | std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::WouldBlock
                         ) {
                             continue;
                         }
-                        return Err(e);
+                        // Fatal listener-socket errors (EBADF / EINVAL) cannot recover.
+                        if e.kind() == std::io::ErrorKind::InvalidInput
+                            || e.raw_os_error() == Some(9)
+                        {
+                            return Err(e);
+                        }
+                        // Transient resource exhaustion (e.g. EMFILE/ENFILE/ENOMEM): back off
+                        // briefly instead of terminating the entire router process.
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                            _ = shutdown.changed() => {
+                                if *shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }

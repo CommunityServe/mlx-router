@@ -35,8 +35,15 @@ impl WatchdogHost for DefaultWatchdogHost {}
 #[derive(Debug, Clone, Copy)]
 struct SeenProgress {
     progress_sum: u64,
-    last_fetched_at: f64,
+    last_sampler_fetched_at: Option<f64>,
+    last_sampler_seen_at: Option<f64>,
     stall_since: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SampledProgress {
+    counters: RawProgressCounters,
+    from_http: bool,
 }
 
 /// Detects frozen token progress counters while requests are in flight (Carbon finding #6).
@@ -189,61 +196,90 @@ impl ProgressWatchdog {
         val.as_ref().and_then(|v| Self::read_metrics_counters(v, now))
     }
 
-    async fn sample_backend(&self, b: &BackendSpec, now: f64) -> Option<RawProgressCounters> {
-        let last_fetched_at = {
-            self.seen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&b.name)
-                .map(|s| s.last_fetched_at)
+    async fn sample_backend(&self, b: &BackendSpec, now: f64) -> Option<SampledProgress> {
+        let (last_sampler_fetched_at, last_sampler_seen_at) = {
+            let guard = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.get(&b.name) {
+                Some(s) => (s.last_sampler_fetched_at, s.last_sampler_seen_at),
+                None => (None, None),
+            }
         };
 
         if let Some(sampler) = &self.sampler {
             if let Some(c) = sampler.raw_progress(&b.name) {
-                let advanced = last_fetched_at.is_none_or(|prev| c.fetched_at > prev);
+                let advanced = last_sampler_fetched_at.is_none_or(|prev| c.fetched_at > prev);
                 if c.fetched_at > 0.0 && advanced {
-                    return Some(c);
+                    return Some(SampledProgress {
+                        counters: c,
+                        from_http: false,
+                    });
                 }
-                // Stale `fetched_at`: ignore unless stale past 3x poll_s and HTTP fallback succeeds.
+                // Stale or zero `fetched_at`: measure staleness strictly against the last
+                // fresh sampler sample on the watchdog's own clock so HTTP fallback polls
+                // every tick once stale (without resetting the stale timer) and never mixes epochs.
                 let stale_threshold = (self.config.poll_s.max(1.0)) * 3.0;
-                if self.http_fallback && (now - c.fetched_at) > stale_threshold {
+                let stale_elapsed = last_sampler_seen_at
+                    .map(|t| now - t)
+                    .unwrap_or(f64::INFINITY);
+                if self.http_fallback && stale_elapsed > stale_threshold {
                     if let Some(http_c) = self.fetch_metrics_http(b, now).await {
-                        return Some(http_c);
+                        return Some(SampledProgress {
+                            counters: http_c,
+                            from_http: true,
+                        });
                     }
                 }
                 return None;
             }
             if self.http_fallback {
-                return self.fetch_metrics_http(b, now).await;
+                return self.fetch_metrics_http(b, now).await.map(|counters| {
+                    SampledProgress {
+                        counters,
+                        from_http: true,
+                    }
+                });
             }
             return None;
         }
 
         if self.http_fallback {
-            self.fetch_metrics_http(b, now).await
+            self.fetch_metrics_http(b, now)
+                .await
+                .map(|counters| SampledProgress {
+                    counters,
+                    from_http: true,
+                })
         } else {
             None
         }
     }
 
-    fn evaluate_stall(&self, backend_name: &str, c: RawProgressCounters, now: f64) -> bool {
+    fn evaluate_stall(&self, backend_name: &str, sample: SampledProgress, now: f64) -> bool {
+        let c = sample.counters;
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let Some(last) = seen.get_mut(backend_name) else {
             seen.insert(
                 backend_name.to_string(),
                 SeenProgress {
                     progress_sum: c.progress_sum,
-                    last_fetched_at: c.fetched_at,
+                    last_sampler_fetched_at: (!sample.from_http).then_some(c.fetched_at),
+                    last_sampler_seen_at: (!sample.from_http).then_some(now),
                     stall_since: now,
                 },
             );
             return false;
         };
 
-        if c.fetched_at <= last.last_fetched_at {
-            return false;
+        if !sample.from_http {
+            if last
+                .last_sampler_fetched_at
+                .is_some_and(|prev| c.fetched_at <= prev)
+            {
+                return false;
+            }
+            last.last_sampler_fetched_at = Some(c.fetched_at);
+            last.last_sampler_seen_at = Some(now);
         }
-        last.last_fetched_at = c.fetched_at;
 
         if c.inflight == 0 || c.progress_sum != last.progress_sum {
             last.progress_sum = c.progress_sum;
@@ -300,10 +336,11 @@ impl ProgressWatchdog {
         let mut stalled = Vec::new();
         for b in &self.backends {
             let now = (self.clock)();
-            let Some(counters) = self.sample_backend(b, now).await else {
+            let Some(sample) = self.sample_backend(b, now).await else {
                 continue;
             };
-            if !self.evaluate_stall(&b.name, counters, now) {
+            let counters = sample.counters;
+            if !self.evaluate_stall(&b.name, sample, now) {
                 continue;
             }
             stalled.push(b.name.clone());
@@ -362,7 +399,11 @@ impl ProgressWatchdog {
 
     /// Background watchdog poll loop until `shutdown` resolves.
     pub async fn run_until(&self, mut shutdown: tokio::sync::watch::Receiver<bool>) {
-        let interval = Duration::from_secs_f64(self.config.poll_s.max(0.1));
+        let interval = crate::util::safe_duration_secs(
+            self.config.poll_s,
+            0.1,
+            crate::util::MAX_SAFE_DURATION_SECS,
+        );
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {

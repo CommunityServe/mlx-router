@@ -478,6 +478,9 @@ fn tail_content(content: Option<&Value>, tail: &mut TailText, depth: usize) {
 fn tail_message(m: &Map<String, Value>, tail: &mut TailText) {
     if let Some(Value::Array(calls)) = m.get("tool_calls") {
         for c in calls.iter().rev() {
+            if tail.full() {
+                return;
+            }
             if let Some(fn_obj) = c
                 .as_object()
                 .and_then(|co| co.get("function"))

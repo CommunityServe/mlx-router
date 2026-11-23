@@ -4,7 +4,6 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::future::join_all;
@@ -1139,7 +1138,11 @@ impl BackendSampler {
     ) -> tokio::task::JoinHandle<()> {
         let sampler = Arc::clone(self);
         tokio::spawn(async move {
-            let interval = Duration::from_secs_f64(sampler.interval_s.max(0.05));
+            let interval = crate::util::safe_duration_secs(
+                sampler.interval_s,
+                0.05,
+                crate::util::MAX_SAFE_DURATION_SECS,
+            );
             loop {
                 if *shutdown.borrow() {
                     break;
@@ -1181,7 +1184,11 @@ impl BackendSampler {
             return;
         }
         let sample_now = (self.clock)();
-        let timeout_dur = Duration::from_secs_f64(self.interval_s.max(0.05));
+        let timeout_dur = crate::util::safe_duration_secs(
+            self.interval_s,
+            0.05,
+            crate::util::MAX_SAFE_DURATION_SECS,
+        );
 
         let futs = self.slots.iter().map(|slot| async move {
             if slot
@@ -1292,6 +1299,7 @@ impl SamplerApi for BackendSampler {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicU64;
+    use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     fn spec(name: &str, host: &str, port: u16, box_name: &str, mem_total_gb: Option<f64>) -> BackendSpec {

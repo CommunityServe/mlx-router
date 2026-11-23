@@ -154,6 +154,7 @@ struct ClusterSwitchHost {
     mover: OnceLock<Weak<Mover>>,
 }
 
+#[async_trait]
 impl SwitchHost for ClusterSwitchHost {
     fn total_inflight(&self) -> u64 {
         self.router.total_inflight()
@@ -190,16 +191,17 @@ impl SwitchHost for ClusterSwitchHost {
         self.router.invalidate_prompt_credit(&box_refs);
     }
 
-    fn preimport(&self, leader: &BackendSpec, budget_s: f64) -> Value {
+    async fn preimport(&self, leader: &BackendSpec, budget_s: f64) -> Value {
         let Some(mover) = self.mover.get().and_then(Weak::upgrade) else {
             return json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0});
         };
         let leader_name = leader.name.clone();
-        let budget = Duration::from_secs_f64(budget_s.max(0.1));
-        let rep = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current()
-                .block_on(async move { mover.preimport(&leader_name, budget).await })
-        });
+        let budget = crate::util::safe_duration_secs(
+            budget_s,
+            0.1,
+            crate::util::MAX_SAFE_DURATION_SECS,
+        );
+        let rep = mover.preimport(&leader_name, budget).await;
         serde_json::to_value(rep)
             .unwrap_or_else(|_| json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0}))
     }
@@ -785,15 +787,7 @@ impl ClusterApi for WiredCluster {
                 self.switcher
                     .tp1_only_reason(uncached_tokens, self.switcher.prompt_limit())
             });
-        let mode = self.switcher.layout_mode_n().0;
-        let wait_fut = if mode == "tp4" {
-            self.switcher.wait_admission(prompt_reason, cancel_rx)
-        } else {
-            if prompt_reason.is_some() {
-                self.switcher.stay_tp1();
-            }
-            self.switcher.wait_admission(None, cancel_rx)
-        };
+        let wait_fut = self.switcher.wait_admission(prompt_reason, cancel_rx);
         match tokio::time::timeout(max_wait, wait_fut).await {
             Ok(res) => res,
             Err(_) => Err("hold_timeout".to_string()),
@@ -937,6 +931,9 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
         specs.push(BackendSpec::from_config(b)?);
     }
 
+    let (host, req_port) = parse_listen(&cfg.listen)?;
+    let bind_addr = format_bind_addr(&host, req_port);
+
     let router = Router::builder(specs.clone())
         .title(cfg.title.clone())
         .api_key(api_key.clone())
@@ -953,12 +950,8 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
         let store = StickyStore::new(Arc::clone(&router), expand_tilde(raw_path));
         store.load();
         router.set_sticky_store(Arc::clone(&store));
-        store.start();
         store
     });
-
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mut bg_handles: Vec<JoinHandle<()>> = Vec::new();
 
     let sampler = BackendSampler::new(
         specs.clone(),
@@ -966,41 +959,67 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
         cfg.sampler.interval_s,
         cfg.sampler.history,
     );
-    bg_handles.push(sampler.start(shutdown_rx.clone()));
-    let sampler_api: Arc<dyn SamplerApi> = sampler;
+    let sampler_api: Arc<dyn SamplerApi> = Arc::clone(&sampler) as Arc<dyn SamplerApi>;
 
     let display: Option<Arc<DisplayService>> = if cfg.display.enabled {
-        let svc = DisplayService::new(cfg.display.clone(), Some(Arc::clone(&sampler_api)))?;
-        bg_handles.push(svc.start(shutdown_rx.clone()));
-        Some(svc)
+        Some(DisplayService::new(
+            cfg.display.clone(),
+            Some(Arc::clone(&sampler_api)),
+        )?)
     } else {
         None
     };
 
-    let cluster_api: Arc<dyn ClusterApi> = if cfg.cluster.enabled {
-        let wired = WiredCluster::new(&cfg, Arc::clone(&router), Some(Arc::clone(&sampler_api)), api_key)?;
-        bg_handles.extend(wired.start_loops(shutdown_rx.clone()));
-        wired
+    let wired_cluster: Option<Arc<WiredCluster>> = if cfg.cluster.enabled {
+        Some(WiredCluster::new(
+            &cfg,
+            Arc::clone(&router),
+            Some(Arc::clone(&sampler_api)),
+            api_key,
+        )?)
     } else {
-        Arc::new(NoopCluster)
+        None
+    };
+    let cluster_api: Arc<dyn ClusterApi> = match wired_cluster {
+        Some(ref wired) => Arc::clone(wired) as Arc<dyn ClusterApi>,
+        None => Arc::new(NoopCluster),
     };
 
+    // Bind the listening socket BEFORE spawning background threads/tasks so bind errors
+    // never leak running background loops or threads.
+    let listener = TcpListener::bind(&bind_addr).await?;
+    let bound_addr: SocketAddr = listener.local_addr()?;
+    let listen_disp = format_bind_addr(&host, bound_addr.port());
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut bg_handles: Vec<JoinHandle<()>> = Vec::new();
+
+    if let Some(ref store) = sticky_store {
+        store.start();
+    }
+    bg_handles.push(sampler.start(shutdown_rx.clone()));
+    if let Some(ref svc) = display {
+        bg_handles.push(svc.start(shutdown_rx.clone()));
+    }
+    if let Some(ref wired) = wired_cluster {
+        bg_handles.extend(wired.start_loops(shutdown_rx.clone()));
+    }
+
+    let read_timeout = crate::util::safe_duration_secs(
+        cfg.read_timeout_s,
+        0.1,
+        crate::util::MAX_SAFE_DURATION_SECS,
+    );
     let mut state = ProxyState::new(Arc::clone(&router))
         .with_sampler(sampler_api)
         .with_cluster(cluster_api)
         .with_feed(wired_feed as Arc<dyn FeedApi>)
-        .with_read_timeout(Duration::from_secs_f64(cfg.read_timeout_s))
+        .with_read_timeout(read_timeout)
         .with_prompt_tail_chars(cfg.feed.prompt_tail_chars);
     if let Some(ref disp) = display {
         state = state.with_display(Arc::clone(disp) as Arc<dyn DisplayApi>);
     }
     let state = Arc::new(state);
-
-    let (host, req_port) = parse_listen(&cfg.listen)?;
-    let bind_addr = format_bind_addr(&host, req_port);
-    let listener = TcpListener::bind(&bind_addr).await?;
-    let bound_addr: SocketAddr = listener.local_addr()?;
-    let listen_disp = format_bind_addr(&host, bound_addr.port());
 
     println!(
         "mlx-router {} listening on {} ({} backends)",
@@ -1026,11 +1045,16 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
         }
     };
 
-    for handle in bg_handles {
-        let mut handle = handle;
+    let drain_deadline = tokio::time::Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+    for mut handle in bg_handles {
+        let now = tokio::time::Instant::now();
+        if now >= drain_deadline {
+            handle.abort();
+            continue;
+        }
         tokio::select! {
             _ = &mut handle => {}
-            _ = tokio::time::sleep(SHUTDOWN_DRAIN_TIMEOUT) => {
+            _ = tokio::time::sleep_until(drain_deadline) => {
                 handle.abort();
             }
         }
@@ -1040,7 +1064,7 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
         disp.save_state();
     }
     if let Some(store) = sticky_store {
-        tokio::task::block_in_place(|| store.stop());
+        let _ = tokio::task::spawn_blocking(move || store.stop()).await;
     }
 
     server_res?;
