@@ -132,22 +132,27 @@ class TestRates(unittest.TestCase):
             (16.0, _metrics(start=11.0, running=1, prefilling=0, pre_live=0, gen_live=55)),
         ]
 
+        dut_rates = Rates()
+        outputs = [dut_rates.update(payload, t) for t, payload in sequence]
+
+        # Always assert recorded golden outputs (matches pixoticker board/agent.py Rates verbatim)
+        # t=1: pl=500 starts window; t=2: pl=1500 -> delta 1000 over 1.0s = 1000.0 tok/s
+        self.assertEqual(outputs[0]["dec"], 0.0)
+        self.assertEqual(outputs[2]["pre"], 1000.0)
+        self.assertEqual(outputs[3]["pre"], 500.0)
+        self.assertEqual(outputs[3]["dec"], 10.0)
+        self.assertEqual(outputs[4]["pre"], 0.0)
+        self.assertEqual(outputs[6]["dec_last"], 40.0)
+        self.assertEqual(outputs[6]["pre_last"], 900.0)
+        self.assertFalse(outputs[7]["serving"])
+        self.assertEqual(outputs[7]["dec_last_age"], 2.0)
+        self.assertEqual(outputs[9]["dec"], 40.0)
+
         ref_mod = _load_ref_agent()
         if ref_mod is not None:
             ref_rates = ref_mod.Rates()
-            dut_rates = Rates()
-            for t, payload in sequence:
-                self.assertEqual(dut_rates.update(payload, t), ref_rates.update(payload, t))
-        else:
-            dut_rates = Rates()
-            outputs = [dut_rates.update(payload, t) for t, payload in sequence]
-            self.assertEqual(outputs[0]["dec"], 0.0)
-            self.assertEqual(outputs[2]["pre"], 1500.0)
-            self.assertEqual(outputs[6]["dec_last"], 40.0)
-            self.assertEqual(outputs[6]["pre_last"], 900.0)
-            self.assertFalse(outputs[7]["serving"])
-            self.assertEqual(outputs[7]["dec_last_age"], 2.0)
-            self.assertEqual(outputs[9]["dec"], 40.0)
+            ref_outputs = [ref_rates.update(payload, t) for t, payload in sequence]
+            self.assertEqual(outputs, ref_outputs)
 
 
 if __name__ == "__main__":
