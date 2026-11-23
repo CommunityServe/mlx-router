@@ -1069,6 +1069,11 @@ impl Router {
         }
     }
 
+    pub fn export_sid(&self, key: &str) -> Option<String> {
+        let core = self.core.lock().expect("router core poisoned");
+        core.export_sid_locked(key)
+    }
+
     pub fn record_key_usage(&self, key: &str, group: &str, usage: Option<&Value>) {
         let mut core = self.core.lock().expect("router core poisoned");
         let prior_tokens = core.key_meta.get(key).and_then(|m| m.tokens);
@@ -1133,6 +1138,10 @@ impl Router {
         }
         if let Some((ts, _)) = core.sessions.shift_remove(key) {
             core.sessions.insert(key.to_string(), (ts, chosen_spec.name.clone()));
+        }
+        if let Some(meta) = core.key_meta.get_mut(key) {
+            meta.group = chosen_spec.name.clone();
+            core.key_meta_generation += 1;
         }
         Some(chosen_spec)
     }
@@ -2518,5 +2527,37 @@ mod tests {
             &cluster_tp4_follower_only,
         );
         assert!(chosen.is_none(), "must never fall back to TP4 follower S2 when S1 is down");
+    }
+
+    #[test]
+    fn test_record_key_usage_none_and_rehome_syncs_key_meta_group() {
+        let specs = vec![
+            make_spec("S1", 11311, "studio1"),
+            make_spec("S2", 11312, "studio2"),
+        ];
+        let r = Router::builder(specs)
+            .prober(StaticProber::new(&[("S1", true), ("S2", true)]))
+            .build();
+        let req_bytes = br#"{"messages":[{"role":"user","content":"stream without usage"}]}"#;
+        let (key, msgs) = parse_conversation(req_bytes);
+        let key = key.expect("conversation key");
+        let msgs = msgs.expect("messages");
+        let sid = r.assign_session(&key, &msgs, None);
+        r.tag_sent(&key, &sid);
+        assert_eq!(r.export_sid(&key).as_deref(), Some(sid.as_str()));
+
+        // Recording usage=None (standard OpenAI SSE stream without include_usage) still populates key_meta
+        r.record_key_usage(&key, "S1", None);
+        let (gen1, meta1) = r.key_meta_snapshot();
+        let m1 = meta1.get(&key).expect("key_meta populated on usage=None");
+        assert_eq!(m1.group, "S1");
+        assert_eq!(m1.sid.as_deref(), Some(sid.as_str()));
+
+        // Re-homing after SSE refusal updates key_meta[key].group and bumps generation
+        let rehomed = r.rehome_after_refusal(Some(&key), "S1", &[]).expect("rehomed");
+        assert_eq!(rehomed.name, "S2");
+        let (gen2, meta2) = r.key_meta_snapshot();
+        assert!(gen2 > gen1);
+        assert_eq!(meta2.get(&key).unwrap().group, "S2");
     }
 }

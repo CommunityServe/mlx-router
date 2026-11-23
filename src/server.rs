@@ -283,7 +283,9 @@ impl MoverHost for ClusterMoverHost {
 
     fn export_sid(&self, key: &str) -> Option<String> {
         let (_, meta) = self.router.key_meta_snapshot();
-        meta.get(key).and_then(|m| m.sid.clone())
+        meta.get(key)
+            .and_then(|m| m.sid.clone())
+            .or_else(|| self.router.export_sid(key))
     }
 
     fn session_size(&self, key: &str) -> Option<u64> {

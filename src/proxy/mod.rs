@@ -1894,23 +1894,23 @@ async fn handle_request_with_stream(
 
         let on_finish = Box::new(move |outcome: RelayOutcome| {
             let usage = outcome.tail.usage();
-            if let Some(ref k) = key_c {
-                if usage.is_some() {
-                    router_c.record_key_usage(k, &backend_c.name, usage.as_ref());
-                }
-            }
             let stream_refused =
                 status_u16 == 200 && outcome.tail.is_stream && outcome.tail.refused();
             if stream_refused {
                 router_c.refused(&backend_c.name);
                 let drained = router_c.collect_drained_from(cluster_c.as_ref());
                 router_c.rehome_after_refusal(key_c.as_deref(), &backend_c.name, &drained);
-            } else if (200..300).contains(&status_u16) && !outcome.was_cut {
+            } else {
                 if let Some(ref k) = key_c {
-                    router_c.clear_refusals(Some(k));
-                    if is_chat {
-                        if let Some(ref sid) = sid_c {
-                            router_c.remember_prompt(k, sid, &backend_c.box_name, prompt_tokens);
+                    router_c.record_key_usage(k, &backend_c.name, usage.as_ref());
+                }
+                if (200..300).contains(&status_u16) && !outcome.was_cut {
+                    if let Some(ref k) = key_c {
+                        router_c.clear_refusals(Some(k));
+                        if is_chat {
+                            if let Some(ref sid) = sid_c {
+                                router_c.remember_prompt(k, sid, &backend_c.box_name, prompt_tokens);
+                            }
                         }
                     }
                 }
