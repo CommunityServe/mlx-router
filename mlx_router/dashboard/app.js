@@ -502,6 +502,7 @@
     card.hidden = false;
 
     const sw = (cl.switcher && typeof cl.switcher === "object") ? cl.switcher : ((cl.switch && typeof cl.switch === "object") ? cl.switch : {});
+    const adm = (cl.admission && typeof cl.admission === "object") ? cl.admission : null;
     const pf = (cl.peer_fetch && typeof cl.peer_fetch === "object") ? cl.peer_fetch : {};
     const mv = (cl.mover && typeof cl.mover === "object") ? cl.mover : {};
     const wd = (cl.watchdog && typeof cl.watchdog === "object") ? cl.watchdog : {};
@@ -536,11 +537,17 @@
     }
 
     // Pane 1: TP Mode & Switcher
+    const admHolding = adm ? (adm.holding === true || adm.holding === "yes" || adm.holding === "true") : false;
+    const admText = adm
+      ? ("holding " + (admHolding ? (adm.down_draining ? "yes (draining)" : "yes") : "no") +
+        " · " + numOr(adm.waiters, 0) + " waiters · " + numOr(adm.recovery_waiters, 0) + " recovery")
+      : "—";
     const swRows = [
       kvRow("Mode / N", modeLabel + " (N=" + (nVal != null ? nVal : 0) + ")"),
       kvRow("State", swState),
       kvRow("Leader", leader ? String(leader) : "—"),
       kvRow("Switches", "up " + switchesUp + " · down " + switchesDown + " · abort " + aborts),
+      kvRow("Admission Queue", admText),
     ];
     const swChildren = [
       el("div", { className: "cluster-pane-head" }, [
@@ -599,6 +606,30 @@
       const txParts = ["last: " + route];
       if (lastTx.transport) txParts.push(String(lastTx.transport));
       if (lastTx.bytes != null) txParts.push(fmtBytes(numOr(lastTx.bytes, 0)));
+      const txRate = fmtThroughput(lastTx.gb_per_s, lastTx.mb_per_s, lastTx.bytes_per_s);
+      if (txRate !== "—") txParts.push(txRate);
+      if (lastTx.stage_ms != null && typeof lastTx.stage_ms === "object") {
+        const totalMs = lastTx.stage_ms.total != null ? lastTx.stage_ms.total : lastTx.total_ms;
+        const stageBits = [];
+        if (lastTx.stage_ms.offer != null && Number.isFinite(Number(lastTx.stage_ms.offer))) {
+          stageBits.push("off " + fmtMs(Number(lastTx.stage_ms.offer)));
+        }
+        if (lastTx.stage_ms.transfer != null && Number.isFinite(Number(lastTx.stage_ms.transfer))) {
+          stageBits.push("xfer " + fmtMs(Number(lastTx.stage_ms.transfer)));
+        }
+        if (lastTx.stage_ms.attach != null && Number.isFinite(Number(lastTx.stage_ms.attach))) {
+          stageBits.push("att " + fmtMs(Number(lastTx.stage_ms.attach)));
+        }
+        if (totalMs != null && Number.isFinite(Number(totalMs))) {
+          txParts.push(fmtMs(Number(totalMs)) + (stageBits.length ? " (" + stageBits.join("/") + ")" : ""));
+        } else if (stageBits.length) {
+          txParts.push(stageBits.join("/"));
+        }
+      } else if (lastTx.stage_ms != null && Number.isFinite(Number(lastTx.stage_ms))) {
+        txParts.push(fmtMs(Number(lastTx.stage_ms)));
+      } else if (lastTx.total_ms != null && Number.isFinite(Number(lastTx.total_ms))) {
+        txParts.push(fmtMs(Number(lastTx.total_ms)));
+      }
       if (lastTx.outcome) txParts.push(String(lastTx.outcome));
       pfChildren.push(el("div", { className: "cluster-detail", textContent: txParts.join(" · ") }));
     } else if (pf.failed_by_stage && typeof pf.failed_by_stage === "object") {
