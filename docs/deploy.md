@@ -121,14 +121,16 @@ To validate `mlx-router` alongside a live `ds41-router.py` deployment without di
    ]
    ```
 3. Use a separate `"state_file"` and `"request_log"` path (e.g., `~/.mlx-router/display.json` and `~/.mlx-router/requests.jsonl`) so files do not collide with `ds41-router.py` or standalone `board.py`.
-4. Point pixostat `agent.py` on each Studio at `mlx-router`'s `/ingest` endpoint using `--board` and `--board-key`:
+4. Point pixostat `agent.py` on each Studio at `mlx-router` using `--name`, `--board` (base URL; `agent.py` appends `/ingest`), `--key-file`, and `--metrics`:
    ```bash
-   python3 agent.py \
-     --board http://127.0.0.1:11235/ingest \
-     --board-key "$(cat ~/.pxt_ingest_key)" \
+   /usr/bin/python3 ~/opt/pixoticker/agent.py \
+     --name studio1 \
+     --board http://127.0.0.1:11235 \
+     --key-file ~/.pxt_ingest_key \
      --metrics http://127.0.0.1:11235/metrics.json?node=studio1
    ```
-   - On `studio2`, point `--board` at `http://<studio1-ip>:11235/ingest` with the same `ingest_key` and `--metrics http://<studio1-ip>:11235/metrics.json?node=studio2` (or directly at `studio2`'s local `mlx-serve` `/metrics.json`).
+   - On `studio2`, point `--board` at `http://<studio1-ip>:11235` with `--name studio2`, the same `~/.pxt_ingest_key`, and `--metrics http://<studio1-ip>:11235/metrics.json?node=studio2`.
+   - See [Agent Setup Guide](agent-setup.md#2-pixostat-node-telemetry-agents-boardagentpy) for the complete `LaunchDaemon` plist and troubleshooting.
    - Compare `/dashboard` (Display tab) and `/display/frame.png` against your existing pixoticker board before retiring `board.py`.
 
 ---
