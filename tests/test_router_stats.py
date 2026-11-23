@@ -535,6 +535,7 @@ class RouterStatsTests(unittest.TestCase):
             sgrp = shdrs.get("x-ds41-group")
             self.assertIn(sgrp, ("A", "B"))
 
+            stats = wait_inflight_zero(rport, 1)
             code, _, stats_raw = request(rport, "GET", "/stats.json")
             self.assertEqual(code, 200)
             self.assertNotIn(secret_key.encode(), stats_raw)
@@ -560,8 +561,7 @@ class RouterStatsTests(unittest.TestCase):
             self.assertIn(mhdrs.get("x-ds41-group"), ("A", "B"))
             self.assertEqual(len(stub_a.forwarded_gets) + len(stub_b.forwarded_gets), 1)
 
-            _, _, pre_ab_raw = request(rport, "GET", "/stats.json")
-            pre_ab = json.loads(pre_ab_raw)
+            pre_ab = wait_inflight_zero(rport, 6)
             abort_post_after_enter(rport, keys["A"], "sync_drop", sync_a)
             post_ab_a = wait_inflight_zero(rport, pre_ab["total"]["windows"]["1m"]["requests"] + 1)
             self.assertEqual(post_ab_a["groups"]["A"]["s5xx"], pre_ab["groups"]["A"]["s5xx"] + 1)
