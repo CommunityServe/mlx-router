@@ -1080,11 +1080,17 @@ impl Router {
         let tokens = if let Some(Value::Object(u)) = usage {
             let mut sum = 0u64;
             let mut any = false;
-            for field in ["prompt_tokens", "completion_tokens"] {
-                if let Some(n) = u.get(field).and_then(|v| v.as_u64()) {
-                    sum += n;
-                    any = true;
-                }
+            let in_tok = u
+                .get("prompt_tokens")
+                .or_else(|| u.get("input_tokens"))
+                .and_then(|v| v.as_u64());
+            let out_tok = u
+                .get("completion_tokens")
+                .or_else(|| u.get("output_tokens"))
+                .and_then(|v| v.as_u64());
+            for tok in [in_tok, out_tok].into_iter().flatten() {
+                sum += tok;
+                any = true;
             }
             if any {
                 Some(sum)

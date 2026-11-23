@@ -160,18 +160,26 @@ pub fn extract_usage(data: &[u8], is_stream: Option<bool>) -> Option<Value> {
     }
 }
 
-/// Extract `(prompt_tokens, cached_tokens, completion_tokens)` from an optional `usage` object.
+/// Extract `(prompt_tokens, cached_tokens, completion_tokens)` from an optional `usage` object
+/// (supports both OpenAI `prompt_tokens`/`completion_tokens` and Anthropic `input_tokens`/`output_tokens`).
 pub fn extract_usage_counts(usage: Option<&Value>) -> (Option<u64>, Option<u64>, Option<u64>) {
     let Some(Value::Object(u)) = usage else {
         return (None, None, None);
     };
-    let prompt_tokens = u.get("prompt_tokens").and_then(|v| v.as_u64());
+    let prompt_tokens = u
+        .get("prompt_tokens")
+        .or_else(|| u.get("input_tokens"))
+        .and_then(|v| v.as_u64());
     let cached_tokens = u
         .get("prompt_tokens_details")
         .and_then(|d| d.as_object())
         .and_then(|d| d.get("cached_tokens"))
+        .or_else(|| u.get("cache_read_input_tokens"))
         .and_then(|v| v.as_u64());
-    let completion_tokens = u.get("completion_tokens").and_then(|v| v.as_u64());
+    let completion_tokens = u
+        .get("completion_tokens")
+        .or_else(|| u.get("output_tokens"))
+        .and_then(|v| v.as_u64());
     (prompt_tokens, cached_tokens, completion_tokens)
 }
 
