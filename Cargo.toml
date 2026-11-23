@@ -1,0 +1,41 @@
+[package]
+name = "mlx-router"
+version = "0.2.0"
+edition = "2021"
+description = "Sticky OpenAI/Anthropic proxy, live dashboard, 128x64 display, and cluster controller with direct TB5 RDMA KV-cache transfer for mlx-serve"
+
+[[bin]]
+name = "mlx-router"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1"] }
+indexmap = { version = "2", features = ["serde"] }
+jiff = "0.2"
+miniz_oxide = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+socket2 = "0.5"
+subtle = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "fs", "io-util"] }
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

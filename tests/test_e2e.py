@@ -123,8 +123,10 @@ def _start_router_subprocess(cfg: dict[str, Any], tmpdir: str, extra_env: Option
     if extra_env:
         env.update(extra_env)
 
+    router_bin = os.environ.get("ROUTER_BIN")
+    cmd = [router_bin, "-c", cfg_path] if router_bin else [sys.executable, "-m", "mlx_router", "-c", cfg_path]
     proc = subprocess.Popen(
-        [sys.executable, "-m", "mlx_router", "-c", cfg_path],
+        cmd,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,

@@ -113,6 +113,10 @@ class StubBackend:
         recent_requests: Optional[list[dict[str, Any]]] = None,
         metrics_payload: Optional[dict[str, Any]] = None,
         record_recent: bool = True,
+        internal_key: Optional[str] = None,
+        build_id: str = "stub-build-1",
+        cache_rdma: bool = False,
+        import_no_room: bool = False,
     ) -> None:
         self.healthy = healthy
         self.status_override = status_override
@@ -121,6 +125,32 @@ class StubBackend:
         self.stream_memory_refusal = stream_memory_refusal
         self.cut_after_bytes = cut_after_bytes
         self.auth_key = auth_key
+        self.internal_key = internal_key
+        self.build_id = build_id
+        self.cache_rdma = cache_rdma
+        self.import_no_room = import_no_room
+        self.cached_sessions: dict[str, bytes] = {}
+        self.active_rdma_offers: dict[str, dict[str, Any]] = {}
+        self.rdma_quiesce_count: int = 0
+        self.mode_state: dict[str, Any] = {
+            "mode": "tp1",
+            "n": 0,
+            "high_water": 0,
+            "state": "idle",
+            "role": "none",
+            "peers": 0,
+            "progress": 0,
+            "quarantined": False,
+            "admitting": True,
+            "in_flight": 0,
+            "stalled_ms": 0,
+            "failure": "",
+            "failure_rank": None,
+            "clock_ms": int(time.time() * 1000),
+            "room_mib": 65536,
+            "build_id": build_id,
+            "cache_rdma": cache_rdma,
+        }
         self.metrics_payload = (
             copy.deepcopy(metrics_payload) if metrics_payload is not None else _default_metrics_payload()
         )
@@ -257,6 +287,18 @@ class StubBackend:
                         if "recent_requests" in payload:
                             payload["recent_requests"] = list(stub.recent_requests)
                     self._send_json(200, payload)
+                    return
+
+                if parsed_path == "/v1/chat/completions" and self.command == "POST" and self.headers.get("X-Cache-Export") == "1":
+                    if not self._authorized():
+                        return
+                    sid = self.headers.get("X-Session-Key") or ""
+                    with stub._lock:
+                        blob = stub.cached_sessions.get(sid)
+                    if blob is None:
+                        self._send_json(404, {"error": {"reason": "cache_miss"}})
+                        return
+                    self._send_bytes(200, "application/octet-stream", blob)
                     return
 
                 if self.command == "POST" and parsed_path in (
@@ -420,12 +462,117 @@ class StubBackend:
                     )
                     return
 
+                if parsed_path.startswith("/v1/internal/"):
+                    if stub.internal_key:
+                        auth = self.headers.get("Authorization") or ""
+                        bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+                        if bearer != stub.internal_key:
+                            self._send_json(401, {"error": "unauthorized"})
+                            return
+                    if parsed_path == "/v1/internal/mode" and self.command == "GET":
+                        with stub._lock:
+                            rep = dict(stub.mode_state)
+                            rep["build_id"] = stub.build_id
+                            rep["cache_rdma"] = stub.cache_rdma
+                            rep["clock_ms"] = int(time.time() * 1000)
+                        self._send_json(200, rep)
+                        return
+                    if parsed_path == "/v1/internal/drain" and self.command == "POST":
+                        self._send_json(200, {"drained": True})
+                        return
+                    if parsed_path in ("/v1/internal/form", "/v1/internal/release", "/v1/internal/abort") and self.command == "POST":
+                        self._send_json(200, {"ok": True})
+                        return
+                    self._send_json(404, {"error": "not found"})
+                    return
+
+                if parsed_path.startswith("/v1/cache/rdma/"):
+                    if not stub.cache_rdma:
+                        self._send_json(404, {"error": "not found"})
+                        return
+                    if stub.internal_key:
+                        auth = self.headers.get("Authorization") or ""
+                        bearer = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+                        if bearer != stub.internal_key:
+                            self._send_json(401, {"error": "unauthorized"})
+                            return
+                    if parsed_path == "/v1/cache/rdma/quiesce" and self.command == "POST":
+                        with stub._lock:
+                            stub.rdma_quiesce_count += 1
+                        self._send_json(200, {"ok": True})
+                        return
+                    if parsed_path == "/v1/cache/rdma/offer" and self.command == "POST":
+                        req_obj = json.loads(body.decode("utf-8")) if body else {}
+                        sid = req_obj.get("session_key", "")
+                        with stub._lock:
+                            blob = stub.cached_sessions.get(sid)
+                            if blob is None:
+                                self._send_json(404, {"error": {"reason": "cache_miss"}})
+                                return
+                            tx_id = f"tx-{len(stub.active_rdma_offers) + 1}"
+                            offer = {
+                                "transfer_id": tx_id,
+                                "build_id": stub.build_id,
+                                "byte_len": len(blob),
+                                "import_peak": len(blob) + 1024,
+                                "token_count": 1024,
+                                "rdma_dev": req_obj.get("rdma_dev", "rdma_en2"),
+                                "qp_mode": "persistent",
+                                "gid": "fe80::1",
+                                "qpn": 1001,
+                                "psn": 42,
+                                "regions": [{"addr": 4096, "rkey": 12345, "len": len(blob)}],
+                                "metadata_b64": "",
+                                "expires_ms": int(req_obj.get("expires_ms", 15000)),
+                            }
+                            stub.active_rdma_offers[tx_id] = {"sid": sid, "offer": offer}
+                        self._send_json(200, offer)
+                        return
+                    if parsed_path.startswith("/v1/cache/rdma/offer/") and self.command == "DELETE":
+                        tx_id = parsed_path.rsplit("/", 1)[-1]
+                        with stub._lock:
+                            stub.active_rdma_offers.pop(tx_id, None)
+                        self._send_json(200, {"unpinned": True, "transfer_id": tx_id})
+                        return
+                    if parsed_path == "/v1/cache/rdma/pull" and self.command == "POST":
+                        req_obj = json.loads(body.decode("utf-8")) if body else {}
+                        offer = req_obj.get("offer") or {}
+                        if offer.get("build_id") != stub.build_id:
+                            self._send_json(409, {"error": {"reason": "mixed_build"}})
+                            return
+                        if stub.import_no_room:
+                            self._send_json(400, {"error": {"reason": "import_no_room"}})
+                            return
+                        sid = req_obj.get("session_key", "")
+                        byte_len = int(offer.get("byte_len") or 0)
+                        with stub._lock:
+                            stub.cached_sessions[sid] = b"K" * byte_len
+                        self._send_json(200, {"status": "imported", "bytes": byte_len, "rdma_ms": 1.2, "attach_ms": 0.3})
+                        return
+                    self._send_json(404, {"error": "not found"})
+                    return
+
+                if parsed_path == "/v1/cache/import" and self.command == "POST":
+                    if not self._authorized():
+                        return
+                    if stub.import_no_room:
+                        self._send_json(400, {"error": {"reason": "import_no_room"}})
+                        return
+                    sid = self.headers.get("X-Session-Key") or "imported"
+                    with stub._lock:
+                        stub.cached_sessions[sid] = body
+                    self._send_json(200, {"status": "imported", "bytes": len(body)})
+                    return
+
                 self._send_json(404, {"error": {"message": f"unknown path {parsed_path}"}})
 
             def do_GET(self):
                 self._handle()
 
             def do_POST(self):
+                self._handle()
+
+            def do_DELETE(self):
                 self._handle()
 
         self._httpd = _ThreadedStubHTTPServer((self._bind_host, self._bind_port), _Handler)
