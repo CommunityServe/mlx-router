@@ -1,0 +1,586 @@
+import os
+import re
+import shutil
+import subprocess
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DASH_DIR = os.path.join(ROOT, "mlx_router", "dashboard")
+INDEX_PATH = os.path.join(DASH_DIR, "index.html")
+APP_PATH = os.path.join(DASH_DIR, "app.js")
+STYLE_PATH = os.path.join(DASH_DIR, "style.css")
+
+CANONICAL_ROUTES = {
+    "/",
+    "/health",
+    "/stats.json",
+    "/requests.json",
+    "/backends.json",
+    "/metrics.json",
+    "/dashboard",
+    "/display/state.json",
+    "/display/frame.png",
+    "/display/frame.rgb",
+    "/display/select",
+    "/display/mirror",
+    "/layout",
+    "/ingest",
+}
+
+
+def _known_routes():
+    try:
+        from mlx_router import proxy
+
+        routes = getattr(proxy, "ROUTES", None)
+        if isinstance(routes, dict):
+            return set(routes.keys())
+    except ImportError:
+        pass
+    return CANONICAL_ROUTES
+
+
+class TestDashboardStatic(unittest.TestCase):
+    def _read_text(self, path):
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+
+    def test_files_exist_and_valid_utf8(self):
+        for path in (INDEX_PATH, APP_PATH, STYLE_PATH):
+            self.assertTrue(os.path.isfile(path), f"missing dashboard file: {path}")
+            content = self._read_text(path)
+            self.assertTrue(len(content.strip()) > 0, f"empty dashboard file: {path}")
+
+    def test_no_external_http_urls(self):
+        url_re = re.compile(r"https?://", re.IGNORECASE)
+        for name in sorted(os.listdir(DASH_DIR)):
+            full = os.path.join(DASH_DIR, name)
+            if not os.path.isfile(full):
+                continue
+            text = self._read_text(full)
+            matches = url_re.findall(text)
+            self.assertEqual(
+                matches,
+                [],
+                f"external http(s):// URL found in {name}: {matches}",
+            )
+
+    def test_all_fetched_and_referenced_paths_in_routes(self):
+        routes = _known_routes()
+        self.assertTrue(CANONICAL_ROUTES.issubset(routes))
+        app_js = self._read_text(APP_PATH)
+        index_html = self._read_text(INDEX_PATH)
+
+        # Extract quoted paths starting with '/' that look like endpoints or asset paths.
+        # Match string literals ("/..." or '/...' or `/...`) in app.js.
+        js_paths = set()
+        for m in re.finditer(r"""(["'`])(/[^"'`\s\\]*)\1""", app_js):
+            raw = m.group(2)
+            base = raw.split("?", 1)[0]
+            # Ignore regex/fragment or non-route prefixes like "/" if standalone, or check all
+            js_paths.add(base)
+
+        # Also catch template literals with query params like `/display/frame.png?layout=${...}`
+        for m in re.finditer(r"`(/[^`\s?$]+)\?", app_js):
+            js_paths.add(m.group(1))
+
+        required_endpoints = {
+            "/stats.json",
+            "/backends.json",
+            "/requests.json",
+            "/display/state.json",
+            "/display/frame.png",
+            "/display/select",
+            "/display/mirror",
+        }
+        self.assertTrue(
+            required_endpoints.issubset(js_paths),
+            f"missing required endpoints in app.js: {required_endpoints - js_paths}",
+        )
+
+        for path in sorted(js_paths):
+            if path == "/dashboard/":
+                continue
+            self.assertIn(
+                path,
+                routes,
+                f"app.js references path {path!r} which is not in proxy.ROUTES",
+            )
+
+        # Check index.html href/src attributes
+        for m in re.finditer(r"""\b(?:href|src)\s*=\s*(["'])([^"']+)\1""", index_html):
+            ref = m.group(2)
+            if ref.startswith("data:") or ref.startswith("#"):
+                continue
+            base = ref.split("?", 1)[0]
+            if base.startswith("/dashboard/"):
+                rel = base[len("/dashboard/"):]
+                self.assertTrue(
+                    os.path.isfile(os.path.join(DASH_DIR, rel)),
+                    f"index.html references missing dashboard asset: {ref}",
+                )
+            else:
+                self.assertIn(
+                    base,
+                    routes,
+                    f"index.html references path {base!r} not in proxy.ROUTES",
+                )
+
+    def test_four_tabs_present(self):
+        index_html = self._read_text(INDEX_PATH)
+        for tab in ("Overview", "Backends", "Requests", "Display"):
+            self.assertIn(tab, index_html, f"missing tab {tab!r} in index.html")
+
+    def test_backends_charts_tiles_and_sessions(self):
+        app_js = self._read_text(APP_PATH)
+        index_html = self._read_text(INDEX_PATH)
+        combined = index_html + "\n" + app_js
+        self.assertIn("canvas", combined.lower())
+        for field in (
+            "decode_tps",
+            "prefill_tps",
+            "running",
+            "waiting",
+            "gpu_pct",
+            "memory_gb",
+            "window_5m",
+            "ttft_p50_ms",
+            "ttft_p90_ms",
+            "cache_hit_rate",
+            "sessions",
+        ):
+            self.assertIn(field, app_js, f"missing Backends field {field!r} in app.js")
+
+    def test_requests_feed_tail_state_and_session_storage_fallback(self):
+        app_js = self._read_text(APP_PATH)
+        self.assertIn("/requests.json?limit=200", app_js)
+        self.assertIn("inflight", app_js)
+        self.assertIn("recent", app_js)
+        self.assertIn("direct", app_js)
+        self.assertIn("prompt_tail", app_js)
+        self.assertIn("sessionStorage", app_js)
+        # Must wrap sessionStorage access in try/catch for SecurityError fallback
+        self.assertRegex(app_js, re.compile(r"try\s*\{[^}]*sessionStorage", re.DOTALL))
+
+    def test_display_gallery_controls_and_pixelated_css(self):
+        app_js = self._read_text(APP_PATH)
+        style_css = self._read_text(STYLE_PATH)
+        self.assertRegex(style_css, re.compile(r"image-rendering\s*:\s*pixelated", re.IGNORECASE))
+        for layout in ("rows", "cols", "quad", "spark", "focus", "auto"):
+            self.assertIn(layout, app_js, f"missing display layout {layout!r} in app.js")
+        for field in ("/display/state.json", "/display/frame.png", "/display/select", "/display/mirror", "sent", "last_ok", "last_error", "nodes"):
+            self.assertIn(field, app_js, f"missing display contract field {field!r} in app.js")
+
+    def test_theme_support(self):
+        style_css = self._read_text(STYLE_PATH)
+        app_js = self._read_text(APP_PATH)
+        index_html = self._read_text(INDEX_PATH)
+        self.assertIn("prefers-color-scheme", style_css)
+        self.assertIn("theme", (index_html + app_js).lower())
+
+    def test_safe_dom_rendering_no_raw_innerhtml(self):
+        app_js = self._read_text(APP_PATH)
+        for dangerous in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
+            self.assertNotIn(
+                dangerous,
+                app_js,
+                f"unsafe DOM API {dangerous!r} used in app.js; use textContent/createElement",
+            )
+
+    def test_js_syntax_with_node_if_available(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        proc = subprocess.run(
+            [node, "--check", APP_PATH],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, f"node --check failed:\n{proc.stderr}")
+
+    def test_js_runtime_behavior_with_node_if_available(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        script = r"""
+const assert = require("assert");
+const fs = require("fs");
+const vm = require("vm");
+
+const appCode = fs.readFileSync(process.argv[1], "utf8");
+const html = fs.readFileSync(process.argv[2], "utf8");
+
+class FakeClassList {
+  constructor(el) { this.el = el; this.set = new Set(); }
+  add(...cs) { cs.forEach(c => this.set.add(c)); }
+  remove(...cs) { cs.forEach(c => this.set.delete(c)); }
+  toggle(c, force) {
+    if (force === undefined) force = !this.set.has(c);
+    if (force) this.set.add(c); else this.set.delete(c);
+    return force;
+  }
+  contains(c) { return this.set.has(c); }
+}
+
+class FakeElement {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.attrs = {};
+    this.dataset = {};
+    this.children = [];
+    this.parentNode = null;
+    this.classList = new FakeClassList(this);
+    this.listeners = {};
+    this._text = "";
+    this.hidden = false;
+    this.open = false;
+    this.scrollTop = 0;
+    this.clientWidth = 360;
+    this.clientHeight = 96;
+    this.value = "";
+  }
+  set className(v) {
+    this.attrs.class = v;
+    this.classList.set = new Set(String(v).split(/\s+/).filter(Boolean));
+  }
+  get className() { return Array.from(this.classList.set).join(" "); }
+  set id(v) { this.attrs.id = v; }
+  get id() { return this.attrs.id || ""; }
+  set src(v) { this.attrs.src = v; }
+  get src() { return this.attrs.src || ""; }
+  set textContent(v) { this._text = String(v == null ? "" : v); this.children = []; }
+  get textContent() {
+    if (this.children.length) return this.children.map(c => c.textContent).join("");
+    return this._text;
+  }
+  setAttribute(k, v) {
+    this.attrs[k] = String(v);
+    if (k === "class") this.className = v;
+    if (k.startsWith("data-")) {
+      const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      this.dataset[camel] = String(v);
+    }
+  }
+  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  removeAttribute(k) {
+    delete this.attrs[k];
+    if (k.startsWith("data-")) {
+      const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      delete this.dataset[camel];
+    }
+  }
+  appendChild(c) {
+    c.parentNode = this;
+    this.children.push(c);
+    return c;
+  }
+  replaceChildren(...nodes) {
+    this.children = [];
+    for (const n of nodes) this.appendChild(n);
+  }
+  addEventListener(ev, fn) {
+    (this.listeners[ev] = this.listeners[ev] || []).push(fn);
+  }
+  async trigger(ev, extra) {
+    for (const fn of this.listeners[ev] || []) {
+      await fn(Object.assign({ target: this, preventDefault() {} }, extra || {}));
+    }
+  }
+  closest(sel) {
+    let cur = this;
+    while (cur) {
+      if (cur._matches(sel)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  _matches(sel) {
+    if (sel === ".gallery-tile[data-layout]") {
+      return this.classList.contains("gallery-tile") && "layout" in this.dataset;
+    }
+    const m = sel.match(/^([a-z]+)?(?:\.([a-z0-9_-]+))?(?:\[([^\]]+)\])?$/i);
+    if (!m) return false;
+    if (m[1] && this.tagName !== m[1].toUpperCase()) return false;
+    if (m[2] && !this.classList.contains(m[2])) return false;
+    if (m[3]) {
+      const [attr, val] = m[3].split("=");
+      const cleanVal = val ? val.replace(/^["']|["']$/g, "") : null;
+      if (attr.startsWith("data-")) {
+        const camel = attr.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+        if (!(camel in this.dataset)) return false;
+        if (cleanVal !== null && this.dataset[camel] !== cleanVal) return false;
+      }
+    }
+    return true;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (n) => {
+      for (const c of n.children || []) {
+        if (c._matches && c._matches(sel)) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  getContext() {
+    return {
+      setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
+      stroke() {}, fillRect() {}, fillText() {}, arc() {},
+    };
+  }
+  focus() {}
+}
+
+// Parse all elements with id/class/data-tab from index.html minimally
+const rootEl = new FakeElement("html");
+const bodyEl = new FakeElement("body");
+rootEl.appendChild(bodyEl);
+const byId = new Map();
+function buildStubTree() {
+  const tagRe = /<(section|div|nav|header|main|button|form|input|label|span|h1|h2|p|table|canvas)\b([^>]*)>/gi;
+  let m;
+  while ((m = tagRe.exec(html)) !== null) {
+    const el = new FakeElement(m[1]);
+    const attrs = m[2];
+    let am;
+    const attrRe = /([a-z0-9-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'))?/gi;
+    while ((am = attrRe.exec(attrs)) !== null) {
+      const k = am[1];
+      const v = am[2] !== undefined ? am[2] : (am[3] !== undefined ? am[3] : true);
+      if (k === "hidden" && v === true) el.hidden = true;
+      else if (v !== true) el.setAttribute(k, v);
+    }
+    if (el.id) byId.set(el.id, el);
+    bodyEl.appendChild(el);
+  }
+}
+buildStubTree();
+
+let reqCall = 0;
+let displayEnabled = false;
+let posted = [];
+const fetchCalls = [];
+
+async function fakeFetch(url, opts) {
+  fetchCalls.push({ url, opts: opts || {} });
+  if (url === "/stats.json") {
+    return {
+      ok: true, status: 200,
+      async json() {
+        return {
+          title: "Studio Router Test",
+          keys: 3, sessions: 2, uptime_s: 125,
+          total: {
+            inflight: 1, routed: 42, bytes_in: 1024, bytes_out: 4096,
+            windows: {
+              "1m": { requests: 5, errors: 0, error_rate: 0, ttfb_ms: { p50: 12, p90: 24, p99: 30 }, duration_ms: { p50: 100, p90: 200 }, bytes_in: 500, bytes_out: 1000 },
+              "5m": { requests: 20, errors: 1, error_rate: 0.05, ttfb_ms: { p50: 14, p90: 28, p99: 35 }, duration_ms: { p50: 110, p90: 210 }, bytes_in: 800, bytes_out: 2000 },
+              "1h": { requests: 42, errors: 1, error_rate: 0.0238, ttfb_ms: { p50: 15, p90: 30, p99: 40 }, duration_ms: { p50: 120, p90: 240 }, bytes_in: 1024, bytes_out: 4096 },
+            },
+            series_1h: { requests: new Array(60).fill(1), errors: new Array(60).fill(0) },
+          },
+          groups: {
+            S1: {
+              at: "127.0.0.1:11311", box: "studio1", state: "serving", inflight: 1, routed: 42,
+              failed: 0, cut: 0, refused: 0, s2xx: 41, s4xx: 1, s5xx: 0, sessions: 2,
+              bytes_in: 1024, bytes_out: 4096,
+              windows: { "1m": { requests: 5, errors: 0, error_rate: 0, ttfb_ms: { p50: 12, p90: 24 } }, "5m": { requests: 20 }, "1h": { requests: 42, errors: 1 } },
+              series_1h: { requests: new Array(60).fill(1), errors: new Array(60).fill(0) },
+            },
+          },
+        };
+      },
+    };
+  }
+  if (url === "/backends.json") {
+    return {
+      ok: true, status: 200,
+      async json() {
+        return {
+          now: 1000.0, interval_s: 1,
+          backends: {
+            S1: {
+              at: "127.0.0.1:11311", box: "studio1", ok: true, note: "", fetched_at: 999.5,
+              latest: { decode_tps: 44.2, prefill_tps: 310.5, running: 1, waiting: 0, prefilling: 0, memory_gb: 64.5, gpu_pct: 78.0 },
+              series: { t: [998, 999, 1000], decode_tps: [40, 42, 44.2], prefill_tps: [300, 305, 310.5], running: [1, 1, 1], waiting: [0, 0, 0], memory_gb: [64, 64.2, 64.5], gpu_pct: [70, 75, 78] },
+              window_5m: { ttft_p50_ms: 42.0, ttft_p90_ms: 88.0, cache_hit_rate: 0.75, requests: 12 },
+              sessions: [{ phase: "decode", context_tokens: 2048, cached_tokens: 1500, generated_tokens: 120, client: "127.0.0.1" }],
+            },
+          },
+        };
+      },
+    };
+  }
+  if (url === "/requests.json?limit=200") {
+    reqCall += 1;
+    if (reqCall === 1) {
+      return { ok: false, status: 401, async json() { return { error: "auth" }; } };
+    }
+    return {
+      ok: true, status: 200,
+      async json() {
+        return {
+          now: 1000.0, seeded: 1,
+          inflight: [{ id: "live-1", ts_start: 999, age_s: 1.0, method: "POST", path: "/v1/chat/completions", group: "S1", client: "127.0.0.1", ua: "<img src=x onerror=alert(1)>", key: "abc", prompt_tail: "<script>alert(1)</script> hello" }],
+          recent: [{ id: "done-1", ts_start: 990, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 15, dur_ms: 120, prompt_tokens: 10, cached_tokens: 4, completion_tokens: 8, client: "127.0.0.1", ua: "curl", key: "abc", prompt_tail: "tail text 1" }],
+          direct: {
+            S1: {
+              at: "127.0.0.1:11311", available: true, note: "", via_router: 1, total: 2,
+              rows: [{ id: "d1", ts_end: 995, path: "/v1/chat/completions", stream: true, outcome: "success", prompt_tokens: 5, cached_tokens: 0, generation_tokens: 3, ttft_ms: 10, dur_ms: 50, client: "10.0.0.2", peer: "p1", prompt_tail: "direct tail" }],
+            },
+          },
+        };
+      },
+    };
+  }
+  if (url === "/display/state.json") {
+    if (!displayEnabled) return { ok: false, status: 404 };
+    return {
+      ok: true, status: 200,
+      async json() {
+        return {
+          layouts: ["rows", "cols", "quad", "spark", "focus"],
+          layout: "auto", current: "quad", rotate_s: 15, tick_s: 1, dim_factor: 1.0,
+          nodes: [{ name: "studio1", state: "LIVE", source: "sampler", age: 0.4, gpu: 78, mem: 50, dec: 44.2, pre: 310.5, temp: null, watts: null, cpu: null, tp: null }],
+          mirror: { enabled: false, sent: 2, last_sent_at: 999, last_ok: true, url: "http://relay.local", last_error: null },
+        };
+      },
+    };
+  }
+  if (url === "/display/select") {
+    posted.push({ url, body: JSON.parse(opts.body) });
+    const chosen = JSON.parse(opts.body).layout;
+    return {
+      ok: true, status: 200,
+      async json() {
+        return {
+          layouts: ["rows", "cols", "quad", "spark", "focus"],
+          layout: chosen, current: chosen === "auto" ? "rows" : chosen, rotate_s: 15, tick_s: 1, dim_factor: 1.0,
+          nodes: [], mirror: { enabled: false, sent: 2, last_ok: true },
+        };
+      },
+    };
+  }
+  if (url === "/display/mirror") {
+    posted.push({ url, body: JSON.parse(opts.body) });
+    const en = JSON.parse(opts.body).enabled;
+    return {
+      ok: true, status: 200,
+      async json() {
+        return {
+          layouts: ["rows", "cols", "quad", "spark", "focus"],
+          layout: "auto", current: "rows", rotate_s: 15, tick_s: 1, dim_factor: 1.0,
+          nodes: [], mirror: { enabled: en, sent: 3, last_ok: true, url: "relay-host", last_error: "none" },
+        };
+      },
+    };
+  }
+  throw new Error("unexpected fetch: " + url);
+}
+
+let intervalCb = null;
+const sandbox = {
+  window: {
+    location: { hash: "" },
+    get sessionStorage() { throw new Error("SecurityError: storage denied"); },
+    addEventListener() {},
+  },
+  document: {
+    title: "",
+    documentElement: rootEl,
+    body: bodyEl,
+    getElementById(id) { return byId.get(id) || null; },
+    querySelectorAll(sel) { return bodyEl.querySelectorAll(sel); },
+    querySelector(sel) { return bodyEl.querySelector(sel); },
+    createElement(tag) { return new FakeElement(tag); },
+    createTextNode(t) { return { textContent: String(t) }; },
+  },
+  history: { replaceState() {} },
+  getComputedStyle() { return { getPropertyValue() { return "#2563eb"; } }; },
+  requestAnimationFrame(cb) { cb(); },
+  AbortController: class { abort() {} },
+  fetch: fakeFetch,
+  setTimeout, clearTimeout,
+  setInterval(cb) { intervalCb = cb; return 1; },
+  Date, Math, Number, String, Array, Object, Map, Set, JSON, Error,
+  encodeURIComponent,
+};
+sandbox.window.document = sandbox.document;
+
+(async () => {
+  vm.runInNewContext(appCode, sandbox);
+  await new Promise(r => setTimeout(r, 30));
+
+  // Overview updated title and KPIs
+  assert.strictEqual(sandbox.document.title, "Studio Router Test");
+  assert.strictEqual(byId.get("router-title").textContent, "Studio Router Test");
+
+  // 401 prompted API key without crashing despite SecurityError on sessionStorage
+  assert.strictEqual(byId.get("req-key-prompt-btn").hidden, false);
+
+  // Save API key via form -> triggers pollRequests
+  byId.get("key-input").value = "secret-token";
+  await byId.get("key-form").trigger("submit");
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(byId.get("req-key-prompt-btn").hidden, true);
+
+  // Verify prompt_tail details open state is preserved across refreshes
+  const tailDetails = byId.get("req-router-table").querySelectorAll("details[data-tail]");
+  assert(tailDetails.length >= 2, "expected prompt_tail details");
+  tailDetails[0].open = true;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const reopened = byId.get("req-router-table").querySelectorAll("details[data-tail]");
+  assert.strictEqual(reopened[0].open, true, "open tail state must persist across refresh");
+
+  // Verify Display disabled on 404
+  assert.strictEqual(byId.get("display-disabled").hidden, false);
+  assert.strictEqual(byId.get("display-active").hidden, true);
+
+  // Enable display and poll again
+  displayEnabled = true;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(byId.get("display-disabled").hidden, true);
+  assert.strictEqual(byId.get("display-active").hidden, false);
+  const tiles = byId.get("display-gallery").querySelectorAll(".gallery-tile[data-layout]");
+  assert.strictEqual(tiles.length, 5);
+  assert(tiles[0].querySelector("img.pixel-frame").src.includes("/display/frame.png?layout=rows"));
+
+  // Click a tile -> POST /display/select
+  await byId.get("display-gallery").trigger("click", { target: tiles[1] });
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepStrictEqual(posted[0], { url: "/display/select", body: { layout: "cols" } });
+
+  // Click Auto -> POST /display/select {"layout": "auto"}
+  await byId.get("display-auto-btn").trigger("click");
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepStrictEqual(posted[1], { url: "/display/select", body: { layout: "auto" } });
+
+  // Click Mirror -> POST /display/mirror
+  await byId.get("display-mirror-btn").trigger("click");
+  await new Promise(r => setTimeout(r, 10));
+  assert.deepStrictEqual(posted[2], { url: "/display/mirror", body: { enabled: true } });
+
+  // Toggle theme
+  await byId.get("theme-toggle").trigger("click");
+  assert.strictEqual(rootEl.getAttribute("data-theme"), "light");
+})();
+"""
+        proc = subprocess.run(
+            [node, "-e", script, APP_PATH, INDEX_PATH],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"node runtime behavioral test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
