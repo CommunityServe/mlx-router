@@ -493,6 +493,24 @@ impl SwitchController {
         })
     }
 
+    /// True if at least one backend is admitted by switcher and not marked down in router.
+    pub fn any_admitted_healthy(&self) -> bool {
+        !self.admission.hold_active()
+            && self
+                .backends
+                .iter()
+                .any(|b| self.admits(&b.name) && !self.host.is_backend_down(&b.name))
+    }
+
+    /// True if the cluster is currently switching or recovering and may admit a backend soon.
+    pub fn recovery_possible(&self) -> bool {
+        if self.stalled_for_switch() || self.admission.hold_active() {
+            return true;
+        }
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.mode == "tp4" || !inner.recovery_needed.is_empty()
+    }
+
     /// Check whether any condition currently blocks TP1 -> TP4 step-up.
     pub fn up_blocker(
         &self,
@@ -648,6 +666,9 @@ impl SwitchController {
             inner.recovery_needed.remove(backend_name)
         };
         if removed {
+            if self.any_admitted_healthy() {
+                self.admission.release_recovery();
+            }
             self.admission.notify_all();
         }
     }
@@ -727,6 +748,9 @@ impl SwitchController {
 
         if invalidate_credit {
             self.host.invalidate_prompt_credits(std::slice::from_ref(&b.name));
+        }
+        if self.any_admitted_healthy() {
+            self.admission.release_recovery();
         }
         if notify || invalidate_credit {
             self.admission.notify_all();
@@ -814,14 +838,22 @@ impl SwitchController {
             self.backends.iter().map(|b| b.name.clone()).collect()
         };
         self.host.invalidate_prompt_credits(&to_invalidate);
-        {
+        let left_tp4 = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let was_tp4 = inner.mode == "tp4";
             inner.mode = mode.to_string();
             if let Some(new_n) = n {
                 inner.n = new_n;
             }
             inner.since = unix_now_s();
             inner.generation = inner.generation.saturating_add(1);
+            was_tp4 && mode != "tp4"
+        };
+        if left_tp4 {
+            self.admission.release_prompt_waiters();
+        }
+        if self.any_admitted_healthy() {
+            self.admission.release_recovery();
         }
         self.admission.notify_all();
     }
@@ -1104,6 +1136,7 @@ impl SwitchController {
             "reason": reason,
         }));
         self.abort_all(n, true).await;
+        self.admission.release_all();
     }
 
     /// Notify controller that the TP4 leader stalled (called by `ProgressWatchdog`).
@@ -1144,6 +1177,7 @@ impl SwitchController {
             }
             self.set_layout("tp1", None, false);
             self.record_failure(&format!("mixed: leader stall: {reason}"));
+            self.admission.release_all();
         }
     }
 
@@ -1913,20 +1947,64 @@ impl SwitchController {
         prompt_reason: Option<String>,
         cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<u64, String> {
-        let has_prompt = prompt_reason.is_some();
-        if has_prompt {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.prompt_waiters = inner.prompt_waiters.saturating_add(1);
+        struct PromptWaiterGuard<'a> {
+            inner: &'a Mutex<SwitchInner>,
+            active: bool,
         }
-        let res = self
-            .admission
-            .wait_with_prompt(ReqKind::Switch, prompt_reason, cancel_rx)
-            .await;
-        if has_prompt {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.prompt_waiters = inner.prompt_waiters.saturating_sub(1);
+        impl Drop for PromptWaiterGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    inner.prompt_waiters = inner.prompt_waiters.saturating_sub(1);
+                }
+            }
         }
-        res
+
+        let effective_reason = if prompt_reason.is_some() {
+            let mut stay = false;
+            let guard = {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.mode == "tp4" {
+                    inner.prompt_waiters = inner.prompt_waiters.saturating_add(1);
+                    Some(PromptWaiterGuard {
+                        inner: &self.inner,
+                        active: true,
+                    })
+                } else {
+                    stay = true;
+                    None
+                }
+            };
+            if stay {
+                self.stay_tp1();
+                (None, None)
+            } else {
+                (prompt_reason, guard)
+            }
+        } else {
+            (None, None)
+        };
+
+        let (reason, _guard) = effective_reason;
+        self.admission
+            .wait_with_prompt(ReqKind::Switch, reason, cancel_rx)
+            .await
+    }
+
+    /// Wait in Tier-3 recovery hold (`ReqKind::Recovery`) until a backend opens, client disconnects, or `recover_hold_s` expires.
+    pub async fn wait_recovery(
+        &self,
+        cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Result<u64, String> {
+        if !self.recovery_possible() {
+            return Err("no_recovery".to_string());
+        }
+        if self.any_admitted_healthy() {
+            return Ok(0);
+        }
+        self.admission
+            .wait_with_prompt(ReqKind::Recovery, None, cancel_rx)
+            .await
     }
 
     /// Structured status snapshot `{mode, N, state, leader, up_blocker, boxes, switches_up, switches_down, aborts, backoff_until, calm_until}`.
@@ -2602,5 +2680,86 @@ mod tests {
         let mode = std::fs::metadata(&pin_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(ctl.current_up_blocker(), Some("off"));
+    }
+
+    #[tokio::test]
+    async fn fall_mixed_with_no_drain_wakes_prompt_waiters_and_recovery_wakes_on_poll_one() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("switch.on"), "").unwrap();
+        let internal = Arc::new(MockInternal::new(dir.path(), &["S1", "S2", "S3", "S4"]));
+        let admission = Arc::new(AdmissionQueue::new(0.5, 1.0, 2.0, 8).unwrap());
+        let host = Arc::new(TestHost::new());
+        let clock_now = Arc::new(Mutex::new(1000.0f64));
+        let clk_ref = clock_now.clone();
+        let clock: Clock = Arc::new(move || *clk_ref.lock().unwrap());
+
+        let ctl = Arc::new(
+            SwitchController::new(
+                make_backends(),
+                dir.path(),
+                make_cfg(),
+                BTreeMap::new(),
+                internal.clone(),
+                admission.clone(),
+                host.clone(),
+            )
+            .with_clock(clock),
+        );
+
+        // Step up to TP4
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp4");
+        assert!(!admission.hold_active());
+        assert!(!admission.down_draining());
+
+        // Park an ablation prompt waiter while drain_since == None
+        let ctl_wait = ctl.clone();
+        let prompt_waiter = tokio::spawn(async move {
+            ctl_wait
+                .wait_admission(Some("ablation".to_string()), None)
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(admission.waiter_count(), 1);
+
+        // Fault S2 (quarantined) -> tick() triggers fall_mixed() with drain_since == None
+        internal.boxes.lock().unwrap().get_mut("S2").unwrap().quarantined = true;
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1");
+        let res = tokio::time::timeout(Duration::from_millis(200), prompt_waiter)
+            .await
+            .expect("prompt waiter must wake immediately on fall_mixed")
+            .unwrap();
+        assert!(res.is_ok(), "prompt waiter should succeed, got {res:?}");
+        assert_eq!(ctl.stats()["mixed_falls"], json!(1));
+
+        // Now test ReqKind::Recovery hold + wake on poll_one
+        {
+            let mut boxes = internal.boxes.lock().unwrap();
+            for b in boxes.values_mut() {
+                b.mode = "tp1".to_string();
+                b.state = "aborting".to_string();
+                b.quarantined = false;
+            }
+        }
+        ctl.poll_all().await;
+        assert!(ctl.stalled_for_switch());
+        assert!(ctl.recovery_possible());
+
+        let ctl_rec = ctl.clone();
+        let rec_waiter = tokio::spawn(async move { ctl_rec.wait_recovery(None).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(admission.recovery_waiter_count(), 1);
+
+        // Recover S1 and poll_one(&S1) -> must wake rec_waiter immediately!
+        internal.boxes.lock().unwrap().get_mut("S1").unwrap().state = "idle".to_string();
+        let s1_spec = make_backends().into_iter().next().unwrap();
+        ctl.poll_one(&s1_spec).await;
+
+        let rec_res = tokio::time::timeout(Duration::from_millis(200), rec_waiter)
+            .await
+            .expect("recovery waiter must wake on poll_one")
+            .unwrap();
+        assert!(rec_res.is_ok(), "recovery waiter should succeed, got {rec_res:?}");
     }
 }

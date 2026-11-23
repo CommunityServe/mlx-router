@@ -391,6 +391,21 @@ pub trait ClusterApi: Send + Sync {
         false
     }
 
+    /// Name of the TP4 leader backend, if switching is enabled.
+    fn leader_name(&self) -> Option<String> {
+        None
+    }
+
+    /// True if backend is allowed to admit requests (`SwitchController::admits`).
+    fn admits(&self, _backend_name: &str) -> bool {
+        true
+    }
+
+    /// True if cluster switching is active (strict admission: never fall back to drained/down/non-admitting).
+    fn switcher_active(&self) -> bool {
+        false
+    }
+
     /// Borrow metadata map per backend for `/stats.json["layout"]`.
     fn layout_stats(&self) -> Value {
         Value::Object(serde_json::Map::new())
@@ -406,10 +421,31 @@ pub trait ClusterApi: Send + Sync {
         &self,
         _prompt_tokens: usize,
         _uncached_tokens: usize,
+        _tp1_only: Option<&str>,
+        _cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
         _max_wait: Duration,
     ) -> Result<u64, String> {
         Ok(0)
     }
+
+    /// True if cluster is switching or recovering and can hold requests for recovery.
+    fn should_hold_recovery(&self) -> bool {
+        false
+    }
+
+    /// Wait in Tier-3 recovery hold (`ReqKind::Recovery`).
+    async fn wait_recovery(
+        &self,
+        _cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Result<u64, String> {
+        Err("no_recovery".to_string())
+    }
+
+    /// Notify cluster Mover that a sticky-key request started.
+    fn begin_key_request(&self, _key: &str, _exportable: bool) {}
+
+    /// Notify cluster Mover that a sticky-key request finished.
+    fn finish_key_request(&self, _key: &str) {}
 
     /// True if peer cache fetch is currently enabled (`fetch.on` + config + TP1 mode).
     fn fetch_enabled(&self) -> bool {

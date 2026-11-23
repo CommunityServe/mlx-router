@@ -208,6 +208,52 @@ impl AdmissionQueue {
         }
     }
 
+    /// Release all waiting prompt-gating requests without clearing an unrelated switch hold.
+    pub fn release_prompt_waiters(&self) {
+        let mut released = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<u64> = inner
+                .waiters
+                .iter()
+                .filter(|(_, w)| w.prompt_reason.is_some())
+                .map(|(&id, _)| id)
+                .collect();
+            for id in ids {
+                if let Some(entry) = inner.waiters.remove(&id) {
+                    released.push(entry);
+                }
+            }
+        }
+        for entry in released {
+            entry.signal.released.store(true, Ordering::Release);
+            entry.signal.notify.notify_one();
+        }
+    }
+
+    /// Release all `ReqKind::Recovery` waiters when a backend opens for recovery.
+    pub fn release_recovery(&self) {
+        let mut released = Vec::new();
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<u64> = inner
+                .waiters
+                .iter()
+                .filter(|(_, w)| w.kind == ReqKind::Recovery)
+                .map(|(&id, _)| id)
+                .collect();
+            for id in ids {
+                if let Some(entry) = inner.waiters.remove(&id) {
+                    released.push(entry);
+                }
+            }
+        }
+        for entry in released {
+            entry.signal.released.store(true, Ordering::Release);
+            entry.signal.notify.notify_one();
+        }
+    }
+
     /// Whether a switch hold is currently active.
     pub fn hold_active(&self) -> bool {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).hold
@@ -537,6 +583,34 @@ mod tests {
         for h in handles {
             assert!(h.await.unwrap().is_ok());
         }
+        assert_eq!(q.waiter_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn release_prompt_waiters_and_release_recovery_are_selective() {
+        let q = Arc::new(AdmissionQueue::new(1.0, 2.0, 2.0, 4).unwrap());
+        let (_tx_p, rx_p) = oneshot::channel();
+        let (_tx_r, rx_r) = oneshot::channel();
+
+        let qp = q.clone();
+        let hp = tokio::spawn(async move {
+            qp.wait_with_prompt(ReqKind::Switch, Some("ablation".to_string()), Some(rx_p))
+                .await
+        });
+        let qr = q.clone();
+        let hr = tokio::spawn(async move { qr.wait(ReqKind::Recovery, rx_r).await });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(q.waiter_count(), 2);
+        assert_eq!(q.recovery_waiter_count(), 1);
+
+        q.release_prompt_waiters();
+        assert!(hp.await.unwrap().is_ok());
+        assert_eq!(q.recovery_waiter_count(), 1);
+        assert!(!hr.is_finished());
+
+        q.release_recovery();
+        assert!(hr.await.unwrap().is_ok());
         assert_eq!(q.waiter_count(), 0);
     }
 }

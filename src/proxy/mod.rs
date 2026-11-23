@@ -23,13 +23,13 @@ use tokio::sync::watch;
 
 use crate::router::{
     chat_cache_variant, fetch_metrics, is_memory_refusal, parse_request, tp1_only_reason,
-    InflightGuard, Router, CONNECT_S, GENERATION_PATHS,
+    GenerationGuard, InflightGuard, Router, CONNECT_S, GENERATION_PATHS,
 };
 use crate::types::{unix_now_s, BackendSpec, ClusterApi, DisplayApi, NoopCluster, SamplerApi};
 use relay::{
     build_buffered_response, build_log_entry, empty_body, full_body, is_hop_header,
-    read_buffered_400, start_streaming_relay, Buffered400, ProxyBody, RelayOutcome, UsageTail,
-    PIN_GROUP_HEADER, REQUEST_ID_HEADER, SESSION_KEY_HEADER,
+    peek_client_gone, read_buffered_400, start_streaming_relay, Buffered400, ProxyBody,
+    RelayOutcome, UsageTail, PIN_GROUP_HEADER, REQUEST_ID_HEADER, SESSION_KEY_HEADER,
 };
 
 pub const FEED_MAX: usize = 1000;
@@ -781,12 +781,76 @@ fn sha256_prefix16(key: &str) -> String {
     hex::encode(&h.finalize()[..8])
 }
 
+struct ClientGoneMonitor {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ClientGoneMonitor {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn spawn_client_gone_monitor(
+    stream: Option<&Arc<TcpStream>>,
+) -> (
+    Option<tokio::sync::oneshot::Receiver<()>>,
+    Option<ClientGoneMonitor>,
+) {
+    let Some(s) = stream else {
+        return (None, None);
+    };
+    if peek_client_gone(s) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = tx.send(());
+        return (Some(rx), None);
+    }
+    let s = Arc::clone(s);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut tx = Some(tx);
+        loop {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if peek_client_gone(&s) {
+                if let Some(sender) = tx.take() {
+                    let _ = sender.send(());
+                }
+                break;
+            }
+            if tx.as_ref().is_some_and(|t| t.is_closed()) {
+                break;
+            }
+        }
+    });
+    (Some(rx), Some(ClientGoneMonitor { task }))
+}
+
+struct KeyRequestGuard {
+    cluster: Arc<dyn ClusterApi>,
+    key: String,
+}
+
+impl Drop for KeyRequestGuard {
+    fn drop(&mut self) {
+        self.cluster.finish_key_request(&self.key);
+    }
+}
+
 /// Core HTTP request handler invoked by `serve_listener`.
 /// Returning `Err(...)` aborts the TCP connection before headers commit (used for truncated buffered 400).
 pub async fn handle_request(
     req: Request<Incoming>,
     client_ip: IpAddr,
     state: Arc<ProxyState>,
+) -> std::io::Result<Response<ProxyBody>> {
+    handle_request_with_stream(req, client_ip, state, None).await
+}
+
+async fn handle_request_with_stream(
+    req: Request<Incoming>,
+    client_ip: IpAddr,
+    state: Arc<ProxyState>,
+    peek_stream: Option<Arc<TcpStream>>,
 ) -> std::io::Result<Response<ProxyBody>> {
     let raw_uri = req.uri().to_string();
     let method = req.method().clone();
@@ -1054,7 +1118,7 @@ pub async fn handle_request(
     } else {
         Default::default()
     };
-    let _tp1_only = tp1_only_reason(&variant);
+    let tp1_only = tp1_only_reason(&variant);
 
     let session_id = match (is_chat, key.as_deref(), messages.as_deref()) {
         (true, Some(k), Some(msgs)) => Some(state.router.assign_session(k, msgs, Some(&variant))),
@@ -1063,11 +1127,35 @@ pub async fn handle_request(
     };
 
     // Wait for cluster admission if switching is active.
-    let held_ms = if is_generation {
-        let uncached_est = prompt_tokens;
+    let mut held_ms = if is_generation {
+        let uncached_est = match (
+            is_chat,
+            key.as_deref(),
+            session_id.as_deref(),
+            state.cluster.leader_name(),
+        ) {
+            (true, Some(k), Some(sid), Some(leader)) => state
+                .router
+                .backend_by_name(&leader)
+                .map(|lb| {
+                    state
+                        .router
+                        .uncached_prompt_tokens(k, sid, &lb.box_name, prompt_tokens)
+                })
+                .unwrap_or(prompt_tokens),
+            _ => prompt_tokens,
+        };
+        let t_wait = state.router.now();
+        let (cancel_rx, _cancel_guard) = spawn_client_gone_monitor(peek_stream.as_ref());
         match state
             .cluster
-            .wait_admission(prompt_tokens, uncached_est, Duration::from_secs(120))
+            .wait_admission(
+                prompt_tokens,
+                uncached_est,
+                tp1_only,
+                cancel_rx,
+                Duration::from_secs(120),
+            )
             .await
         {
             Ok(ms) => ms,
@@ -1076,7 +1164,8 @@ pub async fn handle_request(
                     &serde_json::json!({"error": "no backend reachable", "reason": reason}),
                 )
                 .unwrap_or_default();
-                let dur_ms = (state.router.now() - state.router.now()) * 1000.0;
+                let dur_ms = (state.router.now() - t_wait) * 1000.0;
+                let client_gone = reason == "client_gone";
                 state.router.record(
                     None,
                     true,
@@ -1098,7 +1187,7 @@ pub async fn handle_request(
                     Some(503),
                     true,
                     false,
-                    false,
+                    client_gone,
                     body_bytes.len() as u64,
                     err_body.len() as u64,
                     &path,
@@ -1148,8 +1237,27 @@ pub async fn handle_request(
     let mut moved_from: Option<String> = None;
     let mut fetch_note = String::from("none");
     let mut fetch_ms: Option<f64> = None;
+    let mut gen_guard: Option<GenerationGuard> = if is_generation {
+        Some(state.router.generation_guard())
+    } else {
+        None
+    };
+    let mut key_guard: Option<KeyRequestGuard> = None;
+    let mut recovery_zero_retries: usize = 0;
 
     loop {
+        if key_guard.is_none() {
+            if let Some(ref k) = key {
+                state.cluster.begin_key_request(k, is_chat);
+                key_guard = Some(KeyRequestGuard {
+                    cluster: Arc::clone(&state.cluster),
+                    key: k.clone(),
+                });
+            }
+        }
+        if is_generation && gen_guard.is_none() {
+            gen_guard = Some(state.router.generation_guard());
+        }
         let strict_live = last_refusal.is_some();
         let (chosen, prev) = state.router.pick_route_with_cluster(
             key.as_deref(),
@@ -1240,7 +1348,43 @@ pub async fn handle_request(
                 ));
             }
 
-            let err_bytes = br#"{"error":"no backend reachable"}"#;
+            let mut failure_reason: Option<String> = None;
+            let mut client_gone = false;
+            if is_generation
+                && pin_group.is_none()
+                && skip.is_empty()
+                && state.cluster.should_hold_recovery()
+            {
+                key_guard = None;
+                gen_guard = None;
+                let (cancel_rx, _cancel_guard) = spawn_client_gone_monitor(peek_stream.as_ref());
+                match state.cluster.wait_recovery(cancel_rx).await {
+                    Ok(ms) => {
+                        held_ms = held_ms.saturating_add(ms);
+                        if ms == 0 {
+                            recovery_zero_retries += 1;
+                        } else {
+                            recovery_zero_retries = 0;
+                        }
+                        if recovery_zero_retries <= 2 {
+                            continue;
+                        }
+                    }
+                    Err(reason) if reason == "no_recovery" => {}
+                    Err(reason) => {
+                        client_gone = reason == "client_gone";
+                        failure_reason = Some(reason);
+                    }
+                }
+            }
+
+            let err_bytes = match failure_reason {
+                Some(ref r) => serde_json::to_vec(
+                    &serde_json::json!({"error": "no backend reachable", "reason": r}),
+                )
+                .unwrap_or_else(|_| br#"{"error":"no backend reachable"}"#.to_vec()),
+                None => br#"{"error":"no backend reachable"}"#.to_vec(),
+            };
             let dur_ms = (state.router.now() - t0) * 1000.0;
             state.router.record(
                 None,
@@ -1263,7 +1407,7 @@ pub async fn handle_request(
                 Some(503),
                 true,
                 false,
-                false,
+                client_gone,
                 body_bytes.len() as u64,
                 err_bytes.len() as u64,
                 &path,
@@ -1272,7 +1416,7 @@ pub async fn handle_request(
                 moved_from.as_deref(),
                 &inflight_snap,
                 false,
-                None,
+                failure_reason.as_deref(),
                 None,
                 &mode,
                 n_val,
@@ -1300,7 +1444,7 @@ pub async fn handle_request(
                 rb = rb.header(http::header::RETRY_AFTER, "1");
             }
             return Ok(rb
-                .body(full_body(Bytes::from_static(err_bytes)))
+                .body(full_body(Bytes::from(err_bytes)))
                 .expect("valid 503"));
         };
 
@@ -1340,6 +1484,8 @@ pub async fn handle_request(
                                     cr,
                                 );
                             }
+                        } else if res.outcome.starts_with("skipped:") {
+                            fetch_note = res.outcome.clone();
                         } else {
                             fetch_note = format!("failed:{}", res.stage.as_deref().unwrap_or("fetch"));
                         }
@@ -1740,9 +1886,11 @@ pub async fn handle_request(
         let bytes_in_len = body_bytes.len() as u64;
         let is_post = method == Method::POST;
         let status_u16 = status.as_u16();
-        // Transfer ownership of feed_guard and inflight_guard into the streaming finalizer!
+        // Transfer ownership of feed_guard, inflight_guard, gen_guard, and key_guard into the streaming finalizer!
         feed_guard.active = false;
         let held_inflight = inflight_guard.take();
+        let held_gen = gen_guard.take();
+        let held_key = key_guard.take();
 
         let on_finish = Box::new(move |outcome: RelayOutcome| {
             let usage = outcome.tail.usage();
@@ -1819,6 +1967,8 @@ pub async fn handle_request(
                 feed_c.write_log(&entry);
             }
             drop(held_inflight);
+            drop(held_gen);
+            drop(held_key);
         });
 
         let response = start_streaming_relay(
@@ -1877,6 +2027,15 @@ pub async fn serve_listener(
                 match accept_res {
                     Ok((stream, peer_addr)) => {
                         let _ = stream.set_nodelay(true);
+                        let peek_stream = socket2::SockRef::from(&stream)
+                            .try_clone()
+                            .ok()
+                            .and_then(|sock| {
+                                let std_s: std::net::TcpStream = sock.into();
+                                std_s.set_nonblocking(true).ok()?;
+                                TcpStream::from_std(std_s).ok()
+                            })
+                            .map(Arc::new);
                         let state_c = Arc::clone(&state);
                         let mut shutdown_c = shutdown.clone();
                         conns.spawn(async move {
@@ -1884,7 +2043,8 @@ pub async fn serve_listener(
                             let io = TokioIo::new(stream);
                             let svc = service_fn(move |req: Request<Incoming>| {
                                 let st = Arc::clone(&state_c);
-                                async move { handle_request(req, client_ip, st).await }
+                                let ps = peek_stream.clone();
+                                async move { handle_request_with_stream(req, client_ip, st, ps).await }
                             });
                             let conn = hyper::server::conn::http1::Builder::new()
                                 .preserve_header_case(true)
@@ -2731,5 +2891,211 @@ mod tests {
         let _ = tx.send(true);
         let _ = handle.await;
         sa.stop();
+    }
+
+    #[tokio::test]
+    async fn test_ablation_uncached_key_hooks_dur_ms_recovery_and_client_gone() {
+        let sa = StubBackend::start("A", None).await;
+        let sb = StubBackend::start("B", None).await;
+        let specs = vec![
+            make_spec("A", sa.addr.port(), "studio1"),
+            make_spec("B", sb.addr.port(), "studio2"),
+        ];
+        let now_clk = Arc::new(Mutex::new(1000.0f64));
+        let now_c = Arc::clone(&now_clk);
+        let router = Router::builder(specs)
+            .clock(Arc::new(move || *now_c.lock().unwrap()))
+            .prober(StaticProber::new(&[("A", true), ("B", true)]))
+            .build();
+
+        struct RecordingCluster {
+            admitted: Mutex<HashSet<String>>,
+            hold_recovery: Mutex<bool>,
+            recovery_notify: Arc<tokio::sync::Notify>,
+            wait_calls: Mutex<Vec<(usize, usize, Option<String>)>>,
+            begin_calls: Mutex<Vec<(String, bool)>>,
+            finish_calls: Mutex<Vec<String>>,
+            fail_wait_admission: Mutex<Option<String>>,
+            clk: Arc<Mutex<f64>>,
+        }
+        #[async_trait]
+        impl ClusterApi for RecordingCluster {
+            fn leader_name(&self) -> Option<String> {
+                Some("A".to_string())
+            }
+            fn admits(&self, name: &str) -> bool {
+                self.admitted.lock().unwrap().contains(name)
+            }
+            fn switcher_active(&self) -> bool {
+                true
+            }
+            async fn wait_admission(
+                &self,
+                prompt_tokens: usize,
+                uncached_tokens: usize,
+                tp1_only: Option<&str>,
+                cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+                _max_wait: Duration,
+            ) -> Result<u64, String> {
+                self.wait_calls.lock().unwrap().push((
+                    prompt_tokens,
+                    uncached_tokens,
+                    tp1_only.map(String::from),
+                ));
+                let fail_reason = self.fail_wait_admission.lock().unwrap().clone();
+                if let Some(reason) = fail_reason {
+                    if reason == "wait_cancel" {
+                        if let Some(rx) = cancel_rx {
+                            let _ = rx.await;
+                            return Err("client_gone".to_string());
+                        }
+                    }
+                    *self.clk.lock().unwrap() += 0.05;
+                    return Err(reason);
+                }
+                Ok(0)
+            }
+            fn should_hold_recovery(&self) -> bool {
+                *self.hold_recovery.lock().unwrap()
+            }
+            async fn wait_recovery(
+                &self,
+                _cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+            ) -> Result<u64, String> {
+                if !*self.hold_recovery.lock().unwrap() {
+                    return Err("no_recovery".to_string());
+                }
+                self.recovery_notify.notified().await;
+                Ok(25)
+            }
+            fn begin_key_request(&self, key: &str, exportable: bool) {
+                self.begin_calls.lock().unwrap().push((key.to_string(), exportable));
+            }
+            fn finish_key_request(&self, key: &str) {
+                self.finish_calls.lock().unwrap().push(key.to_string());
+            }
+        }
+
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let cluster = Arc::new(RecordingCluster {
+            admitted: Mutex::new(HashSet::from(["A".to_string()])),
+            hold_recovery: Mutex::new(false),
+            recovery_notify: notify.clone(),
+            wait_calls: Mutex::new(Vec::new()),
+            begin_calls: Mutex::new(Vec::new()),
+            finish_calls: Mutex::new(Vec::new()),
+            fail_wait_admission: Mutex::new(None),
+            clk: now_clk.clone(),
+        });
+
+        let state = Arc::new(ProxyState::new(Arc::clone(&router)).with_cluster(cluster.clone()));
+        let (addr, tx, handle) = spawn_test_server(state).await;
+
+        // 1. Ablation request passes Some("ablation") and triggers begin/finish key hooks.
+        let body_ablation = br#"{"ablation":true,"messages":[{"role":"user","content":"ablate-only"}]}"#;
+        let (st, hdrs, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(body_ablation))
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(hdrs["x-ds41-group"].to_str().unwrap(), "A");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        {
+            let wc = cluster.wait_calls.lock().unwrap();
+            assert_eq!(wc[0].2.as_deref(), Some("ablation"));
+            assert_eq!(wc[0].0, wc[0].1);
+            assert_eq!(cluster.begin_calls.lock().unwrap().len(), 1);
+            assert!(cluster.begin_calls.lock().unwrap()[0].1);
+            assert_eq!(cluster.finish_calls.lock().unwrap().len(), 1);
+        }
+
+        // 2. Turn 1 -> Turn 2 on same conversation benefits from leader prompt credit -> uncached < prompt_tokens!
+        let body1 = br#"{"messages":[{"role":"user","content":"credit-turn-1"}]}"#;
+        let (st, hdrs, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(body1))
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(hdrs["x-ds41-group"].to_str().unwrap(), "A");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let body2 = br#"{"messages":[{"role":"user","content":"credit-turn-1"},{"role":"assistant","content":"ok"},{"role":"user","content":"turn-2"}]}"#;
+        let (st, _, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(body2))
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        {
+            let wc = cluster.wait_calls.lock().unwrap();
+            assert!(wc[2].1 < wc[2].0, "uncached={} should be < prompt={}", wc[2].1, wc[2].0);
+            assert_eq!(wc[2].2, None);
+        }
+
+        // 3. Wait admission error logs nonzero dur_ms!
+        *cluster.fail_wait_admission.lock().unwrap() = Some("hold_timeout".to_string());
+        let (st, _, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(body2))
+            .await
+            .unwrap();
+        assert_eq!(st, 503);
+        let (_, _, raw_req) = http_send(addr, "GET", "/requests.json?limit=1", &[], None)
+            .await
+            .unwrap();
+        let req_json = serde_json::from_slice::<Value>(&raw_req).unwrap();
+        assert!(req_json["recent"][0]["dur_ms"].as_f64().unwrap() >= 40.0);
+        *cluster.fail_wait_admission.lock().unwrap() = None;
+
+        // 4. Recovery hold: no admitted backend -> holds in wait_recovery -> opens A and wakes -> 200!
+        cluster.admitted.lock().unwrap().clear();
+        *cluster.hold_recovery.lock().unwrap() = true;
+        let fut = http_send(addr, "POST", "/v1/chat/completions", &[], Some(body2));
+        tokio::pin!(fut);
+        tokio::select! {
+            _ = &mut fut => panic!("should be parked in wait_recovery"),
+            _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+        }
+        cluster.admitted.lock().unwrap().insert("A".to_string());
+        *cluster.hold_recovery.lock().unwrap() = false;
+        notify.notify_waiters();
+        let (st, hdrs, _) = fut.await.unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(hdrs["x-ds41-group"].to_str().unwrap(), "A");
+
+        // 5. Client disconnect while held in wait_admission cleanly cancels and clears inflight,
+        //    and peek_client_gone monitor fires cancel_rx on AdmissionQueue.
+        *cluster.fail_wait_admission.lock().unwrap() = Some("wait_cancel".to_string());
+        {
+            let mut raw_sock = TcpStream::connect(addr).await.unwrap();
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body2.len()
+            );
+            raw_sock.write_all(req.as_bytes()).await.unwrap();
+            raw_sock.write_all(body2).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(raw_sock);
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let (_, _, raw_req) = http_send(addr, "GET", "/requests.json?limit=1", &[], None)
+            .await
+            .unwrap();
+        let req_json = serde_json::from_slice::<Value>(&raw_req).unwrap();
+        assert_eq!(req_json["inflight"], serde_json::json!([]));
+
+        // Verify spawn_client_gone_monitor (peek_client_gone) wires TCP EOF into cancel_rx -> client_gone
+        let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let probe_addr = probe_listener.local_addr().unwrap();
+        let client_sock = TcpStream::connect(probe_addr).await.unwrap();
+        let (server_sock, _) = probe_listener.accept().await.unwrap();
+        let server_arc = Arc::new(server_sock);
+        let (cancel_rx, _monitor_guard) = spawn_client_gone_monitor(Some(&server_arc));
+        let q = crate::cluster::admission::AdmissionQueue::new(1.0, 2.0, 5.0, 4).unwrap();
+        q.begin_hold();
+        drop(client_sock);
+        let res = q
+            .wait_with_prompt(crate::cluster::admission::ReqKind::Switch, None, cancel_rx)
+            .await;
+        assert_eq!(res, Err("client_gone".to_string()));
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+        sa.stop();
+        sb.stop();
     }
 }

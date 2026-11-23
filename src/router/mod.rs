@@ -172,6 +172,8 @@ pub struct RouterCore {
     pub total_bytes_in: u64,
     pub total_bytes_out: u64,
     pub credit_gen: u64,
+    pub generating: usize,
+    pub generating_peak: usize,
     sticky_size: usize,
     history_size: usize,
 }
@@ -190,6 +192,8 @@ impl RouterCore {
             total_bytes_in: 0,
             total_bytes_out: 0,
             credit_gen: 1,
+            generating: 0,
+            generating_peak: 0,
             sticky_size,
             history_size,
         }
@@ -269,11 +273,30 @@ impl RouterCore {
         drained: &HashSet<String>,
         now: f64,
     ) -> Vec<usize> {
+        self.candidates_with_admits_locked(
+            skip,
+            strict_live,
+            pin_group,
+            drained,
+            &HashSet::new(),
+            now,
+        )
+    }
+
+    pub fn candidates_with_admits_locked(
+        &self,
+        skip: &HashSet<String>,
+        strict_live: bool,
+        pin_group: Option<&str>,
+        drained: &HashSet<String>,
+        non_admitting: &HashSet<String>,
+        now: f64,
+    ) -> Vec<usize> {
         let live: Vec<usize> = self
             .backends
             .iter()
             .enumerate()
-            .filter(|(_, b)| !skip.contains(&b.spec.name))
+            .filter(|(_, b)| !skip.contains(&b.spec.name) && !non_admitting.contains(&b.spec.name))
             .map(|(i, _)| i)
             .collect();
 
@@ -289,7 +312,7 @@ impl RouterCore {
             .filter(|&i| !drained.contains(&self.backends[i].spec.name))
             .collect();
 
-        // Pinned group is strictly fail-closed if down or drained.
+        // Pinned group and strict/switcher modes are fail-closed if down, drained, or non-admitting.
         let strict = strict_live || pin_group.is_some();
         let eligible = if strict || !undrained.is_empty() {
             undrained
@@ -425,6 +448,27 @@ impl Drop for InflightGuard {
     fn drop(&mut self) {
         if self.active {
             self.router.release_inflight(&self.backend_name);
+        }
+    }
+}
+
+/// RAII guard tracking concurrent active generation requests for TP4 step-down peak detection.
+pub struct GenerationGuard {
+    router: Arc<Router>,
+    active: bool,
+}
+
+impl GenerationGuard {
+    /// Disarm without decrementing (only if caller manually ended).
+    pub fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for GenerationGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.router.end_generation();
         }
     }
 }
@@ -667,6 +711,63 @@ impl Router {
         let _ = self.release_inflight(name);
     }
 
+    /// Increment active generation counter and update peak concurrency since last `take_generation_peak`.
+    pub fn begin_generation(&self) {
+        let mut core = self.core.lock().expect("router core poisoned");
+        core.generating = core.generating.saturating_add(1);
+        core.generating_peak = core.generating_peak.max(core.generating);
+    }
+
+    /// Decrement active generation counter.
+    pub fn end_generation(&self) {
+        let mut core = self.core.lock().expect("router core poisoned");
+        core.generating = core.generating.saturating_sub(1);
+    }
+
+    /// RAII guard for active generation concurrency tracking.
+    pub fn generation_guard(self: &Arc<Self>) -> GenerationGuard {
+        self.begin_generation();
+        GenerationGuard {
+            router: Arc::clone(self),
+            active: true,
+        }
+    }
+
+    /// Return peak concurrent generation requests since the last call, resetting `generating_peak = generating`.
+    pub fn take_generation_peak(&self) -> usize {
+        let mut core = self.core.lock().expect("router core poisoned");
+        let peak = core.generating_peak;
+        core.generating_peak = core.generating;
+        peak
+    }
+
+    /// True if backend `name` is currently in down cooldown (`down_until > now`).
+    pub fn is_down(&self, name: &str) -> bool {
+        let now = self.now();
+        let core = self.core.lock().expect("router core poisoned");
+        core.backend(name).is_some_and(|b| b.down_until > now)
+    }
+
+    /// Atomically flip sticky ownership of `key` from `src` to `dst` under `Mutex<RouterCore>`.
+    /// Updates `table`, `sessions`, and `key_meta[key].group` iff `table.get(key) == Some(src)`.
+    pub fn flip_sticky_key(&self, key: &str, src: &str, dst: &str) -> bool {
+        let mut core = self.core.lock().expect("router core poisoned");
+        if core.table.get(key).map(String::as_str) != Some(src) {
+            return false;
+        }
+        if let Some(entry) = core.table.get_mut(key) {
+            *entry = dst.to_string();
+        }
+        if let Some((_, grp)) = core.sessions.get_mut(key) {
+            *grp = dst.to_string();
+        }
+        if let Some(meta) = core.key_meta.get_mut(key) {
+            meta.group = dst.to_string();
+            core.key_meta_generation += 1;
+        }
+        true
+    }
+
     /// Mark backend `name` down for `DOWN_S` seconds (e.g. from `ProgressWatchdog`).
     pub fn mark_down(&self, name: &str) -> bool {
         let now = self.now();
@@ -736,7 +837,7 @@ impl Router {
         core.pick_locked(key, &live, now)
     }
 
-    /// Convenience helper collecting drained groups from `ClusterApi` outside `RouterCore` lock.
+    /// Convenience helper collecting drained and non-admitting groups from `ClusterApi` outside `RouterCore` lock.
     pub fn pick_route_with_cluster(
         &self,
         key: Option<&str>,
@@ -745,8 +846,32 @@ impl Router {
         pin_group: Option<&str>,
         cluster: &dyn ClusterApi,
     ) -> (Option<BackendSpec>, Option<BackendSpec>) {
-        let drained = self.collect_drained_from(cluster);
-        self.pick_route(key, skip, strict_live, pin_group, &drained)
+        let drained: HashSet<String> = self.collect_drained_from(cluster).into_iter().collect();
+        let non_admitting = self.collect_non_admitting_from(cluster);
+        let strict = strict_live || cluster.switcher_active();
+        let now = self.now();
+        let mut core = self.core.lock().expect("router core poisoned");
+        let live = core.candidates_with_admits_locked(
+            skip,
+            strict,
+            pin_group,
+            &drained,
+            &non_admitting,
+            now,
+        );
+        core.pick_locked(key, &live, now)
+    }
+
+    /// Collect non-admitting backend names from `ClusterApi` without holding `RouterCore`.
+    pub fn collect_non_admitting_from(&self, cluster: &dyn ClusterApi) -> HashSet<String> {
+        let names: Vec<String> = {
+            let core = self.core.lock().expect("router core poisoned");
+            core.backends.iter().map(|b| b.spec.name.clone()).collect()
+        };
+        names
+            .into_iter()
+            .filter(|n| !cluster.admits(n))
+            .collect()
     }
 
     /// Collect drained backend names from `ClusterApi` without holding `RouterCore`.
@@ -2311,5 +2436,87 @@ mod tests {
         assert_eq!(rep["keys"], 2);
         assert_eq!(rep["layout"]["mode"], "tp1");
         assert_eq!(rep["groups"]["A"]["box"], "studio1");
+    }
+
+    #[tokio::test]
+    async fn test_flip_sticky_key_generation_peak_and_strict_admits() {
+        let specs = vec![
+            make_spec("S1", 11301, "studio1"),
+            make_spec("S2", 11302, "studio2"),
+        ];
+        let r = Router::builder(specs)
+            .prober(StaticProber::new(&[("S1", true), ("S2", true)]))
+            .build();
+
+        // 1. flip_sticky_key atomic update of table, sessions, and key_meta
+        let (b1, _) = r.pick_route(Some("k1"), &Default::default(), false, None, &[]);
+        assert_eq!(b1.unwrap().name, "S1");
+        r.done("S1");
+        let (b2, _) = r.pick_route(Some("k2"), &Default::default(), false, None, &[]);
+        assert_eq!(b2.unwrap().name, "S2");
+        r.done("S2");
+        r.record_key_usage("k1", "S1", Some(&serde_json::json!({"prompt_tokens": 10, "completion_tokens": 5})));
+        let (gen_before, meta_before) = r.key_meta_snapshot();
+        assert_eq!(meta_before["k1"].group, "S1");
+
+        // Wrong src returns false and leaves table untouched
+        assert!(!r.flip_sticky_key("k1", "S2", "S1"));
+        assert!(r.flip_sticky_key("k1", "S1", "S2"));
+
+        let table: HashMap<String, String> = r.sticky_table_snapshot().into_iter().collect();
+        assert_eq!(table.get("k1").map(String::as_str), Some("S2"));
+        assert_eq!(table.get("k2").map(String::as_str), Some("S2"));
+        let (gen_after, meta_after) = r.key_meta_snapshot();
+        assert_eq!(meta_after["k1"].group, "S2");
+        assert!(gen_after > gen_before);
+        let st = r.stats(&NoopCluster).await;
+        assert_eq!(st["groups"]["S1"]["sessions"], 0);
+        assert_eq!(st["groups"]["S2"]["sessions"], 2);
+
+        // 2. Generation peak tracking & reset
+        assert_eq!(r.take_generation_peak(), 0);
+        {
+            let _g1 = r.generation_guard();
+            let _g2 = r.generation_guard();
+        }
+        assert_eq!(r.take_generation_peak(), 2);
+        assert_eq!(r.take_generation_peak(), 0);
+        let g3 = r.generation_guard();
+        assert_eq!(r.take_generation_peak(), 1);
+        assert_eq!(r.take_generation_peak(), 1);
+        drop(g3);
+        assert_eq!(r.take_generation_peak(), 1);
+        assert_eq!(r.take_generation_peak(), 0);
+
+        // 3. switcher_active + !admits NEVER falls back to TP4 follower or drained/down boxes
+        struct StrictCluster {
+            admitted: HashSet<String>,
+            drained: HashSet<String>,
+        }
+        #[async_trait]
+        impl ClusterApi for StrictCluster {
+            fn is_drained(&self, name: &str) -> bool {
+                self.drained.contains(name)
+            }
+            fn admits(&self, name: &str) -> bool {
+                self.admitted.contains(name)
+            }
+            fn switcher_active(&self) -> bool {
+                true
+            }
+        }
+        let cluster_tp4_follower_only = StrictCluster {
+            admitted: HashSet::from(["S1".to_string()]),
+            drained: HashSet::from(["S2".to_string()]),
+        };
+        r.mark_down("S1");
+        let (chosen, _) = r.pick_route_with_cluster(
+            Some("k1"),
+            &Default::default(),
+            false,
+            None,
+            &cluster_tp4_follower_only,
+        );
+        assert!(chosen.is_none(), "must never fall back to TP4 follower S2 when S1 is down");
     }
 }

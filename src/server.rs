@@ -161,7 +161,7 @@ impl SwitchHost for ClusterSwitchHost {
     }
 
     fn take_generation_peak(&self) -> u64 {
-        self.router.total_inflight()
+        self.router.take_generation_peak() as u64
     }
 
     fn is_borrowed_or_drained(&self, backend_name: &str) -> bool {
@@ -391,26 +391,9 @@ impl MoverHost for ClusterMoverHost {
         sid: &str,
         credit: Option<PromptCredit>,
     ) -> bool {
-        let mut entries = self.router.sticky_table_snapshot();
-        let mut found = false;
-        for (k, v) in &mut entries {
-            if k == key {
-                if v != src {
-                    return false;
-                }
-                *v = dst.to_string();
-                found = true;
-                break;
-            }
-        }
-        if !found {
+        if !self.router.flip_sticky_key(key, src, dst) {
             return false;
         }
-        let mut table = indexmap::IndexMap::with_capacity(entries.len());
-        for (k, v) in entries {
-            table.insert(k, v);
-        }
-        self.router.replace_sticky_table(table);
         if let (Some(cr), Some(src_b), Some(dst_b)) = (
             credit,
             self.router.backend_by_name(src),
@@ -441,6 +424,7 @@ struct ClusterWatchdogHost {
     router: Arc<Router>,
     stalls: AtomicU64,
     leader_stalls: AtomicU64,
+    restarts: AtomicU64,
 }
 
 impl ClusterWatchdogHost {
@@ -449,6 +433,7 @@ impl ClusterWatchdogHost {
             router,
             stalls: AtomicU64::new(0),
             leader_stalls: AtomicU64::new(0),
+            restarts: AtomicU64::new(0),
         }
     }
 }
@@ -472,6 +457,9 @@ impl WatchdogHost for ClusterWatchdogHost {
     }
 
     fn log_event(&self, event: Value) {
+        if event.get("event").and_then(|v| v.as_str()) == Some("restart_ordered") {
+            self.restarts.fetch_add(1, Ordering::Relaxed);
+        }
         emit_structured_log(&event);
     }
 }
@@ -493,6 +481,7 @@ fn transport_mode_str(mode: TransportMode) -> &'static str {
 /// Production `ClusterApi` integrating `Layout` / `WindowProber`, `InternalClient`,
 /// `PeerFetchCoordinator` (RDMA + Relay), `Mover`, `AdmissionQueue`, `SwitchController`, and `ProgressWatchdog`.
 pub struct WiredCluster {
+    router: Arc<Router>,
     layout_dir: PathBuf,
     group_names: Vec<String>,
     transport_mode: TransportMode,
@@ -628,6 +617,7 @@ impl WiredCluster {
         ));
 
         Ok(Arc::new(Self {
+            router,
             layout_dir,
             group_names,
             transport_mode: cluster_cfg.peer_fetch.transport,
@@ -715,6 +705,7 @@ impl WiredCluster {
             "prefill_stall_s": self.watchdog_prefill_stall_s,
             "stalls": self.watchdog_host.stalls.load(Ordering::Relaxed),
             "leader_stalls": self.watchdog_host.leader_stalls.load(Ordering::Relaxed),
+            "restarts": self.watchdog_host.restarts.load(Ordering::Relaxed),
         });
 
         let layout = layout_stats_map(&self.layout_dir, &self.group_names);
@@ -763,7 +754,25 @@ impl ClusterApi for WiredCluster {
 
     fn is_drained(&self, backend_name: &str) -> bool {
         is_drained(&self.layout_dir, backend_name)
-            || (self.switcher_enabled && self.switcher.is_follower(backend_name))
+            || (self.switcher_enabled
+                && (!self.switcher.admits(backend_name)
+                    || self.switcher.is_follower(backend_name)))
+    }
+
+    fn leader_name(&self) -> Option<String> {
+        if self.switcher_enabled {
+            Some(self.switcher.leader_name().to_string())
+        } else {
+            None
+        }
+    }
+
+    fn admits(&self, backend_name: &str) -> bool {
+        !self.switcher_enabled || self.switcher.admits(backend_name)
+    }
+
+    fn switcher_active(&self) -> bool {
+        self.switcher_enabled
     }
 
     fn layout_stats(&self) -> Value {
@@ -778,26 +787,57 @@ impl ClusterApi for WiredCluster {
         &self,
         _prompt_tokens: usize,
         uncached_tokens: usize,
+        tp1_only: Option<&str>,
+        cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
         max_wait: Duration,
     ) -> Result<u64, String> {
         if !self.switcher_enabled {
             return Ok(0);
         }
-        let prompt_reason = self
-            .switcher
-            .tp1_only_reason(uncached_tokens, self.switcher.prompt_limit());
+        let prompt_reason = tp1_only
+            .map(String::from)
+            .or_else(|| {
+                self.switcher
+                    .tp1_only_reason(uncached_tokens, self.switcher.prompt_limit())
+            });
         let mode = self.switcher.layout_mode_n().0;
         let wait_fut = if mode == "tp4" {
-            self.switcher.wait_admission(prompt_reason, None)
+            self.switcher.wait_admission(prompt_reason, cancel_rx)
         } else {
             if prompt_reason.is_some() {
                 self.switcher.stay_tp1();
             }
-            self.switcher.wait_admission(None, None)
+            self.switcher.wait_admission(None, cancel_rx)
         };
         match tokio::time::timeout(max_wait, wait_fut).await {
             Ok(res) => res,
             Err(_) => Err("hold_timeout".to_string()),
+        }
+    }
+
+    fn should_hold_recovery(&self) -> bool {
+        self.switcher_enabled && self.switcher.recovery_possible()
+    }
+
+    async fn wait_recovery(
+        &self,
+        cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> Result<u64, String> {
+        if !self.switcher_enabled {
+            return Err("no_recovery".to_string());
+        }
+        self.switcher.wait_recovery(cancel_rx).await
+    }
+
+    fn begin_key_request(&self, key: &str, exportable: bool) {
+        if self.mover_enabled {
+            self.mover.begin_key_request(key, exportable);
+        }
+    }
+
+    fn finish_key_request(&self, key: &str) {
+        if self.mover_enabled {
+            self.mover.finish_key_request(key);
         }
     }
 
@@ -818,8 +858,29 @@ impl ClusterApi for WiredCluster {
         if !self.fetch_enabled() {
             return None;
         }
-        if self.switcher_enabled && self.switcher.is_follower(&src.name) {
-            return None;
+        let skip_reason = if self.switcher_enabled && self.switcher.is_follower(&src.name) {
+            Some("follower")
+        } else if self.router.is_down(&src.name) {
+            Some("down")
+        } else {
+            None
+        };
+        if let Some(reason) = skip_reason {
+            return Some(PeerFetchResult {
+                ok: false,
+                transport: "none".to_string(),
+                stage: Some("skipped".to_string()),
+                outcome: format!("skipped:{reason}"),
+                message: format!("peer fetch skipped: {reason}"),
+                bytes: 0,
+                offer_ms: None,
+                transfer_ms: None,
+                attach_ms: None,
+                total_ms: 0.0,
+                terminal: true,
+                memory_refused: false,
+                duplicate: false,
+            });
         }
         let outcome = self
             .peer_fetch
@@ -999,4 +1060,154 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
 
     server_res?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::router::test_support::make_spec;
+    use crate::types::{
+        DisplayConfig, FeedConfig, MirrorConfig, MoverConfig, PeerFetchConfig, RequestLogConfig,
+        SamplerConfig, StickyConfig, SwitcherConfig, WatchdogConfig,
+    };
+    use tempfile::TempDir;
+
+    fn test_cfg(layout_dir: &Path) -> AppConfig {
+        AppConfig {
+            listen: "127.0.0.1:0".to_string(),
+            title: "test".to_string(),
+            api_key_env: None,
+            api_key_file: None,
+            read_timeout_s: 30.0,
+            probe_ttl_s: 3.0,
+            backends: vec![
+                crate::types::BackendConfig {
+                    name: "S1".to_string(),
+                    url: "http://127.0.0.1:11301".to_string(),
+                    box_name: "studio1".to_string(),
+                    mem_total_gb: Some(256.0),
+                },
+                crate::types::BackendConfig {
+                    name: "S2".to_string(),
+                    url: "http://127.0.0.1:11302".to_string(),
+                    box_name: "studio2".to_string(),
+                    mem_total_gb: Some(256.0),
+                },
+            ],
+            sticky: StickyConfig {
+                table_size: 128,
+                file: None,
+            },
+            request_log: RequestLogConfig {
+                path: None,
+                max_mb: 10.0,
+            },
+            feed: FeedConfig {
+                size: 100,
+                prompt_tail_chars: 200,
+            },
+            sampler: SamplerConfig {
+                interval_s: 1.0,
+                history: 10,
+            },
+            display: DisplayConfig {
+                enabled: false,
+                nodes: vec![],
+                layout: "auto".to_string(),
+                rotate_s: 10.0,
+                ttl_s: 30.0,
+                ingest_key_file: None,
+                state_file: None,
+                dim: None,
+                tz: "UTC".to_string(),
+                mirror: MirrorConfig {
+                    enabled: false,
+                    url: None,
+                    key_file: None,
+                },
+            },
+            cluster: crate::types::ClusterConfig {
+                enabled: true,
+                layout_dir: layout_dir.to_string_lossy().to_string(),
+                internal_key_file: None,
+                members: Default::default(),
+                node_addrs: Default::default(),
+                rdma_links: vec![],
+                window_ports: vec![],
+                peer_fetch: PeerFetchConfig {
+                    enabled: true,
+                    transport: TransportMode::Auto,
+                    timeout_s: 5.0,
+                    offer_grace_ms: 5000,
+                    min_bytes_per_s: 1_000_000,
+                },
+                mover: MoverConfig {
+                    enabled: true,
+                    interval_s: 1.0,
+                    max_concurrent: 1,
+                },
+                switcher: SwitcherConfig {
+                    enabled: true,
+                    leader: Some("S1".to_string()),
+                    up_stable_s: 1.0,
+                    calm_s: 10.0,
+                    backoff_s: 10.0,
+                    hold_max_s: 2.0,
+                    down_drain_s: 5.0,
+                    recover_hold_s: 10.0,
+                    recover_hold_max: 8,
+                    tp4_floor_mib: 16384,
+                },
+                watchdog: WatchdogConfig {
+                    enabled: true,
+                    poll_s: 1.0,
+                    stall_s: 10.0,
+                    prefill_stall_s: 20.0,
+                },
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn wired_cluster_exposes_restarts_skipped_down_and_switch_peak() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("fetch.on"), "").unwrap();
+        let cfg = test_cfg(dir.path());
+        let specs = vec![
+            make_spec("S1", 11301, "studio1"),
+            make_spec("S2", 11302, "studio2"),
+        ];
+        let router = Router::builder(specs.clone()).build();
+        let wired = WiredCluster::new(&cfg, Arc::clone(&router), None, None).unwrap();
+
+        // Watchdog restarts counter increments on restart_ordered log event
+        wired.watchdog_host.log_event(json!({"event": "restart_ordered", "box": "studio1"}));
+        assert_eq!(wired.stats()["watchdog"]["restarts"], json!(1));
+
+        // SwitchHost peak tracking
+        let sh = ClusterSwitchHost {
+            router: Arc::clone(&router),
+            layout_dir: dir.path().to_path_buf(),
+            mover: OnceLock::new(),
+        };
+        {
+            let _g1 = router.generation_guard();
+            let _g2 = router.generation_guard();
+        }
+        assert_eq!(sh.take_generation_peak(), 2);
+        assert_eq!(sh.take_generation_peak(), 0);
+
+        // peer_fetch when src is down returns skipped:down
+        router.mark_down("S1");
+        let pf = wired
+            .peer_fetch("k", "sid", &specs[0], &specs[1], &HeaderMap::new())
+            .await
+            .expect("peer_fetch should return skipped result");
+        assert!(!pf.ok);
+        assert_eq!(pf.outcome, "skipped:down");
+
+        // Switcher not yet polled -> admits false and is_drained true
+        assert!(!wired.admits("S1"));
+        assert!(wired.is_drained("S1"));
+    }
 }
