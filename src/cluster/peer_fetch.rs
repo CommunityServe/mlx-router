@@ -327,37 +327,57 @@ async fn check_fresh_builds(
     })
 }
 
+tokio::task_local! {
+    static INFLIGHT_HOLD: Arc<dyn std::any::Any + Send + Sync>;
+}
+
 /// Async-safe RDMA offer pin guard (Carbon finding #1).
 ///
 /// Once `POST /v1/cache/rdma/offer` returns a `transfer_id`, this guard guarantees that
-/// either `unpin_clean().await` sends `DELETE ?clean=1`, or `Drop` spawns a detached
-/// task with an independent 3 s timeout sending `DELETE ?clean=0` if the future is
-/// cancelled or exits uncleanly.
+/// either `unpin_clean().await` / `unpin_unclean().await` sends `DELETE ?clean=1|0` inline,
+/// or `Drop` spawns a detached task with an independent 3 s timeout sending `DELETE ?clean=0`
+/// if the future is cancelled or exits uncleanly. An optional `inflight_hold` token keeps
+/// `Backend.inflight > 0` across both inline and detached unpin calls.
 struct OfferPinGuard {
     src: BackendSpec,
     transfer_id: String,
     internal_key: String,
     disarmed: bool,
+    inflight_hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 impl OfferPinGuard {
-    fn new(src: BackendSpec, transfer_id: String, internal_key: String) -> Self {
+    fn new(
+        src: BackendSpec,
+        transfer_id: String,
+        internal_key: String,
+        inflight_hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Self {
         Self {
             src,
             transfer_id,
             internal_key,
             disarmed: false,
+            inflight_hold,
         }
     }
 
-    async fn unpin_clean(&mut self) {
+    async fn unpin(&mut self, clean: bool) {
         if self.disarmed {
             return;
         }
-        let _ = send_rdma_unpin(&self.src, &self.transfer_id, &self.internal_key, true).await;
-        // Mark disarmed ONLY after the clean DELETE attempt completes, so cancellation
-        // mid-unpin still triggers the detached ?clean=0 Drop fallback.
+        let _ = send_rdma_unpin(&self.src, &self.transfer_id, &self.internal_key, clean).await;
+        // Mark disarmed ONLY after the DELETE attempt completes, so cancellation
+        // mid-unpin still triggers the detached ?clean=0 Drop fallback with inflight_hold.
         self.disarmed = true;
+    }
+
+    async fn unpin_clean(&mut self) {
+        self.unpin(true).await;
+    }
+
+    async fn unpin_unclean(&mut self) {
+        self.unpin(false).await;
     }
 }
 
@@ -370,12 +390,18 @@ impl Drop for OfferPinGuard {
         let src = self.src.clone();
         let transfer_id = self.transfer_id.clone();
         let internal_key = self.internal_key.clone();
+        let inflight_hold = self.inflight_hold.take();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
+                let _hold = inflight_hold;
                 let _ = send_rdma_unpin(&src, &transfer_id, &internal_key, false).await;
             });
         }
     }
+}
+
+fn is_pre_dma_pull_rejection(status: u16) -> bool {
+    matches!(status, 400 | 404 | 409 | 422 | 501 | 503 | 507)
 }
 
 fn encode_path_segment(s: &str) -> String {
@@ -944,11 +970,13 @@ impl CacheTransport for RdmaTransport {
             }
         };
 
-        // Hold OfferPinGuard immediately once Step 1 succeeds.
+        // Hold OfferPinGuard immediately once Step 1 succeeds, retaining any coordinator inflight token.
+        let inflight_hold = INFLIGHT_HOLD.try_with(Arc::clone).ok();
         let mut pin_guard = OfferPinGuard::new(
             src.clone(),
             offer.transfer_id.clone(),
             internal_key.clone(),
+            inflight_hold,
         );
 
         if offer.build_id != gate.build_id {
@@ -1021,7 +1049,8 @@ impl CacheTransport for RdmaTransport {
         // Step 2: POST dst:/v1/cache/rdma/pull
         let now = tokio::time::Instant::now();
         if now >= deadline {
-            // Deadline elapsed: let Drop spawn detached ?clean=0 unpin.
+            // Deadline elapsed: await ?clean=0 inline while holding inflight (Drop fallback if cancelled).
+            pin_guard.unpin_unclean().await;
             return make_result(
                 false,
                 "rdma",
@@ -1062,7 +1091,8 @@ impl CacheTransport for RdmaTransport {
         let (pull_status, pull_bytes) = match pull_resp {
             Ok(pair) => pair,
             Err(HttpCallErr::Timeout) => {
-                // Unclean timeout: leave pin_guard armed so Drop spawns detached DELETE ?clean=0!
+                // Unclean timeout: await ?clean=0 inline while holding inflight.
+                pin_guard.unpin_unclean().await;
                 return make_result(
                     false,
                     "rdma",
@@ -1079,8 +1109,28 @@ impl CacheTransport for RdmaTransport {
                     false,
                 );
             }
-            Err(HttpCallErr::Connect) | Err(HttpCallErr::Io(_)) => {
-                // Unclean transport failure: Drop spawns detached DELETE ?clean=0!
+            Err(HttpCallErr::Connect) => {
+                self.mark_failed(&dst.name);
+                pin_guard.unpin_unclean().await;
+                return make_result(
+                    false,
+                    "rdma",
+                    Some("pull"),
+                    "pull_error",
+                    "pull connect error".to_string(),
+                    0,
+                    Some(offer_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(HttpCallErr::Io(_)) => {
+                // Unclean transport failure: await ?clean=0 inline while holding inflight.
+                pin_guard.unpin_unclean().await;
                 return make_result(
                     false,
                     "rdma",
@@ -1103,7 +1153,8 @@ impl CacheTransport for RdmaTransport {
             let pull_res: RdmaPullResult = match serde_json::from_slice(&pull_bytes) {
                 Ok(r) => r,
                 Err(e) => {
-                    pin_guard.unpin_clean().await;
+                    // Malformed/truncated 200 JSON may mean DMA already ran on dst: quarantine on src!
+                    pin_guard.unpin_unclean().await;
                     return make_result(
                         false,
                         "rdma",
@@ -1139,8 +1190,12 @@ impl CacheTransport for RdmaTransport {
             );
         }
 
-        // Pre-transfer rejection or unmodified endpoint: clean unpin first, THEN classify.
-        pin_guard.unpin_clean().await;
+        // Send clean=1 ONLY on known pre-DMA rejection status codes; send clean=0 on 500/502/504/other 5xx.
+        if is_pre_dma_pull_rejection(pull_status) {
+            pin_guard.unpin_clean().await;
+        } else {
+            pin_guard.unpin_unclean().await;
+        }
         let (reason, msg) = extract_error_reason_and_message(&pull_bytes);
 
         if is_memory_refusal_response(pull_status, reason.as_deref(), &msg, &pull_bytes) {
@@ -1814,6 +1869,7 @@ impl CacheTransport for RelayTransport {
             match tokio::time::timeout(dst_conn_timeout, TcpStream::connect(&dst_addr)).await {
                 Ok(Ok(s)) => s,
                 Ok(Err(_)) => {
+                    self.mark_failed(&dst.name);
                     return make_result(
                         false,
                         "relay",
@@ -1831,6 +1887,7 @@ impl CacheTransport for RelayTransport {
                     );
                 }
                 Err(_) => {
+                    self.mark_failed(&dst.name);
                     return make_result(
                         false,
                         "relay",
@@ -2501,6 +2558,38 @@ impl FetchOutcome {
     }
 }
 
+#[derive(Clone)]
+struct LastTransferStats {
+    src: String,
+    dst: String,
+    transport: String,
+    bytes: u64,
+    gb_per_s: Option<f64>,
+    stage_ms: Value,
+    outcome: String,
+}
+
+#[derive(Default)]
+struct PeerFetchTelemetry {
+    bytes_with_duration: u64,
+    secs_total: f64,
+    last: Option<LastTransferStats>,
+}
+
+fn compute_transfer_rates(bytes: u64, secs: f64) -> (Option<f64>, Option<f64>) {
+    if bytes == 0 || secs <= 0.0 {
+        return (None, None);
+    }
+    let bps = bytes as f64 / secs;
+    let gbps = (bytes as f64 / (1024.0 * 1024.0 * 1024.0)) / secs;
+    let bps_rounded = (bps * 100.0).round() / 100.0;
+    let gbps_rounded = (gbps * 1_000_000.0).round() / 1_000_000.0;
+    (
+        Some(if bps_rounded > 0.0 { bps_rounded } else { bps }),
+        Some(if gbps_rounded > 0.0 { gbps_rounded } else { gbps }),
+    )
+}
+
 #[derive(Default)]
 struct PeerFetchCounters {
     total: AtomicU64,
@@ -2511,6 +2600,7 @@ struct PeerFetchCounters {
     failed: AtomicU64,
     bytes_total: AtomicU64,
     failed_by_stage: Mutex<HashMap<String, u64>>,
+    telemetry: Mutex<PeerFetchTelemetry>,
 }
 
 struct LeaderFlightCleanup {
@@ -2518,7 +2608,7 @@ struct LeaderFlightCleanup {
     in_flight: Arc<Mutex<HashMap<String, watch::Sender<Option<PeerFetchResult>>>>>,
     tx: watch::Sender<Option<PeerFetchResult>>,
     finished: bool,
-    _inflight_guard: InflightGuard,
+    _inflight_guard: Arc<InflightGuard>,
 }
 
 impl Drop for LeaderFlightCleanup {
@@ -2639,28 +2729,34 @@ impl PeerFetchCoordinator {
                 .expect("leader tx must exist in in_flight")
         };
 
-        let inflight_guard = if hold_dst {
+        let inflight_guard = Arc::new(if hold_dst {
             InflightGuard::acquire(self.inflight_tracker.as_ref(), &[&src.name, &dst.name])
         } else {
             InflightGuard::acquire(self.inflight_tracker.as_ref(), &[&src.name])
-        };
+        });
 
         let mut cleanup = LeaderFlightCleanup {
             key: key.to_string(),
             in_flight: Arc::clone(&self.in_flight),
             tx: tx.clone(),
             finished: false,
-            _inflight_guard: inflight_guard,
+            _inflight_guard: Arc::clone(&inflight_guard),
         };
 
         self.counters.total.fetch_add(1, Ordering::Relaxed);
         let dur = timeout_override.unwrap_or_else(|| Duration::from_secs_f64(self.timeout_s));
         let deadline = tokio::time::Instant::now() + dur;
+        let wall_t0 = Instant::now();
 
-        let (res, fell_back) = self
-            .transport
-            .transfer_with_meta(src, dst, session_key, auth_headers, deadline)
+        let hold: Arc<dyn std::any::Any + Send + Sync> = inflight_guard;
+        let (res, fell_back) = INFLIGHT_HOLD
+            .scope(
+                hold,
+                self.transport
+                    .transfer_with_meta(src, dst, session_key, auth_headers, deadline),
+            )
             .await;
+        let wall_secs = wall_t0.elapsed().as_secs_f64();
 
         if fell_back {
             self.counters.fallback.fetch_add(1, Ordering::Relaxed);
@@ -2684,6 +2780,39 @@ impl PeerFetchCoordinator {
                 .lock()
                 .expect("failed_by_stage mutex poisoned");
             *stages.entry(stage.to_string()).or_insert(0) += 1;
+        }
+
+        let transfer_secs = if res.total_ms > 0.0 {
+            res.total_ms / 1000.0
+        } else {
+            wall_secs.max(1e-6)
+        };
+        let (_, last_gb_per_s) = compute_transfer_rates(res.bytes, transfer_secs);
+        let stage_ms = json!({
+            "offer": res.offer_ms,
+            "transfer": res.transfer_ms,
+            "attach": res.attach_ms,
+            "total": res.total_ms,
+        });
+        {
+            let mut tel = self
+                .counters
+                .telemetry
+                .lock()
+                .expect("telemetry mutex poisoned");
+            if res.ok && res.bytes > 0 {
+                tel.bytes_with_duration = tel.bytes_with_duration.saturating_add(res.bytes);
+                tel.secs_total += transfer_secs;
+            }
+            tel.last = Some(LastTransferStats {
+                src: src.name.clone(),
+                dst: dst.name.clone(),
+                transport: res.transport.clone(),
+                bytes: res.bytes,
+                gb_per_s: last_gb_per_s,
+                stage_ms,
+                outcome: res.outcome.clone(),
+            });
         }
 
         self.emit_log(key, src, dst, &res);
@@ -2734,15 +2863,39 @@ impl PeerFetchCoordinator {
 
     /// Snapshot for `/stats.json["cluster"]["peer_fetch"]`.
     pub fn stats(&self) -> Value {
-        let stages = self
-            .counters
-            .failed_by_stage
-            .lock()
-            .expect("failed_by_stage mutex poisoned");
-        let mut stage_map = Map::new();
-        for (k, v) in stages.iter() {
-            stage_map.insert(k.clone(), json!(*v));
-        }
+        let stage_map = {
+            let stages = self
+                .counters
+                .failed_by_stage
+                .lock()
+                .expect("failed_by_stage mutex poisoned");
+            let mut map = Map::new();
+            for (k, v) in stages.iter() {
+                map.insert(k.clone(), json!(*v));
+            }
+            map
+        };
+        let (bytes_per_s, gb_per_s, last_val) = {
+            let tel = self
+                .counters
+                .telemetry
+                .lock()
+                .expect("telemetry mutex poisoned");
+            let (bps, gbps) = compute_transfer_rates(tel.bytes_with_duration, tel.secs_total);
+            let last_val = match tel.last {
+                Some(ref last) => json!({
+                    "src": last.src,
+                    "dst": last.dst,
+                    "transport": last.transport,
+                    "bytes": last.bytes,
+                    "gb_per_s": last.gb_per_s,
+                    "stage_ms": last.stage_ms,
+                    "outcome": last.outcome,
+                }),
+                None => Value::Null,
+            };
+            (bps, gbps, last_val)
+        };
         json!({
             "total": self.counters.total.load(Ordering::Relaxed),
             "imported": self.counters.imported.load(Ordering::Relaxed),
@@ -2751,8 +2904,11 @@ impl PeerFetchCoordinator {
             "fallback": self.counters.fallback.load(Ordering::Relaxed),
             "failed": self.counters.failed.load(Ordering::Relaxed),
             "bytes_total": self.counters.bytes_total.load(Ordering::Relaxed),
+            "bytes_per_s": bytes_per_s,
+            "gb_per_s": gb_per_s,
             "active": self.active_count(),
             "failed_by_stage": Value::Object(stage_map),
+            "last": last_val,
         })
     }
 }
@@ -3534,8 +3690,363 @@ mod tests {
         assert_eq!(st["imported"], 1);
         assert_eq!(st["relay"], 1);
         assert_eq!(st["bytes_total"], 7);
+        assert!(st["bytes_per_s"].as_f64().is_some_and(|v| v > 0.0));
+        assert!(st["gb_per_s"].as_f64().is_some_and(|v| v > 0.0));
+        assert_eq!(st["last"]["src"], "S1");
+        assert_eq!(st["last"]["dst"], "S2");
+        assert_eq!(st["last"]["transport"], "relay");
+        assert_eq!(st["last"]["bytes"], 7);
+        assert_eq!(st["last"]["outcome"], "imported");
+        assert!(st["last"]["gb_per_s"].as_f64().is_some_and(|v| v > 0.0));
+        assert!(st["last"]["stage_ms"]["total"].is_number());
 
         src_task.abort();
         dst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rdma_inflight_held_across_delete_clean0_on_timeout_and_cancel() {
+        // 1. Pull timeout: inflight stays > 0 until inline DELETE ?clean=0 finishes.
+        let unpin_entered = Arc::new(Notify::new());
+        let unpin_proceed = Arc::new(Notify::new());
+        let unpin_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let unpin_entered_c = Arc::clone(&unpin_entered);
+        let unpin_proceed_c = Arc::clone(&unpin_proceed);
+        let unpin_queries_c = Arc::clone(&unpin_queries);
+        let (src_port, src_task) = spawn_mock_backend(move |req| {
+            let entered = Arc::clone(&unpin_entered_c);
+            let proceed = Arc::clone(&unpin_proceed_c);
+            let queries = Arc::clone(&unpin_queries_c);
+            async move {
+                let path = req.uri().path().to_string();
+                let query = req.uri().query().unwrap_or("").to_string();
+                let _ = req.into_body().collect().await;
+                if path == "/v1/cache/rdma/offer" {
+                    let body = json!({
+                        "transfer_id": "tx-barrier",
+                        "build_id": "b1",
+                        "byte_len": 4096,
+                        "rdma_dev": "rdma_en2",
+                        "expires_ms": 20000
+                    });
+                    return Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                        .unwrap();
+                }
+                if path == "/v1/cache/rdma/offer/tx-barrier" {
+                    queries.lock().unwrap().push(query);
+                    entered.notify_one();
+                    proceed.notified().await;
+                    return Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from_static(b"{\"unpinned\":true}")))
+                        .unwrap();
+                }
+                Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+
+        let pull_entered = Arc::new(Notify::new());
+        let pull_count = Arc::new(AtomicU64::new(0));
+        let pull_entered_c = Arc::clone(&pull_entered);
+        let pull_count_c = Arc::clone(&pull_count);
+        let (dst_port, dst_task) = spawn_mock_backend(move |req| {
+            let entered = Arc::clone(&pull_entered_c);
+            let cnt = Arc::clone(&pull_count_c);
+            async move {
+                let _ = req.into_body().collect().await;
+                if cnt.fetch_add(1, Ordering::SeqCst) == 1 {
+                    entered.notify_one();
+                }
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Response::builder().status(200).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+
+        let tracker = Arc::new(CountingTracker::new());
+        let internal: Arc<dyn InternalApi> = Arc::new(MockInternal::ok("b1", true, "S1"));
+        let auto = Arc::new(AutoTransport::new(
+            TransportMode::Rdma,
+            RdmaTransport::new(vec![link_s1_s2()], Some(internal.clone()), 5000),
+            RelayTransport::new(Some(internal), 50_000_000),
+        ));
+        let coord = Arc::new(
+            PeerFetchCoordinator::new(auto, 0.15)
+                .with_inflight_tracker(Arc::clone(&tracker) as Arc<dyn InflightTracker>),
+        );
+
+        let before_stats = coord.stats();
+        assert!(before_stats["last"].is_null());
+        assert!(before_stats["bytes_per_s"].is_null());
+        assert!(before_stats["gb_per_s"].is_null());
+
+        let src = backend_spec("S1", src_port, "studio1");
+        let dst = backend_spec("S2", dst_port, "studio2");
+
+        let c1 = Arc::clone(&coord);
+        let s1 = src.clone();
+        let d1 = dst.clone();
+        let timeout_task = tokio::spawn(async move {
+            c1.fetch_or_wait(
+                "key-to",
+                "sid-to",
+                &s1,
+                &d1,
+                &HeaderMap::new(),
+                Some(Duration::from_millis(120)),
+                true,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), unpin_entered.notified())
+            .await
+            .expect("pull timeout should trigger DELETE ?clean=0");
+        // Inflight MUST remain > 0 on both src and dst while DELETE ?clean=0 is running!
+        assert_eq!(tracker.get("S1"), 1);
+        assert_eq!(tracker.get("S2"), 1);
+
+        unpin_proceed.notify_one();
+        let out = timeout_task.await.unwrap();
+        assert!(!out.is_imported());
+        assert_eq!(out.result().unwrap().outcome, "pull_timeout");
+        assert_eq!(tracker.get("S1"), 0);
+        assert_eq!(tracker.get("S2"), 0);
+        assert_eq!(*unpin_queries.lock().unwrap(), vec!["clean=0".to_string()]);
+
+        let after_stats = coord.stats();
+        assert_eq!(after_stats["last"]["src"], "S1");
+        assert_eq!(after_stats["last"]["dst"], "S2");
+        assert_eq!(after_stats["last"]["transport"], "rdma");
+        assert_eq!(after_stats["last"]["outcome"], "pull_timeout");
+        assert!(after_stats["last"]["gb_per_s"].is_null());
+
+        // 2. Cancelled future: Drop detached DELETE ?clean=0 task still holds inflight!
+        unpin_queries.lock().unwrap().clear();
+        let empty_hdrs = HeaderMap::new();
+        {
+            let mut fut = Box::pin(coord.fetch_or_wait(
+                "key-cancel",
+                "sid-cancel",
+                &src,
+                &dst,
+                &empty_hdrs,
+                Some(Duration::from_secs(10)),
+                true,
+            ));
+            tokio::select! {
+                _ = &mut fut => panic!("should still be waiting on pull"),
+                _ = pull_entered.notified() => {}
+            }
+        } // Drop future mid-pull -> OfferPinGuard::drop spawns detached DELETE ?clean=0 holding Arc<InflightGuard>!
+
+        tokio::time::timeout(Duration::from_secs(2), unpin_entered.notified())
+            .await
+            .expect("cancelled future must spawn detached DELETE ?clean=0");
+        assert_eq!(tracker.get("S1"), 1, "src inflight must stay held during detached DELETE");
+        assert_eq!(tracker.get("S2"), 1, "dst inflight must stay held during detached DELETE");
+
+        unpin_proceed.notify_one();
+        for _ in 0..50 {
+            if tracker.get("S1") == 0 && tracker.get("S2") == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(tracker.get("S1"), 0);
+        assert_eq!(tracker.get("S2"), 0);
+        assert_eq!(*unpin_queries.lock().unwrap(), vec!["clean=0".to_string()]);
+
+        src_task.abort();
+        dst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rdma_pull_5xx_and_bad_json_send_clean0_while_pre_dma_rejections_send_clean1() {
+        for (case, pull_status, pull_body, expected_clean, expected_outcome) in [
+            ("pull_500", 500u16, r#"{"error":"internal"}"#, "clean=0", "pull_500"),
+            ("pull_502", 502u16, r#"bad gateway"#, "clean=0", "pull_502"),
+            ("pull_504", 504u16, r#"gateway timeout"#, "clean=0", "pull_504"),
+            ("pull_bad_json", 200u16, r#"{"status":"imported""#, "clean=0", "pull_bad_json"),
+            ("pull_404", 404u16, r#"{"error":"not found"}"#, "clean=1", "pull_404"),
+            (
+                "pull_409",
+                409u16,
+                r#"{"error":{"reason":"duplicate"}}"#,
+                "clean=1",
+                "pull_409",
+            ),
+            (
+                "pull_507",
+                507u16,
+                r#"{"error":{"reason":"import_no_room"}}"#,
+                "clean=1",
+                "import_no_room",
+            ),
+        ] {
+            let unpin_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+            let unpin_queries_c = Arc::clone(&unpin_queries);
+            let (src_port, src_task) = spawn_mock_backend(move |req| {
+                let queries = Arc::clone(&unpin_queries_c);
+                async move {
+                    let path = req.uri().path().to_string();
+                    let query = req.uri().query().unwrap_or("").to_string();
+                    let _ = req.into_body().collect().await;
+                    if path == "/v1/cache/rdma/offer" {
+                        let body = json!({
+                            "transfer_id": "tx-status",
+                            "build_id": "b1",
+                            "byte_len": 4096,
+                            "rdma_dev": "rdma_en2",
+                            "expires_ms": 20000
+                        });
+                        return Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                            .unwrap();
+                    }
+                    if path == "/v1/cache/rdma/offer/tx-status" {
+                        queries.lock().unwrap().push(query);
+                        return Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from_static(b"{}")))
+                            .unwrap();
+                    }
+                    Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+                }
+            })
+            .await;
+
+            let body_s = pull_body.to_string();
+            let (dst_port, dst_task) = spawn_mock_backend(move |req| {
+                let b = body_s.clone();
+                async move {
+                    let _ = req.into_body().collect().await;
+                    Response::builder()
+                        .status(pull_status)
+                        .body(Full::new(Bytes::from(b)))
+                        .unwrap()
+                }
+            })
+            .await;
+
+            let internal: Arc<dyn InternalApi> = Arc::new(MockInternal::ok("b1", true, "S1"));
+            let rdma = RdmaTransport::new(vec![link_s1_s2()], Some(internal), 5000);
+            let src = backend_spec("S1", src_port, "studio1");
+            let dst = backend_spec("S2", dst_port, "studio2");
+
+            let res = rdma
+                .transfer(
+                    &src,
+                    &dst,
+                    "sess",
+                    &HeaderMap::new(),
+                    tokio::time::Instant::now() + Duration::from_secs(5),
+                )
+                .await;
+            assert!(!res.ok, "{case}");
+            assert_eq!(res.outcome, expected_outcome, "{case}");
+            assert_eq!(
+                *unpin_queries.lock().unwrap(),
+                vec![expected_clean.to_string()],
+                "{case}"
+            );
+
+            src_task.abort();
+            dst_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn dst_connect_failures_mark_dst_failed_in_rdma_and_relay() {
+        // Reserve an unused port on localhost by binding and immediately dropping a listener.
+        let closed_port = {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let unpin_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+        let unpin_queries_c = Arc::clone(&unpin_queries);
+        let (src_port, src_task) = spawn_mock_backend(move |req| {
+            let queries = Arc::clone(&unpin_queries_c);
+            async move {
+                let path = req.uri().path().to_string();
+                let query = req.uri().query().unwrap_or("").to_string();
+                let _ = req.into_body().collect().await;
+                if path == "/v1/cache/rdma/offer" {
+                    let body = json!({
+                        "transfer_id": "tx-conn",
+                        "build_id": "b1",
+                        "byte_len": 4096,
+                        "rdma_dev": "rdma_en2",
+                        "expires_ms": 20000
+                    });
+                    return Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                        .unwrap();
+                }
+                if path == "/v1/cache/rdma/offer/tx-conn" {
+                    queries.lock().unwrap().push(query);
+                    return Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from_static(b"{}")))
+                        .unwrap();
+                }
+                if path == "/v1/chat/completions" {
+                    return Response::builder()
+                        .status(200)
+                        .header("Content-Length", "7")
+                        .body(Full::new(Bytes::from_static(b"KV-DATA")))
+                        .unwrap();
+                }
+                Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+
+        let failed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let failed_c = Arc::clone(&failed);
+        let hook: BackendFailureHook = Arc::new(move |name| {
+            failed_c.lock().unwrap().push(name.to_string());
+        });
+
+        let internal: Arc<dyn InternalApi> = Arc::new(MockInternal::ok("b1", true, "S1"));
+        let rdma = RdmaTransport::new(vec![link_s1_s2()], Some(internal.clone()), 5000)
+            .with_failure_hook(Arc::clone(&hook));
+        let relay = RelayTransport::new(Some(internal), 50_000_000).with_failure_hook(hook);
+
+        let src = backend_spec("S1", src_port, "studio1");
+        let dst = backend_spec("S2", closed_port, "studio2");
+
+        let r_rdma = rdma
+            .transfer(
+                &src,
+                &dst,
+                "sess-c1",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert_eq!(r_rdma.outcome, "pull_error");
+        assert_eq!(*unpin_queries.lock().unwrap(), vec!["clean=0".to_string()]);
+
+        let r_relay = relay
+            .transfer(
+                &src,
+                &dst,
+                "sess-c2",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert_eq!(r_relay.outcome, "import_connect_error");
+        assert_eq!(*failed.lock().unwrap(), vec!["S2".to_string(), "S2".to_string()]);
+
+        src_task.abort();
     }
 }

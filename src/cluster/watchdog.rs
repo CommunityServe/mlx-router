@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -55,6 +56,9 @@ pub struct ProgressWatchdog {
     clock: Clock,
     http_fallback: bool,
     seen: Mutex<HashMap<String, SeenProgress>>,
+    stalls: AtomicU64,
+    leader_stalls: AtomicU64,
+    restarts: AtomicU64,
 }
 
 impl ProgressWatchdog {
@@ -82,7 +86,38 @@ impl ProgressWatchdog {
             clock: default_clock(),
             http_fallback: true,
             seen: Mutex::new(HashMap::new()),
+            stalls: AtomicU64::new(0),
+            leader_stalls: AtomicU64::new(0),
+            restarts: AtomicU64::new(0),
         }
+    }
+
+    /// Total restarts ordered or written by this watchdog.
+    pub fn restarts(&self) -> u64 {
+        self.restarts.load(Ordering::Relaxed)
+    }
+
+    /// Total stalls detected by this watchdog.
+    pub fn stalls(&self) -> u64 {
+        self.stalls.load(Ordering::Relaxed)
+    }
+
+    /// Total TP4 leader stalls detected by this watchdog.
+    pub fn leader_stalls(&self) -> u64 {
+        self.leader_stalls.load(Ordering::Relaxed)
+    }
+
+    /// Snapshot for `/stats.json["cluster"]["watchdog"]`.
+    pub fn stats(&self) -> Value {
+        json!({
+            "enabled": self.config.enabled,
+            "poll_s": self.config.poll_s,
+            "stall_s": self.config.stall_s,
+            "prefill_stall_s": self.config.prefill_stall_s,
+            "stalls": self.stalls.load(Ordering::Relaxed),
+            "leader_stalls": self.leader_stalls.load(Ordering::Relaxed),
+            "restarts": self.restarts.load(Ordering::Relaxed),
+        })
     }
 
     /// Override clock (primarily for deterministic testing).
@@ -237,6 +272,7 @@ impl ProgressWatchdog {
         );
         match write_atomic_if_absent(&path, &content) {
             Ok(true) => {
+                self.restarts.fetch_add(1, Ordering::Relaxed);
                 self.host.log_event(json!({
                     "ts": unix_now_s(),
                     "event": "restart_ordered",
@@ -271,6 +307,7 @@ impl ProgressWatchdog {
                 continue;
             }
             stalled.push(b.name.clone());
+            self.stalls.fetch_add(1, Ordering::Relaxed);
             self.host.mark_down(&b.name);
             self.host.invalidate_prompt_credit(&b.name);
             let box_name = self.box_of(b);
@@ -290,14 +327,35 @@ impl ProgressWatchdog {
                 .as_ref()
                 .map(|sw| sw.layout_mode_n().1)
                 .unwrap_or(0);
-            self.write_restart_marker(b, n);
 
             if let Some(sw) = &self.switcher {
                 if sw.leader_name() == b.name {
+                    self.leader_stalls.fetch_add(1, Ordering::Relaxed);
+                    // Do NOT write restart.<box> before leader_stalled_async: in TP4 mode,
+                    // SwitchController::order_restart writes it atomically and increments restarts_ordered.
+                    let before = sw
+                        .stats()
+                        .get("restarts_ordered")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
                     sw.leader_stalled_async("progress stalled").await;
                     self.host.on_leader_stalled("progress stalled");
+                    let after = sw
+                        .stats()
+                        .get("restarts_ordered")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let ordered_by_sw = after.saturating_sub(before);
+                    if ordered_by_sw > 0 {
+                        self.restarts.fetch_add(ordered_by_sw, Ordering::Relaxed);
+                    } else {
+                        // In TP1 mode leader_stalled_async returns early without writing restart.<box>.
+                        self.write_restart_marker(b, n);
+                    }
+                    continue;
                 }
             }
+            self.write_restart_marker(b, n);
         }
         stalled
     }
@@ -703,5 +761,242 @@ mod tests {
         assert_eq!(wd.check_once().await, vec!["S1"]);
         assert_eq!(host.leader_stalls.lock().unwrap().as_slice(), &["progress stalled"]);
         assert!(dir.path().join("restart.studio1").exists());
+        assert_eq!(wd.restarts(), 1);
+        assert_eq!(wd.stats()["restarts"], 1);
+    }
+
+    struct Tp4MockBoxState {
+        mode: String,
+        state: String,
+        role: String,
+        n: u64,
+        peers: u64,
+    }
+
+    impl Default for Tp4MockBoxState {
+        fn default() -> Self {
+            Self {
+                mode: "tp1".to_string(),
+                state: "idle".to_string(),
+                role: "none".to_string(),
+                n: 0,
+                peers: 0,
+            }
+        }
+    }
+
+    struct Tp4MockInternal {
+        boxes: Mutex<HashMap<String, Tp4MockBoxState>>,
+    }
+
+    impl Tp4MockInternal {
+        fn new(names: &[&str]) -> Self {
+            let mut m = HashMap::new();
+            for n in names {
+                m.insert((*n).to_string(), Tp4MockBoxState::default());
+            }
+            Self {
+                boxes: Mutex::new(m),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::types::InternalApi for Tp4MockInternal {
+        async fn call(
+            &self,
+            backend: &BackendSpec,
+            _method: &str,
+            path: &str,
+            payload: Option<&Value>,
+            _timeout: Duration,
+        ) -> (u16, Option<Value>, Option<String>) {
+            let arg_n = payload.and_then(|p| p.get("n")).and_then(|v| v.as_u64()).unwrap_or(0);
+            let mut boxes = self.boxes.lock().unwrap();
+            let entry = boxes.entry(backend.name.clone()).or_default();
+
+            if path.ends_with("/drain") {
+                entry.n = arg_n;
+                entry.state = "draining".to_string();
+            } else if path.ends_with("/tp4") {
+                entry.mode = "tp4".to_string();
+                entry.state = "formed".to_string();
+                entry.role = "leader".to_string();
+                entry.n = arg_n;
+                entry.peers = 3;
+            } else if path.ends_with("/join") {
+                entry.mode = "tp4".to_string();
+                entry.state = "formed".to_string();
+                entry.role = "follower".to_string();
+                entry.n = arg_n;
+                entry.peers = 3;
+            } else if path.ends_with("/abort") || path.ends_with("/release") {
+                entry.mode = "tp1".to_string();
+                entry.state = "idle".to_string();
+                entry.role = "none".to_string();
+                entry.peers = 0;
+            }
+
+            let mut rep = serde_json::json!({
+                "mode": entry.mode,
+                "n": entry.n,
+                "high_water": entry.n,
+                "state": entry.state,
+                "role": entry.role,
+                "peers": entry.peers,
+                "progress": null,
+                "quarantined": false,
+                "admitting": true,
+                "in_flight": 0,
+                "stalled_ms": 0,
+                "failure": "none",
+                "failure_rank": null,
+                "clock_ms": 0,
+                "room_mib": 32768,
+                "build_id": "test-build",
+                "cache_rdma": true,
+            });
+            if path.ends_with("/drain") {
+                rep.as_object_mut().unwrap().insert("drained".into(), json!(true));
+            }
+            (200, Some(rep), None)
+        }
+
+        fn current_key(&self) -> Option<String> {
+            Some("k".to_string())
+        }
+    }
+
+    #[tokio::test]
+    async fn tp4_leader_stall_increments_restarts_and_switcher_restarts_ordered() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("switch.on"), "").unwrap();
+
+        let b1 = backend_s1(9);
+        let b2 = BackendSpec {
+            name: "S2".to_string(),
+            url: "http://127.0.0.1:10".to_string(),
+            scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 10,
+            box_name: "studio2".to_string(),
+            mem_total_gb: Some(512.0),
+        };
+        let b3 = BackendSpec {
+            name: "S3".to_string(),
+            url: "http://127.0.0.1:11".to_string(),
+            scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 11,
+            box_name: "studio3".to_string(),
+            mem_total_gb: Some(512.0),
+        };
+        let b4 = BackendSpec {
+            name: "S4".to_string(),
+            url: "http://127.0.0.1:12".to_string(),
+            scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 12,
+            box_name: "studio4".to_string(),
+            mem_total_gb: Some(512.0),
+        };
+        let backends = vec![b1, b2, b3, b4];
+
+        let now = Arc::new(Mutex::new(4000.0f64));
+        let now_ref = now.clone();
+        let clock: Clock = Arc::new(move || *now_ref.lock().unwrap());
+
+        let sw = Arc::new(
+            SwitchController::new(
+                backends.clone(),
+                dir.path(),
+                SwitcherConfig {
+                    enabled: true,
+                    leader: Some("S1".to_string()),
+                    up_stable_s: 0.0,
+                    calm_s: 120.0,
+                    backoff_s: 120.0,
+                    hold_max_s: 4.5,
+                    down_drain_s: 60.0,
+                    recover_hold_s: 120.0,
+                    recover_hold_max: 32,
+                    tp4_floor_mib: 16384,
+                },
+                BTreeMap::new(),
+                Arc::new(Tp4MockInternal::new(&["S1", "S2", "S3", "S4"])),
+                Arc::new(AdmissionQueue::default()),
+                Arc::new(DefaultSwitchHost),
+            )
+            .with_clock(clock.clone()),
+        );
+
+        // Step up to TP4 mode.
+        sw.tick().await;
+        assert_eq!(sw.layout_mode_n().0, "tp4");
+        assert_eq!(sw.stats()["restarts_ordered"], 0);
+
+        let sampler = Arc::new(MockSampler::new());
+        sampler.set(
+            "S1",
+            RawProgressCounters {
+                fetched_at: 4000.0,
+                inflight: 1,
+                prefilling: 0,
+                progress_sum: 10,
+            },
+        );
+        let host = Arc::new(TestWatchdogHost::new());
+        let wd = ProgressWatchdog::new(
+            backends,
+            dir.path(),
+            BTreeMap::new(),
+            watchdog_cfg(),
+            Some(sampler.clone()),
+            Some(Arc::clone(&sw)),
+            host.clone(),
+            None,
+        )
+        .with_clock(clock)
+        .with_http_fallback(false);
+
+        assert_eq!(wd.restarts(), 0);
+        assert!(wd.check_once().await.is_empty());
+
+        *now.lock().unwrap() = 4125.0;
+        sampler.set(
+            "S1",
+            RawProgressCounters {
+                fetched_at: 4125.0,
+                inflight: 1,
+                prefilling: 0,
+                progress_sum: 10,
+            },
+        );
+
+        assert_eq!(wd.check_once().await, vec!["S1"]);
+        assert!(dir.path().join("restart.studio1").exists());
+        // Watchdog must NOT pre-write restart.studio1 before leader_stalled_async,
+        // so SwitchController::order_restart succeeds and increments restarts_ordered!
+        assert_eq!(sw.stats()["restarts_ordered"], 1);
+        assert_eq!(wd.restarts(), 1);
+        assert_eq!(wd.stalls(), 1);
+        assert_eq!(wd.leader_stalls(), 1);
+        assert_eq!(wd.stats()["restarts"], 1);
+        assert_eq!(sw.layout_mode_n().0, "tp1");
+
+        // Subsequent duplicate stall when restart.studio1 already exists must NOT increment restarts.
+        *now.lock().unwrap() = 4250.0;
+        sampler.set(
+            "S1",
+            RawProgressCounters {
+                fetched_at: 4250.0,
+                inflight: 1,
+                prefilling: 0,
+                progress_sum: 10,
+            },
+        );
+        assert_eq!(wd.check_once().await, vec!["S1"]);
+        assert_eq!(wd.restarts(), 1);
+        assert_eq!(sw.stats()["restarts_ordered"], 1);
     }
 }
