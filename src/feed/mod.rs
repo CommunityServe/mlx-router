@@ -201,7 +201,11 @@ impl RequestFeed {
             return Vec::new();
         }
         let mut buf = Vec::new();
-        if file.read_to_end(&mut buf).is_err() {
+        if file
+            .take((FEED_SEED_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut buf)
+            .is_err()
+        {
             return Vec::new();
         }
         let mut lines: Vec<Vec<u8>> = buf

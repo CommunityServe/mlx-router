@@ -105,13 +105,19 @@ impl Default for AdmissionQueue {
 }
 
 impl AdmissionQueue {
-    /// Construct a new `AdmissionQueue`, validating `recover_hold_s <= 0 || recover_hold_s >= hold_max_s`.
+    /// Construct a new `AdmissionQueue`, validating finite budgets and `recover_hold_s <= 0 || recover_hold_s >= hold_max_s`.
     pub fn new(
         hold_max_s: f64,
         down_drain_s: f64,
         recover_hold_s: f64,
         recover_hold_max: usize,
     ) -> Result<Self, String> {
+        if !hold_max_s.is_finite()
+            || !down_drain_s.is_finite()
+            || !recover_hold_s.is_finite()
+        {
+            return Err("admission hold budgets must be finite numbers".to_string());
+        }
         if recover_hold_s > 0.0 && recover_hold_s < hold_max_s {
             return Err(format!(
                 "recover_hold_s ({recover_hold_s}) must be <= 0 or >= hold_max_s ({hold_max_s})"
@@ -177,7 +183,7 @@ impl AdmissionQueue {
         let was_draining = inner.down_draining;
         inner.hold = true;
         inner.down_draining = true;
-        let floor = Instant::now() + Duration::from_secs_f64(self.down_drain_wait_s());
+        let floor = Instant::now() + Duration::from_secs_f64(self.down_drain_wait_s().min(86400.0 * 365.0));
         for waiter in inner.waiters.values_mut() {
             if waiter.deadline < floor {
                 waiter.deadline = floor;
@@ -335,6 +341,22 @@ impl AdmissionQueue {
         prompt_reason: Option<String>,
         mut cancel_rx: Option<oneshot::Receiver<()>>,
     ) -> Result<u64, String> {
+        self.wait_with_prompt_while(req_kind, prompt_reason, &mut cancel_rx, || true)
+            .await
+    }
+
+    /// Wait for admission while `should_wait()` remains `true`, checking `should_wait()` AFTER
+    /// registering the waiter (and without holding the queue mutex) to prevent lost wakeups.
+    pub async fn wait_with_prompt_while<F>(
+        &self,
+        req_kind: ReqKind,
+        prompt_reason: Option<String>,
+        cancel_rx: &mut Option<oneshot::Receiver<()>>,
+        mut should_wait: F,
+    ) -> Result<u64, String>
+    where
+        F: FnMut() -> bool,
+    {
         if let Some(rx) = cancel_rx.as_mut() {
             match rx.try_recv() {
                 Ok(()) | Err(oneshot::error::TryRecvError::Closed) => {
@@ -356,7 +378,12 @@ impl AdmissionQueue {
                 if self.recover_hold_s <= 0.0 {
                     return Err("hold_timeout".to_string());
                 }
-                if inner.waiters.len() >= self.recover_hold_max {
+                let recovery_count = inner
+                    .waiters
+                    .values()
+                    .filter(|w| w.kind == ReqKind::Recovery)
+                    .count();
+                if recovery_count >= self.recover_hold_max {
                     return Err("recover_hold_full".to_string());
                 }
             }
@@ -372,11 +399,12 @@ impl AdmissionQueue {
                 }
             };
 
-            if budget_s <= 0.0 {
+            if !budget_s.is_finite() || budget_s <= 0.0 {
                 return Err("hold_timeout".to_string());
             }
 
-            let deadline = arrival + Duration::from_secs_f64(budget_s);
+            let clamped_budget = Duration::from_secs_f64(budget_s.min(86400.0 * 365.0));
+            let deadline = arrival + clamped_budget;
             let id = inner.next_id;
             inner.next_id = inner.next_id.saturating_add(1);
             let signal = Arc::new(WaiterSignal::new());
@@ -400,6 +428,15 @@ impl AdmissionQueue {
 
         loop {
             if signal.released.load(Ordering::Acquire) {
+                guard.disarm();
+                return Ok(arrival.elapsed().as_millis() as u64);
+            }
+
+            // Re-check caller predicate outside the queue lock after waiter registration
+            // so concurrent state transitions cannot cause a lost wakeup.
+            if !should_wait() {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.waiters.remove(&id);
                 guard.disarm();
                 return Ok(arrival.elapsed().as_millis() as u64);
             }
@@ -435,6 +472,8 @@ impl AdmissionQueue {
                     continue;
                 }
                 _ = wait_cancel(cancel_rx.as_mut()), if cancel_rx.is_some() => {
+                    // Consume cancel_rx so callers that re-enter never observe a spent receiver.
+                    cancel_rx.take();
                     let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     inner.waiters.remove(&id);
                     guard.disarm();

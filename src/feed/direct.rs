@@ -9,7 +9,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::future::join_all;
 use http::header::{AUTHORIZATION, CONNECTION, HOST};
-use http_body_util::{BodyExt, Empty};
+use http_body_util::{BodyExt, Empty, Limited};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -60,7 +60,11 @@ where
     let req = builder.body(Empty::<Bytes>::new()).ok()?;
     let resp = sender.send_request(req).await.ok()?;
     let status = resp.status().as_u16();
-    let body = resp.into_body().collect().await.ok()?.to_bytes();
+    let body = Limited::new(resp.into_body(), 16 * 1024 * 1024)
+        .collect()
+        .await
+        .ok()?
+        .to_bytes();
     Some((status, body))
 }
 
@@ -237,7 +241,7 @@ impl DirectCache {
                 let reuse = st
                     .fetches
                     .get(&backend.name)
-                    .filter(|rx| rx.borrow().is_none())
+                    .filter(|rx| rx.borrow().is_none() && rx.has_changed().is_ok())
                     .cloned();
                 let rx = if let Some(existing) = reuse {
                     existing
@@ -260,7 +264,7 @@ impl DirectCache {
             list
         };
 
-        let deadline_at = tokio::time::Instant::now() + self.deadline;
+        let deadline_at = crate::util::safe_tokio_deadline(self.deadline);
         let deadline_s = self.deadline.as_secs_f64();
         let waiters = pending.into_iter().map(|(backend, mut rx)| async move {
             let res = tokio::time::timeout_at(deadline_at, rx.wait_for(|v| v.is_some())).await;

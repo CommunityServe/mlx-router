@@ -1,5 +1,6 @@
 //! Streaming HTTP/1.1 chunked relay with deliberate `cut` vs `client_gone`, usage extraction, and body buffering.
 
+use std::collections::HashSet;
 use std::error::Error as StdError;
 use std::fmt;
 use std::mem::MaybeUninit;
@@ -21,6 +22,8 @@ use crate::types::BackendSpec;
 
 pub const USAGE_TAIL_BYTES: usize = 8192;
 pub const USAGE_BODY_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_BUFFERED_400_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SSE_SCAN_LINE_BYTES: usize = 65536;
 pub const REQUEST_ID_HEADER: &str = "X-DS41-Request-Id";
 pub const GROUP_HEADER: &str = "X-DS41-Group";
 pub const PIN_GROUP_HEADER: &str = "X-DS41-Pin-Group";
@@ -47,6 +50,22 @@ pub const HOP_HEADERS: &[&str] = &[
 pub fn is_hop_header(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     HOP_HEADERS.iter().any(|&h| h == lower)
+}
+
+/// Extract lowercased header names nominated as hop-by-hop via RFC 9110 §7.6.1 `Connection:` headers.
+pub fn connection_hop_headers(headers: &HeaderMap) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for val in headers.get_all(http::header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for tok in s.split(',') {
+                let name = tok.trim().to_ascii_lowercase();
+                if !name.is_empty() {
+                    out.insert(name);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Error yielded by `RelayBody::poll_frame` on upstream mid-stream truncation (`cut`),
@@ -77,10 +96,19 @@ pub fn empty_body() -> ProxyBody {
 }
 
 /// Bounded tail collector for extracting `usage` and SSE memory refusals from relayed responses.
+///
+/// For streaming responses, also incrementally captures Anthropic `message_start` (`message.usage`)
+/// and `message_delta` (`usage`) counts so long streams whose `message_start` rolls off the 8 KB
+/// tail still report accurate `input_tokens`, `cache_read_input_tokens`, and `output_tokens`.
 #[derive(Debug, Clone)]
 pub struct UsageTail {
     pub is_stream: bool,
     data: Option<Vec<u8>>,
+    sse_line_buf: Vec<u8>,
+    sse_line_overflow: bool,
+    stream_input_tokens: Option<u64>,
+    stream_cached_tokens: Option<u64>,
+    stream_output_tokens: Option<u64>,
 }
 
 impl UsageTail {
@@ -88,10 +116,100 @@ impl UsageTail {
         Self {
             is_stream,
             data: Some(Vec::new()),
+            sse_line_buf: Vec::new(),
+            sse_line_overflow: false,
+            stream_input_tokens: None,
+            stream_cached_tokens: None,
+            stream_output_tokens: None,
+        }
+    }
+
+    fn inspect_sse_line(&mut self, line: &[u8]) {
+        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(rest) = trimmed.strip_prefix(b"data:") else {
+            return;
+        };
+        let Ok(payload) = std::str::from_utf8(rest) else {
+            return;
+        };
+        let payload = payload.trim();
+        if payload.is_empty() || payload == "[DONE]" {
+            return;
+        }
+        // Quick byte prefilter so we only JSON-parse SSE lines mentioning usage.
+        if !payload.contains("\"usage\"") {
+            return;
+        }
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(payload) else {
+            return;
+        };
+        if let Some(u) = obj
+            .get("message")
+            .and_then(|m| m.as_object())
+            .and_then(|m| m.get("usage"))
+            .and_then(|u| u.as_object())
+        {
+            if let Some(v) = u.get("input_tokens").and_then(|v| v.as_u64()) {
+                self.stream_input_tokens = Some(v);
+            }
+            if let Some(v) = u.get("cache_read_input_tokens").and_then(|v| v.as_u64()) {
+                self.stream_cached_tokens = Some(v);
+            }
+            if let Some(v) = u.get("output_tokens").and_then(|v| v.as_u64()) {
+                self.stream_output_tokens = Some(v);
+            }
+        }
+        if let Some(u) = obj.get("usage").and_then(|u| u.as_object()) {
+            if let Some(v) = u
+                .get("input_tokens")
+                .or_else(|| u.get("prompt_tokens"))
+                .and_then(|v| v.as_u64())
+            {
+                self.stream_input_tokens = Some(v);
+            }
+            if let Some(v) = u
+                .get("cache_read_input_tokens")
+                .or_else(|| {
+                    u.get("prompt_tokens_details")
+                        .and_then(|d| d.as_object())
+                        .and_then(|d| d.get("cached_tokens"))
+                })
+                .and_then(|v| v.as_u64())
+            {
+                self.stream_cached_tokens = Some(v);
+            }
+            if let Some(v) = u
+                .get("output_tokens")
+                .or_else(|| u.get("completion_tokens"))
+                .and_then(|v| v.as_u64())
+            {
+                self.stream_output_tokens = Some(v);
+            }
         }
     }
 
     pub fn feed(&mut self, chunk: &[u8]) {
+        if self.is_stream {
+            for &b in chunk {
+                if b == b'\n' {
+                    if !self.sse_line_overflow && !self.sse_line_buf.is_empty() {
+                        let line = std::mem::take(&mut self.sse_line_buf);
+                        self.inspect_sse_line(&line);
+                    } else {
+                        self.sse_line_buf.clear();
+                    }
+                    self.sse_line_overflow = false;
+                } else if !self.sse_line_overflow {
+                    if self.sse_line_buf.len() < MAX_SSE_SCAN_LINE_BYTES {
+                        self.sse_line_buf.push(b);
+                    } else {
+                        self.sse_line_buf.clear();
+                        self.sse_line_overflow = true;
+                    }
+                }
+            }
+        }
+
         let Some(buf) = self.data.as_mut() else {
             return;
         };
@@ -108,7 +226,65 @@ impl UsageTail {
 
     pub fn usage(&self) -> Option<Value> {
         let buf = self.data.as_ref()?;
-        extract_usage(buf, Some(self.is_stream))
+        let base = extract_usage(buf, Some(self.is_stream));
+        if !self.is_stream {
+            return base;
+        }
+
+        // Also inspect any trailing unterminated SSE line.
+        let mut input = self.stream_input_tokens;
+        let mut cached = self.stream_cached_tokens;
+        let mut output = self.stream_output_tokens;
+        if !self.sse_line_overflow && !self.sse_line_buf.is_empty() {
+            let mut probe = Self {
+                is_stream: true,
+                data: None,
+                sse_line_buf: Vec::new(),
+                sse_line_overflow: false,
+                stream_input_tokens: input,
+                stream_cached_tokens: cached,
+                stream_output_tokens: output,
+            };
+            probe.inspect_sse_line(&self.sse_line_buf);
+            input = probe.stream_input_tokens;
+            cached = probe.stream_cached_tokens;
+            output = probe.stream_output_tokens;
+        }
+
+        if input.is_none() && cached.is_none() && output.is_none() {
+            return base;
+        }
+
+        let mut merged = match base {
+            Some(Value::Object(map)) => map,
+            _ => Map::new(),
+        };
+        if !merged.contains_key("prompt_tokens") && !merged.contains_key("input_tokens") {
+            if let Some(v) = input {
+                merged.insert("input_tokens".to_string(), Value::from(v));
+            }
+        }
+        let has_cached = merged
+            .get("prompt_tokens_details")
+            .and_then(|d| d.as_object())
+            .and_then(|d| d.get("cached_tokens"))
+            .is_some()
+            || merged.contains_key("cache_read_input_tokens");
+        if !has_cached {
+            if let Some(v) = cached {
+                merged.insert("cache_read_input_tokens".to_string(), Value::from(v));
+            }
+        }
+        if !merged.contains_key("completion_tokens") && !merged.contains_key("output_tokens") {
+            if let Some(v) = output {
+                merged.insert("output_tokens".to_string(), Value::from(v));
+            }
+        }
+        if merged.is_empty() {
+            None
+        } else {
+            Some(Value::Object(merged))
+        }
     }
 
     pub fn refused(&self) -> bool {
@@ -204,8 +380,8 @@ pub enum Buffered400 {
     Truncated,
 }
 
-/// Read a full `400` response body from upstream with `read_timeout`.
-/// Returns `Buffered400::Truncated` if reading fails or fewer bytes arrive than `Content-Length`.
+/// Read a full `400` response body from upstream with `read_timeout` and `MAX_BUFFERED_400_BYTES` cap.
+/// Returns `Buffered400::Truncated` if reading fails, exceeds the size cap, or fewer bytes arrive than `Content-Length`.
 pub async fn read_buffered_400(
     headers: HeaderMap,
     mut body: Incoming,
@@ -216,8 +392,12 @@ pub async fn read_buffered_400(
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
 
+    if expected_len.is_some_and(|cl| cl > MAX_BUFFERED_400_BYTES as u64) {
+        return Buffered400::Truncated;
+    }
+
     let mut collected = Vec::new();
-    let deadline = tokio::time::Instant::now() + read_timeout;
+    let deadline = crate::util::safe_tokio_deadline(read_timeout);
 
     loop {
         let now = tokio::time::Instant::now();
@@ -228,6 +408,9 @@ pub async fn read_buffered_400(
         match tokio::time::timeout(rem, body.frame()).await {
             Ok(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
+                    if collected.len().saturating_add(data.len()) > MAX_BUFFERED_400_BYTES {
+                        return Buffered400::Truncated;
+                    }
                     collected.extend_from_slice(data);
                 }
             }
@@ -250,7 +433,7 @@ pub async fn read_buffered_400(
 }
 
 /// Build an HTTP response from upstream buffered headers + body, stripping HOP headers
-/// and adding `X-DS41-Group`.
+/// (including dynamic RFC 9110 `Connection:` tokens and upstream `X-DS41-Group`) and adding `X-DS41-Group`.
 pub fn build_buffered_response(
     status: StatusCode,
     upstream_headers: &HeaderMap,
@@ -258,9 +441,11 @@ pub fn build_buffered_response(
     body: Bytes,
     close_conn: bool,
 ) -> http::Response<ProxyBody> {
+    let conn_hops = connection_hop_headers(upstream_headers);
     let mut builder = http::Response::builder().status(status);
     for (k, v) in upstream_headers {
-        if !is_hop_header(k.as_str()) {
+        let lower = k.as_str().to_ascii_lowercase();
+        if !is_hop_header(&lower) && !conn_hops.contains(&lower) && lower != "x-ds41-group" {
             builder = builder.header(k, v);
         }
     }
@@ -296,6 +481,7 @@ pub struct RelayBody {
     rx: mpsc::Receiver<Result<Frame<Bytes>, RelayCutError>>,
     bytes_delivered: Arc<AtomicU64>,
     client_dropped: Arc<AtomicBool>,
+    cut_flag: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
     eos_reached: bool,
 }
@@ -322,7 +508,11 @@ impl Body for RelayBody {
             }
             Poll::Ready(None) => {
                 self.eos_reached = true;
-                Poll::Ready(None)
+                if self.cut_flag.load(Ordering::Acquire) {
+                    Poll::Ready(Some(Err(RelayCutError)))
+                } else {
+                    Poll::Ready(None)
+                }
             }
             Poll::Pending => Poll::Pending,
         }
@@ -354,9 +544,11 @@ pub fn start_streaming_relay(
     backend: BackendSpec,
     upstream_headers: &HeaderMap,
     mut upstream_body: Incoming,
+    upstream_conn: Option<tokio::task::JoinHandle<()>>,
     read_timeout: Duration,
     t0: f64,
     status: StatusCode,
+    is_head: bool,
     on_finish: RelayFinalizeFn,
 ) -> http::Response<ProxyBody> {
     let expected_len = upstream_headers
@@ -370,17 +562,31 @@ pub fn start_streaming_relay(
         .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
         .unwrap_or(false);
 
+    let conn_hops = connection_hop_headers(upstream_headers);
     let mut builder = http::Response::builder().status(status);
     for (k, v) in upstream_headers {
-        if !is_hop_header(k.as_str()) {
+        let lower = k.as_str().to_ascii_lowercase();
+        if !is_hop_header(&lower) && !conn_hops.contains(&lower) && lower != "x-ds41-group" {
             builder = builder.header(k, v);
+        }
+    }
+    if is_head {
+        if let Some(cl) = upstream_headers.get(http::header::CONTENT_LENGTH) {
+            builder = builder.header(http::header::CONTENT_LENGTH, cl);
         }
     }
     if let Ok(hv) = HeaderValue::from_str(&backend.name) {
         builder = builder.header(HeaderName::from_static("x-ds41-group"), hv);
     }
 
-    if status == StatusCode::NO_CONTENT || status == StatusCode::NOT_MODIFIED {
+    if is_head
+        || status == StatusCode::NO_CONTENT
+        || status == StatusCode::NOT_MODIFIED
+        || status.is_informational()
+    {
+        if let Some(h) = upstream_conn {
+            h.abort();
+        }
         let outcome = RelayOutcome {
             ttfb_ms: Some((router.now() - t0) * 1000.0),
             duration_ms: (router.now() - t0) * 1000.0,
@@ -397,10 +603,12 @@ pub fn start_streaming_relay(
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, RelayCutError>>(2);
     let bytes_delivered = Arc::new(AtomicU64::new(0));
     let client_dropped = Arc::new(AtomicBool::new(false));
+    let cut_flag = Arc::new(AtomicBool::new(false));
     let cancel_notify = Arc::new(Notify::new());
 
     let bytes_delivered_c = Arc::clone(&bytes_delivered);
     let client_dropped_c = Arc::clone(&client_dropped);
+    let cut_flag_c = Arc::clone(&cut_flag);
     let cancel_notify_c = Arc::clone(&cancel_notify);
 
     tokio::spawn(async move {
@@ -434,14 +642,35 @@ pub fn start_streaming_relay(
                                 ttfb_ms = Some((router.now() - t0) * 1000.0);
                             }
                             tail.feed(data);
+                            enum SendOutcome {
+                                Sent,
+                                Cancelled,
+                                TimedOut,
+                            }
                             let send_res = tokio::select! {
                                 biased;
-                                _ = cancel_notify_c.notified() => Err(()),
-                                res = tx.send(Ok(Frame::data(data.clone()))) => res.map_err(|_| ()),
+                                _ = cancel_notify_c.notified() => SendOutcome::Cancelled,
+                                res = tokio::time::timeout(read_timeout, tx.send(Ok(Frame::data(data.clone())))) => {
+                                    match res {
+                                        Ok(Ok(())) => SendOutcome::Sent,
+                                        Ok(Err(_)) => SendOutcome::Cancelled,
+                                        Err(_) => SendOutcome::TimedOut,
+                                    }
+                                }
                             };
-                            if send_res.is_err() {
-                                client_gone = true;
-                                break;
+                            match send_res {
+                                SendOutcome::Sent => {}
+                                SendOutcome::Cancelled => {
+                                    client_gone = true;
+                                    break;
+                                }
+                                SendOutcome::TimedOut => {
+                                    // Stalled slow-reader client: mark cut_flag so RelayBody never emits
+                                    // a false clean EOF if the client resumes later, and release guards now.
+                                    cut_flag_c.store(true, Ordering::Release);
+                                    client_gone = true;
+                                    break;
+                                }
                             }
                         }
                     } else if frame.is_trailers() {
@@ -451,7 +680,13 @@ pub fn start_streaming_relay(
                 Ok(Some(Err(_))) | Err(_) => {
                     was_cut = true;
                     router.cut(&backend.name);
-                    let _ = tx.send(Err(RelayCutError)).await;
+                    cut_flag_c.store(true, Ordering::Release);
+                    let cut_send_wait = read_timeout.min(Duration::from_secs(2));
+                    tokio::select! {
+                        biased;
+                        _ = cancel_notify_c.notified() => {}
+                        _ = tokio::time::timeout(cut_send_wait, tx.send(Err(RelayCutError))) => {}
+                    }
                     break;
                 }
                 Ok(None) => {
@@ -459,7 +694,13 @@ pub fn start_streaming_relay(
                         if bytes_from_upstream < cl {
                             was_cut = true;
                             router.cut(&backend.name);
-                            let _ = tx.send(Err(RelayCutError)).await;
+                            cut_flag_c.store(true, Ordering::Release);
+                            let cut_send_wait = read_timeout.min(Duration::from_secs(2));
+                            tokio::select! {
+                                biased;
+                                _ = cancel_notify_c.notified() => {}
+                                _ = tokio::time::timeout(cut_send_wait, tx.send(Err(RelayCutError))) => {}
+                            }
                             break;
                         }
                     }
@@ -471,6 +712,12 @@ pub fn start_streaming_relay(
             }
         }
 
+        drop(upstream_body);
+        if client_gone || was_cut {
+            if let Some(h) = upstream_conn {
+                h.abort();
+            }
+        }
         drop(tx);
         // Yield once if client dropped isn't set so any buffered bytes in hyper are counted,
         // or use bytes_from_upstream when clean EOF (not client_gone).
@@ -494,6 +741,7 @@ pub fn start_streaming_relay(
         rx,
         bytes_delivered,
         client_dropped,
+        cut_flag,
         cancel_notify,
         eos_reached: false,
     };

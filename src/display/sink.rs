@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{Method, Request};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
@@ -192,7 +192,7 @@ impl FrameSink {
                 .await
                 .map_err(std::io::Error::other)?;
             let status = resp.status();
-            let _ = resp.into_body().collect().await;
+            let _ = Limited::new(resp.into_body(), 65536).collect().await;
             Ok::<http::StatusCode, std::io::Error>(status)
         };
 

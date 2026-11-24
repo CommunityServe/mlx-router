@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
 use http::{HeaderMap, Request};
 use http_body::Frame;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use serde_json::{json, Map, Value};
@@ -45,7 +45,16 @@ const MEMORY_REFUSAL_REASONS: &[&str] = &["memory_refused", "no_memory", "import
 
 /// Follower wait cap (`max(FETCH_WAIT_MAX_S, fetch_timeout + FETCH_WAIT_GRACE_S)`).
 pub fn fetch_wait_cap(fetch_timeout_s: f64) -> Duration {
-    Duration::from_secs_f64(FETCH_WAIT_MAX_S.max(fetch_timeout_s.max(0.0) + FETCH_WAIT_GRACE_S))
+    let base = if fetch_timeout_s.is_finite() {
+        fetch_timeout_s.max(0.0) + FETCH_WAIT_GRACE_S
+    } else {
+        crate::util::MAX_SAFE_DURATION_SECS
+    };
+    crate::util::safe_duration_secs(
+        FETCH_WAIT_MAX_S.max(base),
+        FETCH_WAIT_MAX_S,
+        crate::util::MAX_SAFE_DURATION_SECS,
+    )
 }
 
 /// Returns `true` if `value` is a strictly positive ASCII decimal integer string.
@@ -495,8 +504,7 @@ async fn post_json_http(
             .await
             .map_err(|e| HttpCallErr::Io(e.to_string()))?;
         let status = resp.status().as_u16();
-        let bytes = resp
-            .into_body()
+        let bytes = Limited::new(resp.into_body(), 4 * 1024 * 1024)
             .collect()
             .await
             .map_err(|e| HttpCallErr::Io(e.to_string()))?
@@ -1753,9 +1761,14 @@ impl CacheTransport for RelayTransport {
             );
         };
 
-        // Scale transfer deadline by payload size.
+        // Scale transfer deadline by payload size (clamped to prevent Instant overflow on malformed Content-Length).
         if self.min_bytes_per_s > 0 {
-            deadline += Duration::from_secs_f64(export_len as f64 / self.min_bytes_per_s as f64);
+            let extra_s = (export_len as f64 / self.min_bytes_per_s as f64).min(86400.0);
+            if extra_s.is_finite() && extra_s > 0.0 {
+                if let Some(next_deadline) = deadline.checked_add(Duration::from_secs_f64(extra_s)) {
+                    deadline = next_deadline;
+                }
+            }
         }
 
         // 3. Fresh build_id check before import.
@@ -2603,9 +2616,14 @@ struct PeerFetchCounters {
     telemetry: Mutex<PeerFetchTelemetry>,
 }
 
+struct InFlightEntry {
+    dst_name: String,
+    tx: watch::Sender<Option<PeerFetchResult>>,
+}
+
 struct LeaderFlightCleanup {
     key: String,
-    in_flight: Arc<Mutex<HashMap<String, watch::Sender<Option<PeerFetchResult>>>>>,
+    in_flight: Arc<Mutex<HashMap<String, InFlightEntry>>>,
     tx: watch::Sender<Option<PeerFetchResult>>,
     finished: bool,
     _inflight_guard: Arc<InflightGuard>,
@@ -2616,7 +2634,7 @@ impl Drop for LeaderFlightCleanup {
         {
             let mut guard = self.in_flight.lock().expect("in_flight mutex poisoned");
             if let Some(existing) = guard.get(&self.key) {
-                if existing.same_channel(&self.tx) {
+                if existing.tx.same_channel(&self.tx) {
                     guard.remove(&self.key);
                 }
             }
@@ -2645,7 +2663,7 @@ impl Drop for LeaderFlightCleanup {
 pub struct PeerFetchCoordinator {
     transport: Arc<AutoTransport>,
     timeout_s: f64,
-    in_flight: Arc<Mutex<HashMap<String, watch::Sender<Option<PeerFetchResult>>>>>,
+    in_flight: Arc<Mutex<HashMap<String, InFlightEntry>>>,
     inflight_tracker: Option<Arc<dyn InflightTracker>>,
     counters: PeerFetchCounters,
     log_fn: Option<PeerFetchLogFn>,
@@ -2688,45 +2706,86 @@ impl PeerFetchCoordinator {
         timeout_override: Option<Duration>,
         hold_dst: bool,
     ) -> FetchOutcome {
-        let maybe_wait_rx = {
+        enum FlightRole {
+            Leader(watch::Sender<Option<PeerFetchResult>>),
+            Follower {
+                same_dst: bool,
+                leader_dst: String,
+                rx: watch::Receiver<Option<PeerFetchResult>>,
+            },
+        }
+
+        let role = {
             let mut guard = self.in_flight.lock().expect("in_flight mutex poisoned");
-            if let Some(tx) = guard.get(key) {
-                Some(tx.subscribe())
+            if let Some(entry) = guard.get(key) {
+                FlightRole::Follower {
+                    same_dst: entry.dst_name == dst.name,
+                    leader_dst: entry.dst_name.clone(),
+                    rx: entry.tx.subscribe(),
+                }
             } else {
                 let (tx, _rx) = watch::channel(None);
-                guard.insert(key.to_string(), tx);
-                None
+                guard.insert(
+                    key.to_string(),
+                    InFlightEntry {
+                        dst_name: dst.name.clone(),
+                        tx: tx.clone(),
+                    },
+                );
+                FlightRole::Leader(tx)
             }
         };
 
-        if let Some(mut rx) = maybe_wait_rx {
-            let cap = fetch_wait_cap(
-                timeout_override
-                    .map(|d| d.as_secs_f64())
-                    .unwrap_or(self.timeout_s),
-            );
-            let wait_res = tokio::time::timeout(cap, rx.wait_for(|v| v.is_some())).await;
-            return match wait_res {
-                Ok(Ok(val_ref)) => {
-                    let res = val_ref.as_ref().expect("wait_for guarantees Some").clone();
-                    if res.ok {
-                        FetchOutcome::WaitedImported(res)
-                    } else {
-                        let stage = res.stage.clone().unwrap_or_else(|| "export".to_string());
-                        FetchOutcome::WaitedFailed { stage, result: res }
+        let tx = match role {
+            FlightRole::Follower {
+                same_dst,
+                leader_dst,
+                mut rx,
+            } => {
+                let cap = fetch_wait_cap(
+                    timeout_override
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(self.timeout_s),
+                );
+                let wait_res = tokio::time::timeout(cap, rx.wait_for(|v| v.is_some())).await;
+                return match wait_res {
+                    Ok(Ok(val_ref)) => {
+                        let res = val_ref.as_ref().expect("wait_for guarantees Some").clone();
+                        if !same_dst {
+                            let mismatch = make_result(
+                                false,
+                                "coordinator",
+                                Some("skipped"),
+                                "skipped:different_dst",
+                                format!(
+                                    "in-flight transfer targeted {leader_dst}, not {}",
+                                    dst.name
+                                ),
+                                0,
+                                None,
+                                None,
+                                None,
+                                res.total_ms,
+                                true,
+                                false,
+                                false,
+                            );
+                            return FetchOutcome::WaitedFailed {
+                                stage: "skipped".to_string(),
+                                result: mismatch,
+                            };
+                        }
+                        if res.ok {
+                            FetchOutcome::WaitedImported(res)
+                        } else {
+                            let stage = res.stage.clone().unwrap_or_else(|| "export".to_string());
+                            FetchOutcome::WaitedFailed { stage, result: res }
+                        }
                     }
-                }
-                Ok(Err(_)) | Err(_) => FetchOutcome::WaitedTimeout,
-            };
-        }
-
-        // Leader path.
-        let tx = {
-            let guard = self.in_flight.lock().expect("in_flight mutex poisoned");
-            guard
-                .get(key)
-                .cloned()
-                .expect("leader tx must exist in in_flight")
+                    Ok(Err(_)) | Err(_) => FetchOutcome::WaitedTimeout,
+                };
+            }
+            FlightRole::Leader(tx) => tx,
         };
 
         let inflight_guard = Arc::new(if hold_dst {
@@ -2744,8 +2803,14 @@ impl PeerFetchCoordinator {
         };
 
         self.counters.total.fetch_add(1, Ordering::Relaxed);
-        let dur = timeout_override.unwrap_or_else(|| Duration::from_secs_f64(self.timeout_s));
-        let deadline = tokio::time::Instant::now() + dur;
+        let dur = timeout_override.unwrap_or_else(|| {
+            crate::util::safe_duration_secs(
+                self.timeout_s,
+                0.01,
+                crate::util::MAX_SAFE_DURATION_SECS,
+            )
+        });
+        let deadline = crate::util::safe_tokio_deadline(dur);
         let wall_t0 = Instant::now();
 
         let hold: Arc<dyn std::any::Any + Send + Sync> = inflight_guard;

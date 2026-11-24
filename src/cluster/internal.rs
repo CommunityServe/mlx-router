@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::{HeaderValue, Method, Request};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
@@ -285,7 +285,10 @@ where
     };
 
     let status = resp.status().as_u16();
-    let collected = match resp.into_body().collect().await {
+    let collected = match Limited::new(resp.into_body(), 4 * 1024 * 1024)
+        .collect()
+        .await
+    {
         Ok(c) => c.to_bytes(),
         Err(_) => return (0, None, Some("http".to_string())),
     };

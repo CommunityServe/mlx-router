@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use futures_util::future::join_all;
 use serde_json::{json, Value};
 use tokio::sync::Mutex as AsyncMutex;
@@ -39,6 +40,7 @@ pub fn default_clock() -> Clock {
 }
 
 /// Host callbacks decoupling `SwitchController` from `RouterCore`/`Mover`/`Layout` internals.
+#[async_trait]
 pub trait SwitchHost: Send + Sync {
     fn total_inflight(&self) -> u64 {
         0
@@ -60,7 +62,7 @@ pub trait SwitchHost: Send + Sync {
 
     fn invalidate_prompt_credits(&self, _backend_names: &[String]) {}
 
-    fn preimport(&self, _leader: &BackendSpec, _budget_s: f64) -> Value {
+    async fn preimport(&self, _leader: &BackendSpec, _budget_s: f64) -> Value {
         json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0})
     }
 
@@ -75,6 +77,7 @@ pub trait SwitchHost: Send + Sync {
 #[derive(Debug, Default)]
 pub struct DefaultSwitchHost;
 
+#[async_trait]
 impl SwitchHost for DefaultSwitchHost {}
 
 /// Tuning overrides for `SwitchController` (defaults match `ds41-router.py:2835-2838`).
@@ -1120,6 +1123,7 @@ impl SwitchController {
         let n = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let n = inner.n;
+            inner.drain_since = None;
             for b in &self.backends {
                 inner.recovery_needed.insert(b.name.clone());
             }
@@ -1170,6 +1174,7 @@ impl SwitchController {
             }
             {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                inner.drain_since = None;
                 for b in &self.backends {
                     inner.recovery_needed.insert(b.name.clone());
                 }
@@ -1337,6 +1342,9 @@ impl SwitchController {
     }
 
     async fn up_once(&self) -> String {
+        if self.backends.is_empty() {
+            return "skipped:empty".to_string();
+        }
         if let Err((reason, extra)) = self.preflight().await {
             {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1351,13 +1359,16 @@ impl SwitchController {
             return format!("skipped:{reason}");
         }
 
-        let leader = self
+        let Some(leader) = self
             .backends
             .iter()
             .find(|b| b.name == self.leader_name)
+            .or_else(|| self.backends.first())
             .cloned()
-            .unwrap_or_else(|| self.backends[0].clone());
-        let pre = self.host.preimport(&leader, self.tuning.preimport_s);
+        else {
+            return "skipped:empty".to_string();
+        };
+        let pre = self.host.preimport(&leader, self.tuning.preimport_s).await;
 
         let total_inflight = self.host.total_inflight();
         if !self.admission.begin_hold_if_idle(total_inflight) {
@@ -1384,14 +1395,9 @@ impl SwitchController {
         // Carbon finding #4: quiesce persistent RDMA QPs AFTER begin_hold_if_idle and BEFORE drain/form.
         self.quiesce_rdma_all().await;
 
-        let (ok, why, t1, per_box) = self.form_group(n).await;
+        let (mut ok, mut why, t1, per_box) = self.form_group(n).await;
 
-        if !ok {
-            let names: Vec<String> = self.backends.iter().map(|b| b.name.clone()).collect();
-            self.host.invalidate_prompt_credits(&names);
-            self.abort_all(n, false).await;
-            self.poll_all().await;
-        } else {
+        if ok {
             // Re-verify generation/epoch before committing TP4 layout.
             let gen_ok = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1402,7 +1408,17 @@ impl SwitchController {
                 self.set_layout("tp4", Some(n), true);
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 inner.switches_up = inner.switches_up.saturating_add(1);
+            } else {
+                ok = false;
+                why = "generation_changed".to_string();
             }
+        }
+
+        if !ok {
+            let names: Vec<String> = self.backends.iter().map(|b| b.name.clone()).collect();
+            self.host.invalidate_prompt_credits(&names);
+            self.abort_all(n, false).await;
+            self.poll_all().await;
         }
 
         let t3 = unix_now_s();
@@ -1481,12 +1497,15 @@ impl SwitchController {
                 .max(Duration::from_millis(1))
         };
 
-        let leader = self
+        let Some(leader) = self
             .backends
             .iter()
             .find(|b| b.name == self.leader_name)
+            .or_else(|| self.backends.first())
             .cloned()
-            .unwrap_or_else(|| self.backends[0].clone());
+        else {
+            return (false, "empty".to_string(), Some(t1), Value::Object(per_box));
+        };
 
         let tp4_t = Instant::now();
         let (tp4_st, _) = self
@@ -1550,17 +1569,20 @@ impl SwitchController {
             );
         }
 
-        // Await formed across all backends.
+        // Await formed across all backends (verifying roles, non-quarantined, and fresh polls).
         loop {
             self.poll_all().await;
             let formed = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                self.backends.iter().all(|b| {
-                    inner
-                        .reports
-                        .get(&b.name)
-                        .is_some_and(|r| r.mode == "tp4" && r.state == "formed" && r.n == n)
-                })
+                Self::tp4_fault_inner(
+                    &inner,
+                    &self.backends,
+                    &self.leader_name,
+                    self.tuning.miss_limit,
+                    n,
+                    |b| self.box_of(b),
+                )
+                .is_none()
             };
             if formed {
                 return (true, "ok".to_string(), Some(t1), Value::Object(per_box));
@@ -1590,12 +1612,17 @@ impl SwitchController {
         self.set_phase("down");
         let t0 = unix_now_s();
         let n = self.layout_mode_n().1;
-        let leader = self
+        let Some(leader) = self
             .backends
             .iter()
             .find(|b| b.name == self.leader_name)
+            .or_else(|| self.backends.first())
             .cloned()
-            .unwrap_or_else(|| self.backends[0].clone());
+        else {
+            self.admission.release_all();
+            self.set_phase("idle");
+            return "skipped:empty".to_string();
+        };
 
         let (status, _) = self
             .command(
@@ -1945,7 +1972,7 @@ impl SwitchController {
     pub async fn wait_admission(
         &self,
         prompt_reason: Option<String>,
-        cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+        mut cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<u64, String> {
         struct PromptWaiterGuard<'a> {
             inner: &'a Mutex<SwitchInner>,
@@ -1960,41 +1987,68 @@ impl SwitchController {
             }
         }
 
-        let effective_reason = if prompt_reason.is_some() {
-            let mut stay = false;
-            let guard = {
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if inner.mode == "tp4" {
-                    inner.prompt_waiters = inner.prompt_waiters.saturating_add(1);
-                    Some(PromptWaiterGuard {
-                        inner: &self.inner,
-                        active: true,
-                    })
-                } else {
-                    stay = true;
-                    None
-                }
-            };
-            if stay {
-                self.stay_tp1();
-                (None, None)
-            } else {
-                (prompt_reason, guard)
-            }
-        } else {
-            (None, None)
-        };
+        let mut total_held_ms: u64 = 0;
+        let mut saw_tp1_wait = false;
 
-        let (reason, _guard) = effective_reason;
-        self.admission
-            .wait_with_prompt(ReqKind::Switch, reason, cancel_rx)
-            .await
+        loop {
+            let (effective_reason, _guard) = if prompt_reason.is_some() {
+                let mut stay = false;
+                let guard = {
+                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if inner.mode == "tp4" {
+                        inner.prompt_waiters = inner.prompt_waiters.saturating_add(1);
+                        Some(PromptWaiterGuard {
+                            inner: &self.inner,
+                            active: true,
+                        })
+                    } else {
+                        stay = true;
+                        None
+                    }
+                };
+                if stay {
+                    self.stay_tp1();
+                    (None, None)
+                } else {
+                    (prompt_reason.clone(), guard)
+                }
+            } else {
+                (None, None)
+            };
+
+            let waiting_for_tp1_prompt = effective_reason.is_some();
+            let ms = self
+                .admission
+                .wait_with_prompt_while(
+                    ReqKind::Switch,
+                    effective_reason,
+                    &mut cancel_rx,
+                    || {
+                        self.admission.hold_active()
+                            || (waiting_for_tp1_prompt && self.layout_mode_n().0 == "tp4")
+                    },
+                )
+                .await?;
+            total_held_ms = total_held_ms.saturating_add(ms);
+
+            // If a TP1-only request waited on a TP1->TP4 step-up hold and woke up in TP4,
+            // re-enter once as a TP4 prompt waiter so it triggers step-down instead of landing on TP4.
+            if !waiting_for_tp1_prompt
+                && prompt_reason.is_some()
+                && !saw_tp1_wait
+                && self.layout_mode_n().0 == "tp4"
+            {
+                saw_tp1_wait = true;
+                continue;
+            }
+            return Ok(total_held_ms);
+        }
     }
 
     /// Wait in Tier-3 recovery hold (`ReqKind::Recovery`) until a backend opens, client disconnects, or `recover_hold_s` expires.
     pub async fn wait_recovery(
         &self,
-        cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+        mut cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<u64, String> {
         if !self.recovery_possible() {
             return Err("no_recovery".to_string());
@@ -2003,7 +2057,9 @@ impl SwitchController {
             return Ok(0);
         }
         self.admission
-            .wait_with_prompt(ReqKind::Recovery, None, cancel_rx)
+            .wait_with_prompt_while(ReqKind::Recovery, None, &mut cancel_rx, || {
+                !self.any_admitted_healthy()
+            })
             .await
     }
 
@@ -2384,6 +2440,7 @@ mod tests {
         }
     }
 
+    #[async_trait]
     impl SwitchHost for TestHost {
         fn total_inflight(&self) -> u64 {
             self.inflight.load(Ordering::Relaxed)

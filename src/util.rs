@@ -5,8 +5,43 @@ use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use serde::Serialize;
+
+/// Upper bound (1 year) for converting floating-point seconds into `Duration` / `Instant` deadlines.
+pub const MAX_SAFE_DURATION_SECS: f64 = 365.0 * 86400.0;
+
+/// Safely convert a floating-point seconds value into a `Duration` clamped to `[min_s, max_s]`,
+/// never panicking on `NaN`, `±Inf`, negative, or huge values.
+pub fn safe_duration_secs(secs: f64, min_s: f64, max_s: f64) -> Duration {
+    let lo = if min_s.is_finite() && min_s >= 0.0 {
+        min_s.min(MAX_SAFE_DURATION_SECS)
+    } else {
+        0.0
+    };
+    let hi = if max_s.is_finite() && max_s >= lo {
+        max_s.min(MAX_SAFE_DURATION_SECS)
+    } else {
+        MAX_SAFE_DURATION_SECS.max(lo)
+    };
+    let clamped = if secs.is_finite() {
+        secs.clamp(lo, hi)
+    } else if secs.is_sign_positive() {
+        hi
+    } else {
+        lo
+    };
+    Duration::from_secs_f64(clamped)
+}
+
+/// Safely compute `tokio::time::Instant::now() + dur`, clamping to `MAX_SAFE_DURATION_SECS`.
+pub fn safe_tokio_deadline(dur: Duration) -> tokio::time::Instant {
+    let capped = dur.min(Duration::from_secs(365 * 86400));
+    tokio::time::Instant::now()
+        .checked_add(capped)
+        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(3600))
+}
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
