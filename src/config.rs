@@ -100,18 +100,72 @@ impl fmt::Display for ConfigError {
 impl std::error::Error for ConfigError {}
 
 /// CLI arguments for the `mlx-router` binary.
-#[derive(Debug, clap::Parser)]
-#[command(
-    name = "mlx-router",
-    about = "Sticky OpenAI/Anthropic proxy, live dashboard, 128x64 display, and cluster controller for mlx-serve"
-)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CliArgs {
-    #[arg(short = 'c', long = "config")]
     pub config: Option<PathBuf>,
-    #[arg(long)]
     pub check: bool,
-    #[arg(long)]
     pub version: bool,
+}
+
+impl CliArgs {
+    const USAGE: &'static str = "Usage: mlx-router [-c|--config PATH] [--check] [--version] [-h|--help]";
+
+    /// Parse CLI arguments from `std::env::args_os()`, exiting with code 0 on `--help`
+    /// or code 2 on invalid arguments.
+    pub fn parse() -> Self {
+        match Self::try_parse_from(std::env::args_os()) {
+            Ok(args) => args,
+            Err(msg) if msg == "__HELP__" => {
+                println!("mlx-router {}\nSticky OpenAI/Anthropic proxy, live dashboard, 128x64 display, and cluster controller for mlx-serve\n\n{}", crate::VERSION, Self::USAGE);
+                std::process::exit(0);
+            }
+            Err(msg) => {
+                eprintln!("error: {msg}\n{}", Self::USAGE);
+                std::process::exit(2);
+            }
+        }
+    }
+
+    /// Parse CLI arguments from an iterator (first element is the program name).
+    pub fn try_parse_from<I, T>(iter: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString>,
+    {
+        let mut it = iter.into_iter().map(Into::into);
+        let _prog = it.next();
+        let mut out = Self::default();
+        while let Some(arg) = it.next() {
+            let s = arg.to_string_lossy();
+            match s.as_ref() {
+                "-h" | "--help" => return Err("__HELP__".to_string()),
+                "-V" | "--version" => out.version = true,
+                "--check" => out.check = true,
+                "-c" | "--config" => {
+                    let val = it
+                        .next()
+                        .ok_or_else(|| format!("missing value for {s}"))?;
+                    out.config = Some(PathBuf::from(val));
+                }
+                other => {
+                    if let Some(val) = other.strip_prefix("--config=") {
+                        if val.is_empty() {
+                            return Err("missing value for --config".to_string());
+                        }
+                        out.config = Some(PathBuf::from(val));
+                    } else if let Some(val) = other.strip_prefix("-c=") {
+                        if val.is_empty() {
+                            return Err("missing value for -c".to_string());
+                        }
+                        out.config = Some(PathBuf::from(val));
+                    } else {
+                        return Err(format!("unexpected argument: {other}"));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// Return the canonical default `AppConfig` matching `docs/plan.md` §4 + `docs/plan-v2.md` §5.
@@ -387,21 +441,13 @@ fn validate_http_url(val: &Value, path: &str) -> Result<String, ConfigError> {
             "{path} must be a valid http:// or https:// URL"
         )));
     }
-    let parsed = url::Url::parse(raw).map_err(|_| {
-        ConfigError(format!("{path} must be a valid http:// or https:// URL"))
-    })?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
-        return Err(ConfigError(format!(
-            "{path} must be a valid http:// or https:// URL"
-        )));
-    }
-    if let Some(port) = parsed.port() {
-        if port == 0 {
-            return Err(ConfigError(format!(
-                "{path} port must be between 1 and 65535"
-            )));
+    crate::util::parse_http_url(raw).map_err(|e| {
+        if e.contains("port must be between 1 and 65535") {
+            ConfigError(format!("{path} port must be between 1 and 65535"))
+        } else {
+            ConfigError(format!("{path} must be a valid http:// or https:// URL"))
         }
-    }
+    })?;
     Ok(raw.to_string())
 }
 
@@ -1056,7 +1102,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
     use serde_json::json;
     use std::collections::HashMap;
     use tempfile::TempDir;
@@ -1508,5 +1553,13 @@ mod tests {
         let args_long =
             CliArgs::try_parse_from(["mlx-router", "--config", "/etc/router.json"]).unwrap();
         assert_eq!(args_long.config, Some(PathBuf::from("/etc/router.json")));
+
+        let args_eq =
+            CliArgs::try_parse_from(["mlx-router", "--config=/etc/a.json", "-V"]).unwrap();
+        assert_eq!(args_eq.config, Some(PathBuf::from("/etc/a.json")));
+        assert!(args_eq.version);
+
+        assert!(CliArgs::try_parse_from(["mlx-router", "--unknown"]).is_err());
+        assert!(CliArgs::try_parse_from(["mlx-router", "-c"]).is_err());
     }
 }

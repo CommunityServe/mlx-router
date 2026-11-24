@@ -40,32 +40,23 @@ impl FrameSink {
         timeout: Duration,
         clock: Clock,
     ) -> Result<Self, String> {
-        let parsed =
-            url::Url::parse(url).map_err(|_| format!("invalid mirror url: {:?}", url))?;
-        let scheme = parsed.scheme().to_string();
-        if scheme != "http" && scheme != "https" {
-            return Err(format!("invalid mirror url: {:?}", url));
-        }
-        let host = parsed
-            .host_str()
-            .filter(|h| !h.is_empty())
-            .ok_or_else(|| format!("invalid mirror url: {:?}", url))?
-            .to_string();
-        let port = parsed
-            .port_or_known_default()
-            .ok_or_else(|| format!("invalid mirror url: {:?}", url))?;
+        let parsed = crate::util::parse_http_url(url)
+            .map_err(|_| format!("invalid mirror url: {:?}", url))?;
+        let scheme = parsed.scheme;
+        let host = parsed.host;
+        let port = parsed.port;
 
         let addr = if host.contains(':') && !host.starts_with('[') {
             format!("[{}]:{}", host, port)
         } else {
             format!("{}:{}", host, port)
         };
-        let host_header = if parsed.port().is_some() {
+        let host_header = if parsed.explicit_port.is_some() {
             addr.clone()
         } else {
             host
         };
-        let base_path = parsed.path().trim_end_matches('/');
+        let base_path = parsed.path.trim_end_matches('/');
         let request_target = format!("{}/frame?fmt=888", base_path);
 
         Ok(Self {

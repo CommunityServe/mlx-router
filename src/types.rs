@@ -185,25 +185,14 @@ pub struct BackendSpec {
 
 impl BackendSpec {
     pub fn from_config(cfg: &BackendConfig) -> Result<Self, String> {
-        let parsed = url::Url::parse(&cfg.url)
+        let parsed = crate::util::parse_http_url(&cfg.url)
             .map_err(|e| format!("invalid backend url {:?}: {}", cfg.url, e))?;
-        let scheme = parsed.scheme().to_string();
-        if scheme != "http" && scheme != "https" {
-            return Err(format!("unsupported scheme {:?} in {:?}", scheme, cfg.url));
-        }
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| format!("missing host in {:?}", cfg.url))?
-            .to_string();
-        let port = parsed
-            .port_or_known_default()
-            .ok_or_else(|| format!("missing port in {:?}", cfg.url))?;
         Ok(Self {
             name: cfg.name.clone(),
             url: cfg.url.clone(),
-            scheme,
-            host,
-            port,
+            scheme: parsed.scheme,
+            host: parsed.host,
+            port: parsed.port,
             box_name: cfg.box_name.clone(),
             mem_total_gb: cfg.mem_total_gb,
         })
