@@ -594,6 +594,335 @@ impl RdmaTransport {
             cb(backend_name);
         }
     }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn handshake_qp_pair(
+        &self,
+        src: &BackendSpec,
+        dst: &BackendSpec,
+        src_dev: &str,
+        dst_dev: &str,
+        offer: &RdmaOffer,
+        internal_key: &str,
+        deadline: tokio::time::Instant,
+        t0: Instant,
+        offer_ms: f64,
+    ) -> Result<(), PeerFetchResult> {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(make_result(
+                false,
+                "rdma",
+                Some("accept"),
+                "accept_timeout",
+                "fetch deadline exceeded".to_string(),
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            ));
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let dst_body = json!({
+            "peer_box": src.box_name,
+            "rdma_dev": dst_dev,
+            "peer_gid": offer.gid,
+            "peer_qpn": offer.qpn,
+            "peer_psn": offer.psn,
+        });
+        let (dst_status, dst_bytes) = post_json_http(
+            dst,
+            "POST",
+            "/v1/cache/rdma/accept",
+            Some(&dst_body),
+            Some(internal_key),
+            rem,
+        )
+        .await
+        .map_err(|e| self.accept_http_err(&dst.name, e, t0, offer_ms))?;
+
+        if dst_status != 200 {
+            let (_, msg) = extract_error_reason_and_message(&dst_bytes);
+            let fallback = matches!(dst_status, 404 | 501 | 503);
+            return Err(make_result(
+                false,
+                "rdma",
+                Some("accept"),
+                &format!("accept_{dst_status}"),
+                msg,
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                !fallback,
+                false,
+                false,
+            ));
+        }
+        let dst_val: Value = serde_json::from_slice(&dst_bytes).map_err(|e| {
+            make_result(
+                false,
+                "rdma",
+                Some("accept"),
+                "accept_bad_json",
+                e.to_string(),
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            )
+        })?;
+        let (Some(dst_gid), Some(dst_qpn)) = (
+            dst_val.get("gid").and_then(Value::as_str),
+            dst_val.get("qpn").and_then(Value::as_u64),
+        ) else {
+            return Err(make_result(
+                false,
+                "rdma",
+                Some("accept"),
+                "accept_bad_json",
+                "missing dst gid/qpn".to_string(),
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            ));
+        };
+        let dst_psn = dst_val.get("psn").and_then(Value::as_u64).unwrap_or(7);
+
+        let now2 = tokio::time::Instant::now();
+        if now2 >= deadline {
+            return Err(make_result(
+                false,
+                "rdma",
+                Some("accept"),
+                "accept_timeout",
+                "fetch deadline exceeded".to_string(),
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            ));
+        }
+        let rem2 = deadline.saturating_duration_since(now2);
+        let src_body = json!({
+            "transfer_id": offer.transfer_id,
+            "peer_box": dst.box_name,
+            "rdma_dev": src_dev,
+            "peer_gid": dst_gid,
+            "peer_qpn": dst_qpn,
+            "peer_psn": dst_psn,
+        });
+        let (src_status, src_bytes) = post_json_http(
+            src,
+            "POST",
+            "/v1/cache/rdma/accept",
+            Some(&src_body),
+            Some(internal_key),
+            rem2,
+        )
+        .await
+        .map_err(|e| self.accept_http_err(&src.name, e, t0, offer_ms))?;
+
+        if src_status != 200 {
+            let (_, msg) = extract_error_reason_and_message(&src_bytes);
+            let fallback = matches!(src_status, 404 | 501 | 503);
+            return Err(make_result(
+                false,
+                "rdma",
+                Some("accept"),
+                &format!("accept_{src_status}"),
+                msg,
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                !fallback,
+                false,
+                false,
+            ));
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn reset_and_handshake_qp(
+        &self,
+        src: &BackendSpec,
+        dst: &BackendSpec,
+        src_dev: &str,
+        dst_dev: &str,
+        offer: &mut RdmaOffer,
+        internal_key: &str,
+        deadline: tokio::time::Instant,
+        t0: Instant,
+        offer_ms: f64,
+    ) -> Result<(), PeerFetchResult> {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(make_result(
+                false,
+                "rdma",
+                Some("accept"),
+                "accept_timeout",
+                "fetch deadline exceeded".to_string(),
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            ));
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let reset_body = json!({
+            "peer_box": dst.box_name,
+            "rdma_dev": src_dev,
+            "reset": true,
+        });
+        let (st, bytes) = post_json_http(
+            src,
+            "POST",
+            "/v1/cache/rdma/accept",
+            Some(&reset_body),
+            Some(internal_key),
+            rem,
+        )
+        .await
+        .map_err(|e| self.accept_http_err(&src.name, e, t0, offer_ms))?;
+        if st != 200 {
+            let (_, msg) = extract_error_reason_and_message(&bytes);
+            let fallback = matches!(st, 404 | 501 | 503);
+            return Err(make_result(
+                false,
+                "rdma",
+                Some("accept"),
+                &format!("accept_{st}"),
+                msg,
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                !fallback,
+                false,
+                false,
+            ));
+        }
+        let val: Value = serde_json::from_slice(&bytes).map_err(|e| {
+            make_result(
+                false,
+                "rdma",
+                Some("accept"),
+                "accept_bad_json",
+                e.to_string(),
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            )
+        })?;
+        offer.gid = val.get("gid").and_then(Value::as_str).map(ToString::to_string);
+        offer.qpn = val.get("qpn").and_then(Value::as_u64).map(|v| v as u32);
+        offer.psn = val.get("psn").and_then(Value::as_u64).map(|v| v as u32);
+        offer.qp_mode = Some("accept".to_string());
+
+        self.handshake_qp_pair(
+            src,
+            dst,
+            src_dev,
+            dst_dev,
+            offer,
+            internal_key,
+            deadline,
+            t0,
+            offer_ms,
+        )
+        .await
+    }
+
+    fn accept_http_err(
+        &self,
+        backend_name: &str,
+        err: HttpCallErr,
+        t0: Instant,
+        offer_ms: f64,
+    ) -> PeerFetchResult {
+        match err {
+            HttpCallErr::Connect => {
+                self.mark_failed(backend_name);
+                make_result(
+                    false,
+                    "rdma",
+                    Some("accept"),
+                    "accept_connect_error",
+                    String::new(),
+                    0,
+                    Some(offer_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                )
+            }
+            HttpCallErr::Timeout => make_result(
+                false,
+                "rdma",
+                Some("accept"),
+                "accept_timeout",
+                "accept deadline exceeded".to_string(),
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            ),
+            HttpCallErr::Io(e) => make_result(
+                false,
+                "rdma",
+                Some("accept"),
+                "accept_error",
+                e,
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            ),
+        }
+    }
 }
 
 #[async_trait]
@@ -957,7 +1286,7 @@ impl CacheTransport for RdmaTransport {
             );
         }
 
-        let offer: RdmaOffer = match serde_json::from_slice(&offer_bytes) {
+        let mut offer: RdmaOffer = match serde_json::from_slice(&offer_bytes) {
             Ok(o) => o,
             Err(e) => {
                 return make_result(
@@ -1054,59 +1383,40 @@ impl CacheTransport for RdmaTransport {
             );
         }
 
-        // Step 2: POST dst:/v1/cache/rdma/pull
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            // Deadline elapsed: await ?clean=0 inline while holding inflight (Drop fallback if cancelled).
-            pin_guard.unpin_unclean().await;
-            return make_result(
-                false,
-                "rdma",
-                Some("pull"),
-                "pull_timeout",
-                "fetch deadline exceeded".to_string(),
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            );
+        // Step 1.5 (cold QP only): router-mediated RC QP INIT -> RTR -> RTS handshake via /v1/cache/rdma/accept.
+        if offer.qp_mode.as_deref() == Some("accept") {
+            if let Err(err_res) = self
+                .handshake_qp_pair(
+                    src,
+                    dst,
+                    &src_dev,
+                    &dst_dev,
+                    &offer,
+                    &internal_key,
+                    deadline,
+                    t0,
+                    offer_ms,
+                )
+                .await
+            {
+                pin_guard.unpin_clean().await;
+                return err_res;
+            }
         }
-        let pull_rem = deadline.saturating_duration_since(now);
-        let pull_rem_ms = (pull_rem.as_millis() as u64).max(1);
-        let pull_body = json!({
-            "transfer_id": offer.transfer_id,
-            "session_key": session_key,
-            "src_box": src.box_name,
-            "rdma_dev": dst_dev,
-            "deadline_ms": pull_rem_ms,
-            "offer": offer,
-        });
 
-        let pull_resp = post_json_http(
-            dst,
-            "POST",
-            "/v1/cache/rdma/pull",
-            Some(&pull_body),
-            Some(&internal_key),
-            pull_rem,
-        )
-        .await;
-
-        let (pull_status, pull_bytes) = match pull_resp {
-            Ok(pair) => pair,
-            Err(HttpCallErr::Timeout) => {
-                // Unclean timeout: await ?clean=0 inline while holding inflight.
+        // Step 2: POST dst:/v1/cache/rdma/pull (with single self-heal retry on 409 qp_reset)
+        let mut qp_reset_retried = false;
+        let (pull_status, pull_bytes) = loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                // Deadline elapsed: await ?clean=0 inline while holding inflight (Drop fallback if cancelled).
                 pin_guard.unpin_unclean().await;
                 return make_result(
                     false,
                     "rdma",
                     Some("pull"),
                     "pull_timeout",
-                    "pull deadline exceeded".to_string(),
+                    "fetch deadline exceeded".to_string(),
                     0,
                     Some(offer_ms),
                     None,
@@ -1117,44 +1427,114 @@ impl CacheTransport for RdmaTransport {
                     false,
                 );
             }
-            Err(HttpCallErr::Connect) => {
-                self.mark_failed(&dst.name);
-                pin_guard.unpin_unclean().await;
-                return make_result(
-                    false,
-                    "rdma",
-                    Some("pull"),
-                    "pull_error",
-                    "pull connect error".to_string(),
-                    0,
-                    Some(offer_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
+            let pull_rem = deadline.saturating_duration_since(now);
+            let pull_rem_ms = (pull_rem.as_millis() as u64).max(1);
+            let pull_body = json!({
+                "transfer_id": offer.transfer_id,
+                "session_key": session_key,
+                "src_box": src.box_name,
+                "rdma_dev": dst_dev,
+                "deadline_ms": pull_rem_ms,
+                "offer": offer,
+            });
+
+            let pull_resp = post_json_http(
+                dst,
+                "POST",
+                "/v1/cache/rdma/pull",
+                Some(&pull_body),
+                Some(&internal_key),
+                pull_rem,
+            )
+            .await;
+
+            let (st, bytes) = match pull_resp {
+                Ok(pair) => pair,
+                Err(HttpCallErr::Timeout) => {
+                    // Unclean timeout: await ?clean=0 inline while holding inflight.
+                    pin_guard.unpin_unclean().await;
+                    return make_result(
+                        false,
+                        "rdma",
+                        Some("pull"),
+                        "pull_timeout",
+                        "pull deadline exceeded".to_string(),
+                        0,
+                        Some(offer_ms),
+                        None,
+                        None,
+                        elapsed_ms(t0),
+                        true,
+                        false,
+                        false,
+                    );
+                }
+                Err(HttpCallErr::Connect) => {
+                    self.mark_failed(&dst.name);
+                    pin_guard.unpin_unclean().await;
+                    return make_result(
+                        false,
+                        "rdma",
+                        Some("pull"),
+                        "pull_error",
+                        "pull connect error".to_string(),
+                        0,
+                        Some(offer_ms),
+                        None,
+                        None,
+                        elapsed_ms(t0),
+                        true,
+                        false,
+                        false,
+                    );
+                }
+                Err(HttpCallErr::Io(_)) => {
+                    // Unclean transport failure: await ?clean=0 inline while holding inflight.
+                    pin_guard.unpin_unclean().await;
+                    return make_result(
+                        false,
+                        "rdma",
+                        Some("pull"),
+                        "pull_error",
+                        "pull transport error".to_string(),
+                        0,
+                        Some(offer_ms),
+                        None,
+                        None,
+                        elapsed_ms(t0),
+                        true,
+                        false,
+                        false,
+                    );
+                }
+            };
+
+            if st == 409 && !qp_reset_retried {
+                let (r, _) = extract_error_reason_and_message(&bytes);
+                if r.as_deref() == Some("qp_reset") {
+                    qp_reset_retried = true;
+                    if let Err(err_res) = self
+                        .reset_and_handshake_qp(
+                            src,
+                            dst,
+                            &src_dev,
+                            &dst_dev,
+                            &mut offer,
+                            &internal_key,
+                            deadline,
+                            t0,
+                            offer_ms,
+                        )
+                        .await
+                    {
+                        pin_guard.unpin_clean().await;
+                        return err_res;
+                    }
+                    continue;
+                }
             }
-            Err(HttpCallErr::Io(_)) => {
-                // Unclean transport failure: await ?clean=0 inline while holding inflight.
-                pin_guard.unpin_unclean().await;
-                return make_result(
-                    false,
-                    "rdma",
-                    Some("pull"),
-                    "pull_error",
-                    "pull transport error".to_string(),
-                    0,
-                    Some(offer_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
+
+            break (st, bytes);
         };
 
         if pull_status == 200 {
@@ -4113,5 +4493,177 @@ mod tests {
         assert_eq!(*failed.lock().unwrap(), vec!["S2".to_string(), "S2".to_string()]);
 
         src_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rdma_accept_handshake_and_qp_reset_self_heal() {
+        let log_events = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let src_events = Arc::clone(&log_events);
+        let src_qpn = Arc::new(AtomicU64::new(100));
+        let (src_port, src_task) = spawn_mock_backend(move |req| {
+            let events = Arc::clone(&src_events);
+            let qpn = Arc::clone(&src_qpn);
+            async move {
+                let path = req.uri().path().to_string();
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                let val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                if path == "/v1/cache/rdma/offer" {
+                    let cur = qpn.load(Ordering::SeqCst);
+                    let mode = if cur == 100 { "accept" } else { "persistent" };
+                    events.lock().unwrap().push(format!("src:offer:{mode}:{cur}"));
+                    let resp = json!({
+                        "transfer_id": format!("tx-{cur}"),
+                        "build_id": "b1",
+                        "byte_len": 4096,
+                        "import_peak": 8192,
+                        "rdma_dev": "rdma_en2",
+                        "qp_mode": mode,
+                        "gid": "00000000000000000000ffff0afe0c01",
+                        "qpn": cur,
+                        "psn": 7,
+                        "regions": [{"addr": 65536, "rkey": 1, "len": 4096}],
+                        "expires_ms": 20000
+                    });
+                    return Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from(serde_json::to_vec(&resp).unwrap())))
+                        .unwrap();
+                }
+                if path == "/v1/cache/rdma/accept" {
+                    if val.get("reset").and_then(Value::as_bool) == Some(true) {
+                        let next = qpn.fetch_add(1, Ordering::SeqCst) + 1;
+                        events.lock().unwrap().push(format!("src:accept:reset:{next}"));
+                        let resp = json!({
+                            "status": "init",
+                            "rdma_dev": "rdma_en2",
+                            "gid": "00000000000000000000ffff0afe0c01",
+                            "qpn": next,
+                            "psn": 7
+                        });
+                        return Response::builder()
+                            .status(200)
+                            .body(Full::new(Bytes::from(serde_json::to_vec(&resp).unwrap())))
+                            .unwrap();
+                    }
+                    let pq = val.get("peer_qpn").and_then(Value::as_u64).unwrap_or(0);
+                    let cur = qpn.load(Ordering::SeqCst);
+                    if cur == 100 {
+                        qpn.store(101, Ordering::SeqCst);
+                    }
+                    events.lock().unwrap().push(format!("src:accept:peer={pq}"));
+                    let resp = json!({
+                        "status": "ready",
+                        "rdma_dev": "rdma_en2",
+                        "gid": "00000000000000000000ffff0afe0c01",
+                        "qpn": cur,
+                        "psn": 7
+                    });
+                    return Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from(serde_json::to_vec(&resp).unwrap())))
+                        .unwrap();
+                }
+                if path.starts_with("/v1/cache/rdma/offer/") {
+                    events.lock().unwrap().push(format!("src:del:{path}"));
+                    return Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from_static(b"{\"status\":\"released\"}")))
+                        .unwrap();
+                }
+                Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+
+        let dst_events = Arc::clone(&log_events);
+        let dst_qpn = Arc::new(AtomicU64::new(200));
+        let dst_expected_peer_qpn = Arc::new(AtomicU64::new(0));
+        let (dst_port, dst_task) = spawn_mock_backend(move |req| {
+            let events = Arc::clone(&dst_events);
+            let qpn = Arc::clone(&dst_qpn);
+            let peer_qpn = Arc::clone(&dst_expected_peer_qpn);
+            async move {
+                let path = req.uri().path().to_string();
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                let val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                if path == "/v1/cache/rdma/accept" {
+                    let pq = val.get("peer_qpn").and_then(Value::as_u64).unwrap_or(0);
+                    peer_qpn.store(pq, Ordering::SeqCst);
+                    let local = qpn.fetch_add(1, Ordering::SeqCst);
+                    events.lock().unwrap().push(format!("dst:accept:peer={pq}->local={local}"));
+                    let resp = json!({
+                        "status": "ready",
+                        "rdma_dev": "rdma_en2",
+                        "gid": "00000000000000000000ffff0afe0c02",
+                        "qpn": local,
+                        "psn": 7
+                    });
+                    return Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from(serde_json::to_vec(&resp).unwrap())))
+                        .unwrap();
+                }
+                if path == "/v1/cache/rdma/pull" {
+                    let oqpn = val["offer"]["qpn"].as_u64().unwrap_or(0);
+                    let exp = peer_qpn.load(Ordering::SeqCst);
+                    events.lock().unwrap().push(format!("dst:pull:oqpn={oqpn}:exp={exp}"));
+                    if oqpn != exp {
+                        let err = json!({"error":{"reason":"qp_reset","message":"peer qpn mismatch"}});
+                        return Response::builder()
+                            .status(409)
+                            .body(Full::new(Bytes::from(serde_json::to_vec(&err).unwrap())))
+                            .unwrap();
+                    }
+                    let ok = json!({"status":"imported","bytes":4096,"rdma_ms":0.5,"attach_ms":1.0});
+                    return Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from(serde_json::to_vec(&ok).unwrap())))
+                        .unwrap();
+                }
+                Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+
+        let internal: Arc<dyn InternalApi> = Arc::new(MockInternal::ok("b1", true, "S1"));
+        let rdma = RdmaTransport::new(vec![link_s1_s2()], Some(internal), 5000);
+        let src = backend_spec("S1", src_port, "studio1");
+        let dst = backend_spec("S2", dst_port, "studio2");
+
+        // Transfer 1: cold QP (qp_mode="accept") -> dst:accept -> src:accept -> pull -> delete
+        let r1 = rdma
+            .transfer(
+                &src,
+                &dst,
+                "sess-1",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(r1.ok, "cold accept transfer failed: {r1:?}");
+        assert_eq!(r1.bytes, 4096);
+
+        // Transfer 2: src advertises persistent qpn=101, dst still expects 100 -> 409 qp_reset -> self-heal!
+        let r2 = rdma
+            .transfer(
+                &src,
+                &dst,
+                "sess-2",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(r2.ok, "qp_reset self-heal failed: {r2:?}");
+        assert_eq!(r2.bytes, 4096);
+
+        let ev = log_events.lock().unwrap().clone();
+        assert!(ev.contains(&"dst:accept:peer=100->local=200".to_string()), "events: {ev:?}");
+        assert!(ev.contains(&"src:accept:peer=200".to_string()), "events: {ev:?}");
+        assert!(ev.contains(&"src:accept:reset:102".to_string()), "events: {ev:?}");
+        assert!(ev.contains(&"dst:accept:peer=102->local=201".to_string()), "events: {ev:?}");
+
+        src_task.abort();
+        dst_task.abort();
     }
 }
