@@ -2,7 +2,7 @@
 
 **Treat a cluster of Apple Silicon / [mlx-serve](https://github.com/ddalcu/mlx-serve) machines as one fast, self-healing LLM endpoint.**
 
-Point your coding agents, IDE plugins, and scripts at a single URL (`http://cluster:11234`). Behind that address, `mlx-router`—now a **single ~5 MB Rust binary** (~6 MB RSS, zero runtime dependencies)—spreads work across every healthy Mac in your cluster, keeps each conversation pinned to its warm KV prefix cache, migrates live KV caches peer-to-peer over **Thunderbolt 5 RDMA**, and orchestrates live **TP1 ↔ TP4** cluster switching without dropping clients.
+Point your coding agents, IDE plugins, and scripts at a single URL (`http://cluster:11234`). Behind that address, `mlx-router`—now a **single ~4.5 MB Rust binary** (~6 MB RSS, zero runtime dependencies)—spreads work across every healthy Mac in your cluster, keeps each conversation pinned to its warm KV prefix cache, migrates live KV caches peer-to-peer over **Thunderbolt 5 RDMA**, and orchestrates live **TP1 ↔ TP4** cluster switching without dropping clients.
 
 ![mlx-router v2 Overview dashboard showing 4 Mac Studio backends, Cluster Control & TB5 RDMA transfer status, 1m/5m/1h latency windows, and 60-minute cluster traffic](docs/images/dashboard-overview.png)
 
@@ -88,7 +88,7 @@ Requires Rust 1.92+ (`cargo`):
 
 ```bash
 cargo build --release
-# Produces ./target/release/mlx-router (~5 MB stripped binary, ~6 MB RSS)
+# Produces ./target/release/mlx-router (~4.5 MB stripped binary, ~6 MB RSS)
 ```
 
 > **Note:** The original Python 3.9+ standard-library runtime (`python3 -m mlx_router`) remains in-tree for standalone v1 routing/display/dashboard use (without v2 cluster switching or TB5 RDMA).
@@ -338,7 +338,7 @@ Protected inspection and control routes use **feed auth**:
 ## Development & Testing
 
 ```bash
-# Rust lint (including await_holding_lock) + full Rust unit test suite (123 tests, incl. 60/60 golden display fixtures)
+# Rust lint (including await_holding_lock) + full Rust test suite (142 tests: 125 unit incl. 60/60 golden display fixtures + 17 adversarial)
 cargo clippy --all-targets -- -D warnings -W clippy::await_holding_lock
 cargo test
 
