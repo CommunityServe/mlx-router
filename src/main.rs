@@ -1,6 +1,5 @@
 use std::process::ExitCode;
 
-use clap::Parser;
 use mlx_router::config::{load_config, resolve_api_key, CliArgs};
 use mlx_router::server::run_server;
 

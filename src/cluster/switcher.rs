@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use futures_util::future::join_all;
+use crate::util::join_all;
 use serde_json::{json, Value};
 use tokio::sync::Mutex as AsyncMutex;
 

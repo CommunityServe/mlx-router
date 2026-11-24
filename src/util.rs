@@ -1,13 +1,180 @@
 //! Shared utility helpers (owned by V2-U1).
 
 use std::fs::{self, OpenOptions};
+use std::future::Future;
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use serde::Serialize;
+
+/// Parsed `http://` or `https://` URL using `http::Uri` (avoids pulling `url`/`idna`/`icu_*`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedHttpUrl {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub explicit_port: Option<u16>,
+    pub path: String,
+}
+
+/// Strictly parse an `http://` or `https://` URL with non-empty host and valid port `1..=65535`.
+pub fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl, String> {
+    if raw.is_empty()
+        || raw.trim() != raw
+        || raw.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(format!("invalid http(s) URL: {raw:?}"));
+    }
+    let uri: http::Uri = raw
+        .parse()
+        .map_err(|_| format!("invalid http(s) URL: {raw:?}"))?;
+    let Some(scheme_raw) = uri.scheme_str() else {
+        return Err(format!("missing scheme in URL: {raw:?}"));
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("unsupported scheme {scheme:?} in {raw:?}"));
+    }
+    let Some(authority) = uri.authority() else {
+        return Err(format!("missing host in URL: {raw:?}"));
+    };
+    if authority.as_str().contains('@') {
+        return Err(format!("userinfo not allowed in URL: {raw:?}"));
+    }
+    let host = authority.host();
+    if host.is_empty() || host == "[]" {
+        return Err(format!("missing host in URL: {raw:?}"));
+    }
+    if !host.starts_with('[') && host.contains(':') {
+        return Err(format!("invalid port or unbracketed IPv6 in URL: {raw:?}"));
+    }
+    // Validate any trailing `:port` portion strictly
+    let after_host = &authority.as_str()[host.len()..];
+    if !after_host.is_empty() {
+        let Some(port_str) = after_host.strip_prefix(':') else {
+            return Err(format!("invalid authority in URL: {raw:?}"));
+        };
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid port in URL: {raw:?}"));
+        }
+        let parsed_port: u16 = port_str
+            .parse()
+            .map_err(|_| "port must be between 1 and 65535".to_string())?;
+        if parsed_port == 0 {
+            return Err("port must be between 1 and 65535".to_string());
+        }
+    }
+    let explicit_port = authority.port_u16();
+    let port = explicit_port.unwrap_or(if scheme == "https" { 443 } else { 80 });
+    Ok(ParsedHttpUrl {
+        scheme,
+        host: host.to_string(),
+        port,
+        explicit_port,
+        path: uri.path().to_string(),
+    })
+}
+
+enum Slot<F: Future> {
+    Pending(F),
+    Ready(F::Output),
+    Taken,
+}
+
+/// Future returned by [`join_all`].
+pub struct JoinAll<F: Future> {
+    slots: Vec<Pin<Box<Slot<F>>>>,
+}
+
+impl<F: Future> Future for JoinAll<F> {
+    type Output = Vec<F::Output>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut all_done = true;
+        for slot in &mut self.slots {
+            // SAFETY: each slot is heap-pinned inside `Pin<Box<Slot<F>>>`; we only
+            // mutate the enum variant after polling completes or while `F` is never moved.
+            unsafe {
+                let s = slot.as_mut().get_unchecked_mut();
+                if let Slot::Pending(fut) = s {
+                    match Pin::new_unchecked(fut).poll(cx) {
+                        Poll::Ready(val) => *s = Slot::Ready(val),
+                        Poll::Pending => all_done = false,
+                    }
+                }
+            }
+        }
+        if !all_done {
+            return Poll::Pending;
+        }
+        let mut out = Vec::with_capacity(self.slots.len());
+        for slot in &mut self.slots {
+            unsafe {
+                let s = slot.as_mut().get_unchecked_mut();
+                match std::mem::replace(s, Slot::Taken) {
+                    Slot::Ready(val) => out.push(val),
+                    _ => unreachable!("all slots ready"),
+                }
+            }
+        }
+        Poll::Ready(out)
+    }
+}
+
+/// Poll an iterator of futures concurrently to completion, preserving input order.
+pub fn join_all<I>(iter: I) -> JoinAll<I::Item>
+where
+    I: IntoIterator,
+    I::Item: Future,
+{
+    let slots = iter
+        .into_iter()
+        .map(|f| Box::pin(Slot::Pending(f)))
+        .collect();
+    JoinAll { slots }
+}
+
+/// Future returned by [`any_true`].
+pub struct AnyTrue<F: Future<Output = bool>> {
+    slots: Vec<Option<Pin<Box<F>>>>,
+}
+
+impl<F: Future<Output = bool>> Future for AnyTrue<F> {
+    type Output = bool;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
+        let mut remaining = false;
+        for slot in &mut self.slots {
+            if let Some(fut) = slot.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(true) => return Poll::Ready(true),
+                    Poll::Ready(false) => *slot = None,
+                    Poll::Pending => remaining = true,
+                }
+            }
+        }
+        if remaining {
+            Poll::Pending
+        } else {
+            Poll::Ready(false)
+        }
+    }
+}
+
+/// Poll an iterator of boolean futures concurrently, returning `true` as soon as any returns `true`.
+pub fn any_true<I>(iter: I) -> AnyTrue<I::Item>
+where
+    I: IntoIterator,
+    I::Item: Future<Output = bool>,
+{
+    let slots = iter.into_iter().map(|f| Some(Box::pin(f))).collect();
+    AnyTrue { slots }
+}
 
 /// Upper bound (1 year) for converting floating-point seconds into `Duration` / `Instant` deadlines.
 pub const MAX_SAFE_DURATION_SECS: f64 = 365.0 * 86400.0;
@@ -383,5 +550,59 @@ mod tests {
         ] {
             assert!(parse_listen(bad).is_err(), "expected error for {bad:?}");
         }
+    }
+
+    #[test]
+    fn test_parse_http_url_valid_and_invalid() {
+        let u = parse_http_url("http://127.0.0.1:11311").unwrap();
+        assert_eq!(u.scheme, "http");
+        assert_eq!(u.host, "127.0.0.1");
+        assert_eq!(u.port, 11311);
+        assert_eq!(u.explicit_port, Some(11311));
+
+        let u2 = parse_http_url("HTTPS://[::1]/relay/").unwrap();
+        assert_eq!(u2.scheme, "https");
+        assert_eq!(u2.host, "[::1]");
+        assert_eq!(u2.port, 443);
+        assert_eq!(u2.explicit_port, None);
+        assert_eq!(u2.path, "/relay/");
+
+        for bad in [
+            "",
+            " http://127.0.0.1:80",
+            "ftp://127.0.0.1:21",
+            "http://",
+            "http://:8080",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:",
+            "http://host:notaport",
+            "http://host:99999",
+            "http://user:pass@127.0.0.1:8080",
+            "http://bad host:8080",
+        ] {
+            assert!(parse_http_url(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_join_all_and_any_true() {
+        let out = join_all((0..4).map(|i| async move {
+            tokio::task::yield_now().await;
+            i * 10
+        }))
+        .await;
+        assert_eq!(out, vec![0, 10, 20, 30]);
+
+        assert!(
+            any_true([
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    false
+                }) as Pin<Box<dyn Future<Output = bool> + Send>>,
+                Box::pin(async { true }),
+            ])
+            .await
+        );
+        assert!(!any_true((0..3).map(|_| async { false })).await);
     }
 }

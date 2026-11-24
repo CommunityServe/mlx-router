@@ -589,13 +589,13 @@ mod tests {
     use tokio::net::TcpListener;
 
     fn make_backend(name: &str, url: &str, box_name: &str) -> BackendSpec {
-        let parsed = url::Url::parse(url).unwrap();
+        let parsed = crate::util::parse_http_url(url).unwrap();
         BackendSpec {
             name: name.to_string(),
             url: url.to_string(),
-            scheme: parsed.scheme().to_string(),
-            host: parsed.host_str().unwrap().to_string(),
-            port: parsed.port_or_known_default().unwrap(),
+            scheme: parsed.scheme,
+            host: parsed.host,
+            port: parsed.port,
             box_name: box_name.to_string(),
             mem_total_gb: None,
         }

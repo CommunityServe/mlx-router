@@ -9,8 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::future::join_all;
-use futures_util::stream::{FuturesUnordered, StreamExt};
+use crate::util::{any_true, join_all};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
 use hyper::header;
@@ -1272,16 +1271,7 @@ impl Router {
     /// Probe `/health` across all backends concurrently (returns `true` as soon as any responds 200).
     pub async fn any_healthy(&self) -> bool {
         let specs = self.backend_specs();
-        let mut futs: FuturesUnordered<_> = specs
-            .into_iter()
-            .map(|spec| async move { self.prober.probe(&spec).await })
-            .collect();
-        while let Some(ok) = futs.next().await {
-            if ok {
-                return true;
-            }
-        }
-        false
+        any_true(specs.into_iter().map(|spec| async move { self.prober.probe(&spec).await })).await
     }
 
     /// Build `/router.json` payload.
