@@ -735,6 +735,24 @@ impl RdmaTransport {
                 false,
             ))
         })?;
+        let dst_ready = dst_val.get("status").and_then(Value::as_str) == Some("ready");
+        if !dst_ready {
+            return Err(Box::new(make_result(
+                false,
+                "rdma",
+                Some("accept"),
+                "accept_bad_json",
+                format!("dst:/accept returned non-ready status {:?}", dst_val.get("status")),
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            )));
+        }
         let (Some(dst_gid), Some(dst_qpn)) = (
             dst_val.get("gid").and_then(Value::as_str).filter(|g| !g.is_empty()),
             dst_val.get("qpn").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()),
@@ -875,16 +893,26 @@ impl RdmaTransport {
         })?;
         let src_ready = src_val.get("status").and_then(Value::as_str) == Some("ready");
         let src_qpn_matches = src_val.get("qpn").and_then(Value::as_u64) == Some(u64::from(offer_qpn));
-        if !src_ready || !src_qpn_matches {
+        let src_psn_matches = match offer.psn {
+            None => true,
+            Some(expected_psn) => src_val
+                .get("psn")
+                .and_then(Value::as_u64)
+                .map(|p| (p as u32 & 0x00ff_ffff) == (expected_psn & 0x00ff_ffff))
+                .unwrap_or(false),
+        };
+        if !src_ready || !src_qpn_matches || !src_psn_matches {
             return Err(Box::new(make_result(
                 false,
                 "rdma",
                 Some("accept"),
                 "accept_qp_mismatch",
                 format!(
-                    "src:/accept returned status={:?} qpn={:?}, expected ready qpn={offer_qpn}",
+                    "src:/accept returned status={:?} qpn={:?} psn={:?}, expected ready qpn={offer_qpn} psn={:?}",
                     src_val.get("status"),
-                    src_val.get("qpn")
+                    src_val.get("qpn"),
+                    src_val.get("psn"),
+                    offer.psn
                 ),
                 0,
                 Some(offer_ms),
@@ -899,6 +927,8 @@ impl RdmaTransport {
         Ok(())
     }
 
+    /// Caller must hold `self.qp_lock(&src.box_name, &dst.box_name)` across this call and any
+    /// cleanup `unpin_clean()` on failure so a queued waiter on the same link does not hit `rdma_busy`.
     #[allow(clippy::too_many_arguments)]
     async fn reset_and_handshake_qp(
         &self,
@@ -912,28 +942,6 @@ impl RdmaTransport {
         t0: Instant,
         offer_ms: f64,
     ) -> Result<(), Box<PeerFetchResult>> {
-        let link_lock = self.qp_lock(&src.box_name, &dst.box_name);
-        let _link_guard = match tokio::time::timeout_at(deadline, link_lock.lock()).await {
-            Ok(g) => g,
-            Err(_) => {
-                return Err(Box::new(make_result(
-                    false,
-                    "rdma",
-                    Some("accept"),
-                    "accept_timeout",
-                    "fetch deadline exceeded waiting for QP lock".to_string(),
-                    0,
-                    Some(offer_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                )));
-            }
-        };
-
         let now = tokio::time::Instant::now();
         if now >= deadline {
             return Err(Box::new(make_result(
@@ -1021,6 +1029,24 @@ impl RdmaTransport {
                 false,
             ))
         })?;
+        let reset_init = val.get("status").and_then(Value::as_str) == Some("init");
+        if !reset_init {
+            return Err(Box::new(make_result(
+                false,
+                "rdma",
+                Some("accept"),
+                "accept_bad_json",
+                format!("src:/accept(reset) returned non-init status {:?}", val.get("status")),
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            )));
+        }
         let (Some(new_gid), Some(new_qpn)) = (
             val.get("gid").and_then(Value::as_str).filter(|g| !g.is_empty()),
             val.get("qpn").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()),
@@ -1677,8 +1703,10 @@ impl CacheTransport for RdmaTransport {
                 )
                 .await
             {
-                drop(link_guard);
+                // Unpin before releasing link_guard so a queued waiter on this (src, dst) pair
+                // does not immediately collide with our pinned offer and hit 503 rdma_busy.
                 pin_guard.unpin_clean().await;
+                drop(link_guard);
                 return *err_res;
             }
         }
@@ -1793,6 +1821,28 @@ impl CacheTransport for RdmaTransport {
                 let (r, _) = extract_error_reason_and_message(&bytes);
                 if r.as_deref() == Some("qp_reset") {
                     qp_reset_retried = true;
+                    let reset_lock = self.qp_lock(&src.box_name, &dst.box_name);
+                    let reset_guard = match tokio::time::timeout_at(deadline, reset_lock.lock()).await {
+                        Ok(g) => g,
+                        Err(_) => {
+                            pin_guard.unpin_clean().await;
+                            return make_result(
+                                false,
+                                "rdma",
+                                Some("accept"),
+                                "accept_timeout",
+                                "fetch deadline exceeded waiting for QP lock".to_string(),
+                                0,
+                                Some(offer_ms),
+                                None,
+                                None,
+                                elapsed_ms(t0),
+                                true,
+                                false,
+                                false,
+                            );
+                        }
+                    };
                     if let Err(err_res) = self
                         .reset_and_handshake_qp(
                             src,
@@ -1808,8 +1858,10 @@ impl CacheTransport for RdmaTransport {
                         .await
                     {
                         pin_guard.unpin_clean().await;
+                        drop(reset_guard);
                         return *err_res;
                     }
+                    drop(reset_guard);
                     continue;
                 }
             }
