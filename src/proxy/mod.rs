@@ -1640,15 +1640,17 @@ async fn handle_request_with_stream(
             }
         };
 
-        let Ok((mut sender, conn)) =
-            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
-        else {
-            state
-                .router
-                .failed(&backend.name, "http handshake failed");
-            skip.insert(backend.name.clone());
-            drop(inflight_guard);
-            continue;
+        let handshake = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await;
+        let (mut sender, conn) = match handshake {
+            Ok(parts) => parts,
+            Err(e) => {
+                state
+                    .router
+                    .failed(&backend.name, format!("http handshake: {e}"));
+                skip.insert(backend.name.clone());
+                drop(inflight_guard);
+                continue;
+            }
         };
         struct ConnAbortGuard {
             handle: Option<tokio::task::JoinHandle<()>>,
