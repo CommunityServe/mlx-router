@@ -42,7 +42,7 @@ use crate::types::{
     unix_now_s, AppConfig, BackendSpec, ClusterApi, DisplayApi, NoopCluster, PeerFetchResult,
     PromptCredit, SamplerApi, TransportMode,
 };
-use crate::util::{expand_tilde, parse_listen};
+use crate::util::{emit_structured_log, expand_tilde, parse_listen};
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -453,12 +453,6 @@ impl WatchdogHost for ClusterWatchdogHost {
     }
 }
 
-fn emit_structured_log(event: &Value) {
-    if let Ok(line) = serde_json::to_string(event) {
-        eprintln!("{line}");
-    }
-}
-
 fn transport_mode_str(mode: TransportMode) -> &'static str {
     match mode {
         TransportMode::Auto => "auto",
@@ -521,7 +515,7 @@ impl WiredCluster {
         let failure_hook: BackendFailureHook = {
             let r = Arc::clone(&router);
             Arc::new(move |name: &str| {
-                let _ = r.failed(name);
+                let _ = r.failed(name, "peer fetch: transfer failed");
             })
         };
 

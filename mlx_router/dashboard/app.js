@@ -792,6 +792,7 @@
             el("div", null, [
               el("div", { className: "card-title", textContent: name + (g.box ? " · " + g.box : "") }),
               el("div", { className: "card-sub mono", textContent: g.at || "—" }),
+              g.last_error ? el("div", { className: "card-sub mono st-err", textContent: g.last_error }) : null,
             ]),
             el("span", { className: "badge " + stCls, textContent: st }),
           ]),

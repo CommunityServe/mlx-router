@@ -139,6 +139,13 @@ where
     JoinAll { slots }
 }
 
+/// Write `event` to stderr as one JSON line.
+pub fn emit_structured_log(event: &serde_json::Value) {
+    if let Ok(line) = serde_json::to_string(event) {
+        eprintln!("{line}");
+    }
+}
+
 /// Future returned by [`any_true`].
 pub struct AnyTrue<F: Future<Output = bool>> {
     slots: Vec<Option<Pin<Box<F>>>>,
