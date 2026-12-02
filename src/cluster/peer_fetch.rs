@@ -235,7 +235,7 @@ fn is_duplicate_409(status: u16, reason: Option<&str>, message: &str) -> bool {
 
 #[derive(Debug, Clone)]
 enum BuildCheckError {
-    Connect,
+    Connect(String),
     Timeout,
     Unsupported,
     MixedBuild { msg: String },
@@ -271,8 +271,8 @@ async fn check_fresh_builds(
     let (src_status, src_val, src_err) = src_res;
     let (dst_status, dst_val, dst_err) = dst_res;
 
-    if src_err.as_deref() == Some("connect") {
-        return Err(BuildCheckError::Connect);
+    if let Some(reason) = src_err.as_deref().filter(|e| e.starts_with("connect: ")) {
+        return Err(BuildCheckError::Connect(reason.to_string()));
     }
     let after = tokio::time::Instant::now();
     if (src_err.as_deref() == Some("timeout") || dst_err.as_deref() == Some("timeout"))
@@ -555,8 +555,6 @@ fn make_result(
 fn elapsed_ms(t0: Instant) -> f64 {
     (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0
 }
-
-const MODE_POLL_CONNECT: &str = "connect: /v1/internal/mode poll failed";
 
 /// Optional callback invoked when a peer-fetch leg encounters a TCP connect failure.
 pub type BackendFailureHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
@@ -1257,8 +1255,8 @@ impl CacheTransport for RdmaTransport {
         let gate = match check_fresh_builds(internal.as_ref(), src, dst, deadline, None, true).await
         {
             Ok(g) => g,
-            Err(BuildCheckError::Connect) => {
-                self.mark_failed(&src.name, MODE_POLL_CONNECT);
+            Err(BuildCheckError::Connect(reason)) => {
+                self.mark_failed(&src.name, &reason);
                 return make_result(
                     false,
                     "rdma",
@@ -1657,8 +1655,8 @@ impl CacheTransport for RdmaTransport {
         {
             pin_guard.unpin_clean().await;
             let (stage, outcome, msg) = match err {
-                BuildCheckError::Connect => {
-                    self.mark_failed(&src.name, MODE_POLL_CONNECT);
+                BuildCheckError::Connect(reason) => {
+                    self.mark_failed(&src.name, &reason);
                     ("export", "export_connect_error", String::new())
                 }
                 BuildCheckError::Timeout => (
@@ -2206,8 +2204,8 @@ impl CacheTransport for RelayTransport {
         if let Some(ref internal) = self.internal {
             match check_fresh_builds(internal.as_ref(), src, dst, deadline, None, false).await {
                 Ok(g) => expected_build = Some(g.build_id),
-                Err(BuildCheckError::Connect) => {
-                    self.mark_failed(&src.name, MODE_POLL_CONNECT);
+                Err(BuildCheckError::Connect(reason)) => {
+                    self.mark_failed(&src.name, &reason);
                     return make_result(
                         false,
                         "relay",
@@ -2534,8 +2532,8 @@ impl CacheTransport for RelayTransport {
             .await
             {
                 Ok(_) => {}
-                Err(BuildCheckError::Connect) => {
-                    self.mark_failed(&src.name, MODE_POLL_CONNECT);
+                Err(BuildCheckError::Connect(reason)) => {
+                    self.mark_failed(&src.name, &reason);
                     return make_result(
                         false,
                         "relay",

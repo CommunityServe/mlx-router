@@ -143,11 +143,6 @@ impl BackendState {
         self.last_error = Some(error);
     }
 
-    fn cached_down(&self, now: f64) -> bool {
-        let failed_probe = !self.probe_ok && self.probe_until.is_some_and(|until| until > now);
-        self.down_until > now || failed_probe
-    }
-
     fn clear_error(&mut self) {
         let Some(error) = self.last_error.take() else {
             return;
@@ -838,14 +833,10 @@ impl Router {
     }
 
     pub fn status(&self, name: &str, code: u16) {
-        let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
         if let Some(b) = core.backend_mut(name) {
             if (200..300).contains(&code) {
                 b.s2xx += 1;
-                if !b.cached_down(now) {
-                    b.clear_error();
-                }
             } else if (400..500).contains(&code) {
                 b.s4xx += 1;
             } else if (500..600).contains(&code) {
