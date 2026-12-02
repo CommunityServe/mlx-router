@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use crate::util::{any_true, emit_structured_log, join_all};
+use crate::util::{any_true, emit_structured_log, error_chain, join_all};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
 use hyper::header;
@@ -141,6 +141,11 @@ impl BackendState {
             "error": error,
         }));
         self.last_error = Some(error);
+    }
+
+    fn cached_down(&self, now: f64) -> bool {
+        let failed_probe = !self.probe_ok && self.probe_until.is_some_and(|until| until > now);
+        self.down_until > now || failed_probe
     }
 
     fn clear_error(&mut self) {
@@ -797,10 +802,13 @@ impl Router {
         true
     }
 
-    /// Mark backend `name` down for `DOWN_S` seconds (e.g. from `ProgressWatchdog`).
-    pub fn mark_down(&self, name: &str) -> bool {
+    /// Mark backend `name` down for `DOWN_S` seconds and record why (e.g. from `ProgressWatchdog`).
+    pub fn mark_down(&self, name: &str, reason: &str) -> bool {
         let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
+        if let Some(b) = core.backend_mut(name) {
+            b.note_error(reason.to_string());
+        }
         core.mark_down_locked(name, now)
     }
 
@@ -826,15 +834,18 @@ impl Router {
         let mut core = self.core.lock().expect("router core poisoned");
         if let Some(b) = core.backend_mut(name) {
             b.routed += 1;
-            b.clear_error();
         }
     }
 
     pub fn status(&self, name: &str, code: u16) {
+        let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
         if let Some(b) = core.backend_mut(name) {
             if (200..300).contains(&code) {
                 b.s2xx += 1;
+                if !b.cached_down(now) {
+                    b.clear_error();
+                }
             } else if (400..500).contains(&code) {
                 b.s4xx += 1;
             } else if (500..600).contains(&code) {
@@ -1665,7 +1676,7 @@ pub async fn probe_health(backend: &BackendSpec, timeout: Duration) -> Result<()
             .map_err(|e| format!("connect: {e}"))?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
-            .map_err(|e| format!("health: {e}"))?;
+            .map_err(|e| format!("health: {}", error_chain(&e)))?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -1679,14 +1690,13 @@ pub async fn probe_health(backend: &BackendSpec, timeout: Duration) -> Result<()
         let resp = sender
             .send_request(req)
             .await
-            .map_err(|e| format!("health: {e}"))?;
+            .map_err(|e| format!("health: {}", error_chain(&e)))?;
         let code = resp.status().as_u16();
-        let _ = Limited::new(resp.into_body(), 65536).collect().await;
-        if code == 200 {
-            Ok(())
-        } else {
-            Err(format!("health: HTTP {code}"))
+        if code != 200 {
+            return Err(format!("health: HTTP {code}"));
         }
+        let _ = Limited::new(resp.into_body(), 65536).collect().await;
+        Ok(())
     };
     tokio::time::timeout(timeout, attempt)
         .await
@@ -2582,7 +2592,7 @@ mod tests {
             admitted: HashSet::from(["S1".to_string()]),
             drained: HashSet::from(["S2".to_string()]),
         };
-        r.mark_down("S1");
+        r.mark_down("S1", "test");
         let (chosen, _) = r.pick_route_with_cluster(
             Some("k1"),
             &Default::default(),

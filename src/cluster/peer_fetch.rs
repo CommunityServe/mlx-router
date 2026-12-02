@@ -450,7 +450,7 @@ async fn send_rdma_unpin(
 
 #[derive(Debug)]
 enum HttpCallErr {
-    Connect,
+    Connect(String),
     Timeout,
     Io(String),
 }
@@ -473,7 +473,7 @@ async fn post_json_http(
         let connect_dur = timeout.min(CONNECT_TIMEOUT);
         let stream = match tokio::time::timeout(connect_dur, TcpStream::connect(&addr)).await {
             Ok(Ok(s)) => s,
-            Ok(Err(_)) => return Err(HttpCallErr::Connect),
+            Ok(Err(e)) => return Err(HttpCallErr::Connect(e.to_string())),
             Err(_) => return Err(HttpCallErr::Timeout),
         };
         let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
@@ -556,8 +556,10 @@ fn elapsed_ms(t0: Instant) -> f64 {
     (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0
 }
 
+const MODE_POLL_CONNECT: &str = "connect: /v1/internal/mode poll failed";
+
 /// Optional callback invoked when a peer-fetch leg encounters a TCP connect failure.
-pub type BackendFailureHook = Arc<dyn Fn(&str) + Send + Sync>;
+pub type BackendFailureHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 /// Optional structured JSON event sink for `PeerFetchCoordinator`.
 pub type PeerFetchLogFn = Arc<dyn Fn(Value) + Send + Sync>;
@@ -601,9 +603,9 @@ impl RdmaTransport {
         )
     }
 
-    fn mark_failed(&self, backend_name: &str) {
+    fn mark_failed(&self, backend_name: &str, reason: &str) {
         if let Some(ref cb) = self.on_backend_failed {
-            cb(backend_name);
+            cb(backend_name, reason);
         }
     }
 
@@ -1117,8 +1119,8 @@ impl RdmaTransport {
         offer_ms: f64,
     ) -> PeerFetchResult {
         match err {
-            HttpCallErr::Connect => {
-                self.mark_failed(backend_name);
+            HttpCallErr::Connect(e) => {
+                self.mark_failed(backend_name, &format!("connect: {e}"));
                 make_result(
                     false,
                     "rdma",
@@ -1256,7 +1258,7 @@ impl CacheTransport for RdmaTransport {
         {
             Ok(g) => g,
             Err(BuildCheckError::Connect) => {
-                self.mark_failed(&src.name);
+                self.mark_failed(&src.name, MODE_POLL_CONNECT);
                 return make_result(
                     false,
                     "rdma",
@@ -1446,8 +1448,8 @@ impl CacheTransport for RdmaTransport {
 
         let (offer_status, offer_bytes) = match offer_resp {
             Ok(pair) => pair,
-            Err(HttpCallErr::Connect) => {
-                self.mark_failed(&src.name);
+            Err(HttpCallErr::Connect(e)) => {
+                self.mark_failed(&src.name, &format!("connect: {e}"));
                 return make_result(
                     false,
                     "rdma",
@@ -1656,7 +1658,7 @@ impl CacheTransport for RdmaTransport {
             pin_guard.unpin_clean().await;
             let (stage, outcome, msg) = match err {
                 BuildCheckError::Connect => {
-                    self.mark_failed(&src.name);
+                    self.mark_failed(&src.name, MODE_POLL_CONNECT);
                     ("export", "export_connect_error", String::new())
                 }
                 BuildCheckError::Timeout => (
@@ -1777,8 +1779,8 @@ impl CacheTransport for RdmaTransport {
                         false,
                     );
                 }
-                Err(HttpCallErr::Connect) => {
-                    self.mark_failed(&dst.name);
+                Err(HttpCallErr::Connect(e)) => {
+                    self.mark_failed(&dst.name, &format!("connect: {e}"));
                     pin_guard.unpin_unclean().await;
                     return make_result(
                         false,
@@ -2087,9 +2089,9 @@ impl RelayTransport {
         self
     }
 
-    fn mark_failed(&self, backend_name: &str) {
+    fn mark_failed(&self, backend_name: &str, reason: &str) {
         if let Some(ref cb) = self.on_backend_failed {
-            cb(backend_name);
+            cb(backend_name, reason);
         }
     }
 }
@@ -2205,7 +2207,7 @@ impl CacheTransport for RelayTransport {
             match check_fresh_builds(internal.as_ref(), src, dst, deadline, None, false).await {
                 Ok(g) => expected_build = Some(g.build_id),
                 Err(BuildCheckError::Connect) => {
-                    self.mark_failed(&src.name);
+                    self.mark_failed(&src.name, MODE_POLL_CONNECT);
                     return make_result(
                         false,
                         "relay",
@@ -2302,8 +2304,8 @@ impl CacheTransport for RelayTransport {
         let src_stream = match tokio::time::timeout(conn_timeout, TcpStream::connect(&src_addr)).await
         {
             Ok(Ok(s)) => s,
-            Ok(Err(_)) => {
-                self.mark_failed(&src.name);
+            Ok(Err(e)) => {
+                self.mark_failed(&src.name, &format!("connect: {e}"));
                 return make_result(
                     false,
                     "relay",
@@ -2321,7 +2323,7 @@ impl CacheTransport for RelayTransport {
                 );
             }
             Err(_) => {
-                self.mark_failed(&src.name);
+                self.mark_failed(&src.name, "connect: timed out");
                 return make_result(
                     false,
                     "relay",
@@ -2533,7 +2535,7 @@ impl CacheTransport for RelayTransport {
             {
                 Ok(_) => {}
                 Err(BuildCheckError::Connect) => {
-                    self.mark_failed(&src.name);
+                    self.mark_failed(&src.name, MODE_POLL_CONNECT);
                     return make_result(
                         false,
                         "relay",
@@ -2629,8 +2631,8 @@ impl CacheTransport for RelayTransport {
         let dst_stream =
             match tokio::time::timeout(dst_conn_timeout, TcpStream::connect(&dst_addr)).await {
                 Ok(Ok(s)) => s,
-                Ok(Err(_)) => {
-                    self.mark_failed(&dst.name);
+                Ok(Err(e)) => {
+                    self.mark_failed(&dst.name, &format!("connect: {e}"));
                     return make_result(
                         false,
                         "relay",
@@ -2648,7 +2650,7 @@ impl CacheTransport for RelayTransport {
                     );
                 }
                 Err(_) => {
-                    self.mark_failed(&dst.name);
+                    self.mark_failed(&dst.name, "connect: timed out");
                     return make_result(
                         false,
                         "relay",
@@ -4824,7 +4826,8 @@ mod tests {
 
         let failed = Arc::new(Mutex::new(Vec::<String>::new()));
         let failed_c = Arc::clone(&failed);
-        let hook: BackendFailureHook = Arc::new(move |name| {
+        let hook: BackendFailureHook = Arc::new(move |name, reason| {
+            assert!(reason.starts_with("connect: "), "{reason}");
             failed_c.lock().unwrap().push(name.to_string());
         });
 

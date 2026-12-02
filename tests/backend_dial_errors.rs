@@ -68,6 +68,7 @@ impl RouterProc {
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&stderr);
         let pipe = child.stderr.take().unwrap();
+        let router = Self { child, addr, stderr, _dir: dir };
         thread::spawn(move || {
             for line in BufReader::new(pipe).lines().map_while(Result::ok) {
                 if let Ok(v) = serde_json::from_str::<Value>(&line) {
@@ -80,7 +81,7 @@ impl RouterProc {
             assert!(started.elapsed() < Duration::from_secs(10), "router never listened");
             thread::sleep(Duration::from_millis(30));
         }
-        Self { child, addr, stderr, _dir: dir }
+        router
     }
 
     fn get(&self, path: &str) -> (u16, Value) {
@@ -160,4 +161,8 @@ fn unready_backend_reports_its_health_status() {
     let b = router.get("/stats.json").1["groups"]["B"].clone();
     assert_eq!(b["state"], "down");
     assert_eq!(b["last_error"], "health: HTTP 503");
+
+    router.get("/v1/models");
+    let b = router.get("/stats.json").1["groups"]["B"].clone();
+    assert_eq!(b["last_error"], "health: HTTP 503", "a proxied 503 is no recovery");
 }

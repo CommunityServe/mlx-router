@@ -1646,7 +1646,7 @@ async fn handle_request_with_stream(
             Err(e) => {
                 state
                     .router
-                    .failed(&backend.name, format!("http handshake: {e}"));
+                    .failed(&backend.name, format!("http handshake: {}", crate::util::error_chain(&e)));
                 skip.insert(backend.name.clone());
                 drop(inflight_guard);
                 continue;
@@ -3049,7 +3049,7 @@ mod tests {
         assert_eq!(stats["groups"]["A"]["inflight"], 0);
 
         // 5. Pinned group down -> fail-closed 503!
-        router.mark_down("A");
+        router.mark_down("A", "test");
         let (st, _, _) = http_send(
             addr,
             "POST",

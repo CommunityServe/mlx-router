@@ -81,10 +81,10 @@ launchctl kickstart -k gui/$(id -u)/com.local.mlx-router
 
 ### A backend shows `down` but `curl` reaches it
 
-Read the router's own reason. It is also on the dashboard's backend card, and stderr logs it as `backend_error` when it changes:
+Read the Rust router's own reason (the Python proxy doesn't record one). It is also on the dashboard's backend card, and stderr logs it as `backend_error` when it changes:
 
 ```bash
-curl -s http://127.0.0.1:11234/stats.json | python3 -c 'import json,sys; [print(n, g["state"], g["last_error"]) for n, g in json.load(sys.stdin)["groups"].items()]'
+curl -s http://127.0.0.1:11234/stats.json | python3 -c 'import json,sys; [print(n, g["state"], g.get("last_error")) for n, g in json.load(sys.stdin)["groups"].items()]'
 ```
 
 | `last_error` | Cause |
