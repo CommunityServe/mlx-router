@@ -117,7 +117,7 @@ configured: loopback only. Document that a same-host reverse proxy makes every c
 | Method, path | Auth | Owner of the body |
 |---|---|---|
 | GET /health | open | U2: {"status":"ok"} or 503 when no backend answers |
-| GET /stats.json | open | U2: {title, keys, sessions, start_time, uptime_s, total{inflight, routed, bytes_in, bytes_out, windows, series_1h}, groups{name:{inflight, routed, failed, cut, refused, s2xx, s4xx, s5xx, down, state, at, box, sessions, bytes_in, bytes_out, windows, series_1h}}} (R: no /router.json; title here, no /config.json) |
+| GET /stats.json | open | U2: {title, keys, sessions, start_time, uptime_s, total{inflight, routed, bytes_in, bytes_out, windows, series_1h}, groups{name:{inflight, routed, failed, cut, refused, s2xx, s4xx, s5xx, down, state, last_error (Rust router only), at, box, sessions, bytes_in, bytes_out, windows, series_1h}}} (R: no /router.json; title here, no /config.json) |
 | GET /requests.json?limit=N | feed auth | U3: {now, inflight[], recent[], seeded, direct{name:{at, available, note, rows[], via_router, total}}}; rows as ds41-router #327/#331, prompt_tail included |
 | GET /backends.json | open | U4: section 5.1 |
 | GET /metrics.json?node=BOX | open; recent_requests stripped unless feed auth | U2 + U3: the /metrics.json of the backend whose box is BOX; 404 for an unknown box; 503 when it does not answer (R: keep ?node= so pixostat agents keep working unchanged) |

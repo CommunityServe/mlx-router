@@ -42,7 +42,7 @@ use crate::types::{
     unix_now_s, AppConfig, BackendSpec, ClusterApi, DisplayApi, NoopCluster, PeerFetchResult,
     PromptCredit, SamplerApi, TransportMode,
 };
-use crate::util::{expand_tilde, parse_listen};
+use crate::util::{emit_structured_log, expand_tilde, parse_listen};
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -178,7 +178,7 @@ impl SwitchHost for ClusterSwitchHost {
     }
 
     fn mark_backend_down(&self, backend_name: &str) {
-        let _ = self.router.mark_down(backend_name);
+        let _ = self.router.mark_down(backend_name, "switcher: no release report");
     }
 
     fn invalidate_prompt_credits(&self, backend_names: &[String]) {
@@ -435,7 +435,7 @@ impl ClusterWatchdogHost {
 
 impl WatchdogHost for ClusterWatchdogHost {
     fn mark_down(&self, backend_name: &str) {
-        let _ = self.router.mark_down(backend_name);
+        let _ = self.router.mark_down(backend_name, "watchdog: no progress");
     }
 
     fn invalidate_prompt_credit(&self, backend_name: &str) {
@@ -450,12 +450,6 @@ impl WatchdogHost for ClusterWatchdogHost {
 
     fn log_event(&self, event: Value) {
         emit_structured_log(&event);
-    }
-}
-
-fn emit_structured_log(event: &Value) {
-    if let Ok(line) = serde_json::to_string(event) {
-        eprintln!("{line}");
     }
 }
 
@@ -520,8 +514,8 @@ impl WiredCluster {
 
         let failure_hook: BackendFailureHook = {
             let r = Arc::clone(&router);
-            Arc::new(move |name: &str| {
-                let _ = r.failed(name);
+            Arc::new(move |name: &str, reason: &str| {
+                let _ = r.failed(name, reason);
             })
         };
 
@@ -1209,7 +1203,7 @@ mod tests {
         assert_eq!(sh.take_generation_peak(), 0);
 
         // peer_fetch when src is down returns skipped:down
-        router.mark_down("S1");
+        router.mark_down("S1", "test");
         let pf = wired
             .peer_fetch("k", "sid", &specs[0], &specs[1], &HeaderMap::new())
             .await

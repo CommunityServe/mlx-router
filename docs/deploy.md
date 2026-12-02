@@ -79,6 +79,22 @@ launchctl list | grep mlx-router
 launchctl kickstart -k gui/$(id -u)/com.local.mlx-router
 ```
 
+### A backend shows `down` but `curl` reaches it
+
+Read the Rust router's own reason (the Python proxy doesn't record one). It is also on the dashboard's backend card, and stderr logs it as `backend_error` when it changes. A passing `/health` probe clears it, and `/stats.json` runs that probe:
+
+```bash
+curl -s http://127.0.0.1:11234/stats.json | python3 -c 'import json,sys; [print(n, g["state"], g.get("last_error")) for n, g in json.load(sys.stdin)["groups"].items()]'
+```
+
+| `last_error` | Cause |
+|---|---|
+| `connect: No route to host (os error 65)` | macOS Local Network privacy can refuse a detached router's dials to other boxes. A dial from an SSH session can still work, so test a detached process. |
+| `connect: Connection refused (os error 61)` | Nothing listens on that address. |
+| `health: HTTP 503` | The backend is up but not ready. |
+
+If detached dials fail with error 65, grant the app under **System Settings > Privacy & Security > Local Network** on the router's Mac, then restart the router. Loopback backends don't need the grant, so a router can serve its own box while every remote backend is down.
+
 ---
 
 ## 3. Reverse proxy caveats (`X-Forwarded-For` warning)

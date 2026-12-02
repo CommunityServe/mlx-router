@@ -555,13 +555,13 @@ struct SlowAndFastProber;
 
 #[async_trait]
 impl HealthProber for SlowAndFastProber {
-    async fn probe(&self, backend: &BackendSpec) -> bool {
+    async fn probe(&self, backend: &BackendSpec) -> Result<(), String> {
         if backend.name == "FAST" {
             tokio::time::sleep(Duration::from_millis(5)).await;
-            true
+            Ok(())
         } else {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            false
+            Err("slow".to_string())
         }
     }
 }

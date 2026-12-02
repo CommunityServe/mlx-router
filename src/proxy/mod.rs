@@ -1609,7 +1609,9 @@ async fn handle_request_with_stream(
 
         // Connect to backend with CONNECT_S timeout.
         if backend.scheme != "http" {
-            state.router.failed(&backend.name);
+            state
+                .router
+                .failed(&backend.name, format!("unsupported scheme: {}", backend.scheme));
             skip.insert(backend.name.clone());
             drop(inflight_guard);
             continue;
@@ -1621,26 +1623,34 @@ async fn handle_request_with_stream(
             TcpStream::connect(&addr),
         )
         .await;
-        let stream = match connect_res {
-            Ok(Ok(s)) => {
+        let connected = match connect_res {
+            Ok(dialed) => dialed.map_err(|e| format!("connect: {e}")),
+            Err(_) => Err(format!("connect: timed out after {CONNECT_S}s")),
+        };
+        let stream = match connected {
+            Ok(s) => {
                 let _ = s.set_nodelay(true);
                 s
             }
-            _ => {
-                state.router.failed(&backend.name);
+            Err(error) => {
+                state.router.failed(&backend.name, error);
                 skip.insert(backend.name.clone());
                 drop(inflight_guard);
                 continue;
             }
         };
 
-        let Ok((mut sender, conn)) =
-            hyper::client::conn::http1::handshake(TokioIo::new(stream)).await
-        else {
-            state.router.failed(&backend.name);
-            skip.insert(backend.name.clone());
-            drop(inflight_guard);
-            continue;
+        let handshake = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await;
+        let (mut sender, conn) = match handshake {
+            Ok(parts) => parts,
+            Err(e) => {
+                state
+                    .router
+                    .failed(&backend.name, format!("http handshake: {}", crate::util::error_chain(&e)));
+                skip.insert(backend.name.clone());
+                drop(inflight_guard);
+                continue;
+            }
         };
         struct ConnAbortGuard {
             handle: Option<tokio::task::JoinHandle<()>>,
@@ -3039,7 +3049,7 @@ mod tests {
         assert_eq!(stats["groups"]["A"]["inflight"], 0);
 
         // 5. Pinned group down -> fail-closed 503!
-        router.mark_down("A");
+        router.mark_down("A", "test");
         let (st, _, _) = http_send(
             addr,
             "POST",

@@ -173,12 +173,12 @@ pub(crate) async fn http_json_request(
         let stream = match TcpStream::connect(addr).await {
             Ok(s) => s,
             Err(e) => {
-                let kind = if e.kind() == ErrorKind::TimedOut {
-                    "timeout"
+                let reason = if e.kind() == ErrorKind::TimedOut {
+                    "timeout".to_string()
                 } else {
-                    "connect"
+                    format!("connect: {e}")
                 };
-                return (0, None, Some(kind.to_string()));
+                return (0, None, Some(reason));
             }
         };
         http_json_on_io_inner(
@@ -656,6 +656,6 @@ mod tests {
             .await;
         assert_eq!(st2, 0);
         assert!(val2.is_none());
-        assert_eq!(err2.as_deref(), Some("connect"));
+        assert!(err2.as_deref().is_some_and(|e| e.starts_with("connect: ") && e.contains("refused")), "{err2:?}");
     }
 }

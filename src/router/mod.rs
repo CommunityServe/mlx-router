@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use crate::util::{any_true, join_all};
+use crate::util::{any_true, emit_structured_log, error_chain, join_all};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
 use hyper::header;
@@ -63,7 +63,7 @@ pub type ClockFn = Arc<dyn Fn() -> f64 + Send + Sync>;
 /// Abstract health prober so tests can inject deterministic health responses without sockets.
 #[async_trait]
 pub trait HealthProber: Send + Sync {
-    async fn probe(&self, backend: &BackendSpec) -> bool;
+    async fn probe(&self, backend: &BackendSpec) -> Result<(), String>;
 }
 
 /// Default HTTP `/health` prober.
@@ -74,7 +74,7 @@ pub struct HttpHealthProber {
 
 #[async_trait]
 impl HealthProber for HttpHealthProber {
-    async fn probe(&self, backend: &BackendSpec) -> bool {
+    async fn probe(&self, backend: &BackendSpec) -> Result<(), String> {
         let timeout = if self.timeout.is_zero() {
             Duration::from_secs(3)
         } else {
@@ -103,6 +103,7 @@ pub struct BackendState {
     pub probe_ok: bool,
     pub unready_count: u64,
     pub cooldown_count: u64,
+    pub last_error: Option<String>,
 }
 
 impl BackendState {
@@ -124,7 +125,34 @@ impl BackendState {
             probe_ok: true,
             unready_count: 0,
             cooldown_count: 0,
+            last_error: None,
         }
+    }
+
+    /// Store the latest failure, logging it only when the text changes.
+    fn note_error(&mut self, error: String) {
+        if self.last_error.as_ref() == Some(&error) {
+            return;
+        }
+        emit_structured_log(&serde_json::json!({
+            "event": "backend_error",
+            "backend": self.spec.name,
+            "at": self.spec.addr(),
+            "error": error,
+        }));
+        self.last_error = Some(error);
+    }
+
+    fn clear_error(&mut self) {
+        let Some(error) = self.last_error.take() else {
+            return;
+        };
+        emit_structured_log(&serde_json::json!({
+            "event": "backend_recovered",
+            "backend": self.spec.name,
+            "at": self.spec.addr(),
+            "after": error,
+        }));
     }
 }
 
@@ -769,19 +797,28 @@ impl Router {
         true
     }
 
-    /// Mark backend `name` down for `DOWN_S` seconds (e.g. from `ProgressWatchdog`).
-    pub fn mark_down(&self, name: &str) -> bool {
+    /// Mark backend `name` down for `DOWN_S` seconds and record why (e.g. from `ProgressWatchdog`).
+    pub fn mark_down(&self, name: &str, reason: &str) -> bool {
         let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
+        if let Some(b) = core.backend_mut(name) {
+            b.note_error(reason.to_string());
+        }
         core.mark_down_locked(name, now)
     }
 
-    /// Record a connection failure and mark backend down for `DOWN_S`.
-    pub fn failed(&self, name: &str) -> (u64, bool) {
+    fn last_error(&self, name: &str) -> Option<String> {
+        let core = self.core.lock().expect("router core poisoned");
+        core.backend(name).and_then(|b| b.last_error.clone())
+    }
+
+    /// Record a connection failure and its reason, and mark backend down for `DOWN_S`.
+    pub fn failed(&self, name: &str, error: impl Into<String>) -> (u64, bool) {
         let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
         if let Some(b) = core.backend_mut(name) {
             b.failed += 1;
+            b.note_error(error.into());
         }
         let established = core.mark_down_locked(name, now);
         let unready = core.backend(name).map(|b| b.unready_count).unwrap_or(0);
@@ -1237,7 +1274,8 @@ impl Router {
         let Some(spec) = spec else {
             return false;
         };
-        let ok = self.prober.probe(&spec).await;
+        let probed = self.prober.probe(&spec).await;
+        let ok = probed.is_ok();
 
         let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
@@ -1249,6 +1287,10 @@ impl Router {
             }
             b.probe_ok = ok;
             b.probe_until = Some(now + self.probe_ttl);
+            match probed {
+                Ok(()) => b.clear_error(),
+                Err(error) => b.note_error(error),
+            }
         }
         ok
     }
@@ -1271,7 +1313,7 @@ impl Router {
     /// Probe `/health` across all backends concurrently (returns `true` as soon as any responds 200).
     pub async fn any_healthy(&self) -> bool {
         let specs = self.backend_specs();
-        any_true(specs.into_iter().map(|spec| async move { self.prober.probe(&spec).await })).await
+        any_true(specs.into_iter().map(|spec| async move { self.prober.probe(&spec).await.is_ok() })).await
     }
 
     /// Build `/router.json` payload.
@@ -1300,6 +1342,7 @@ impl Router {
                     Value::from(drained_set.contains(&b.spec.name)),
                 );
                 g.insert("down".into(), Value::from(b.down_until > now));
+                g.insert("last_error".into(), Value::from(b.last_error.clone()));
                 g.insert("at".into(), Value::from(b.spec.addr()));
                 g.insert("box".into(), Value::from(b.spec.box_name.clone()));
                 gm.insert(b.spec.name.clone(), Value::Object(g));
@@ -1468,6 +1511,7 @@ impl Router {
             g.insert("s5xx".into(), Value::from(s.s5xx));
             g.insert("down".into(), Value::from(down));
             g.insert("state".into(), Value::from(state));
+            g.insert("last_error".into(), Value::from(self.last_error(&s.name)));
             g.insert("at".into(), Value::from(s.at.clone()));
             g.insert("box".into(), Value::from(s.box_name.clone()));
             g.insert("sessions".into(), Value::from(s.sessions));
@@ -1611,18 +1655,19 @@ use windows_ext::{round3_val, windows_for_export};
 
 // --- HTTP Health & Metrics Helpers ---
 
-/// Probe `GET /health` on `backend` with `timeout`. Returns `true` iff status == 200.
-pub async fn probe_health(backend: &BackendSpec, timeout: Duration) -> bool {
+/// Probe `GET /health` on `backend` with `timeout`. `Ok` iff status == 200; `Err` says what failed.
+pub async fn probe_health(backend: &BackendSpec, timeout: Duration) -> Result<(), String> {
     if backend.scheme != "http" {
-        return false;
+        return Err(format!("unsupported scheme: {}", backend.scheme));
     }
     let addr = backend.addr();
-    let res = tokio::time::timeout(timeout, async {
-        let stream = TcpStream::connect(&addr).await.ok()?;
-        let (mut sender, conn) =
-            hyper::client::conn::http1::handshake(TokioIo::new(stream))
-                .await
-                .ok()?;
+    let attempt = async {
+        let stream = TcpStream::connect(&addr)
+            .await
+            .map_err(|e| format!("connect: {e}"))?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .map_err(|e| format!("health: {}", error_chain(&e)))?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -1632,14 +1677,21 @@ pub async fn probe_health(backend: &BackendSpec, timeout: Duration) -> bool {
             .header(header::HOST, &addr)
             .header(header::CONNECTION, "close")
             .body(Empty::<Bytes>::new())
-            .ok()?;
-        let resp = sender.send_request(req).await.ok()?;
-        let ok = resp.status().as_u16() == 200;
+            .map_err(|e| format!("health: {e}"))?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| format!("health: {}", error_chain(&e)))?;
+        let code = resp.status().as_u16();
+        if code != 200 {
+            return Err(format!("health: HTTP {code}"));
+        }
         let _ = Limited::new(resp.into_body(), 65536).collect().await;
-        Some(ok)
-    })
-    .await;
-    matches!(res, Ok(Some(true)))
+        Ok(())
+    };
+    tokio::time::timeout(timeout, attempt)
+        .await
+        .unwrap_or_else(|_| Err(format!("health: timed out after {}s", timeout.as_secs_f64())))
 }
 
 /// Fetch `GET /metrics.json` from `backend`, injecting `Authorization: Bearer <api_key>` when configured.
@@ -2203,11 +2255,14 @@ pub(crate) mod test_support {
 
     #[async_trait]
     impl HealthProber for StaticProber {
-        async fn probe(&self, backend: &BackendSpec) -> bool {
+        async fn probe(&self, backend: &BackendSpec) -> Result<(), String> {
             let mut c = self.calls.lock().unwrap();
             *c.entry(backend.name.clone()).or_insert(0) += 1;
             let u = self.up.lock().unwrap();
-            *u.get(&backend.name).unwrap_or(&false)
+            match u.get(&backend.name) {
+                Some(true) => Ok(()),
+                _ => Err("probe: down".to_string()),
+            }
         }
     }
 }
@@ -2407,7 +2462,7 @@ mod tests {
 
         // failed() marks down immediately
         *now.lock().unwrap() += 0.5;
-        r.failed("A");
+        r.failed("A", "connect: refused");
         let st4 = r.stats(&NoopCluster).await;
         assert_eq!(st4["groups"]["A"]["down"], true);
         assert_eq!(st4["groups"]["A"]["failed"], 1);
@@ -2528,7 +2583,7 @@ mod tests {
             admitted: HashSet::from(["S1".to_string()]),
             drained: HashSet::from(["S2".to_string()]),
         };
-        r.mark_down("S1");
+        r.mark_down("S1", "test");
         let (chosen, _) = r.pick_route_with_cluster(
             Some("k1"),
             &Default::default(),

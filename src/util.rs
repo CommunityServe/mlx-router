@@ -139,6 +139,28 @@ where
     JoinAll { slots }
 }
 
+/// Write `event` to stderr as one JSON line. A failed write is ignored: callers hold locks.
+pub fn emit_structured_log(event: &serde_json::Value) {
+    use std::io::Write;
+    if let Ok(line) = serde_json::to_string(event) {
+        let _ = writeln!(std::io::stderr(), "{line}");
+    }
+}
+
+/// `error` and each of its sources, joined by `: `.
+pub fn error_chain(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(inner) = source {
+        let inner_text = inner.to_string();
+        if !text.ends_with(&inner_text) {
+            text = format!("{text}: {inner_text}");
+        }
+        source = inner.source();
+    }
+    text
+}
+
 /// Future returned by [`any_true`].
 pub struct AnyTrue<F: Future<Output = bool>> {
     slots: Vec<Option<Pin<Box<F>>>>,
