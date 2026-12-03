@@ -149,6 +149,19 @@ class _SwitchableStubBackend(StubBackend):
                     self._send_json(200 if stub.healthy else 503, {"status": "ok" if stub.healthy else "unhealthy"})
                     return
 
+                if parsed_path == "/props" and self.command == "GET":
+                    with stub._lock:
+                        ver = stub.build_id
+                        rdma = stub.cache_rdma
+                    self._send_json(
+                        200,
+                        {
+                            "settings": {"version": ver},
+                            "cache_transfer": {"enabled": True, "http": True, "rdma": rdma},
+                        },
+                    )
+                    return
+
                 if parsed_path == "/metrics.json":
                     self._send_json(200, stub.metrics_payload)
                     return
@@ -183,7 +196,7 @@ class _SwitchableStubBackend(StubBackend):
                             tx_id = f"tx-{len(stub.active_rdma_offers) + 1}"
                             offer = {
                                 "transfer_id": tx_id,
-                                "build_id": stub.build_id,
+                                "server_version": stub.build_id,
                                 "byte_len": len(blob),
                                 "import_peak": len(blob) + 1024,
                                 "token_count": 512,
@@ -208,8 +221,8 @@ class _SwitchableStubBackend(StubBackend):
                     if parsed_path == "/v1/cache/rdma/pull" and self.command == "POST":
                         req_obj = json.loads(body.decode("utf-8")) if body else {}
                         offer = req_obj.get("offer") or {}
-                        if offer.get("build_id") != stub.build_id:
-                            self._send_json(409, {"error": {"reason": "mixed_build"}})
+                        if offer.get("server_version") != stub.build_id:
+                            self._send_json(409, {"error": {"reason": "version_mismatch"}})
                             return
                         if stub.import_no_room:
                             self._send_json(400, {"error": {"reason": "import_no_room"}})
@@ -286,8 +299,9 @@ class _SwitchableStubBackend(StubBackend):
                     self._send_json(404, {"error": "not found"})
                     return
 
-                if parsed_path == "/v1/chat/completions" and self.command == "POST" and self.headers.get("X-Cache-Export") == "1":
-                    sid = self.headers.get("X-Session-Key") or ""
+                if parsed_path == "/v1/cache/export" and self.command == "POST":
+                    req_obj = json.loads(body.decode("utf-8")) if body else {}
+                    sid = req_obj.get("session_key") or ""
                     with stub._lock:
                         blob = stub.cached_sessions.get(sid)
                     if blob is None:

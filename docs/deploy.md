@@ -13,19 +13,20 @@ mkdir -p ~/.mlx-router
 chmod 700 ~/.mlx-router
 ```
 
-Generate separate random keys for the router API, cluster internal control (`mlx-serve` `/v1/internal/*` & `/v1/cache/rdma/*`), pixostat `/ingest`, and the pixoticker relay:
+Generate separate random keys for the router API, cluster internal control (`mlx-serve` `/v1/internal/*`), cache transfer (`/v1/cache/*`), pixostat `/ingest`, and the pixoticker relay:
 
 ```bash
 openssl rand -hex 24 > ~/.mlx-router/api_key
 openssl rand -hex 24 > ~/.mlx-router/internal_key
+openssl rand -hex 24 > ~/.mlx-router/cache_transfer_key
 openssl rand -hex 24 > ~/.pxt_ingest_key
 openssl rand -hex 24 > ~/.pxt_relay_key
-chmod 600 ~/.mlx-router/api_key ~/.mlx-router/internal_key ~/.pxt_ingest_key ~/.pxt_relay_key
+chmod 600 ~/.mlx-router/api_key ~/.mlx-router/internal_key ~/.mlx-router/cache_transfer_key ~/.pxt_ingest_key ~/.pxt_relay_key
 ```
 
 Notes:
 - Configure `"api_key_file": "~/.mlx-router/api_key"` (or set the `MLX_ROUTER_API_KEY` environment variable when `api_key_env` is used).
-- When `"cluster": {"enabled": true}` is active, configure `"cluster": {"internal_key_file": "~/.mlx-router/internal_key"}` matching the `mlx-serve` internal secret on every Studio (reloaded dynamically by `mtime` without restarting the router).
+- When `"cluster": {"enabled": true}` is active, configure `"cluster": {"internal_key_file": "~/.mlx-router/internal_key"}` for TP1↔TP4 switching (`/v1/internal/*`), and optionally `"cluster": {"cache_transfer_key_file": "~/.mlx-router/cache_transfer_key"}` to attach `Authorization: Bearer <key>` on outgoing `/v1/cache/*` requests (when unset, loopback / existing auth behavior is used; if set, the file must exist and be non-empty on startup).
 - `POST /ingest` and `POST /layout` **refuse all requests (`401`)** when `display.ingest_key_file` is unset or unreadable—even from loopback.
 - `request_log.path`, `sticky.file`, `display.state_file`, and `layout_dir/switch.n` are written atomically with mode `0600`.
 - Validate your config before loading the service:

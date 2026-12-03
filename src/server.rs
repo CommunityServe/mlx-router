@@ -29,7 +29,7 @@ use crate::cluster::peer_fetch::{
 };
 use crate::cluster::switcher::{SwitchController, SwitchHost};
 use crate::cluster::watchdog::{ProgressWatchdog, WatchdogHost};
-use crate::config::resolve_api_key;
+use crate::config::{resolve_api_key, resolve_cache_transfer_key};
 use crate::display::service::DisplayService;
 use crate::feed::direct::{DirectCache, DIRECT_DEADLINE_S, DIRECT_TIMEOUT_S};
 use crate::feed::tail::prompt_tail;
@@ -511,6 +511,7 @@ impl WiredCluster {
         let internal_key_path = cluster_cfg.internal_key_file.as_deref().map(expand_tilde);
         let internal: Arc<dyn crate::types::InternalApi> =
             Arc::new(InternalClient::new(internal_key_path));
+        let cache_transfer_key = resolve_cache_transfer_key(cfg).map_err(|e| e.to_string())?;
 
         let failure_hook: BackendFailureHook = {
             let r = Arc::clone(&router);
@@ -524,12 +525,14 @@ impl WiredCluster {
             Some(Arc::clone(&internal)),
             cluster_cfg.peer_fetch.offer_grace_ms,
         )
+        .with_cache_transfer_key(cache_transfer_key.clone())
         .with_failure_hook(Arc::clone(&failure_hook));
 
         let relay = RelayTransport::new(
             Some(Arc::clone(&internal)),
             cluster_cfg.peer_fetch.min_bytes_per_s,
         )
+        .with_cache_transfer_key(cache_transfer_key.clone())
         .with_failure_hook(failure_hook);
 
         let auto_transport = Arc::new(AutoTransport::new(
@@ -556,15 +559,18 @@ impl WiredCluster {
             mover: OnceLock::new(),
         });
 
-        let switcher = Arc::new(SwitchController::new(
-            specs.clone(),
-            layout_dir.clone(),
-            cluster_cfg.switcher.clone(),
-            members.clone(),
-            Arc::clone(&internal),
-            Arc::clone(&admission),
-            Arc::clone(&switch_host) as Arc<dyn SwitchHost>,
-        ));
+        let switcher = Arc::new(
+            SwitchController::new(
+                specs.clone(),
+                layout_dir.clone(),
+                cluster_cfg.switcher.clone(),
+                members.clone(),
+                Arc::clone(&internal),
+                Arc::clone(&admission),
+                Arc::clone(&switch_host) as Arc<dyn SwitchHost>,
+            )
+            .with_cache_transfer_key(cache_transfer_key),
+        );
         switcher.load_switch_n();
 
         let mover_host = Arc::new(ClusterMoverHost {
@@ -919,6 +925,7 @@ fn format_bind_addr(host: &str, port: u16) -> String {
 /// Run the full `mlx-router` v2 server until SIGTERM or SIGINT, flushing state on shutdown.
 pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let api_key = resolve_api_key(&cfg)?;
+    let _cache_transfer_key = resolve_cache_transfer_key(&cfg)?;
 
     let mut specs = Vec::with_capacity(cfg.backends.len());
     for b in &cfg.backends {
@@ -1133,6 +1140,7 @@ mod tests {
                 enabled: true,
                 layout_dir: layout_dir.to_string_lossy().to_string(),
                 internal_key_file: None,
+                cache_transfer_key_file: None,
                 members: Default::default(),
                 node_addrs: Default::default(),
                 rdma_links: vec![],

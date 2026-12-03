@@ -222,6 +222,7 @@ pub struct SwitchController {
     members: BTreeMap<String, Vec<String>>,
     leader_name: String,
     internal: Arc<dyn InternalApi>,
+    cache_transfer_key: Option<String>,
     admission: Arc<AdmissionQueue>,
     host: Arc<dyn SwitchHost>,
     clock: Clock,
@@ -259,6 +260,7 @@ impl SwitchController {
             members,
             leader_name,
             internal,
+            cache_transfer_key: None,
             admission,
             host,
             clock: default_clock(),
@@ -276,6 +278,12 @@ impl SwitchController {
     /// Override low-level switch timeouts/tuning (primarily for testing).
     pub fn with_tuning(mut self, tuning: SwitchTuning) -> Self {
         self.tuning = tuning;
+        self
+    }
+
+    /// Attach a dedicated Bearer secret for `/v1/cache/rdma/quiesce`.
+    pub fn with_cache_transfer_key(mut self, key: Option<String>) -> Self {
+        self.cache_transfer_key = key;
         self
     }
 
@@ -821,10 +829,22 @@ impl SwitchController {
     async fn quiesce_rdma_all(&self) {
         let timeout = Duration::from_secs_f64(self.tuning.drain_s.clamp(0.1, 2.0));
         let futs = self.backends.iter().map(|b| async move {
-            let (status, _val, _err) = self
-                .internal
-                .call(b, "POST", "/v1/cache/rdma/quiesce", Some(&json!({})), timeout)
-                .await;
+            let (status, _val, _err) = if let Some(ref key) = self.cache_transfer_key {
+                crate::cluster::internal::http_json_request(
+                    &b.addr(),
+                    &b.addr(),
+                    "POST",
+                    "/v1/cache/rdma/quiesce",
+                    Some(key.as_str()),
+                    Some(&json!({})),
+                    timeout,
+                )
+                .await
+            } else {
+                self.internal
+                    .call(b, "POST", "/v1/cache/rdma/quiesce", Some(&json!({})), timeout)
+                    .await
+            };
             (b.name.clone(), status)
         });
         let _ = join_all(futs).await;
