@@ -227,8 +227,12 @@ struct PropsGateOk {
     dst_rdma: bool,
 }
 
-async fn probe_props(backend: &BackendSpec, timeout: Duration) -> (u16, Option<Value>, Option<String>) {
-    match post_json_http(backend, "GET", "/props", None, None, timeout).await {
+async fn probe_props(
+    backend: &BackendSpec,
+    api_key: Option<&str>,
+    timeout: Duration,
+) -> (u16, Option<Value>, Option<String>) {
+    match post_json_http(backend, "GET", "/props", None, api_key, timeout).await {
         Ok((status, bytes)) => {
             let val = serde_json::from_slice::<Value>(&bytes).ok();
             (status, val, None)
@@ -242,6 +246,7 @@ async fn probe_props(backend: &BackendSpec, timeout: Duration) -> (u16, Option<V
 async fn check_fresh_props(
     src: &BackendSpec,
     dst: &BackendSpec,
+    api_key: Option<&str>,
     deadline: tokio::time::Instant,
     expected: Option<&str>,
 ) -> Result<PropsGateOk, PropsCheckError> {
@@ -253,8 +258,8 @@ async fn check_fresh_props(
     let probe_timeout = BUILD_PROBE_TIMEOUT.min(remaining);
 
     let (src_res, dst_res) = tokio::join!(
-        probe_props(src, probe_timeout),
-        probe_props(dst, probe_timeout),
+        probe_props(src, api_key, probe_timeout),
+        probe_props(dst, api_key, probe_timeout),
     );
 
     let (src_status, src_val, src_err) = src_res;
@@ -551,7 +556,8 @@ type QpLockMap = std::sync::Mutex<HashMap<(String, String), Arc<tokio::sync::Mut
 /// Direct TB5 RDMA transport implementing `docs/plan-v2.md` §3.3.
 pub struct RdmaTransport {
     rdma_links: Vec<RdmaLinkConfig>,
-    internal: Option<Arc<dyn InternalApi>>,
+    _internal: Option<Arc<dyn InternalApi>>,
+    api_key: Option<String>,
     cache_transfer_key: Option<String>,
     offer_grace_ms: u64,
     on_backend_failed: Option<BackendFailureHook>,
@@ -566,12 +572,18 @@ impl RdmaTransport {
     ) -> Self {
         Self {
             rdma_links,
-            internal,
+            _internal: internal,
+            api_key: None,
             cache_transfer_key: None,
             offer_grace_ms,
             on_backend_failed: None,
             qp_locks: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_api_key(mut self, key: Option<String>) -> Self {
+        self.api_key = key;
+        self
     }
 
     pub fn with_cache_transfer_key(mut self, key: Option<String>) -> Self {
@@ -585,9 +597,7 @@ impl RdmaTransport {
     }
 
     fn transfer_bearer_key(&self) -> Option<String> {
-        self.cache_transfer_key
-            .clone()
-            .or_else(|| self.internal.as_ref().and_then(|i| i.current_key()))
+        self.cache_transfer_key.clone()
     }
 
     fn qp_lock(&self, src_box: &str, dst_box: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -661,7 +671,7 @@ impl RdmaTransport {
         // so dst always creates a fresh .recv QP (avoiding stale-PSN reuse on QPN collision and
         // bidirectional .send/.recv role ambiguity).
         let dst_body = json!({
-            "peer_box": src.box_name,
+            "peer_id": src.box_name,
             "rdma_dev": dst_dev,
             "peer_gid": offer_gid,
             "peer_qpn": offer_qpn,
@@ -681,12 +691,15 @@ impl RdmaTransport {
 
         if dst_status != 200 {
             let (reason, msg) = extract_error_reason_and_message(&dst_bytes);
-            if reason.as_deref() == Some("rdma_tp4_active") {
+            if matches!(
+                reason.as_deref(),
+                Some("rdma_tp4_active" | "rdma_distributed_active")
+            ) {
                 return Err(Box::new(make_result(
                     false,
                     "rdma",
                     Some("accept"),
-                    "rdma_tp4_active",
+                    reason.as_deref().unwrap_or("rdma_tp4_active"),
                     msg,
                     0,
                     Some(offer_ms),
@@ -815,7 +828,7 @@ impl RdmaTransport {
         let rem2 = deadline.saturating_duration_since(now2);
         let src_body = json!({
             "transfer_id": offer.transfer_id,
-            "peer_box": dst.box_name,
+            "peer_id": dst.box_name,
             "rdma_dev": src_dev,
             "peer_gid": dst_gid,
             "peer_qpn": dst_qpn,
@@ -834,12 +847,15 @@ impl RdmaTransport {
 
         if src_status != 200 {
             let (reason, msg) = extract_error_reason_and_message(&src_bytes);
-            if reason.as_deref() == Some("rdma_tp4_active") {
+            if matches!(
+                reason.as_deref(),
+                Some("rdma_tp4_active" | "rdma_distributed_active")
+            ) {
                 return Err(Box::new(make_result(
                     false,
                     "rdma",
                     Some("accept"),
-                    "rdma_tp4_active",
+                    reason.as_deref().unwrap_or("rdma_tp4_active"),
                     msg,
                     0,
                     Some(offer_ms),
@@ -959,7 +975,7 @@ impl RdmaTransport {
         }
         let rem = deadline.saturating_duration_since(now);
         let reset_body = json!({
-            "peer_box": dst.box_name,
+            "peer_id": dst.box_name,
             "rdma_dev": src_dev,
             "reset": true,
         });
@@ -975,12 +991,15 @@ impl RdmaTransport {
         .map_err(|e| Box::new(self.accept_http_err(&src.name, e, t0, offer_ms)))?;
         if st != 200 {
             let (reason, msg) = extract_error_reason_and_message(&bytes);
-            if reason.as_deref() == Some("rdma_tp4_active") {
+            if matches!(
+                reason.as_deref(),
+                Some("rdma_tp4_active" | "rdma_distributed_active")
+            ) {
                 return Err(Box::new(make_result(
                     false,
                     "rdma",
                     Some("accept"),
-                    "rdma_tp4_active",
+                    reason.as_deref().unwrap_or("rdma_tp4_active"),
                     msg,
                     0,
                     Some(offer_ms),
@@ -1215,7 +1234,8 @@ impl CacheTransport for RdmaTransport {
         let bearer_key = self.transfer_bearer_key();
 
         // Fresh server_version + cache_transfer gate before Step 1 (Offer).
-        let gate = match check_fresh_props(src, dst, deadline, None).await {
+        let gate = match check_fresh_props(src, dst, self.api_key.as_deref(), deadline, None).await
+        {
             Ok(g) => g,
             Err(PropsCheckError::Connect(reason)) => {
                 self.mark_failed(&src.name, &reason);
@@ -1391,7 +1411,7 @@ impl CacheTransport for RdmaTransport {
         let expires_ms = pull_deadline_ms.saturating_add(self.offer_grace_ms);
         let offer_body = json!({
             "session_key": session_key,
-            "dst_box": dst.box_name,
+            "peer_id": dst.box_name,
             "rdma_dev": src_dev,
             "expires_ms": expires_ms,
         });
@@ -1518,12 +1538,15 @@ impl CacheTransport for RdmaTransport {
                     false,
                 );
             }
-            if reason.as_deref() == Some("rdma_tp4_active") {
+            if matches!(
+                reason.as_deref(),
+                Some("rdma_tp4_active" | "rdma_distributed_active")
+            ) {
                 return make_result(
                     false,
                     "rdma",
                     Some("offer"),
-                    "rdma_tp4_active",
+                    reason.as_deref().unwrap_or("rdma_tp4_active"),
                     msg,
                     0,
                     Some(offer_ms),
@@ -1606,7 +1629,15 @@ impl CacheTransport for RdmaTransport {
         }
 
         // Fresh server_version gate before Step 2 (Pull).
-        if let Err(err) = check_fresh_props(src, dst, deadline, Some(&gate.server_version)).await {
+        if let Err(err) = check_fresh_props(
+            src,
+            dst,
+            self.api_key.as_deref(),
+            deadline,
+            Some(&gate.server_version),
+        )
+        .await
+        {
             pin_guard.unpin_clean().await;
             let (stage, outcome, msg) = match err {
                 PropsCheckError::Connect(reason) => {
@@ -1693,7 +1724,7 @@ impl CacheTransport for RdmaTransport {
             let pull_body = json!({
                 "transfer_id": offer.transfer_id,
                 "session_key": session_key,
-                "src_box": src.box_name,
+                "peer_id": src.box_name,
                 "rdma_dev": dst_dev,
                 "deadline_ms": pull_rem_ms,
                 "offer": offer,
@@ -1930,12 +1961,15 @@ impl CacheTransport for RdmaTransport {
             );
         }
 
-        if reason.as_deref() == Some("rdma_tp4_active") {
+        if matches!(
+            reason.as_deref(),
+            Some("rdma_tp4_active" | "rdma_distributed_active")
+        ) {
             return make_result(
                 false,
                 "rdma",
                 Some("pull"),
-                "rdma_tp4_active",
+                reason.as_deref().unwrap_or("rdma_tp4_active"),
                 msg,
                 0,
                 Some(offer_ms),
@@ -2022,6 +2056,7 @@ impl http_body::Body for ChannelBody {
 /// and concurrent early-status detection via `tokio::select!`.
 pub struct RelayTransport {
     _internal: Option<Arc<dyn InternalApi>>,
+    api_key: Option<String>,
     cache_transfer_key: Option<String>,
     min_bytes_per_s: u64,
     on_backend_failed: Option<BackendFailureHook>,
@@ -2031,10 +2066,16 @@ impl RelayTransport {
     pub fn new(internal: Option<Arc<dyn InternalApi>>, min_bytes_per_s: u64) -> Self {
         Self {
             _internal: internal,
+            api_key: None,
             cache_transfer_key: None,
             min_bytes_per_s,
             on_backend_failed: None,
         }
+    }
+
+    pub fn with_api_key(mut self, key: Option<String>) -> Self {
+        self.api_key = key;
+        self
     }
 
     pub fn with_cache_transfer_key(mut self, key: Option<String>) -> Self {
@@ -2052,38 +2093,6 @@ impl RelayTransport {
             cb(backend_name, reason);
         }
     }
-}
-
-fn append_auth_headers(
-    mut builder: http::request::Builder,
-    auth_headers: &HeaderMap,
-) -> http::request::Builder {
-    for (name, val) in auth_headers {
-        let lower = name.as_str().to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "connection"
-                | "keep-alive"
-                | "proxy-authenticate"
-                | "proxy-authorization"
-                | "te"
-                | "trailers"
-                | "transfer-encoding"
-                | "upgrade"
-                | "host"
-                | "content-length"
-                | "content-type"
-                | "x-cache-export"
-                | "x-session-key"
-                | "x-cache-deadline-ms"
-                | "x-cache-import-peak"
-                | "x-ds41-pin-group"
-        ) {
-            continue;
-        }
-        builder = builder.header(name.clone(), val.clone());
-    }
-    builder
 }
 
 async fn read_body_limited(
@@ -2154,13 +2163,14 @@ impl CacheTransport for RelayTransport {
         src: &BackendSpec,
         dst: &BackendSpec,
         session_key: &str,
-        auth_headers: &HeaderMap,
+        _auth_headers: &HeaderMap,
         mut deadline: tokio::time::Instant,
     ) -> PeerFetchResult {
         let t0 = Instant::now();
 
         // 1. Fresh server_version + cache_transfer.http check before export.
-        let gate = match check_fresh_props(src, dst, deadline, None).await {
+        let gate = match check_fresh_props(src, dst, self.api_key.as_deref(), deadline, None).await
+        {
             Ok(g) => g,
             Err(PropsCheckError::Connect(reason)) => {
                 self.mark_failed(&src.name, &reason);
@@ -2373,8 +2383,6 @@ impl CacheTransport for RelayTransport {
             .header("Connection", "close");
         if let Some(ref key) = self.cache_transfer_key {
             req_builder = req_builder.header("Authorization", format!("Bearer {key}"));
-        } else {
-            req_builder = append_auth_headers(req_builder, auth_headers);
         }
         let export_req = match req_builder.body(Full::new(export_body)) {
             Ok(r) => r,
@@ -2506,7 +2514,15 @@ impl CacheTransport for RelayTransport {
         }
 
         // 3. Fresh server_version check before import.
-        match check_fresh_props(src, dst, deadline, Some(expected_version.as_str())).await {
+        match check_fresh_props(
+            src,
+            dst,
+            self.api_key.as_deref(),
+            deadline,
+            Some(expected_version.as_str()),
+        )
+        .await
+        {
             Ok(_) => {}
             Err(PropsCheckError::Connect(reason)) => {
                 self.mark_failed(&src.name, &reason);
@@ -2701,8 +2717,6 @@ impl CacheTransport for RelayTransport {
         }
         if let Some(ref key) = self.cache_transfer_key {
             imp_builder = imp_builder.header("Authorization", format!("Bearer {key}"));
-        } else {
-            imp_builder = append_auth_headers(imp_builder, auth_headers);
         }
         let imp_req = match imp_builder.body(ChannelBody { rx }) {
             Ok(r) => r,
@@ -3873,9 +3887,12 @@ mod tests {
                     .unwrap_or("")
                     .to_string();
                 ev.auth_seen.lock().unwrap().push(auth);
-                let _ = req.into_body().collect().await;
+                let body = req.into_body().collect().await.unwrap().to_bytes();
 
                 if path == "/v1/cache/rdma/offer" {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(v["peer_id"], "studio2");
+                    assert!(v.get("dst_box").is_none());
                     let body = json!({
                         "transfer_id": "tx-1",
                         "server_version": "b1",
@@ -3921,6 +3938,8 @@ mod tests {
                 if path == "/v1/cache/rdma/pull" {
                     let v: Value = serde_json::from_slice(&body).unwrap();
                     assert!(v.get("src_control_url").is_none());
+                    assert!(v.get("src_box").is_none());
+                    assert_eq!(v["peer_id"], "studio1");
                     assert_eq!(v["rdma_dev"], "rdma_en2");
                     ev.rdma_pulls.fetch_add(1, Ordering::SeqCst);
                     return Response::builder()
@@ -3939,7 +3958,8 @@ mod tests {
         .await;
 
         let internal: Arc<dyn InternalApi> = Arc::new(MockInternal::ok("b1", true, "S1"));
-        let transport = RdmaTransport::new(vec![link_s1_s2()], Some(internal), 5000);
+        let transport = RdmaTransport::new(vec![link_s1_s2()], Some(internal), 5000)
+            .with_cache_transfer_key(Some("transfer-secret".to_string()));
         let src = backend_spec("S1", src_port, "studio1");
         let dst = backend_spec("S2", dst_port, "studio2");
         let mut client_hdrs = HeaderMap::new();
@@ -3964,13 +3984,13 @@ mod tests {
             *src_events.unpins.lock().unwrap(),
             vec!["clean=1".to_string()]
         );
-        // Must use internal key, never client token!
+        // Must use cache_transfer_key, never client token or internal_key!
         assert!(src_events
             .auth_seen
             .lock()
             .unwrap()
             .iter()
-            .all(|h| h == "Bearer internal-secret"));
+            .all(|h| h == "Bearer transfer-secret"));
 
         src_task.abort();
         dst_task.abort();
@@ -5661,6 +5681,259 @@ mod tests {
             .await;
         assert!(r2.ok);
         assert_eq!(*src_auth.lock().unwrap(), vec![None, None]);
+
+        src_task.abort();
+        dst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn props_enforces_serving_api_key_and_never_sends_cache_transfer_key() {
+        let props_auth_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let props_auth_c = Arc::clone(&props_auth_seen);
+        let (src_port, src_task) = spawn_mock_backend(move |req| {
+            let auths = Arc::clone(&props_auth_c);
+            async move {
+                let path = req.uri().path().to_string();
+                let auth = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                let _ = req.into_body().collect().await;
+                if path == "/props" {
+                    auths.lock().unwrap().push(auth.clone());
+                    if auth.as_deref() != Some("Bearer serving-secret") {
+                        return Response::builder()
+                            .status(401)
+                            .body(Full::new(Bytes::from_static(b"{\"error\":\"unauthorized\"}")))
+                            .unwrap();
+                    }
+                    return props_response("v1", true, true, false);
+                }
+                assert_eq!(path, "/v1/cache/export");
+                assert_eq!(auth.as_deref(), Some("Bearer ct-secret"));
+                Response::builder()
+                    .status(200)
+                    .header("Content-Length", "4")
+                    .body(Full::new(Bytes::from_static(b"BLOB")))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let (dst_port, dst_task) = spawn_mock_backend(|req| async move {
+            let path = req.uri().path().to_string();
+            let auth = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let _ = req.into_body().collect().await;
+            if path == "/props" {
+                if auth.as_deref() != Some("Bearer serving-secret") {
+                    return Response::builder()
+                        .status(401)
+                        .body(Full::new(Bytes::from_static(b"{\"error\":\"unauthorized\"}")))
+                        .unwrap();
+                }
+                return props_response("v1", true, true, false);
+            }
+            assert_eq!(path, "/v1/cache/import");
+            assert_eq!(auth.as_deref(), Some("Bearer ct-secret"));
+            Response::builder()
+                .status(200)
+                .body(Full::new(Bytes::from_static(b"{\"status\":\"imported\"}")))
+                .unwrap()
+        })
+        .await;
+
+        let src = backend_spec("S1", src_port, "studio1");
+        let dst = backend_spec("S2", dst_port, "studio2");
+
+        // 1. Missing serving api_key -> 401 on /props; cache_transfer_key must NEVER be sent to /props.
+        let relay_no_api = RelayTransport::new(None, 50_000_000)
+            .with_cache_transfer_key(Some("ct-secret".to_string()));
+        let r1 = relay_no_api
+            .transfer(
+                &src,
+                &dst,
+                "s1",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!r1.ok);
+        assert_eq!(r1.outcome, "mixed_build");
+        assert_eq!(*props_auth_seen.lock().unwrap(), vec![None]);
+
+        // 2. With serving api_key -> /props gets Bearer serving-secret, /v1/cache/* gets Bearer ct-secret.
+        props_auth_seen.lock().unwrap().clear();
+        let relay_ok = RelayTransport::new(None, 50_000_000)
+            .with_api_key(Some("serving-secret".to_string()))
+            .with_cache_transfer_key(Some("ct-secret".to_string()));
+        let r2 = relay_ok
+            .transfer(
+                &src,
+                &dst,
+                "s2",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(r2.ok, "expected ok with serving api_key, got {r2:?}");
+        assert_eq!(
+            *props_auth_seen.lock().unwrap(),
+            vec![
+                Some("Bearer serving-secret".to_string()),
+                Some("Bearer serving-secret".to_string()),
+            ]
+        );
+
+        src_task.abort();
+        dst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_loopback_never_leaks_client_auth_headers() {
+        let src_hdrs = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+        let dst_hdrs = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+
+        let src_h = Arc::clone(&src_hdrs);
+        let (src_port, src_task) = spawn_mock_backend(move |req| {
+            let hdrs = Arc::clone(&src_h);
+            async move {
+                let path = req.uri().path().to_string();
+                if path == "/props" {
+                    let _ = req.into_body().collect().await;
+                    return props_response("v1", true, true, false);
+                }
+                let auth = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                let x_api = req
+                    .headers()
+                    .get("x-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                hdrs.lock().unwrap().push((auth, x_api));
+                let _ = req.into_body().collect().await;
+                Response::builder()
+                    .status(200)
+                    .header("Content-Length", "4")
+                    .body(Full::new(Bytes::from_static(b"DATA")))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let dst_h = Arc::clone(&dst_hdrs);
+        let (dst_port, dst_task) = spawn_mock_backend(move |req| {
+            let hdrs = Arc::clone(&dst_h);
+            async move {
+                let path = req.uri().path().to_string();
+                if path == "/props" {
+                    let _ = req.into_body().collect().await;
+                    return props_response("v1", true, true, false);
+                }
+                let auth = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                let x_api = req
+                    .headers()
+                    .get("x-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                hdrs.lock().unwrap().push((auth, x_api));
+                let _ = req.into_body().collect().await;
+                Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::from_static(b"{\"status\":\"imported\"}")))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let relay = RelayTransport::new(None, 50_000_000); // cache_transfer_key is None
+        let mut client_hdrs = HeaderMap::new();
+        client_hdrs.insert("authorization", HeaderValue::from_static("Bearer client-tok"));
+        client_hdrs.insert("x-api-key", HeaderValue::from_static("client-x-key"));
+
+        let res = relay
+            .transfer(
+                &backend_spec("S1", src_port, "studio1"),
+                &backend_spec("S2", dst_port, "studio2"),
+                "sess-noleak",
+                &client_hdrs,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(res.ok);
+        assert_eq!(*src_hdrs.lock().unwrap(), vec![(None, None)]);
+        assert_eq!(*dst_hdrs.lock().unwrap(), vec![(None, None)]);
+
+        src_task.abort();
+        dst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rdma_recognizes_rdma_distributed_active_and_never_leaks_internal_key() {
+        let auth_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let auth_c = Arc::clone(&auth_seen);
+        let (src_port, src_task) = spawn_mock_backend(move |req| {
+            let auths = Arc::clone(&auth_c);
+            async move {
+                let path = req.uri().path().to_string();
+                if path == "/props" {
+                    let _ = req.into_body().collect().await;
+                    return props_response("v1", true, true, true);
+                }
+                auths.lock().unwrap().push(
+                    req.headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToString::to_string),
+                );
+                let _ = req.into_body().collect().await;
+                let err = json!({
+                    "error": {
+                        "reason": "rdma_distributed_active",
+                        "message": "distributed cluster active"
+                    }
+                });
+                Response::builder()
+                    .status(503)
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&err).unwrap())))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let (dst_port, dst_task) = spawn_mock_backend(|req| async move {
+            let _ = req.into_body().collect().await;
+            props_response("v1", true, true, true)
+        })
+        .await;
+
+        // Even with internal_key configured, RDMA must NOT send internal_key to /v1/cache/rdma/*.
+        let internal: Arc<dyn InternalApi> = Arc::new(MockInternal::ok("v1", true, "S1"));
+        let rdma = RdmaTransport::new(vec![link_s1_s2()], Some(internal), 5000);
+        let res = rdma
+            .transfer(
+                &backend_spec("S1", src_port, "studio1"),
+                &backend_spec("S2", dst_port, "studio2"),
+                "sess-dist",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!res.ok);
+        assert!(res.terminal);
+        assert_eq!(res.outcome, "rdma_distributed_active");
+        assert_eq!(*auth_seen.lock().unwrap(), vec![None]);
 
         src_task.abort();
         dst_task.abort();

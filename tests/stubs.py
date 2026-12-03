@@ -517,6 +517,9 @@ class StubBackend:
                         return
                     if parsed_path == "/v1/cache/rdma/offer" and self.command == "POST":
                         req_obj = json.loads(body.decode("utf-8")) if body else {}
+                        if not isinstance(req_obj.get("peer_id"), str) or not req_obj["peer_id"]:
+                            self._send_json(400, {"error": {"reason": "bad_request", "message": "Missing peer_id"}})
+                            return
                         sid = req_obj.get("session_key", "")
                         with stub._lock:
                             blob = stub.cached_sessions.get(sid)
@@ -550,6 +553,9 @@ class StubBackend:
                         return
                     if parsed_path == "/v1/cache/rdma/pull" and self.command == "POST":
                         req_obj = json.loads(body.decode("utf-8")) if body else {}
+                        if not isinstance(req_obj.get("peer_id"), str) or not req_obj["peer_id"]:
+                            self._send_json(400, {"error": {"reason": "bad_request", "message": "Missing peer_id"}})
+                            return
                         offer = req_obj.get("offer") or {}
                         if offer.get("server_version") != stub.build_id:
                             self._send_json(409, {"error": {"reason": "version_mismatch"}})

@@ -187,6 +187,9 @@ class _SwitchableStubBackend(StubBackend):
                         return
                     if parsed_path == "/v1/cache/rdma/offer" and self.command == "POST":
                         req_obj = json.loads(body.decode("utf-8")) if body else {}
+                        if not isinstance(req_obj.get("peer_id"), str) or not req_obj["peer_id"]:
+                            self._send_json(400, {"error": {"reason": "bad_request", "message": "Missing peer_id"}})
+                            return
                         sid = req_obj.get("session_key", "")
                         with stub._lock:
                             blob = stub.cached_sessions.get(sid)
@@ -220,6 +223,9 @@ class _SwitchableStubBackend(StubBackend):
                         return
                     if parsed_path == "/v1/cache/rdma/pull" and self.command == "POST":
                         req_obj = json.loads(body.decode("utf-8")) if body else {}
+                        if not isinstance(req_obj.get("peer_id"), str) or not req_obj["peer_id"]:
+                            self._send_json(400, {"error": {"reason": "bad_request", "message": "Missing peer_id"}})
+                            return
                         offer = req_obj.get("offer") or {}
                         if offer.get("server_version") != stub.build_id:
                             self._send_json(409, {"error": {"reason": "version_mismatch"}})
@@ -355,8 +361,10 @@ def _cluster_cfg(
     s2: StubBackend,
     layout_dir: str,
     internal_key_file: str,
+    cache_transfer_key_file: Optional[str] = None,
     switcher_enabled: bool = False,
 ) -> dict[str, Any]:
+    ct_key_file = cache_transfer_key_file if cache_transfer_key_file is not None else internal_key_file
     return {
         "listen": "127.0.0.1:0",
         "title": "Cluster E2E",
@@ -370,6 +378,7 @@ def _cluster_cfg(
             "enabled": True,
             "layout_dir": layout_dir,
             "internal_key_file": internal_key_file,
+            "cache_transfer_key_file": ct_key_file,
             "node_addrs": {"studio1": "127.0.0.1", "studio2": "127.0.0.1"},
             "rdma_links": [
                 {

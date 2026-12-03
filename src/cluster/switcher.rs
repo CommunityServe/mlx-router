@@ -829,22 +829,16 @@ impl SwitchController {
     async fn quiesce_rdma_all(&self) {
         let timeout = Duration::from_secs_f64(self.tuning.drain_s.clamp(0.1, 2.0));
         let futs = self.backends.iter().map(|b| async move {
-            let (status, _val, _err) = if let Some(ref key) = self.cache_transfer_key {
-                crate::cluster::internal::http_json_request(
-                    &b.addr(),
-                    &b.addr(),
-                    "POST",
-                    "/v1/cache/rdma/quiesce",
-                    Some(key.as_str()),
-                    Some(&json!({})),
-                    timeout,
-                )
-                .await
-            } else {
-                self.internal
-                    .call(b, "POST", "/v1/cache/rdma/quiesce", Some(&json!({})), timeout)
-                    .await
-            };
+            let (status, _val, _err) = crate::cluster::internal::http_json_request(
+                &b.addr(),
+                &b.addr(),
+                "POST",
+                "/v1/cache/rdma/quiesce",
+                self.cache_transfer_key.as_deref(),
+                Some(&json!({})),
+                timeout,
+            )
+            .await;
             (b.name.clone(), status)
         });
         let _ = join_all(futs).await;
@@ -2512,10 +2506,48 @@ mod tests {
 
     #[tokio::test]
     async fn tp1_to_tp4_calls_quiesce_before_drain_and_persists_switch_n_0600_before_n() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
         let dir = TempDir::new().unwrap();
         std::fs::write(dir.path().join("switch.on"), "").unwrap();
 
         let internal = Arc::new(MockInternal::new(dir.path(), &["S1", "S2", "S3", "S4"]));
+        let internal_srv = Arc::clone(&internal);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    return;
+                };
+                let int_ref = Arc::clone(&internal_srv);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("POST /v1/cache/rdma/quiesce ") {
+                        int_ref.calls.lock().unwrap().push((
+                            "http".to_string(),
+                            "POST".to_string(),
+                            "/v1/cache/rdma/quiesce".to_string(),
+                            None,
+                        ));
+                    }
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
+                        .await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mut backends = make_backends();
+        for b in &mut backends {
+            b.port = port;
+            b.url = format!("http://127.0.0.1:{port}");
+        }
+
         let admission = Arc::new(AdmissionQueue::default());
         let host = Arc::new(TestHost::new());
         let clock_now = Arc::new(Mutex::new(1000.0f64));
@@ -2523,7 +2555,7 @@ mod tests {
         let clock: Clock = Arc::new(move || *clk_ref.lock().unwrap());
 
         let ctl = SwitchController::new(
-            make_backends(),
+            backends,
             dir.path(),
             make_cfg(),
             BTreeMap::new(),
@@ -2534,6 +2566,7 @@ mod tests {
         .with_clock(clock);
 
         ctl.tick().await;
+        srv.abort();
 
         assert_eq!(ctl.layout_mode_n(), ("tp4".to_string(), 1));
         assert!(ctl.admits("S1"));
@@ -2838,5 +2871,88 @@ mod tests {
             .expect("recovery waiter must wake on poll_one")
             .unwrap();
         assert!(rec_res.is_ok(), "recovery waiter should succeed, got {rec_res:?}");
+    }
+
+    #[tokio::test]
+    async fn quiesce_rdma_all_runs_loopback_without_keys_and_uses_cache_transfer_key() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let seen_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen_c = Arc::clone(&seen_auth);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    return;
+                };
+                let seen = Arc::clone(&seen_c);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let auth = req
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("authorization")
+                                .then(|| v.trim().to_string())
+                        });
+                    seen.lock().unwrap().push(auth);
+                    let _ = s
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
+                        .await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let dir = TempDir::new().unwrap();
+        let b = BackendSpec {
+            name: "S1".to_string(),
+            url: format!("http://127.0.0.1:{port}"),
+            scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            box_name: "studio1".to_string(),
+            mem_total_gb: None,
+        };
+        let internal = Arc::new(MockInternal::new(dir.path(), &["S1"]));
+        let admission = Arc::new(AdmissionQueue::default());
+        let host = Arc::new(TestHost::new());
+
+        // 1. cache_transfer_key = None -> sends POST /v1/cache/rdma/quiesce with NO Authorization (even with MockInternal).
+        let ctl_loopback = SwitchController::new(
+            vec![b.clone()],
+            dir.path(),
+            make_cfg(),
+            BTreeMap::new(),
+            internal.clone(),
+            admission.clone(),
+            host.clone(),
+        );
+        ctl_loopback.quiesce_rdma_all().await;
+        assert_eq!(*seen_auth.lock().unwrap(), vec![None]);
+
+        // 2. cache_transfer_key = Some("ct-quiesce") -> sends Bearer ct-quiesce.
+        seen_auth.lock().unwrap().clear();
+        let ctl_keyed = SwitchController::new(
+            vec![b],
+            dir.path(),
+            make_cfg(),
+            BTreeMap::new(),
+            internal,
+            admission,
+            host,
+        )
+        .with_cache_transfer_key(Some("ct-quiesce".to_string()));
+        ctl_keyed.quiesce_rdma_all().await;
+        assert_eq!(
+            *seen_auth.lock().unwrap(),
+            vec![Some("Bearer ct-quiesce".to_string())]
+        );
+
+        srv.abort();
     }
 }

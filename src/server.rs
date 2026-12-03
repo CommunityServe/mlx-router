@@ -525,6 +525,7 @@ impl WiredCluster {
             Some(Arc::clone(&internal)),
             cluster_cfg.peer_fetch.offer_grace_ms,
         )
+        .with_api_key(api_key.clone())
         .with_cache_transfer_key(cache_transfer_key.clone())
         .with_failure_hook(Arc::clone(&failure_hook));
 
@@ -532,6 +533,7 @@ impl WiredCluster {
             Some(Arc::clone(&internal)),
             cluster_cfg.peer_fetch.min_bytes_per_s,
         )
+        .with_api_key(api_key.clone())
         .with_cache_transfer_key(cache_transfer_key.clone())
         .with_failure_hook(failure_hook);
 
