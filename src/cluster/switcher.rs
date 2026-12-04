@@ -1430,8 +1430,21 @@ impl SwitchController {
 
     /// Check the boxes one formation would touch: every backend, or only `group`'s members.
     async fn preflight(&self, group: Option<&SwitchGroup>) -> Result<(), (String, Value)> {
-        let targets = self.targets(group);
         self.poll_targets(group).await;
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.fit_to_form(&inner, group, true)
+    }
+
+    /// Whether the targets could form `group` on their latest reports: floor, support,
+    /// memory and clock skew. `verified_tp1` adds the check that each one is open TP1 now;
+    /// without it the same test runs while the targets still serve another layout.
+    fn fit_to_form(
+        &self,
+        inner: &SwitchInner,
+        group: Option<&SwitchGroup>,
+        verified_tp1: bool,
+    ) -> Result<(), (String, Value)> {
+        let targets = self.targets(group);
         let floor = match group {
             Some(g) => self.width_floor_mib(g.size()),
             None => self.read_floor_mib(),
@@ -1440,16 +1453,17 @@ impl SwitchController {
             Ok(v) if v > 0 => v,
             _ => return Err(("memory".to_string(), json!({}))),
         };
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if targets
             .iter()
             .any(|b| inner.supported.get(&b.name).copied().flatten() != Some(true))
         {
             return Err(("unsupported".to_string(), json!({})));
         }
-        if targets.iter().any(|b| {
-            !inner.last_poll_ok.get(&b.name).copied().unwrap_or(false) || !self.box_open(&inner, b)
-        }) {
+        if verified_tp1
+            && targets.iter().any(|b| {
+                !inner.last_poll_ok.get(&b.name).copied().unwrap_or(false) || !self.box_open(inner, b)
+            })
+        {
             return Err(("state".to_string(), json!({})));
         }
         if targets.iter().any(|b| {
@@ -1944,8 +1958,12 @@ impl SwitchController {
                 targets
                     .iter()
                     .filter(|b| {
+                        let current = group.is_none() || inner.last_poll_ok.get(&b.name).copied().unwrap_or(false);
                         !inner.reports.get(&b.name).is_some_and(|r| {
-                            !r.quarantined
+                            let plain_tp1 = group.is_none() || (r.group.is_none() && r.role == "none");
+                            current
+                                && plain_tp1
+                                && !r.quarantined
                                 && r.mode == "tp1"
                                 && (r.state == "released" || r.state == "aborted")
                                 && r.n >= n

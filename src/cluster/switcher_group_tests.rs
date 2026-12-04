@@ -814,6 +814,46 @@ async fn f10_formation_counts_only_members_seen_formed_on_the_same_poll() {
 }
 
 #[tokio::test]
+async fn f6_healthy_pairs_keep_serving_when_the_wider_target_cannot_form() {
+    type Unfit = (&'static str, fn(&mut FakeBox));
+    let unfit: [Unfit; 2] = [("low memory", |b| b.room_mib = 100), ("clock skew", |b| b.skew_ms = 5_000)];
+    for (label, fault) in unfit {
+        let rig = Rig::with_pairs().await;
+        rig.with_box("S4", fault);
+        rig.settle(1).await;
+        assert_eq!(rig.formed(), pairs(1, 2), "{label}: T4 is wanted but S4 cannot join it");
+        assert_eq!(rig.sent_to(&NAMES), Vec::<String>::new(), "{label}");
+        assert_eq!(rig.admitted(), ["S1", "S3"], "{label}");
+    }
+}
+
+#[tokio::test]
+async fn f6_a_release_counts_only_a_current_report_of_plain_tp1() {
+    let rig = Rig::with_pairs().await;
+    rig.host.parked.lock().unwrap().insert("S4".to_string());
+    let gate = rig.fake.gate("S4", "tp1");
+    let tick = rig.spawn_tick();
+    gate.reached().await;
+
+    // S4 stops answering; all the router has for it is an older report that looks released.
+    rig.with_box("S4", |b| b.poll_status = Some(503));
+    {
+        let mut inner = rig.ctl.inner.lock().unwrap();
+        let cached = inner.reports.get_mut("S4").unwrap();
+        cached.mode = "tp1".to_string();
+        cached.state = "released".to_string();
+        cached.group = None;
+        cached.role = "none".to_string();
+    }
+    gate.open();
+    within(tick).await.unwrap();
+
+    assert!(rig.restart_ordered("studio4"), "an unanswered release is not a completed release");
+    assert!(!rig.ctl.admits("S4"));
+    assert!(rig.ctl.admits("S3"), "the leader answered and is plain TP1");
+}
+
+#[tokio::test]
 async fn f3_an_attempt_superseded_before_it_is_published_aborts_at_its_own_n() {
     type Change = (&'static str, fn(&Rig));
     let changes: [Change; 3] = [

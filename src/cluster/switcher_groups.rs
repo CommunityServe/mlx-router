@@ -16,6 +16,9 @@ struct GroupFacts {
     prompt: bool,
 }
 
+/// A group demand would pick that cannot form: `(group, reason, detail)`.
+type Unfit = (SwitchGroup, String, Value);
+
 /// Whether a group found at router start can be adopted.
 enum Adoption {
     /// Every member reports it on a current poll, at this attempt.
@@ -743,14 +746,35 @@ impl SwitchController {
 
     /// Groups the demand table wants now: the widest healthy, disjoint groups the sessions allow.
     fn demand_target(&self, borrows: &HashSet<String>) -> Vec<String> {
+        self.demand_plan(borrows).0
+    }
+
+    /// The demand target, plus each group demand would pick that cannot form on its members'
+    /// latest reports. Those are judged while the current layout still serves, so a healthy
+    /// layout is never released for a target that would then fail its preflight.
+    fn demand_plan(&self, borrows: &HashSet<String>) -> (Vec<String>, Vec<Unfit>) {
         let widest = widest_for(self.host.active_sessions());
+        let mut unfit: Vec<Unfit> = Vec::new();
         let mut eligible: Vec<&SwitchGroup> = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            self.groups
+            let healthy = self
+                .groups
                 .iter()
                 .filter(|g| g.size() <= widest)
-                .filter(|g| g.members.iter().all(|m| self.member_healthy(&inner, m)))
-                .collect()
+                .filter(|g| g.members.iter().all(|m| self.member_healthy(&inner, m)));
+            let mut fit = Vec::new();
+            for g in healthy {
+                let verdict = if inner.formed.contains_key(&g.name) {
+                    Ok(())
+                } else {
+                    self.fit_to_form(&inner, Some(g), false)
+                };
+                match verdict {
+                    Ok(()) => fit.push(g),
+                    Err((reason, extra)) => unfit.push((g.clone(), reason, extra)),
+                }
+            }
+            fit
         };
         eligible.retain(|g| {
             self.width_cap(g.size()).is_some()
@@ -765,7 +789,21 @@ impl SwitchController {
         }
         let mut names: Vec<String> = picked.iter().map(|g| g.name.clone()).collect();
         names.sort();
-        names
+        (names, unfit)
+    }
+
+    /// Log each unfit group once per backoff window, as a skipped formation.
+    fn report_unfit(&self, unfit: Vec<Unfit>) {
+        let now = (self.clock)();
+        for (g, reason, extra) in unfit {
+            let backing_off = {
+                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                now < inner.group_backoff.get(&g.name).copied().unwrap_or(0.0)
+            };
+            if !backing_off {
+                self.skip_form(&g, &reason, extra);
+            }
+        }
     }
 
     /// Safety and operator reasons that release a group without waiting for the hold.
@@ -795,7 +833,8 @@ impl SwitchController {
         self.sync_pin_state();
         let switch_on = self.switch_on();
         let borrows = read_all_borrows(&self.layout_dir);
-        let target = self.demand_target(&borrows);
+        let (target, unfit) = self.demand_plan(&borrows);
+        self.report_unfit(unfit);
         let now = (self.clock)();
         let (due, counter_ok) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
