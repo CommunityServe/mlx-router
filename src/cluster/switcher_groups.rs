@@ -497,23 +497,28 @@ impl SwitchController {
         scope
     }
 
-    /// Seconds a request may keep waiting, or `None` when nothing holds it.
-    fn member_wait_budget(&self, home: Option<&str>, prompt: bool) -> Option<f64> {
-        let (home_held, draining, any_reserved) = {
+    /// Seconds a request may keep waiting, or `None` when nothing holds it. Only a drain the
+    /// request itself waits on earns the long drain budget.
+    pub(super) fn member_wait_budget(&self, home: Option<&str>, prompt: bool) -> Option<f64> {
+        let (home_held, waits_on_drain, any_reserved) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                home.and_then(|h| inner.reserved.get(h))
-                    .is_some_and(|r| r.draining_since.is_none()),
-                inner.reserved.values().any(|r| r.draining_since.is_some()),
-                !inner.reserved.is_empty(),
-            )
+            let draining = |name: &String| inner.reserved.get(name).is_some_and(|r| r.draining_since.is_some());
+            let home_held = home
+                .and_then(|h| inner.reserved.get(h))
+                .is_some_and(|r| r.draining_since.is_none());
+            let waits_on_drain = match home.and_then(|h| self.formed_group_of(&inner, h)) {
+                _ if home_held => false,
+                Some((g, _)) => g.members.iter().any(draining),
+                None => inner.reserved.keys().any(draining),
+            };
+            (home_held, waits_on_drain, !inner.reserved.is_empty())
         };
         let held = home_held || (prompt && self.prompt_must_wait(home));
         let stranded = any_reserved && !self.backends.iter().any(|b| self.admits(&b.name));
         if !held && !stranded {
             return None;
         }
-        Some(if draining {
+        Some(if waits_on_drain {
             self.admission.down_drain_wait_s()
         } else {
             self.config.hold_max_s
@@ -933,9 +938,11 @@ impl SwitchController {
             }
         }
         self.cancel_unwanted_drains(&releases);
-        let legs_started = Instant::now();
+        let mut held_legs: Vec<(&SwitchGroup, HoldBudget)> = Vec::new();
         for (g, n, reason) in &releases {
-            self.release_group(g, *n, reason).await;
+            let budget = self.hold_budget();
+            self.release_group(g, *n, reason, &budget).await;
+            held_legs.push((g, budget));
         }
         if !due {
             return;
@@ -947,17 +954,39 @@ impl SwitchController {
             if self.form_blocker(g).is_some() {
                 continue;
             }
-            if !releases.is_empty() && !self.leg_fits(legs_started) {
-                break;
-            }
-            self.run_form(g).await;
+            let shared = held_legs
+                .iter()
+                .filter(|(released, _)| released.overlaps(g))
+                .map(|(_, budget)| *budget)
+                .min_by_key(HoldBudget::work_until);
+            self.run_form(g, shared).await;
         }
     }
 
-    /// A formation that follows a release in the same tick shares the request-hold budget.
-    fn leg_fits(&self, legs_started: Instant) -> bool {
-        let leg_s = self.tuning.drain_s + self.tuning.formation_deadline_ms as f64 / 1000.0;
-        legs_started.elapsed().as_secs_f64() + leg_s <= self.config.hold_max_s
+    /// Time set aside inside every hold for a rollback: the abort and the poll that confirms it.
+    fn cleanup_reserve(&self) -> Duration {
+        self.abort_timeout() + POLL_TIMEOUT
+    }
+
+    /// A hold that starts now. A formation that follows a release of the same members in one
+    /// tick works to the release's budget, so the two legs share one request hold.
+    fn hold_budget(&self) -> HoldBudget {
+        let hold = Duration::try_from_secs_f64(self.config.hold_max_s).unwrap_or(Duration::ZERO);
+        HoldBudget::starting_now(hold, self.cleanup_reserve())
+    }
+
+    /// False when the configured hold cannot contain one formation and its rollback.
+    fn hold_fits_a_formation(&self) -> bool {
+        self.config.hold_max_s > (self.cleanup_reserve() + self.formation_need()).as_secs_f64()
+    }
+
+    fn defer_form(&self, g: &SwitchGroup) {
+        self.host.log_event(json!({
+            "ts": unix_now_s(),
+            "event": "switch_deferred",
+            "group": g.name,
+            "reason": "budget",
+        }));
     }
 
     fn group_facts(&self, g: &SwitchGroup, borrows: &HashSet<String>) -> GroupFacts {
@@ -991,6 +1020,9 @@ impl SwitchController {
         }
         if self.group_pinned(inner, &g.name) {
             return Some("pinned");
+        }
+        if !self.hold_fits_a_formation() {
+            return Some("budget");
         }
         let now = (self.clock)();
         if now < inner.group_backoff.get(&g.name).copied().unwrap_or(0.0) {
@@ -1172,7 +1204,7 @@ impl SwitchController {
     }
 
     /// Release `g` back to verified TP1 at its own attempt `n`.
-    async fn release_group(&self, g: &SwitchGroup, n: u64, reason: &str) -> String {
+    async fn release_group(&self, g: &SwitchGroup, n: u64, reason: &str, budget: &HoldBudget) -> String {
         let held = match self.hold_for_release(g, n, reason) {
             Ok(held) => held,
             Err(waiting) => return waiting.to_string(),
@@ -1184,9 +1216,9 @@ impl SwitchController {
             return "skipped:empty".to_string();
         };
         let from = format!("tp{}", g.size());
-        let down = Duration::from_secs_f64(self.tuning.down_s.max(0.1));
+        let down = || Duration::from_secs_f64(self.tuning.down_s.max(0.1)).min(budget.left());
 
-        let (status, _) = self.command(leader, "tp1", Some(json!({"n": n})), down).await;
+        let (status, _) = self.command(leader, "tp1", Some(json!({"n": n})), down()).await;
         if status != 200 {
             self.forget_group(g, &g.members);
             self.abort_boxes(&targets, n, false).await;
@@ -1199,16 +1231,16 @@ impl SwitchController {
         }
 
         let release = json!({"n": n});
-        join_all(followers.iter().map(|b| self.command(b, "tp1", Some(release.clone()), down))).await;
-        let missing = self.await_released_of(Some(g), n).await;
-        for name in &missing {
-            let Some(b) = self.spec(name) else {
-                continue;
-            };
-            self.host.mark_backend_down(name);
-            let _ = self
-                .command(b, "abort", Some(json!({"n": n})), Duration::from_millis(500))
-                .await;
+        let follower_down = down();
+        join_all(followers.iter().map(|b| self.command(b, "tp1", Some(release.clone()), follower_down))).await;
+        let missing = self.await_released_of(Some(g), n, Some(budget)).await;
+        let stragglers: Vec<&BackendSpec> = missing.iter().filter_map(|name| self.spec(name)).collect();
+        for b in &stragglers {
+            self.host.mark_backend_down(&b.name);
+        }
+        let abort = json!({"n": n});
+        join_all(stragglers.iter().map(|b| self.command(b, "abort", Some(abort.clone()), STRAGGLER_ABORT_TIMEOUT))).await;
+        for b in &stragglers {
             self.order_restart(b, &format!("no released {n} report"), n);
         }
         let stale: Vec<String> = g
@@ -1238,10 +1270,11 @@ impl SwitchController {
     }
 
     /// One formation of `g` from verified TP1, retried once when a member has seen a newer attempt.
-    async fn run_form(&self, g: &SwitchGroup) -> String {
-        let mut out = self.form_once(g).await;
+    async fn run_form(&self, g: &SwitchGroup, shared: Option<HoldBudget>) -> String {
+        let mut budget = shared;
+        let mut out = self.form_once(g, &mut budget).await;
         if out == "stale" {
-            out = self.form_once(g).await;
+            out = self.form_once(g, &mut budget).await;
         }
         if out == "stale" {
             "failed:stale".to_string()
@@ -1281,7 +1314,7 @@ impl SwitchController {
         self.host.invalidate_prompt_credits(&followers);
     }
 
-    async fn form_once(&self, g: &SwitchGroup) -> String {
+    async fn form_once(&self, g: &SwitchGroup, shared: &mut Option<HoldBudget>) -> String {
         if let Err((reason, extra)) = self.preflight(Some(g)).await {
             self.skip_form(g, &reason, extra);
             return format!("skipped:{reason}");
@@ -1297,6 +1330,12 @@ impl SwitchController {
             self.host.preimport_from(leader, &followers, self.tuning.preimport_s).await
         };
 
+        let budget = *shared.get_or_insert_with(|| self.hold_budget());
+        let need = self.formation_need();
+        if budget.spare(need).is_zero() {
+            self.defer_form(g);
+            return DEFERRED_BUDGET.to_string();
+        }
         let Some(n) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).next_wire_n() else {
             return "skipped:counter".to_string();
         };
@@ -1310,14 +1349,17 @@ impl SwitchController {
         }
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).last_attempt = n;
 
-        self.quiesce_rdma(&targets).await;
-        let mut stood_down = self.stand_down_reason(g, true);
+        self.quiesce_rdma(&targets, self.quiesce_timeout().min(budget.spare(need))).await;
+        let out_of_time = || budget.spare(need).is_zero().then(|| DEFERRED_BUDGET.to_string());
+        let mut stood_down = self.stand_down_reason(g, true).or_else(out_of_time);
         let (mut ok, mut why, t1, per_box) = match stood_down {
             Some(_) => (false, String::new(), None, json!({})),
-            None => self.form_group(n, Some(g)).await,
+            None => self.form_group(n, Some(g), Some(&budget)).await,
         };
         if ok {
             stood_down = self.stand_down_reason(g, false);
+        } else if why == DEFERRED_BUDGET {
+            stood_down = Some(why.clone());
         }
         if let Some(reason) = &stood_down {
             ok = false;

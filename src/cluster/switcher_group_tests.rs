@@ -4,7 +4,7 @@
 use super::*;
 use crate::types::SwitchGroupConfig;
 use async_trait::async_trait;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use tempfile::TempDir;
 use tokio::sync::Semaphore;
 
@@ -1253,6 +1253,158 @@ async fn f7_failed_t4_after_pairs_release_reopens_verified_tp1_without_reforming
     assert_eq!(rig.blocker("T4"), json!("backoff"));
 }
 
+/// A two second hold on this rig: 0.7 s is set aside for a rollback, the rest is work time,
+/// and a formation needs 0.4 s of it.
+fn two_second_hold() -> SwitcherConfig {
+    SwitcherConfig {
+        hold_max_s: 2.0,
+        ..group_cfg()
+    }
+}
+
+#[tokio::test]
+async fn f7_a_formation_that_no_longer_fits_the_shared_hold_waits_for_the_next_tick() {
+    let rig = Rig::build(two_second_hold(), [1; 4], |_, _| {});
+    rig.settle(2).await;
+    assert_eq!(rig.formed(), pairs(1, 2));
+    rig.host.active.store(1, Ordering::Relaxed);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.clear_calls();
+
+    // P12's release takes a second. T4 needs P12's boxes, so it works to that hold.
+    let gate = rig.fake.gate("S1", "tp1");
+    let tick = rig.spawn_tick();
+    gate.reached().await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    gate.open();
+    within(tick).await.unwrap();
+
+    assert!(rig.formed().is_empty());
+    assert_eq!(rig.admitted(), NAMES, "every box reopened as verified TP1");
+    let sent = rig.sent_to(&NAMES);
+    assert!(sent.iter().all(|c| c.contains(":tp1:")), "only the releases went out: {sent:?}");
+    assert_eq!(rig.stat("/reserved"), json!([]));
+    assert_eq!(rig.stat("/failed"), json!(0), "a deferred leg is not a failure");
+    assert_eq!(rig.stat("/desired"), json!(["T4"]));
+    assert_eq!(rig.blocker("T4"), Value::Null, "nothing backs the group off");
+    let deferred = rig
+        .host
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"] == "switch_deferred" && e["group"] == "T4")
+        .count();
+    assert_eq!(deferred, 1);
+
+    // The next tick opens a hold of its own.
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("T4", 3));
+}
+
+#[tokio::test]
+async fn f7_a_slow_step_inside_the_hold_stands_the_formation_down_before_the_drain() {
+    let slow_once = Arc::new(AtomicBool::new(true));
+    let first_call = slow_once.clone();
+    let (ports, _) = quiesce_listeners_then(Arc::new(move || {
+        if first_call.swap(false, Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(1000));
+        }
+    }))
+    .await;
+    let rig = Rig::build(two_second_hold(), ports, |_, _| {});
+    rig.host.active.store(1, Ordering::Relaxed);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+
+    assert!(rig.formed().is_empty());
+    assert_eq!(
+        rig.sent_to(&NAMES),
+        ["S1:abort:1", "S2:abort:1", "S3:abort:1", "S4:abort:1"],
+        "quiesce used up the time the formation needed, so no drain was sent"
+    );
+    assert_eq!(rig.admitted(), NAMES);
+    assert_eq!(rig.stat("/reserved"), json!([]));
+    assert_eq!(rig.stat("/failed"), json!(0));
+    assert_eq!(rig.blocker("T4"), Value::Null);
+
+    rig.clear_calls();
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("T4", 2));
+
+    // A drain that answers late leaves no room for the formation deadline: form is never sent.
+    let rig = Rig::build(two_second_hold(), [1; 4], |_, _| {});
+    rig.host.active.store(1, Ordering::Relaxed);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    let gate = rig.fake.gate("S1", "drain");
+    let tick = rig.spawn_tick();
+    gate.reached().await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    gate.open();
+    within(tick).await.unwrap();
+    let sent = rig.sent_to(&NAMES);
+    assert!(!sent.iter().any(|c| c.contains(":form:") || c.contains(":join:")), "{sent:?}");
+    assert_eq!(sent.iter().filter(|c| c.contains(":abort:1")).count(), 4, "{sent:?}");
+    assert!(rig.formed().is_empty());
+    assert_eq!(rig.admitted(), NAMES);
+    assert_eq!(rig.stat("/failed"), json!(0));
+}
+
+#[tokio::test]
+async fn f7_a_hold_too_short_for_one_formation_blocks_it_by_name() {
+    let mut cfg = group_cfg();
+    cfg.hold_max_s = 1.0;
+    let rig = Rig::build(cfg, [1; 4], |_, _| {});
+    rig.settle(2).await;
+    assert!(rig.formed().is_empty());
+    assert!(rig.calls().is_empty());
+    assert_eq!(rig.blocker("P12"), json!("budget"));
+}
+
+#[tokio::test]
+async fn f16_a_drain_on_another_pair_does_not_stretch_a_hold_on_this_one() {
+    let rig = Rig::new();
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P12", 1));
+
+    // P12 must release for a borrow but is mid-stream, so it drains. P34 starts to form.
+    rig.host.inflight.lock().unwrap().remove("S3");
+    rig.host.inflight.lock().unwrap().insert("S1".to_string(), 1);
+    rig.host.parked.lock().unwrap().insert("S2".to_string());
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    let gate = rig.fake.gate("S3", "form");
+    let tick = rig.spawn_tick();
+    gate.reached().await;
+    assert_eq!(rig.formed(), only("P12", 1), "P12 is still draining");
+
+    let drain_wait = rig.ctl.admission.down_drain_wait_s();
+    assert!(drain_wait > 4.5);
+    assert_eq!(
+        rig.ctl.member_wait_budget(Some("S3"), false),
+        Some(4.5),
+        "S3 is held for P34's own formation"
+    );
+    assert_eq!(
+        rig.ctl.member_wait_budget(Some("S1"), true),
+        Some(drain_wait),
+        "a TP1-only request for S1 waits out its own group's drain"
+    );
+    gate.open();
+    within(tick).await.unwrap();
+
+    // P34 serves now. A TP1-only request for S3 waits on P34, which is not the pair draining.
+    assert_eq!(rig.formed(), pairs(1, 2));
+    assert_eq!(rig.ctl.member_wait_budget(Some("S3"), true), Some(4.5));
+}
+
 #[tokio::test]
 async fn f9_stale_watcher_and_stale_abort_cannot_reach_a_newer_group() {
     let rig = Rig::with_pairs().await;
@@ -1606,8 +1758,9 @@ async fn f15_failed_cleanup_quarantines_the_member_and_orders_a_restart() {
 
 #[tokio::test]
 async fn f16_cancelled_timed_out_and_dropped_holds_release_exactly_once() {
+    // The shortest hold that still contains one formation and its rollback on this rig.
     let mut cfg = group_cfg();
-    cfg.hold_max_s = 0.3;
+    cfg.hold_max_s = 1.3;
     let rig = Rig::build(cfg, [1; 4], |_, _| {});
     rig.host.active.store(1, Ordering::Relaxed);
     rig.tick().await;
@@ -1628,7 +1781,7 @@ async fn f16_cancelled_timed_out_and_dropped_holds_release_exactly_once() {
 
     // Timeout during the hold: the request stops waiting after hold_max_s.
     let timed_out = within(rig.spawn_wait(None, None, None)).await.unwrap();
-    assert!(timed_out.as_ref().is_ok_and(|ms| *ms >= 250), "{timed_out:?}");
+    assert!(timed_out.as_ref().is_ok_and(|ms| (1250..2500).contains(ms)), "{timed_out:?}");
     assert_eq!(rig.stat("/member_waiters"), json!(0));
 
     // Normal completion wakes the waiter and clears the reservation.

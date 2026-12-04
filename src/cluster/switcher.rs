@@ -30,6 +30,40 @@ pub const TP4_DEFAULT_FLOOR_MIB: u64 = 16384;
 pub const FORMATION_DEADLINE_MS: u64 = 1900;
 /// Poll grace added past formation epoch deadline (seconds).
 pub const FORMATION_POLL_GRACE_S: f64 = 0.1;
+/// Time a drain command may take to answer after its wait window closes.
+const DRAIN_RESPONSE_MARGIN: Duration = Duration::from_millis(500);
+/// Outcome of a formation leg that did not fit the hold its members share.
+pub(crate) const DEFERRED_BUDGET: &str = "deferred:budget";
+const POLL_TIMEOUT: Duration = Duration::from_millis(500);
+const STRAGGLER_ABORT_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// The instant by which members held for a transition must be serving again or be in
+/// rollback. Every leg that holds the same members shares it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HoldBudget {
+    work_until: Instant,
+}
+
+impl HoldBudget {
+    pub(crate) fn starting_now(hold: Duration, cleanup: Duration) -> Self {
+        Self {
+            work_until: Instant::now() + hold.saturating_sub(cleanup),
+        }
+    }
+
+    pub(crate) fn work_until(&self) -> Instant {
+        self.work_until
+    }
+
+    pub(crate) fn left(&self) -> Duration {
+        self.work_until.saturating_duration_since(Instant::now())
+    }
+
+    /// Time left once `need` is set aside for a later step.
+    pub(crate) fn spare(&self, need: Duration) -> Duration {
+        self.left().saturating_sub(need)
+    }
+}
 
 const OK_STATES: [&str; 3] = ["idle", "released", "aborted"];
 const TRANSIENT_STATES: [&str; 4] = ["draining", "forming", "aborting", "releasing"];
@@ -808,7 +842,7 @@ impl SwitchController {
                 "GET",
                 "/v1/internal/mode",
                 None,
-                Duration::from_millis(500),
+                POLL_TIMEOUT,
             )
             .await;
         let recv = unix_now_s();
@@ -947,11 +981,32 @@ impl SwitchController {
     ///
     /// Best-effort: `404` / `501` / errors on unmodified `mlx-serve` are ignored.
     async fn quiesce_rdma_all(&self) {
-        self.quiesce_rdma(&self.backends).await;
+        self.quiesce_rdma(&self.backends, self.quiesce_timeout()).await;
     }
 
-    async fn quiesce_rdma(&self, targets: &[BackendSpec]) {
-        let timeout = Duration::from_secs_f64(self.tuning.drain_s.clamp(0.1, 2.0));
+    fn quiesce_timeout(&self) -> Duration {
+        Duration::from_secs_f64(self.tuning.drain_s.clamp(0.1, 2.0))
+    }
+
+    fn abort_timeout(&self) -> Duration {
+        Duration::from_secs_f64(self.tuning.drain_s.max(0.1))
+    }
+
+    /// Time a formation needs from `form` to its last formed poll.
+    fn formation_need(&self) -> Duration {
+        Duration::from_millis(self.tuning.formation_deadline_ms) + Duration::from_secs_f64(FORMATION_POLL_GRACE_S)
+    }
+
+    /// Poll the targets, giving up at `limit` when the caller works to an absolute deadline.
+    async fn poll_targets_until(&self, group: Option<&SwitchGroup>, limit: Option<Instant>) {
+        let Some(limit) = limit else {
+            return self.poll_targets(group).await;
+        };
+        let left = limit.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+        let _ = tokio::time::timeout(left, self.poll_targets(group)).await;
+    }
+
+    async fn quiesce_rdma(&self, targets: &[BackendSpec], timeout: Duration) {
         let futs = targets.iter().map(|b| async move {
             let (status, _val, _err) = crate::cluster::internal::http_json_request(
                 &b.addr(),
@@ -1227,7 +1282,7 @@ impl SwitchController {
                 })
                 .collect()
         };
-        let timeout = Duration::from_secs_f64(self.tuning.drain_s.max(0.1));
+        let timeout = self.abort_timeout();
         let futs = targets
             .into_iter()
             .map(|(b, use_n)| async move { self.command(&b, "abort", Some(json!({"n": use_n})), timeout).await });
@@ -1599,7 +1654,7 @@ impl SwitchController {
         // Carbon finding #4: quiesce persistent RDMA QPs AFTER begin_hold_if_idle and BEFORE drain/form.
         self.quiesce_rdma_all().await;
 
-        let (mut ok, mut why, t1, per_box) = self.form_group(n, None).await;
+        let (mut ok, mut why, t1, per_box) = self.form_group(n, None, None).await;
 
         if ok {
             // Re-verify generation/epoch before committing TP4 layout.
@@ -1641,14 +1696,25 @@ impl SwitchController {
     }
 
     /// Drain, form and verify attempt `n`: all backends as TP4, or `group`'s members when given.
-    async fn form_group(&self, n: u64, group: Option<&SwitchGroup>) -> (bool, String, Option<f64>, Value) {
+    /// Drain the targets and form them. With a `budget`, the drain takes only the time the
+    /// hold has to spare ahead of the formation, and a formation that no longer fits is not sent.
+    async fn form_group(
+        &self,
+        n: u64,
+        group: Option<&SwitchGroup>,
+        budget: Option<&HoldBudget>,
+    ) -> (bool, String, Option<f64>, Value) {
         let targets = self.targets(group);
         let verb = if group.is_some() { "form" } else { "tp4" };
         let mut per_box = serde_json::Map::new();
-        let deadline_ms =
-            (unix_now_s() * 1000.0) as u64 + ((self.tuning.drain_s * 1000.0) as u64).max(1);
-        let wait_ms = ((self.tuning.drain_s * 1000.0) as u64).min(1000);
-        let drain_timeout = Duration::from_secs_f64((self.tuning.drain_s + 0.5).max(0.2));
+        let need = self.formation_need();
+        let spare = |want: Duration| budget.map_or(want, |b| want.min(b.spare(need)));
+        let drain_timeout = spare(Duration::from_secs_f64((self.tuning.drain_s + 0.5).max(0.2)));
+        let drain_window = spare(Duration::from_secs_f64(self.tuning.drain_s.max(0.0)))
+            .min(drain_timeout.saturating_sub(DRAIN_RESPONSE_MARGIN));
+        let window_ms = drain_window.as_millis() as u64;
+        let deadline_ms = (unix_now_s() * 1000.0) as u64 + window_ms.max(1);
+        let wait_ms = window_ms.min(1000);
 
         let drain_futs = targets.iter().map(|b| {
             let payload = json!({"n": n, "deadline_ms": deadline_ms, "wait_ms": wait_ms});
@@ -1690,6 +1756,10 @@ impl SwitchController {
                 None,
                 Value::Object(per_box),
             );
+        }
+
+        if budget.is_some_and(|b| b.left() < need) {
+            return (false, DEFERRED_BUDGET.to_string(), None, Value::Object(per_box));
         }
 
         let t1 = unix_now_s();
@@ -1771,7 +1841,7 @@ impl SwitchController {
 
         // Await formed across all backends (verifying roles, non-quarantined, and fresh polls).
         loop {
-            self.poll_targets(group).await;
+            self.poll_targets_until(group, budget.map(|_| poll_deadline)).await;
             let formed = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let fault = match group {
@@ -1977,15 +2047,21 @@ impl SwitchController {
     }
 
     async fn await_released(&self, n: u64) -> Vec<String> {
-        self.await_released_of(None, n).await
+        self.await_released_of(None, n, None).await
     }
 
     /// Names that have not reported a verified TP1 release of attempt `n` within `down_s`.
-    async fn await_released_of(&self, group: Option<&SwitchGroup>, n: u64) -> Vec<String> {
+    async fn await_released_of(
+        &self,
+        group: Option<&SwitchGroup>,
+        n: u64,
+        budget: Option<&HoldBudget>,
+    ) -> Vec<String> {
         let targets = self.targets(group);
-        let deadline = Instant::now() + Duration::from_secs_f64(self.tuning.down_s.max(0.1));
+        let own_deadline = Instant::now() + Duration::from_secs_f64(self.tuning.down_s.max(0.1));
+        let deadline = budget.map_or(own_deadline, |b| own_deadline.min(b.work_until()));
         loop {
-            self.poll_targets(group).await;
+            self.poll_targets_until(group, budget.map(|_| deadline)).await;
             let missing: Vec<String> = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 targets
