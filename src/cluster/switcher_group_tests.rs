@@ -1592,7 +1592,7 @@ async fn f13_prompt_cap_uses_the_candidate_leader_and_cannot_be_bypassed() {
     assert_eq!(rig.ctl.candidate_leader(Some("S4")), "S3");
     assert_eq!(rig.ctl.candidate_leader(Some("S3")), "S3");
     assert_eq!(rig.ctl.candidate_leader(Some("S2")), "S1");
-    assert_eq!(rig.ctl.prompt_limit_for(Some("S4")), Some(2000));
+    assert_eq!(rig.ctl.prompt_limit_for(Some("S4")), Ok(Some(2000)));
     // The home's leader is judged on the uncached estimate, every other leader on the full prompt.
     assert_eq!(rig.ctl.barred_leaders(Some("S4"), 6000, 1500, false), ["S1"]);
     assert_eq!(rig.ctl.barred_leaders(Some("S4"), 6000, 2500, false), ["S1", "S3"]);
@@ -1603,7 +1603,7 @@ async fn f13_prompt_cap_uses_the_candidate_leader_and_cannot_be_bypassed() {
     rig.settle(1).await;
     assert_eq!(rig.formed(), only("T4", 3));
     assert_eq!(rig.ctl.candidate_leader(Some("S4")), "S1");
-    assert_eq!(rig.ctl.prompt_limit_for(Some("S3")), Some(1000));
+    assert_eq!(rig.ctl.prompt_limit_for(Some("S3")), Ok(Some(1000)));
 
     // A missing or malformed cap disables automatic formation for that width only.
     for bad in [None, Some("lots\n")] {
@@ -1623,9 +1623,8 @@ async fn f13_prompt_cap_uses_the_candidate_leader_and_cannot_be_bypassed() {
     // A formed group that loses its cap fails closed and takes the release path.
     let rig = Rig::with_pairs().await;
     std::fs::remove_file(rig.dir.path().join("tp2.max_prompt_tokens")).unwrap();
-    let limit = rig.ctl.prompt_limit_for(Some("S3"));
-    assert_eq!(limit, Some(0));
-    assert!(rig.ctl.tp1_only_reason(1, limit).is_some());
+    assert_eq!(rig.ctl.prompt_limit_for(Some("S3")), Err("prompt_cap_missing"));
+    assert_eq!(rig.ctl.prompt_limit_for(None), Err("prompt_cap_missing"));
     // Even a fully cached prompt has no cap to pass: it runs as TP1 and no formed leader takes it.
     assert_eq!(rig.ctl.prompt_reason_for(Some("S3"), 0).as_deref(), Some("prompt_cap_missing"));
     assert_eq!(rig.ctl.prompt_reason_for(None, 0).as_deref(), Some("prompt_cap_missing"));

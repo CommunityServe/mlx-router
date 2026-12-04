@@ -7,6 +7,7 @@ use tokio::sync::oneshot;
 
 /// How often a held request re-checks its hold when no wake-up arrives.
 const MEMBER_WAIT_POLL_S: f64 = 0.05;
+const PROMPT_CAP_MISSING: &str = "prompt_cap_missing";
 
 /// Host facts about one group, gathered before `inner` is locked.
 struct GroupFacts {
@@ -344,42 +345,31 @@ impl SwitchController {
             .map_or_else(|| self.leader_name.clone(), |g| g.leader().to_string())
     }
 
-    /// Prompt cap for a request homed on `home`. A formed group without a valid cap answers 0.
-    pub fn prompt_limit_for(&self, home: Option<&str>) -> Option<usize> {
+    /// Prompt cap for a request homed on `home`. `Err` when a formed group the request could
+    /// reach has no valid cap: there is nothing to judge the prompt against.
+    pub fn prompt_limit_for(&self, home: Option<&str>) -> Result<Option<usize>, &'static str> {
         if !self.grouped() {
-            return self.prompt_limit();
+            return Ok(self.prompt_limit());
         }
         let formed = self.formed_snapshot();
-        if let Some((g, _)) = home.and_then(|h| formed.iter().find(|(g, _)| g.contains(h))) {
-            return Some(self.closed_cap(g));
-        }
-        if !formed.is_empty() {
-            return formed.iter().map(|(g, _)| self.closed_cap(g)).min();
-        }
-        self.groups.iter().filter_map(|g| self.width_cap(g.size())).min()
-    }
-
-    fn closed_cap(&self, g: &SwitchGroup) -> usize {
-        self.width_cap(g.size()).unwrap_or(0)
-    }
-
-    /// Why a request homed on `home` must run as TP1. A formed group without a valid cap has
-    /// nothing to judge a prompt against, so it refuses even a fully cached one.
-    pub fn prompt_reason_for(&self, home: Option<&str>, uncached_tokens: usize) -> Option<String> {
-        if !self.grouped() {
-            return self.tp1_only_reason(uncached_tokens, self.prompt_limit());
-        }
-        let formed = self.formed_snapshot();
-        let home_group = home.and_then(|h| formed.iter().find(|(g, _)| g.contains(h)));
-        let uncapped = |g: &SwitchGroup| self.width_cap(g.size()).is_none();
-        let cap_missing = match home_group {
-            Some((g, _)) => uncapped(g),
-            None => formed.iter().any(|(g, _)| uncapped(g)),
+        let reachable: Vec<&SwitchGroup> = match home.and_then(|h| formed.iter().find(|(g, _)| g.contains(h))) {
+            Some((g, _)) => vec![g],
+            None => formed.iter().map(|(g, _)| g).collect(),
         };
-        if cap_missing {
-            return Some("prompt_cap_missing".to_string());
+        if reachable.is_empty() {
+            return Ok(self.groups.iter().filter_map(|g| self.width_cap(g.size())).min());
         }
-        self.tp1_only_reason(uncached_tokens, self.prompt_limit_for(home))
+        let caps: Option<Vec<usize>> = reachable.iter().map(|g| self.width_cap(g.size())).collect();
+        caps.map(|caps| caps.into_iter().min()).ok_or(PROMPT_CAP_MISSING)
+    }
+
+    /// Why a request homed on `home` must run as TP1. A formed group without a valid cap
+    /// refuses even a fully cached prompt.
+    pub fn prompt_reason_for(&self, home: Option<&str>, uncached_tokens: usize) -> Option<String> {
+        match self.prompt_limit_for(home) {
+            Ok(limit) => self.tp1_only_reason(uncached_tokens, limit),
+            Err(missing) => Some(missing.to_string()),
+        }
     }
 
     /// Leaders of formed groups that must not take this request. The group holding `home`
