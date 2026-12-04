@@ -1350,7 +1350,7 @@ impl SwitchController {
     pub async fn leader_stalled_async(&self, reason: &str) {
         if self.grouped() {
             if let Some(StallScope::Group { name, n }) = self.stall_scope(&self.leader_name) {
-                let _ = self.group_stalled(&self.leader_name, &name, n, reason).await;
+                let _ = self.group_stalled(&self.leader_name, &name, n, reason, || {}).await;
             }
             return;
         }

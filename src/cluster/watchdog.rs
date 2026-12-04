@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use crate::cluster::internal::{http_json_request};
 #[cfg(test)]
 use crate::cluster::internal::http_json_on_io;
-use crate::cluster::switcher::{default_clock, write_atomic_if_absent, Clock, SwitchController};
+use crate::cluster::switcher::{default_clock, write_atomic_if_absent, Clock, StallScope, SwitchController};
 use crate::types::{unix_now_s, BackendSpec, RawProgressCounters, SamplerApi, WatchdogConfig};
 
 /// Host callbacks decoupling `ProgressWatchdog` from `RouterCore`.
@@ -32,12 +32,14 @@ pub struct DefaultWatchdogHost;
 
 impl WatchdogHost for DefaultWatchdogHost {}
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct SeenProgress {
     progress_sum: u64,
     last_sampler_fetched_at: Option<f64>,
     last_sampler_seen_at: Option<f64>,
     stall_since: f64,
+    /// What the backend led when this history began. A stall is timed within one scope only.
+    scope: Option<StallScope>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -254,10 +256,26 @@ impl ProgressWatchdog {
         }
     }
 
-    fn evaluate_stall(&self, backend_name: &str, sample: SampledProgress, now: f64) -> bool {
+    /// What a stall of `b` would take down right now.
+    fn scope_of(&self, b: &BackendSpec) -> Option<StallScope> {
+        self.switcher.as_ref().and_then(|sw| sw.stall_scope(&b.name))
+    }
+
+    fn forget(&self, backend_name: &str) {
+        self.seen.lock().unwrap_or_else(|e| e.into_inner()).remove(backend_name);
+    }
+
+    fn evaluate_stall(
+        &self,
+        backend_name: &str,
+        sample: SampledProgress,
+        now: f64,
+        scope: &Option<StallScope>,
+    ) -> bool {
         let c = sample.counters;
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(last) = seen.get_mut(backend_name) else {
+        let same_scope = seen.get(backend_name).is_some_and(|last| last.scope == *scope);
+        if !same_scope {
             seen.insert(
                 backend_name.to_string(),
                 SeenProgress {
@@ -265,8 +283,12 @@ impl ProgressWatchdog {
                     last_sampler_fetched_at: (!sample.from_http).then_some(c.fetched_at),
                     last_sampler_seen_at: (!sample.from_http).then_some(now),
                     stall_since: now,
+                    scope: scope.clone(),
                 },
             );
+            return false;
+        }
+        let Some(last) = seen.get_mut(backend_name) else {
             return false;
         };
 
@@ -331,72 +353,80 @@ impl ProgressWatchdog {
         }
     }
 
+    fn record_stall(&self, b: &BackendSpec, counters: RawProgressCounters) {
+        self.stalls.fetch_add(1, Ordering::Relaxed);
+        self.host.mark_down(&b.name);
+        self.host.invalidate_prompt_credit(&b.name);
+        self.host.log_event(json!({
+            "ts": unix_now_s(),
+            "event": "progress_stall",
+            "level": "error",
+            "group": b.name,
+            "box": self.box_of(b),
+            "inflight": counters.inflight,
+            "prefilling": counters.prefilling,
+            "progress_sum": counters.progress_sum,
+        }));
+    }
+
+    fn restarts_ordered_by(sw: &SwitchController) -> u64 {
+        sw.stats().get("restarts_ordered").and_then(|v| v.as_u64()).unwrap_or(0)
+    }
+
     /// Run a single watchdog check across all backends, returning names of stalled backends.
+    /// A stall is timed and acted on within one layout scope: the scope is read before the
+    /// sample, a sample taken across a layout change is dropped, and the backend is marked
+    /// down only once the controller confirms the stall belongs to the layout that still stands.
     pub async fn check_once(&self) -> Vec<String> {
         let mut stalled = Vec::new();
         for b in &self.backends {
             let now = (self.clock)();
+            let scope = self.scope_of(b);
             let Some(sample) = self.sample_backend(b, now).await else {
                 continue;
             };
-            let counters = sample.counters;
-            if !self.evaluate_stall(&b.name, sample, now) {
+            if self.scope_of(b) != scope {
+                self.forget(&b.name);
                 continue;
             }
-            stalled.push(b.name.clone());
-            self.stalls.fetch_add(1, Ordering::Relaxed);
-            self.host.mark_down(&b.name);
-            self.host.invalidate_prompt_credit(&b.name);
-            let box_name = self.box_of(b);
-            self.host.log_event(json!({
-                "ts": unix_now_s(),
-                "event": "progress_stall",
-                "level": "error",
-                "group": b.name,
-                "box": box_name,
-                "inflight": counters.inflight,
-                "prefilling": counters.prefilling,
-                "progress_sum": counters.progress_sum,
-            }));
-
+            let counters = sample.counters;
+            if !self.evaluate_stall(&b.name, sample, now, &scope) {
+                continue;
+            }
             let n = self
                 .switcher
                 .as_ref()
                 .map(|sw| sw.layout_mode_n().1)
                 .unwrap_or(0);
 
-            if let Some(sw) = &self.switcher {
-                if let Some(scope) = sw.stall_scope(&b.name) {
-                    self.leader_stalls.fetch_add(1, Ordering::Relaxed);
-                    // Do NOT write restart.<box> before leader_stalled_async: in TP4 mode,
-                    // SwitchController::order_restart writes it atomically and increments restarts_ordered.
-                    let before = sw
-                        .stats()
-                        .get("restarts_ordered")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    if !sw.member_stalled_async(&b.name, scope, "progress stalled").await {
-                        // The group was replaced while this report waited: the box has drained
-                        // and re-formed since, so restarting it would take down a healthy group.
-                        continue;
-                    }
-                    self.host.on_leader_stalled("progress stalled");
-                    let after = sw
-                        .stats()
-                        .get("restarts_ordered")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
-                    let ordered_by_sw = after.saturating_sub(before);
-                    if ordered_by_sw > 0 {
-                        self.restarts.fetch_add(ordered_by_sw, Ordering::Relaxed);
-                    } else {
-                        // In TP1 mode leader_stalled_async returns early without writing restart.<box>.
-                        self.write_restart_marker(b, n);
-                    }
-                    continue;
-                }
+            let Some((sw, scope)) = self.switcher.as_ref().zip(scope) else {
+                self.record_stall(b, counters);
+                stalled.push(b.name.clone());
+                self.write_restart_marker(b, n);
+                continue;
+            };
+            // Do NOT write restart.<box> before the controller hears of the stall: in TP4 mode,
+            // SwitchController::order_restart writes it atomically and increments restarts_ordered.
+            let before = Self::restarts_ordered_by(sw);
+            let owned = sw
+                .member_stalled_async(&b.name, scope, "progress stalled", || self.record_stall(b, counters))
+                .await;
+            if !owned {
+                // The group was replaced while this report waited: the box has drained and
+                // re-formed since, so nothing here describes the layout that stands.
+                self.forget(&b.name);
+                continue;
             }
-            self.write_restart_marker(b, n);
+            stalled.push(b.name.clone());
+            self.leader_stalls.fetch_add(1, Ordering::Relaxed);
+            self.host.on_leader_stalled("progress stalled");
+            let ordered_by_sw = Self::restarts_ordered_by(sw).saturating_sub(before);
+            if ordered_by_sw > 0 {
+                self.restarts.fetch_add(ordered_by_sw, Ordering::Relaxed);
+            } else {
+                // In TP1 mode leader_stalled_async returns early without writing restart.<box>.
+                self.write_restart_marker(b, n);
+            }
         }
         stalled
     }

@@ -643,19 +643,35 @@ impl SwitchController {
     /// Notify the controller that `backend_name` stopped making progress (`ProgressWatchdog`).
     /// `scope` is what the caller saw the stall take down, read before it waited on anything.
     /// Returns false when the layout changed while the report waited, so the evidence is stale.
-    pub async fn member_stalled_async(&self, backend_name: &str, scope: StallScope, reason: &str) -> bool {
+    /// `on_owned` runs once the stall is known to belong to the layout that still stands, before
+    /// anything is torn down: the caller's own side effects go there.
+    pub async fn member_stalled_async(
+        &self,
+        backend_name: &str,
+        scope: StallScope,
+        reason: &str,
+        on_owned: impl FnOnce() + Send,
+    ) -> bool {
         match scope {
             StallScope::Leader => {
+                on_owned();
                 self.leader_stalled_async(reason).await;
                 true
             }
-            StallScope::Group { name, n } => self.group_stalled(backend_name, &name, n, reason).await,
+            StallScope::Group { name, n } => self.group_stalled(backend_name, &name, n, reason, on_owned).await,
         }
     }
 
     /// Restart the stalled leader and tear its group down, but only while the group still
     /// stands at the attempt the stall was observed on.
-    pub(super) async fn group_stalled(&self, backend_name: &str, group: &str, n: u64, reason: &str) -> bool {
+    pub(super) async fn group_stalled(
+        &self,
+        backend_name: &str,
+        group: &str,
+        n: u64,
+        reason: &str,
+        on_owned: impl FnOnce() + Send,
+    ) -> bool {
         let _guard = self.tick_lock.lock().await;
         let Some(g) = self.group(group).filter(|g| g.leader() == backend_name) else {
             return false;
@@ -664,6 +680,7 @@ impl SwitchController {
         if !owned {
             return false;
         }
+        on_owned();
         if let Some(leader) = self.spec(backend_name) {
             self.order_restart(leader, &format!("leader_stall: {reason}"), n);
         }

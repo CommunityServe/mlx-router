@@ -1083,7 +1083,7 @@ async fn f5_leader_death_or_wedge_never_routes_the_follower() {
     let observed = rig.ctl.stall_scope("S3").expect("S3 leads a formed pair");
     assert_eq!(observed, StallScope::Group { name: "P34".to_string(), n: 2 });
     assert_eq!(rig.ctl.stall_scope("S4"), None, "a stalled follower takes no group down");
-    assert!(rig.ctl.member_stalled_async("S3", observed, "progress stalled").await);
+    assert!(rig.ctl.member_stalled_async("S3", observed, "progress stalled", || {}).await);
     assert!(rig.restart_ordered("studio3"));
     assert_eq!(rig.formed(), only("P12", 1));
     assert_eq!(rig.sent_to(&["S3", "S4"]), ["S3:abort:2", "S4:abort:2"]);
@@ -1092,13 +1092,30 @@ async fn f5_leader_death_or_wedge_never_routes_the_follower() {
 
     // A stall reported for an attempt that is gone tears nothing down.
     let stale = StallScope::Group { name: "P12".to_string(), n: 7 };
-    assert!(!rig.ctl.member_stalled_async("S1", stale, "progress stalled").await);
+    let acted = AtomicBool::new(false);
+    let mark = || acted.store(true, Ordering::Relaxed);
+    assert!(!rig.ctl.member_stalled_async("S1", stale, "progress stalled", mark).await);
+    assert!(!acted.load(Ordering::Relaxed), "a stale stall runs none of the caller's side effects");
     assert_eq!(rig.formed(), only("P12", 1));
     assert!(!rig.restart_ordered("studio1"));
 }
 
+type MidSample = Box<dyn Fn() + Send + Sync>;
+
+/// A backend with one request in flight whose progress counter never moves.
 struct StuckSampler {
     now: Arc<Mutex<f64>>,
+    /// Runs while a sample is being taken, to change the layout under it.
+    mid_sample: Mutex<Option<MidSample>>,
+}
+
+impl StuckSampler {
+    fn new(rig: &Rig) -> Arc<Self> {
+        Arc::new(Self {
+            now: rig.now.clone(),
+            mid_sample: Mutex::new(None),
+        })
+    }
 }
 
 impl crate::types::SamplerApi for StuckSampler {
@@ -1109,6 +1126,9 @@ impl crate::types::SamplerApi for StuckSampler {
         None
     }
     fn raw_progress(&self, _backend_name: &str) -> Option<crate::types::RawProgressCounters> {
+        if let Some(change_layout) = self.mid_sample.lock().unwrap().take() {
+            change_layout();
+        }
         Some(crate::types::RawProgressCounters {
             fetched_at: *self.now.lock().unwrap(),
             inflight: 1,
@@ -1118,11 +1138,29 @@ impl crate::types::SamplerApi for StuckSampler {
     }
 }
 
-#[tokio::test]
-async fn f9_a_watchdog_stall_seen_on_p12_cannot_retire_the_t4_that_replaced_it() {
-    use crate::cluster::watchdog::{DefaultWatchdogHost, ProgressWatchdog};
+#[derive(Default)]
+struct WatchdogEffects {
+    marked_down: Mutex<Vec<String>>,
+}
 
-    let rig = Rig::with_pairs().await;
+impl crate::cluster::watchdog::WatchdogHost for WatchdogEffects {
+    fn mark_down(&self, backend_name: &str) {
+        self.marked_down.lock().unwrap().push(backend_name.to_string());
+    }
+    fn log_event(&self, _event: Value) {}
+}
+
+impl WatchdogEffects {
+    fn marked_down(&self) -> Vec<String> {
+        self.marked_down.lock().unwrap().clone()
+    }
+}
+
+/// The real watchdog over S1, with a 120 s stall limit on the rig's clock.
+fn watchdog_on_s1(
+    rig: &Rig,
+    sampler: Arc<StuckSampler>,
+) -> (Arc<crate::cluster::watchdog::ProgressWatchdog>, Arc<WatchdogEffects>) {
     let s1 = BackendSpec {
         name: "S1".to_string(),
         url: "http://127.0.0.1:1".to_string(),
@@ -1133,25 +1171,31 @@ async fn f9_a_watchdog_stall_seen_on_p12_cannot_retire_the_t4_that_replaced_it()
         mem_total_gb: Some(512.0),
     };
     let clock_now = rig.now.clone();
-    let wd = Arc::new(
-        ProgressWatchdog::new(
-            vec![s1],
-            rig.dir.path(),
-            BTreeMap::new(),
-            crate::types::WatchdogConfig {
-                enabled: true,
-                poll_s: 5.0,
-                stall_s: 120.0,
-                prefill_stall_s: 300.0,
-            },
-            Some(Arc::new(StuckSampler { now: rig.now.clone() })),
-            Some(rig.ctl.clone()),
-            Arc::new(DefaultWatchdogHost),
-            None,
-        )
-        .with_clock(Arc::new(move || *clock_now.lock().unwrap()))
-        .with_http_fallback(false),
-    );
+    let effects = Arc::new(WatchdogEffects::default());
+    let wd = crate::cluster::watchdog::ProgressWatchdog::new(
+        vec![s1],
+        rig.dir.path(),
+        BTreeMap::new(),
+        crate::types::WatchdogConfig {
+            enabled: true,
+            poll_s: 5.0,
+            stall_s: 120.0,
+            prefill_stall_s: 300.0,
+        },
+        Some(sampler),
+        Some(rig.ctl.clone()),
+        effects.clone(),
+        None,
+    )
+    .with_clock(Arc::new(move || *clock_now.lock().unwrap()))
+    .with_http_fallback(false);
+    (Arc::new(wd), effects)
+}
+
+#[tokio::test]
+async fn f9_a_watchdog_stall_seen_on_p12_cannot_retire_the_t4_that_replaced_it() {
+    let rig = Rig::with_pairs().await;
+    let (wd, effects) = watchdog_on_s1(&rig, StuckSampler::new(&rig));
 
     // No sessions: the pairs give way to T4 once the hold has passed.
     rig.host.active.store(0, Ordering::Relaxed);
@@ -1169,11 +1213,65 @@ async fn f9_a_watchdog_stall_seen_on_p12_cannot_retire_the_t4_that_replaced_it()
     assert!(!stall.is_finished(), "the stall report waits for the transition");
     gate.open();
     within(tick).await.unwrap();
-    assert_eq!(within(stall).await.unwrap(), ["S1"]);
+    assert!(within(stall).await.unwrap().is_empty(), "the stall belonged to an attempt that is gone");
 
     assert_eq!(rig.formed(), only("T4", 3), "the old P12 stall cannot touch the new T4");
+    assert_eq!(effects.marked_down(), Vec::<String>::new(), "nothing is marked down for a stale stall");
     assert!(!rig.restart_ordered("studio1"));
     assert!(!rig.sent_to(&NAMES).iter().any(|c| c.contains(":abort:")));
+}
+
+#[tokio::test]
+async fn f9_stall_time_is_counted_within_one_attempt_only() {
+    let rig = Rig::with_pairs().await;
+    let (wd, effects) = watchdog_on_s1(&rig, StuckSampler::new(&rig));
+
+    // S1's counter sits at 42 under P12. The layout then moves on to T4.
+    rig.host.active.store(0, Ordering::Relaxed);
+    rig.tick().await;
+    assert!(wd.check_once().await.is_empty());
+    rig.advance(121.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("T4", 3));
+
+    // The first sample on T4 reads the same 42. It starts T4's history: P12's time is not T4's.
+    assert!(wd.check_once().await.is_empty());
+    assert_eq!(rig.formed(), only("T4", 3));
+    assert_eq!(effects.marked_down(), Vec::<String>::new());
+    assert!(!rig.restart_ordered("studio1"));
+
+    // A stall that lasts the whole limit on T4 itself is still acted on.
+    rig.advance(121.0);
+    assert_eq!(wd.check_once().await, ["S1"]);
+    assert!(rig.formed().is_empty());
+    assert_eq!(effects.marked_down(), ["S1"]);
+    assert!(rig.restart_ordered("studio1"));
+}
+
+#[tokio::test]
+async fn f9_a_sample_taken_across_a_layout_change_is_dropped() {
+    // S1 is plain TP1 and leads nothing; three sessions want no group.
+    let rig = Rig::new();
+    rig.settle(3).await;
+    assert!(rig.formed().is_empty());
+    let sampler = StuckSampler::new(&rig);
+    let (wd, effects) = watchdog_on_s1(&rig, sampler.clone());
+    assert!(wd.check_once().await.is_empty());
+    rig.advance(121.0);
+
+    // While the next sample is in flight, S1 becomes P12's leader at attempt 5.
+    let ctl = rig.ctl.clone();
+    *sampler.mid_sample.lock().unwrap() = Some(Box::new(move || {
+        ctl.inner.lock().unwrap().formed.insert("P12".to_string(), 5);
+    }));
+    assert!(wd.check_once().await.is_empty());
+    assert_eq!(effects.marked_down(), Vec::<String>::new(), "the sample describes neither layout");
+    assert!(!rig.restart_ordered("studio1"));
+    assert_eq!(rig.formed(), only("P12", 5));
+
+    // The history starts over on the new attempt.
+    assert!(wd.check_once().await.is_empty());
+    assert_eq!(effects.marked_down(), Vec::<String>::new());
 }
 
 #[tokio::test]
