@@ -134,6 +134,18 @@ impl FeedApi for WiredFeed {
     }
 }
 
+/// Take `src`'s slot, then judge the transfer. A layout transition reserves a box and then
+/// reads its slots, so with the slot taken first either `judge` sees the reservation or the
+/// transition sees the slot. The request already holds the destination's slot.
+fn source_slot_then<T>(
+    router: &Arc<Router>,
+    src: &str,
+    judge: impl FnOnce() -> T,
+) -> (Option<crate::router::InflightGuard>, T) {
+    let slot = router.inflight_guard(src);
+    (slot, judge())
+}
+
 struct RouterInflightTracker {
     router: Arc<Router>,
 }
@@ -889,14 +901,22 @@ impl ClusterApi for WiredCluster {
             return None;
         }
         let closed = |name: &str| self.switcher_enabled && !self.switcher.transfer_open(name);
-        let skip_reason = if self.switcher_enabled && self.switcher.is_follower(&src.name) {
-            Some("follower")
-        } else if closed(&src.name) || closed(&dst.name) {
-            Some("closed")
-        } else if self.router.is_down(&src.name) {
-            Some("down")
+        let judge = || {
+            if self.switcher_enabled && self.switcher.is_follower(&src.name) {
+                Some("follower")
+            } else if closed(&src.name) || closed(&dst.name) {
+                Some("closed")
+            } else if self.router.is_down(&src.name) {
+                Some("down")
+            } else {
+                None
+            }
+        };
+        let grouped = self.switcher_enabled && self.switcher.grouped();
+        let (_source_slot, skip_reason) = if grouped {
+            source_slot_then(&self.router, &src.name, judge)
         } else {
-            None
+            (None, judge())
         };
         if let Some(reason) = skip_reason {
             return Some(PeerFetchResult {
@@ -1275,6 +1295,14 @@ mod tests {
             .expect("peer_fetch should return skipped result");
         assert!(!pf.ok);
         assert_eq!(pf.outcome, "skipped:down");
+
+        // A transfer is judged only once its source slot is held, and the slot outlives the verdict.
+        let (slot, held_while_judged) =
+            source_slot_then(&router, "S2", || router.inflight_of(&["S2".to_string()]));
+        assert_eq!(held_while_judged, 1);
+        assert_eq!(router.inflight_of(&["S2".to_string()]), 1);
+        drop(slot);
+        assert_eq!(router.inflight_of(&["S2".to_string()]), 0);
 
         // Switcher not yet polled -> admits false and is_drained true
         assert!(!wired.admits("S1"));
