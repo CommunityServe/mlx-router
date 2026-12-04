@@ -428,6 +428,18 @@ pub trait ClusterApi: Send + Sync {
         true
     }
 
+    /// Admitting backends this one request must still not reach: leaders of formed groups
+    /// whose prompt cap it exceeds. Applies to every pick, so a retry cannot bypass the cap.
+    fn barred_backends(
+        &self,
+        _home: Option<&str>,
+        _prompt_tokens: usize,
+        _uncached_tokens: usize,
+        _tp1_only: Option<&str>,
+    ) -> Vec<String> {
+        Vec::new()
+    }
+
     /// True if cluster switching is active (strict admission: never fall back to drained/down/non-admitting).
     fn switcher_active(&self) -> bool {
         false

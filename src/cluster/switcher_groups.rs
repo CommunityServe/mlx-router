@@ -13,6 +13,19 @@ struct GroupFacts {
     cap_ok: bool,
     blocked: bool,
     busy: bool,
+    prompt: bool,
+}
+
+/// Which groups the waiting TP1-only requests need released.
+struct PromptScope {
+    everyone: bool,
+    homes: Vec<String>,
+}
+
+impl PromptScope {
+    fn holds(&self, g: &SwitchGroup) -> bool {
+        self.everyone || self.homes.iter().any(|home| g.contains(home))
+    }
 }
 
 /// Members held for one transition. Dropping it reopens them, also when the tick is cancelled.
@@ -35,35 +48,35 @@ impl Drop for HeldMembers<'_> {
 }
 
 /// One request counted as waiting, for exactly as long as this value lives.
+/// A TP1-only request is recorded by its home; any other request only as a member waiter.
 struct WaiterCount<'a> {
     inner: &'a Mutex<SwitchInner>,
-    prompt: bool,
+    prompt_home: Option<Option<String>>,
 }
 
 impl<'a> WaiterCount<'a> {
-    fn new(inner: &'a Mutex<SwitchInner>, prompt: bool) -> Self {
+    fn new(inner: &'a Mutex<SwitchInner>, prompt_home: Option<Option<String>>) -> Self {
         {
             let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-            let slot = Self::slot(&mut guard, prompt);
-            *slot = slot.saturating_add(1);
+            match &prompt_home {
+                Some(home) => guard.prompt_homes.push(home.clone()),
+                None => guard.member_waiters = guard.member_waiters.saturating_add(1),
+            }
         }
-        Self { inner, prompt }
-    }
-
-    fn slot(inner: &mut SwitchInner, prompt: bool) -> &mut usize {
-        if prompt {
-            &mut inner.prompt_waiters
-        } else {
-            &mut inner.member_waiters
-        }
+        Self { inner, prompt_home }
     }
 }
 
 impl Drop for WaiterCount<'_> {
     fn drop(&mut self) {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = Self::slot(&mut guard, self.prompt);
-        *slot = slot.saturating_sub(1);
+        let Some(home) = &self.prompt_home else {
+            guard.member_waiters = guard.member_waiters.saturating_sub(1);
+            return;
+        };
+        if let Some(at) = guard.prompt_homes.iter().position(|waiting| waiting == home) {
+            guard.prompt_homes.swap_remove(at);
+        }
     }
 }
 
@@ -314,14 +327,41 @@ impl SwitchController {
             return self.prompt_limit();
         }
         let formed = self.formed_snapshot();
-        let closed_cap = |g: &SwitchGroup| self.width_cap(g.size()).unwrap_or(0);
         if let Some((g, _)) = home.and_then(|h| formed.iter().find(|(g, _)| g.contains(h))) {
-            return Some(closed_cap(g));
+            return Some(self.closed_cap(g));
         }
         if !formed.is_empty() {
-            return formed.iter().map(|(g, _)| closed_cap(g)).min();
+            return formed.iter().map(|(g, _)| self.closed_cap(g)).min();
         }
         self.groups.iter().filter_map(|g| self.width_cap(g.size())).min()
+    }
+
+    fn closed_cap(&self, g: &SwitchGroup) -> usize {
+        self.width_cap(g.size()).unwrap_or(0)
+    }
+
+    /// Leaders of formed groups that must not take this request. The group holding `home`
+    /// is judged on the uncached estimate, every other group on the full prompt.
+    pub fn barred_leaders(
+        &self,
+        home: Option<&str>,
+        prompt_tokens: usize,
+        uncached_tokens: usize,
+        tp1_only: bool,
+    ) -> Vec<String> {
+        let over_cap = |g: &SwitchGroup| {
+            let cold = if home.is_some_and(|h| g.contains(h)) {
+                uncached_tokens
+            } else {
+                prompt_tokens
+            };
+            tp1_only || cold > self.closed_cap(g)
+        };
+        self.formed_snapshot()
+            .iter()
+            .filter(|(g, _)| over_cap(g))
+            .map(|(g, _)| g.leader().to_string())
+            .collect()
     }
 
     /// Wait until `home` can take the request. Only the members of a transition hold their traffic.
@@ -344,7 +384,7 @@ impl SwitchController {
         if self.member_wait_budget(home, prompt).is_none() {
             return Ok(0);
         }
-        let _counted = WaiterCount::new(&self.inner, prompt);
+        let _counted = WaiterCount::new(&self.inner, prompt.then(|| home.map(String::from)));
         let arrival = Instant::now();
         loop {
             let waited_ms = arrival.elapsed().as_millis() as u64;
@@ -367,19 +407,66 @@ impl SwitchController {
         }
     }
 
+    /// A home that takes the request as plain TP1, so sticky routing lands it there.
+    fn home_serves_tp1(&self, home: &str) -> bool {
+        self.admits(home) && !self.host.is_backend_down(home)
+    }
+
+    /// True while a TP1-only request has no safe box: its home is in a group, or the home
+    /// cannot serve and the router could send it to another group's leader.
+    fn prompt_must_wait(&self, home: Option<&str>) -> bool {
+        let (any_formed, home_grouped) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                !inner.formed.is_empty(),
+                home.is_some_and(|h| self.formed_group_of(&inner, h).is_some()),
+            )
+        };
+        any_formed && (home_grouped || !home.is_some_and(|h| self.home_serves_tp1(h)))
+    }
+
+    /// Groups the waiting TP1-only requests need released: the home's group, or every group
+    /// when a request has no home that can serve it.
+    fn prompt_scope(&self) -> PromptScope {
+        let (waiting, grouped): (Vec<Option<String>>, Vec<bool>) = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner
+                .prompt_homes
+                .iter()
+                .map(|home| {
+                    let grouped = home.as_deref().is_some_and(|h| self.formed_group_of(&inner, h).is_some());
+                    (home.clone(), grouped)
+                })
+                .unzip()
+        };
+        let mut scope = PromptScope {
+            everyone: self.admission.active_prompt_reason().is_some(),
+            homes: Vec::new(),
+        };
+        for (home, grouped) in waiting.into_iter().zip(grouped) {
+            let usable = home.as_deref().is_some_and(|h| {
+                !self.host.is_backend_down(h) && (grouped || self.admits(h))
+            });
+            match home.filter(|_| usable) {
+                Some(home) => scope.homes.push(home),
+                None => scope.everyone = true,
+            }
+        }
+        scope
+    }
+
     /// Seconds a request may keep waiting, or `None` when nothing holds it.
     fn member_wait_budget(&self, home: Option<&str>, prompt: bool) -> Option<f64> {
-        let (held, draining, any_reserved) = {
+        let (home_held, draining, any_reserved) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let home_held = home
-                .and_then(|h| inner.reserved.get(h))
-                .is_some_and(|r| r.draining_since.is_none());
             (
-                home_held || (prompt && !inner.formed.is_empty()),
+                home.and_then(|h| inner.reserved.get(h))
+                    .is_some_and(|r| r.draining_since.is_none()),
                 inner.reserved.values().any(|r| r.draining_since.is_some()),
                 !inner.reserved.is_empty(),
             )
         };
+        let held = home_held || (prompt && self.prompt_must_wait(home));
         let stranded = any_reserved && !self.backends.iter().any(|b| self.admits(&b.name));
         if !held && !stranded {
             return None;
@@ -617,24 +704,20 @@ impl SwitchController {
         let borrows = read_all_borrows(&self.layout_dir);
         let target = self.demand_target(&borrows);
         let now = (self.clock)();
-        let (due, counter_ok, prompt_waiting) = {
+        let (due, counter_ok) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.desired != target {
                 inner.desired = target.clone();
                 inner.desired_since = Some(now);
             }
             let since = *inner.desired_since.get_or_insert(now);
-            (
-                now - since >= self.config.hold_s,
-                inner.switch_n.is_some(),
-                inner.prompt_waiters > 0,
-            )
+            (now - since >= self.config.hold_s, inner.switch_n.is_some())
         };
-        let prompt = prompt_waiting || self.admission.active_prompt_reason().is_some();
+        let prompt = self.prompt_scope();
 
         let mut releases: Vec<(SwitchGroup, u64, &'static str)> = Vec::new();
         for (g, n) in self.formed_snapshot() {
-            let forced = self.forced_release(&g, switch_on, prompt, &borrows);
+            let forced = self.forced_release(&g, switch_on, prompt.holds(&g), &borrows);
             let demand = (due && counter_ok && !target.contains(&g.name)).then_some("demand");
             if let Some(reason) = forced.or(demand) {
                 releases.push((g, n, reason));
@@ -673,6 +756,7 @@ impl SwitchController {
             cap_ok: self.width_cap(g.size()).is_some(),
             blocked: self.targets(Some(g)).iter().any(|b| self.box_blocked(b, borrows)),
             busy: self.host.inflight_of(&g.members) > 0,
+            prompt: self.prompt_scope().holds(g),
         }
     }
 
@@ -687,7 +771,7 @@ impl SwitchController {
     }
 
     fn blocker_with(&self, inner: &SwitchInner, g: &SwitchGroup, facts: &GroupFacts) -> Option<&'static str> {
-        if inner.prompt_waiters > 0 || self.admission.active_prompt_reason().is_some() {
+        if facts.prompt {
             return Some("prompt");
         }
         if inner.switch_n.is_none() || !self.switch_on_with_inner(inner) {

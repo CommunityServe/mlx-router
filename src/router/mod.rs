@@ -715,11 +715,17 @@ impl Router {
     }
 
     /// Prompt tokens not yet cached on the leader that would serve `key`: the leader of the
-    /// group its sticky home belongs to.
-    pub fn uncached_for_home(&self, cluster: &dyn ClusterApi, key: &str, sid: &str, tokens: usize) -> usize {
-        let home = self.sticky_home(key);
+    /// group that `home` (its pin, else its sticky home) belongs to.
+    pub fn uncached_for_home(
+        &self,
+        cluster: &dyn ClusterApi,
+        home: Option<&str>,
+        key: &str,
+        sid: &str,
+        tokens: usize,
+    ) -> usize {
         cluster
-            .candidate_leader(home.as_deref())
+            .candidate_leader(home)
             .and_then(|leader| self.backend_by_name(&leader))
             .map_or(tokens, |leader| self.uncached_prompt_tokens(key, sid, &leader.box_name, tokens))
     }
@@ -2796,18 +2802,19 @@ mod tests {
         let sid = r.assign_session(key, &[serde_json::json!({"role": "user", "content": "hi"})], None);
 
         // F13: credit on S1 does not count for a request that P34's leader S3 would serve.
+        let home = Some("S4");
         r.remember_prompt(key, &sid, "studio1", 5000);
-        assert_eq!(r.uncached_for_home(&pairs, key, &sid, 6000), 6000);
-        assert_eq!(r.uncached_for_home(&t4, key, &sid, 6000), 1000);
+        assert_eq!(r.uncached_for_home(&pairs, home, key, &sid, 6000), 6000);
+        assert_eq!(r.uncached_for_home(&t4, home, key, &sid, 6000), 1000);
         r.remember_prompt(key, &sid, "studio3", 5000);
-        assert_eq!(r.uncached_for_home(&pairs, key, &sid, 6000), 1000);
+        assert_eq!(r.uncached_for_home(&pairs, home, key, &sid, 6000), 1000);
 
         // F17: S3 becomes a T4 follower, so its credit is discarded and S1's is kept.
         r.invalidate_prompt_credit(&["studio2", "studio3", "studio4"]);
-        assert_eq!(r.uncached_for_home(&pairs, key, &sid, 6000), 6000);
-        assert_eq!(r.uncached_for_home(&t4, key, &sid, 6000), 1000);
+        assert_eq!(r.uncached_for_home(&pairs, home, key, &sid, 6000), 6000);
+        assert_eq!(r.uncached_for_home(&t4, home, key, &sid, 6000), 1000);
 
         // Without a switcher there is no leader to credit against.
-        assert_eq!(r.uncached_for_home(&NoopCluster, key, &sid, 6000), 6000);
+        assert_eq!(r.uncached_for_home(&NoopCluster, home, key, &sid, 6000), 6000);
     }
 }

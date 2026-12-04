@@ -783,6 +783,20 @@ impl ClusterApi for WiredCluster {
         !self.switcher_enabled || self.switcher.admits(backend_name)
     }
 
+    fn barred_backends(
+        &self,
+        home: Option<&str>,
+        prompt_tokens: usize,
+        uncached_tokens: usize,
+        tp1_only: Option<&str>,
+    ) -> Vec<String> {
+        if !self.switcher_enabled {
+            return Vec::new();
+        }
+        self.switcher
+            .barred_leaders(home, prompt_tokens, uncached_tokens, tp1_only.is_some())
+    }
+
     fn switcher_active(&self) -> bool {
         self.switcher_enabled
     }

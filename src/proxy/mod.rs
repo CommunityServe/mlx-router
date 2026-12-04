@@ -1169,17 +1169,20 @@ async fn handle_request_with_stream(
         _ => None,
     };
 
+    let home = pin_group
+        .clone()
+        .or_else(|| key.as_deref().and_then(|k| state.router.sticky_home(k)));
+    let uncached_est = match (is_generation && is_chat, key.as_deref(), session_id.as_deref()) {
+        (true, Some(k), Some(sid)) => {
+            state
+                .router
+                .uncached_for_home(state.cluster.as_ref(), home.as_deref(), k, sid, prompt_tokens)
+        }
+        _ => prompt_tokens,
+    };
+
     // Wait for cluster admission if switching is active.
     let mut held_ms = if is_generation {
-        let uncached_est = match (is_chat, key.as_deref(), session_id.as_deref()) {
-            (true, Some(k), Some(sid)) => {
-                state
-                    .router
-                    .uncached_for_home(state.cluster.as_ref(), k, sid, prompt_tokens)
-            }
-            _ => prompt_tokens,
-        };
-        let home = key.as_deref().and_then(|k| state.router.sticky_home(k));
         let t_wait = state.router.now();
         let (cancel_rx, _cancel_guard) = spawn_client_gone_monitor(peek_stream.as_ref());
         match state
@@ -1296,9 +1299,17 @@ async fn handle_request_with_stream(
             gen_guard = Some(state.router.generation_guard());
         }
         let strict_live = last_refusal.is_some();
+        let barred = if is_generation {
+            state
+                .cluster
+                .barred_backends(home.as_deref(), prompt_tokens, uncached_est, tp1_only)
+        } else {
+            Vec::new()
+        };
+        let avoid: HashSet<String> = skip.iter().cloned().chain(barred).collect();
         let (chosen, prev) = state.router.pick_route_with_cluster(
             key.as_deref(),
-            &skip,
+            &avoid,
             strict_live,
             pin_group.as_deref(),
             state.cluster.as_ref(),
@@ -3376,6 +3387,73 @@ mod tests {
         let _ = tx.send(true);
         let _ = handle.await;
         sa.stop();
+        sb.stop();
+    }
+
+    #[tokio::test]
+    async fn f13_a_retry_never_lands_on_a_leader_the_prompt_is_barred_from() {
+        let sa = StubBackend::start("A", None).await;
+        let sb = StubBackend::start("B", None).await;
+        let specs = vec![
+            make_spec("A", sa.addr.port(), "studio1"),
+            make_spec("B", sb.addr.port(), "studio2"),
+        ];
+        let router = Router::builder(specs)
+            .prober(StaticProber::new(&[("A", true), ("B", true)]))
+            .build();
+
+        struct BarringCluster {
+            barred: Mutex<Vec<String>>,
+            homes: Mutex<Vec<Option<String>>>,
+        }
+        #[async_trait]
+        impl ClusterApi for BarringCluster {
+            fn barred_backends(
+                &self,
+                home: Option<&str>,
+                _prompt_tokens: usize,
+                _uncached_tokens: usize,
+                _tp1_only: Option<&str>,
+            ) -> Vec<String> {
+                self.homes.lock().unwrap().push(home.map(String::from));
+                self.barred.lock().unwrap().clone()
+            }
+        }
+        let cluster = Arc::new(BarringCluster {
+            barred: Mutex::new(Vec::new()),
+            homes: Mutex::new(Vec::new()),
+        });
+        let state = Arc::new(ProxyState::new(Arc::clone(&router)).with_cluster(cluster.clone()));
+        let (addr, tx, handle) = spawn_test_server(state).await;
+        let body = br#"{"messages":[{"role":"user","content":"oversized"}]}"#;
+        let served_by = |hdrs: &HeaderMap| hdrs["x-ds41-group"].to_str().unwrap().to_string();
+
+        let pin = [(PIN_GROUP_HEADER, "A")];
+        let (st, hdrs, _) = http_send(addr, "POST", "/v1/chat/completions", &pin, Some(body))
+            .await
+            .unwrap();
+        assert_eq!((st, served_by(&hdrs)), (200, "A".to_string()));
+        assert_eq!(cluster.homes.lock().unwrap().last(), Some(&Some("A".to_string())), "a pin is the home");
+
+        // The home dies. The other leader is barred for this prompt, so the retry is refused.
+        sa.stop();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        *cluster.barred.lock().unwrap() = vec!["B".to_string()];
+        let (st, _, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(body))
+            .await
+            .unwrap();
+        assert_eq!(st, 503);
+        assert_eq!(cluster.homes.lock().unwrap().last(), Some(&Some("A".to_string())));
+
+        // Without the bar the same retry reaches B.
+        cluster.barred.lock().unwrap().clear();
+        let (st, hdrs, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(body))
+            .await
+            .unwrap();
+        assert_eq!((st, served_by(&hdrs)), (200, "B".to_string()));
+
+        let _ = tx.send(true);
+        let _ = handle.await;
         sb.stop();
     }
 }

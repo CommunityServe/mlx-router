@@ -191,6 +191,8 @@ pub struct SwitchInner {
     pub group_backoff: HashMap<String, f64>,
     pub release_retry_at: HashMap<String, f64>,
     pub member_waiters: usize,
+    /// Sticky home of each request waiting to run as TP1 (`None`: no home yet).
+    pub prompt_homes: Vec<Option<String>>,
 }
 
 impl SwitchInner {
@@ -249,6 +251,7 @@ impl SwitchInner {
             group_backoff: HashMap::new(),
             release_retry_at: HashMap::new(),
             member_waiters: 0,
+            prompt_homes: Vec::new(),
         }
     }
 

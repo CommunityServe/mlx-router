@@ -1084,6 +1084,11 @@ async fn f13_prompt_cap_uses_the_candidate_leader_and_cannot_be_bypassed() {
     assert_eq!(rig.ctl.candidate_leader(Some("S3")), "S3");
     assert_eq!(rig.ctl.candidate_leader(Some("S2")), "S1");
     assert_eq!(rig.ctl.prompt_limit_for(Some("S4")), Some(2000));
+    // The home's leader is judged on the uncached estimate, every other leader on the full prompt.
+    assert_eq!(rig.ctl.barred_leaders(Some("S4"), 6000, 1500, false), ["S1"]);
+    assert_eq!(rig.ctl.barred_leaders(Some("S4"), 6000, 2500, false), ["S1", "S3"]);
+    assert_eq!(rig.ctl.barred_leaders(None, 1500, 100, false), Vec::<String>::new());
+    assert_eq!(rig.ctl.barred_leaders(Some("S2"), 10, 10, true), ["S1", "S3"]);
     rig.settle(1).await;
     assert_eq!(rig.formed(), only("T4", 3));
     assert_eq!(rig.ctl.candidate_leader(Some("S4")), "S1");
@@ -1114,21 +1119,43 @@ async fn f13_prompt_cap_uses_the_candidate_leader_and_cannot_be_bypassed() {
     assert!(rig.formed().is_empty());
     assert_eq!(rig.admitted(), NAMES);
 
-    // An oversized cold prompt waits, releases the groups past the hold, and keeps them calm.
+    // An oversized cold prompt homed on S3 waits, releases only S3's pair, and keeps it calm.
     let rig = Rig::with_pairs().await;
     let oversized = rig.spawn_wait(Some("S3"), Some("prompt_limit:6000>4096"), None);
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(!oversized.is_finished());
     rig.tick().await;
-    assert!(rig.formed().is_empty());
+    assert_eq!(rig.formed(), only("P12", 1), "the other pair keeps serving");
     assert!(within(oversized).await.unwrap().is_ok());
+    assert!(rig.ctl.admits("S3"), "the home serves the prompt as TP1");
+    assert_eq!(rig.sent_to(&["S1", "S2"]), Vec::<String>::new());
+    assert_eq!(rig.ctl.barred_leaders(Some("S3"), 6000, 6000, false), ["S1"], "a retry cannot reach the pair");
+    assert_eq!(rig.ctl.barred_leaders(Some("S3"), 4096, 4096, false), Vec::<String>::new());
     rig.advance(HOLD_S + 1.0);
     rig.tick().await;
-    assert!(rig.formed().is_empty());
-    assert_eq!(rig.blocker("P12"), json!("calm"));
+    assert_eq!(rig.formed(), only("P12", 1));
+    assert_eq!(rig.blocker("P34"), json!("calm"));
     rig.advance(121.0);
     rig.tick().await;
-    assert_eq!(rig.formed(), pairs(3, 4));
+    assert_eq!(rig.formed(), pairs(1, 3));
+
+    // A home that cannot serve TP1 gives the prompt no safe box, so every group is released.
+    let rig = Rig::with_pairs().await;
+    rig.host.down.lock().unwrap().insert("S3".to_string());
+    let stranded = rig.spawn_wait(Some("S3"), Some("prompt_limit:6000>4096"), None);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    rig.tick().await;
+    assert!(rig.formed().is_empty());
+    assert!(within(stranded).await.unwrap().is_ok());
+
+    // So does a prompt with no home: the router could send it to any leader.
+    let rig = Rig::with_pairs().await;
+    let homeless = rig.spawn_wait(None, Some("prompt_limit:6000>4096"), None);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!homeless.is_finished());
+    rig.tick().await;
+    assert!(rig.formed().is_empty());
+    assert!(within(homeless).await.unwrap().is_ok());
 }
 
 #[tokio::test]
