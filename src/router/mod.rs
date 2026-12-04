@@ -691,6 +691,39 @@ impl Router {
         core.backends.iter().map(|b| b.inflight).sum()
     }
 
+    /// Inflight requests on the named backends only.
+    pub fn inflight_of(&self, names: &[String]) -> u64 {
+        let core = self.core.lock().expect("router core poisoned");
+        core.backends
+            .iter()
+            .filter(|b| names.contains(&b.spec.name))
+            .map(|b| b.inflight)
+            .sum()
+    }
+
+    /// Active sticky sessions across the cluster, each counted once.
+    pub fn active_session_total(&self) -> u64 {
+        let now = self.now();
+        let core = self.core.lock().expect("router core poisoned");
+        core.active_sessions_locked(now).values().sum::<usize>() as u64
+    }
+
+    /// Backend the sticky table currently maps `key` to.
+    pub fn sticky_home(&self, key: &str) -> Option<String> {
+        let core = self.core.lock().expect("router core poisoned");
+        core.table.get(key).cloned()
+    }
+
+    /// Prompt tokens not yet cached on the leader that would serve `key`: the leader of the
+    /// group its sticky home belongs to.
+    pub fn uncached_for_home(&self, cluster: &dyn ClusterApi, key: &str, sid: &str, tokens: usize) -> usize {
+        let home = self.sticky_home(key);
+        cluster
+            .candidate_leader(home.as_deref())
+            .and_then(|leader| self.backend_by_name(&leader))
+            .map_or(tokens, |leader| self.uncached_prompt_tokens(key, sid, &leader.box_name, tokens))
+    }
+
     /// Acquire an inflight slot on backend `name` (used by `PeerFetch`/`Mover`).
     pub fn acquire_inflight(&self, name: &str) -> bool {
         let mut core = self.core.lock().expect("router core poisoned");
@@ -1350,7 +1383,9 @@ impl Router {
             (core.table.len(), gm)
         };
 
-        if mode == "tp4" {
+        if let Some(formed) = cluster_snap.pointer("/switcher/formed").and_then(Value::as_array) {
+            mirror_group_occupancy(&mut groups_map, formed);
+        } else if mode == "tp4" {
             let leader_inflight = cluster_snap
                 .get("leader")
                 .and_then(|v| v.as_str())
@@ -1750,6 +1785,27 @@ pub async fn fetch_metrics(
 }
 
 // --- Hashing, Parsing & Memory-Refusal Helpers ---
+
+/// A formed group works as one unit, so every member shows its leader's occupancy.
+fn mirror_group_occupancy(groups_map: &mut Map<String, Value>, formed: &[Value]) {
+    for group in formed {
+        let leader_inflight = group
+            .get("leader")
+            .and_then(Value::as_str)
+            .and_then(|leader| groups_map.get(leader))
+            .and_then(|g| g.get("inflight"))
+            .cloned();
+        let Some(inflight) = leader_inflight else {
+            continue;
+        };
+        let members = group.get("members").and_then(Value::as_array);
+        for member in members.into_iter().flatten().filter_map(Value::as_str) {
+            if let Some(obj) = groups_map.get_mut(member).and_then(Value::as_object_mut) {
+                obj.insert("inflight".into(), inflight.clone());
+            }
+        }
+    }
+}
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
@@ -2624,5 +2680,134 @@ mod tests {
         let (gen2, meta2) = r.key_meta_snapshot();
         assert!(gen2 > gen1);
         assert_eq!(meta2.get(&key).unwrap().group, "S2");
+    }
+
+    /// A cluster with formed groups: leaders admit, followers are drained.
+    struct GroupedCluster {
+        groups: Vec<(&'static str, Vec<&'static str>)>,
+    }
+
+    impl GroupedCluster {
+        fn pairs() -> Self {
+            Self {
+                groups: vec![("P12", vec!["S1", "S2"]), ("P34", vec!["S3", "S4"])],
+            }
+        }
+
+        fn t4() -> Self {
+            Self {
+                groups: vec![("T4", vec!["S1", "S2", "S3", "S4"])],
+            }
+        }
+
+        fn leader_of(&self, name: &str) -> Option<&'static str> {
+            self.groups
+                .iter()
+                .find(|(_, members)| members.contains(&name))
+                .map(|(_, members)| members[0])
+        }
+    }
+
+    #[async_trait]
+    impl ClusterApi for GroupedCluster {
+        fn layout_mode_n(&self) -> (String, u64) {
+            (format!("tp{}", self.groups[0].1.len()), 2)
+        }
+        fn is_drained(&self, name: &str) -> bool {
+            !self.admits(name)
+        }
+        fn admits(&self, name: &str) -> bool {
+            self.leader_of(name) == Some(name)
+        }
+        fn switcher_active(&self) -> bool {
+            true
+        }
+        fn leader_name(&self) -> Option<String> {
+            Some("S1".to_string())
+        }
+        fn candidate_leader(&self, home: Option<&str>) -> Option<String> {
+            home.and_then(|h| self.leader_of(h))
+                .map(String::from)
+                .or_else(|| self.leader_name())
+        }
+        fn cluster_stats(&self) -> Value {
+            let formed: Vec<Value> = self
+                .groups
+                .iter()
+                .map(|(name, members)| {
+                    serde_json::json!({"group": name, "members": members, "leader": members[0], "N": 2})
+                })
+                .collect();
+            serde_json::json!({"switcher": {"leader": "S1", "formed": formed}})
+        }
+    }
+
+    fn four_boxes() -> Arc<Router> {
+        let names = ["S1", "S2", "S3", "S4"];
+        let specs = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| make_spec(name, 11301 + i as u16, &format!("studio{}", i + 1)))
+            .collect();
+        Router::builder(specs)
+            .prober(StaticProber::new(&names.map(|n| (n, true))))
+            .build()
+    }
+
+    #[test]
+    fn pairs_route_to_leaders_only_and_count_their_work_once() {
+        let r = four_boxes();
+        let pairs = GroupedCluster::pairs();
+        let route = |key: &str, pin: Option<&str>| {
+            r.pick_route_with_cluster(Some(key), &Default::default(), false, pin, &pairs)
+                .0
+                .map(|b| b.name)
+        };
+
+        // Followers are never destinations; three streams stay open on the two leaders.
+        let landed: Vec<Option<String>> = ["a", "b", "c"].iter().map(|k| route(k, None)).collect();
+        assert_eq!(landed, [Some("S1".into()), Some("S3".into()), Some("S1".into())]);
+
+        // Physical pins still work for a leader, and never reach a follower.
+        assert_eq!(route("pinned", Some("S3")), Some("S3".to_string()));
+        r.done("S3");
+        assert_eq!(route("pinned-follower", Some("S4")), None);
+
+        // Demand counts each session once; followers mirror their own leader's occupancy.
+        assert_eq!(r.active_session_total(), 4);
+        assert_eq!(r.total_inflight(), 3);
+        let rep = r.report(&pairs);
+        let inflight = |name: &str| rep["groups"][name]["inflight"].as_u64();
+        assert_eq!((inflight("S1"), inflight("S2")), (Some(2), Some(2)));
+        assert_eq!((inflight("S3"), inflight("S4")), (Some(1), Some(1)));
+        assert_eq!(r.total_inflight(), 3, "the mirrored view never adds work");
+    }
+
+    #[test]
+    fn f13_f17_prompt_credit_is_judged_against_the_candidate_group_leader() {
+        let r = four_boxes();
+        let (pairs, t4) = (GroupedCluster::pairs(), GroupedCluster::t4());
+        let key = "conv";
+        let (home, _) = r.pick_route(Some(key), &Default::default(), false, Some("S4"), &[]);
+        assert_eq!(home.unwrap().name, "S4");
+        r.done("S4");
+        assert_eq!(r.sticky_home(key).as_deref(), Some("S4"));
+        assert_eq!(r.sticky_home("unknown"), None);
+        let sid = r.assign_session(key, &[serde_json::json!({"role": "user", "content": "hi"})], None);
+
+        // F13: credit on S1 does not count for a request that P34's leader S3 would serve.
+        r.remember_prompt(key, &sid, "studio1", 5000);
+        assert_eq!(r.uncached_for_home(&pairs, key, &sid, 6000), 6000);
+        assert_eq!(r.uncached_for_home(&t4, key, &sid, 6000), 1000);
+        r.remember_prompt(key, &sid, "studio3", 5000);
+        assert_eq!(r.uncached_for_home(&pairs, key, &sid, 6000), 1000);
+
+        // F17: S3 becomes a T4 follower, so its credit is discarded and S1's is kept.
+        r.invalidate_prompt_credit(&["studio2", "studio3", "studio4"]);
+        assert_eq!(r.uncached_for_home(&pairs, key, &sid, 6000), 6000);
+        assert_eq!(r.uncached_for_home(&t4, key, &sid, 6000), 1000);
+
+        // Without a switcher there is no leader to credit against.
+        assert_eq!(r.uncached_for_home(&NoopCluster, key, &sid, 6000), 6000);
     }
 }

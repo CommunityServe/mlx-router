@@ -1170,6 +1170,9 @@ mod tests {
                     recover_hold_s: 10.0,
                     recover_hold_max: 8,
                     tp4_floor_mib: 16384,
+                    hold_s: 30.0,
+                    tp2_floor_mib: 16384,
+                    groups: None,
                 },
                 watchdog: WatchdogConfig {
                     enabled: true,

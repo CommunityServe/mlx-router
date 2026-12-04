@@ -1,4 +1,7 @@
 //! Live TP1 <-> TP4 SwitchController state machine (owned by V2-U7).
+//!
+//! With `switcher.groups` configured the same controller runs the 3-state layout
+//! (`4xTP1 <-> 2xTP2 <-> TP4`); that policy lives in `switcher_groups.rs`.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::OpenOptions;
@@ -12,11 +15,14 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use crate::util::join_all;
 use serde_json::{json, Value};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::cluster::admission::{AdmissionQueue, ReqKind};
 use crate::cluster::internal::{drained_clean, valid_mode_report};
-use crate::types::{unix_now_s, BackendSpec, InternalApi, ModeReport, SwitcherConfig};
+use crate::cluster::layout::{resolve_switch_groups, SwitchGroup};
+use crate::types::{
+    unix_now_s, BackendSpec, InternalApi, ModeReport, RdmaLinkConfig, SwitcherConfig,
+};
 
 /// Default `tp4.floor_mib` when `layout_dir/tp4.floor_mib` is absent.
 pub const TP4_DEFAULT_FLOOR_MIB: u64 = 16384;
@@ -59,6 +65,16 @@ pub trait SwitchHost: Send + Sync {
     }
 
     fn mark_backend_down(&self, _backend_name: &str) {}
+
+    /// Active sticky sessions across the cluster, each counted once: the demand signal for groups.
+    fn active_sessions(&self) -> u64 {
+        0
+    }
+
+    /// In-flight requests on the named backends only (the member-scoped idle check).
+    fn inflight_of(&self, _backend_names: &[String]) -> u64 {
+        self.total_inflight()
+    }
 
     fn invalidate_prompt_credits(&self, _backend_names: &[String]) {}
 
@@ -112,6 +128,15 @@ impl Default for SwitchTuning {
     }
 }
 
+/// One member held out of routing while its group forms or releases.
+#[derive(Debug, Clone)]
+pub struct Reservation {
+    pub group: String,
+    pub n: u64,
+    /// Set while the group still serves its in-flight work ahead of a release.
+    pub draining_since: Option<f64>,
+}
+
 /// Non-reentrant state protected by `std::sync::Mutex` (never held across `.await`).
 pub struct SwitchInner {
     pub mode: String,
@@ -151,6 +176,16 @@ pub struct SwitchInner {
     pub history: VecDeque<Value>,
     pub generation: u64,
     pub prompt_waiters: usize,
+    /// Committed groups and the attempt each one formed at.
+    pub formed: BTreeMap<String, u64>,
+    pub reserved: HashMap<String, Reservation>,
+    /// Highest attempt sent to each member: its own fence floor.
+    pub sent_n: HashMap<String, u64>,
+    pub desired: Vec<String>,
+    pub desired_since: Option<f64>,
+    pub group_backoff: HashMap<String, f64>,
+    pub release_retry_at: HashMap<String, f64>,
+    pub member_waiters: usize,
 }
 
 impl SwitchInner {
@@ -201,6 +236,14 @@ impl SwitchInner {
             history: VecDeque::with_capacity(10),
             generation: 0,
             prompt_waiters: 0,
+            formed: BTreeMap::new(),
+            reserved: HashMap::new(),
+            sent_n: HashMap::new(),
+            desired: Vec::new(),
+            desired_since: None,
+            group_backoff: HashMap::new(),
+            release_retry_at: HashMap::new(),
+            member_waiters: 0,
         }
     }
 
@@ -221,6 +264,8 @@ pub struct SwitchController {
     tuning: SwitchTuning,
     members: BTreeMap<String, Vec<String>>,
     leader_name: String,
+    groups: Vec<SwitchGroup>,
+    rdma_links: Vec<RdmaLinkConfig>,
     internal: Arc<dyn InternalApi>,
     cache_transfer_key: Option<String>,
     admission: Arc<AdmissionQueue>,
@@ -228,6 +273,7 @@ pub struct SwitchController {
     clock: Clock,
     inner: Mutex<SwitchInner>,
     tick_lock: AsyncMutex<()>,
+    member_wake: Notify,
 }
 
 impl SwitchController {
@@ -252,6 +298,7 @@ impl SwitchController {
                     .unwrap_or_else(|| "S1".to_string())
             });
         let inner = SwitchInner::new(&backends);
+        let groups = resolve_switch_groups(&config);
         Self {
             backends,
             layout_dir: layout_dir.into(),
@@ -259,6 +306,8 @@ impl SwitchController {
             tuning: SwitchTuning::default(),
             members,
             leader_name,
+            groups,
+            rdma_links: Vec::new(),
             internal,
             cache_transfer_key: None,
             admission,
@@ -266,6 +315,7 @@ impl SwitchController {
             clock: default_clock(),
             inner: Mutex::new(inner),
             tick_lock: AsyncMutex::new(()),
+            member_wake: Notify::new(),
         }
     }
 
@@ -284,6 +334,12 @@ impl SwitchController {
     /// Attach a dedicated Bearer secret for `/v1/cache/rdma/quiesce`.
     pub fn with_cache_transfer_key(mut self, key: Option<String>) -> Self {
         self.cache_transfer_key = key;
+        self
+    }
+
+    /// RDMA cables between boxes, used to build each group's device matrix.
+    pub fn with_rdma_links(mut self, links: Vec<RdmaLinkConfig>) -> Self {
+        self.rdma_links = links;
         self
     }
 
@@ -452,9 +508,9 @@ impl SwitchController {
             return false;
         };
         match inner.supported.get(backend_name).copied().flatten() {
-            Some(true) => Self::box_open_inner(&inner, &self.leader_name, self.tuning.miss_limit, b),
+            Some(true) => self.box_open(&inner, b),
             Some(false) => {
-                inner.mode == "tp1"
+                self.serves_tp1(&inner, backend_name)
                     && (!self.switch_on_with_inner(&inner)
                         || inner.poll_status.get(backend_name).copied() == Some(404))
             }
@@ -462,9 +518,30 @@ impl SwitchController {
         }
     }
 
+    fn box_open(&self, inner: &SwitchInner, b: &BackendSpec) -> bool {
+        if self.grouped() {
+            self.member_open(inner, b)
+        } else {
+            Self::box_open_inner(inner, &self.leader_name, self.tuning.miss_limit, b)
+        }
+    }
+
+    fn serves_tp1(&self, inner: &SwitchInner, backend_name: &str) -> bool {
+        if self.grouped() {
+            self.formed_group_of(inner, backend_name).is_none()
+        } else {
+            inner.mode == "tp1"
+        }
+    }
+
     /// True if router admission allows forwarding to `backend_name`.
     pub fn admits(&self, backend_name: &str) -> bool {
-        !self.admission.hold_active() && self.mode_open(backend_name)
+        !self.admission.hold_active() && !self.is_reserved(backend_name) && self.mode_open(backend_name)
+    }
+
+    fn is_reserved(&self, backend_name: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.reserved.contains_key(backend_name)
     }
 
     /// True if `backend_name` is open for recovery traffic.
@@ -482,6 +559,11 @@ impl SwitchController {
     /// True if backend is a TP4 follower (so cannot serve peer-fetch exports).
     pub fn is_follower(&self, backend_name: &str) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if self.grouped() {
+            return self
+                .formed_group_of(&inner, backend_name)
+                .is_some_and(|(g, _)| g.leader() != backend_name);
+        }
         if inner.mode != "tp4" || backend_name == self.leader_name {
             return false;
         }
@@ -519,7 +601,7 @@ impl SwitchController {
             return true;
         }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.mode == "tp4" || !inner.recovery_needed.is_empty()
+        inner.mode != "tp1" || !inner.reserved.is_empty() || !inner.recovery_needed.is_empty()
     }
 
     /// Check whether any condition currently blocks TP1 -> TP4 step-up.
@@ -729,7 +811,10 @@ impl SwitchController {
                 inner.misses.insert(b.name.clone(), 0);
                 inner.max_seen = inner.max_seen.max(norm.n).max(norm.high_water);
 
-                if TRANSIENT_STATES.contains(&norm.state.as_str()) && !self.admission.hold_active() {
+                if TRANSIENT_STATES.contains(&norm.state.as_str())
+                    && !self.admission.hold_active()
+                    && !inner.reserved.contains_key(&b.name)
+                {
                     inner.recovery_needed.insert(b.name.clone());
                 } else if norm.mode == "tp1"
                     && OK_STATES.contains(&norm.state.as_str())
@@ -804,6 +889,9 @@ impl SwitchController {
                 self.admission.notify_all();
             }
         }
+        if self.grouped() {
+            self.note_sent(&b.name, payload.as_ref());
+        }
         let path = format!("/v1/internal/{cmd}");
         let (status, obj, _) = self
             .internal
@@ -827,8 +915,12 @@ impl SwitchController {
     ///
     /// Best-effort: `404` / `501` / errors on unmodified `mlx-serve` are ignored.
     async fn quiesce_rdma_all(&self) {
+        self.quiesce_rdma(&self.backends).await;
+    }
+
+    async fn quiesce_rdma(&self, targets: &[BackendSpec]) {
         let timeout = Duration::from_secs_f64(self.tuning.drain_s.clamp(0.1, 2.0));
-        let futs = self.backends.iter().map(|b| async move {
+        let futs = targets.iter().map(|b| async move {
             let (status, _val, _err) = crate::cluster::internal::http_json_request(
                 &b.addr(),
                 &b.addr(),
@@ -999,6 +1091,11 @@ impl SwitchController {
     }
 
     fn record_failure(&self, reason: &str) {
+        self.count_failure(reason, |inner, until| inner.backoff_until = until);
+    }
+
+    /// Count one failure toward the breaker; `back_off` receives the next allowed retry time.
+    fn count_failure(&self, reason: &str, back_off: impl FnOnce(&mut SwitchInner, f64)) {
         let now = (self.clock)();
         let pin_to_write = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1006,7 +1103,7 @@ impl SwitchController {
                 .failures
                 .retain(|&t| now - t <= self.tuning.pin_window_s);
             inner.failures.push(now);
-            inner.backoff_until = now + self.config.backoff_s;
+            back_off(&mut inner, now + self.config.backoff_s);
             inner.failed_count = inner.failed_count.saturating_add(1);
             if inner.failures.len() < self.tuning.pin_fails {
                 None
@@ -1075,9 +1172,14 @@ impl SwitchController {
     }
 
     async fn abort_all(&self, n: u64, own: bool) {
+        self.abort_boxes(&self.backends, n, own).await;
+    }
+
+    /// Abort `boxes` at `n`, or at each box's own reported attempt when `own` is set.
+    async fn abort_boxes(&self, boxes: &[BackendSpec], n: u64, own: bool) {
         let targets: Vec<(BackendSpec, u64)> = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            self.backends
+            boxes
                 .iter()
                 .map(|b| {
                     let use_n = if own {
@@ -1159,6 +1261,9 @@ impl SwitchController {
 
     /// Notify controller that the TP4 leader stalled (called by `ProgressWatchdog`).
     pub async fn leader_stalled_async(&self, reason: &str) {
+        if self.grouped() {
+            return self.group_leader_stalled(&self.leader_name, reason).await;
+        }
         let _guard = self.tick_lock.lock().await;
         let (mode, n) = self.layout_mode_n();
         if mode != "tp4" {
@@ -1172,6 +1277,17 @@ impl SwitchController {
 
     /// Synchronous entry point compatible with `ClusterApi::leader_stalled`.
     pub fn leader_stalled(self: &Arc<Self>, reason: &str) {
+        if self.grouped() {
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            let me = Arc::clone(self);
+            let reason_owned = reason.to_string();
+            handle.spawn(async move {
+                me.leader_stalled_async(&reason_owned).await;
+            });
+            return;
+        }
         let (mode, n) = self.layout_mode_n();
         if mode != "tp4" {
             return;
@@ -1203,10 +1319,10 @@ impl SwitchController {
     async fn fence(&self) {
         let late: Vec<(BackendSpec, u64)> = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let floor = inner.floor();
             self.backends
                 .iter()
                 .filter_map(|b| {
+                    let floor = self.fence_floor(&inner, &b.name)?;
                     let rep = inner.reports.get(&b.name)?;
                     if rep.high_water < floor && rep.state != "formed" && rep.state != "releasing" {
                         Some((b.clone(), floor.max(rep.n)))
@@ -1227,7 +1343,8 @@ impl SwitchController {
 
     async fn chase(&self) {
         let (mode, layout_n) = self.layout_mode_n();
-        if mode != "tp1" {
+        let grouped = self.grouped();
+        if mode != "tp1" && !grouped {
             return;
         }
         let now = (self.clock)();
@@ -1238,6 +1355,9 @@ impl SwitchController {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             for b in &self.backends {
+                if grouped && self.in_transition_or_group(&inner, &b.name) {
+                    continue;
+                }
                 let rep = inner.reports.get(&b.name).cloned();
                 let misses = inner.misses.get(&b.name).copied().unwrap_or(0);
                 let missing = misses >= self.tuning.miss_limit;
@@ -1268,7 +1388,12 @@ impl SwitchController {
                 }
                 if let Some(ref r) = rep {
                     if r.n > 0 && !missing {
-                        to_resend.push((b.clone(), r.n));
+                        // A member already back in TP1 has nothing left to abort: only a restart clears it.
+                        if grouped && r.mode == "tp1" && OK_STATES.contains(&r.state.as_str()) {
+                            inner.recovery_needed.insert(b.name.clone());
+                        } else {
+                            to_resend.push((b.clone(), r.n));
+                        }
                     }
                 }
             }
@@ -1289,27 +1414,31 @@ impl SwitchController {
         }
     }
 
-    async fn preflight(&self) -> Result<(), (String, Value)> {
-        self.poll_all().await;
-        let floor_mib = match self.read_floor_mib() {
+    /// Check the boxes one formation would touch: every backend, or only `group`'s members.
+    async fn preflight(&self, group: Option<&SwitchGroup>) -> Result<(), (String, Value)> {
+        let targets = self.targets(group);
+        self.poll_targets(group).await;
+        let floor = match group {
+            Some(g) => self.width_floor_mib(g.size()),
+            None => self.read_floor_mib(),
+        };
+        let floor_mib = match floor {
             Ok(v) if v > 0 => v,
             _ => return Err(("memory".to_string(), json!({}))),
         };
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if self
-            .backends
+        if targets
             .iter()
             .any(|b| inner.supported.get(&b.name).copied().flatten() != Some(true))
         {
             return Err(("unsupported".to_string(), json!({})));
         }
-        if self.backends.iter().any(|b| {
-            !inner.last_poll_ok.get(&b.name).copied().unwrap_or(false)
-                || !Self::box_open_inner(&inner, &self.leader_name, self.tuning.miss_limit, b)
+        if targets.iter().any(|b| {
+            !inner.last_poll_ok.get(&b.name).copied().unwrap_or(false) || !self.box_open(&inner, b)
         }) {
             return Err(("state".to_string(), json!({})));
         }
-        if self.backends.iter().any(|b| {
+        if targets.iter().any(|b| {
             inner
                 .reports
                 .get(&b.name)
@@ -1319,8 +1448,8 @@ impl SwitchController {
             return Err(("memory".to_string(), json!({})));
         }
         let mut offsets_map = serde_json::Map::new();
-        let mut vals = Vec::with_capacity(self.backends.len());
-        for b in &self.backends {
+        let mut vals = Vec::with_capacity(targets.len());
+        for b in &targets {
             let off = inner.offsets_ms.get(&b.name).copied().flatten();
             offsets_map.insert(
                 self.box_of(b),
@@ -1359,7 +1488,7 @@ impl SwitchController {
         if self.backends.is_empty() {
             return "skipped:empty".to_string();
         }
-        if let Err((reason, extra)) = self.preflight().await {
+        if let Err((reason, extra)) = self.preflight(None).await {
             {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 inner.skipped_count = inner.skipped_count.saturating_add(1);
@@ -1409,7 +1538,7 @@ impl SwitchController {
         // Carbon finding #4: quiesce persistent RDMA QPs AFTER begin_hold_if_idle and BEFORE drain/form.
         self.quiesce_rdma_all().await;
 
-        let (mut ok, mut why, t1, per_box) = self.form_group(n).await;
+        let (mut ok, mut why, t1, per_box) = self.form_group(n, None).await;
 
         if ok {
             // Re-verify generation/epoch before committing TP4 layout.
@@ -1438,7 +1567,7 @@ impl SwitchController {
         let t3 = unix_now_s();
         self.admission.release_all();
         self.set_phase("idle");
-        self.finish_record(n, "tp1", "tp4", "policy", ok, &why, t0, t1, t3, per_box, Some(pre));
+        self.finish_record(n, "tp1", "tp4", "policy", ok, &why, t0, t1, t3, per_box, Some(pre), None);
 
         if ok {
             "ok".to_string()
@@ -1450,14 +1579,17 @@ impl SwitchController {
         }
     }
 
-    async fn form_group(&self, n: u64) -> (bool, String, Option<f64>, Value) {
+    /// Drain, form and verify attempt `n`: all backends as TP4, or `group`'s members when given.
+    async fn form_group(&self, n: u64, group: Option<&SwitchGroup>) -> (bool, String, Option<f64>, Value) {
+        let targets = self.targets(group);
+        let verb = if group.is_some() { "form" } else { "tp4" };
         let mut per_box = serde_json::Map::new();
         let deadline_ms =
             (unix_now_s() * 1000.0) as u64 + ((self.tuning.drain_s * 1000.0) as u64).max(1);
         let wait_ms = ((self.tuning.drain_s * 1000.0) as u64).min(1000);
         let drain_timeout = Duration::from_secs_f64((self.tuning.drain_s + 0.5).max(0.2));
 
-        let drain_futs = self.backends.iter().map(|b| {
+        let drain_futs = targets.iter().map(|b| {
             let payload = json!({"n": n, "deadline_ms": deadline_ms, "wait_ms": wait_ms});
             async move {
                 let t = Instant::now();
@@ -1511,57 +1643,50 @@ impl SwitchController {
                 .max(Duration::from_millis(1))
         };
 
-        let Some(leader) = self
-            .backends
+        let leader_name = group.map_or(self.leader_name.as_str(), |g| g.leader());
+        let Some(leader) = targets
             .iter()
-            .find(|b| b.name == self.leader_name)
-            .or_else(|| self.backends.first())
+            .find(|b| b.name == leader_name)
+            .or_else(|| targets.first())
             .cloned()
         else {
             return (false, "empty".to_string(), Some(t1), Value::Object(per_box));
         };
+        let payload_for = |rank: usize| match group {
+            Some(g) => self.form_payload(g, n, rank, epoch_ms),
+            None => json!({"n": n, "deadline_ms": epoch_ms}),
+        };
 
         let tp4_t = Instant::now();
-        let (tp4_st, _) = self
-            .command(
-                &leader,
-                "tp4",
-                Some(json!({"n": n, "deadline_ms": epoch_ms})),
-                left(),
-            )
-            .await;
+        let (tp4_st, _) = self.command(&leader, verb, Some(payload_for(0)), left()).await;
         let tp4_ms = (tp4_t.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
         if let Some(entry) = per_box.get_mut(&leader.name).and_then(|v| v.as_object_mut()) {
-            entry.insert("tp4_ms".to_string(), json!(tp4_ms));
+            entry.insert(format!("{verb}_ms"), json!(tp4_ms));
         }
         if tp4_st != 200 {
             return (
                 false,
-                format!("tp4:{}:{tp4_st}", leader.name),
+                format!("{verb}:{}:{tp4_st}", leader.name),
                 Some(t1),
                 Value::Object(per_box),
             );
         }
 
-        let followers: Vec<BackendSpec> = self
-            .backends
+        let followers: Vec<(usize, BackendSpec)> = targets
             .iter()
-            .filter(|b| b.name != self.leader_name)
-            .cloned()
+            .enumerate()
+            .filter(|(_, b)| b.name != leader.name)
+            .map(|(rank, b)| (rank, b.clone()))
             .collect();
         let join_timeout = left();
-        let join_futs = followers.into_iter().map(|b| async move {
-            let t = Instant::now();
-            let (st, _) = self
-                .command(
-                    &b,
-                    "join",
-                    Some(json!({"n": n, "deadline_ms": epoch_ms})),
-                    join_timeout,
-                )
-                .await;
-            let ms = (t.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
-            (b.name, st, ms)
+        let join_futs = followers.into_iter().map(|(rank, b)| {
+            let payload = payload_for(rank);
+            async move {
+                let t = Instant::now();
+                let (st, _) = self.command(&b, "join", Some(payload), join_timeout).await;
+                let ms = (t.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+                (b.name, st, ms)
+            }
         });
         let join_results = join_all(join_futs).await;
         let mut failed_joins = Vec::new();
@@ -1585,18 +1710,21 @@ impl SwitchController {
 
         // Await formed across all backends (verifying roles, non-quarantined, and fresh polls).
         loop {
-            self.poll_all().await;
+            self.poll_targets(group).await;
             let formed = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                Self::tp4_fault_inner(
-                    &inner,
-                    &self.backends,
-                    &self.leader_name,
-                    self.tuning.miss_limit,
-                    n,
-                    |b| self.box_of(b),
-                )
-                .is_none()
+                let fault = match group {
+                    Some(g) => self.group_fault(&inner, g, n),
+                    None => Self::tp4_fault_inner(
+                        &inner,
+                        &self.backends,
+                        &self.leader_name,
+                        self.tuning.miss_limit,
+                        n,
+                        |b| self.box_of(b),
+                    ),
+                };
+                fault.is_none()
             };
             if formed {
                 return (true, "ok".to_string(), Some(t1), Value::Object(per_box));
@@ -1664,6 +1792,7 @@ impl SwitchController {
                 t3,
                 json!({}),
                 None,
+                None,
             );
             self.record_failure("tp1 refused");
             return format!("failed:tp1:{status}");
@@ -1697,7 +1826,7 @@ impl SwitchController {
         } else {
             format!("release:{}", missing.join(","))
         };
-        self.finish_record(n, "tp4", "tp1", reason, ok, &why, t0, Some(t0), t3, json!({}), None);
+        self.finish_record(n, "tp4", "tp1", reason, ok, &why, t0, Some(t0), t3, json!({}), None, None);
         if ok {
             "ok".to_string()
         } else {
@@ -1787,12 +1916,18 @@ impl SwitchController {
     }
 
     async fn await_released(&self, n: u64) -> Vec<String> {
+        self.await_released_of(None, n).await
+    }
+
+    /// Names that have not reported a verified TP1 release of attempt `n` within `down_s`.
+    async fn await_released_of(&self, group: Option<&SwitchGroup>, n: u64) -> Vec<String> {
+        let targets = self.targets(group);
         let deadline = Instant::now() + Duration::from_secs_f64(self.tuning.down_s.max(0.1));
         loop {
-            self.poll_all().await;
+            self.poll_targets(group).await;
             let missing: Vec<String> = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                self.backends
+                targets
                     .iter()
                     .filter(|b| {
                         !inner.reports.get(&b.name).is_some_and(|r| {
@@ -1826,6 +1961,7 @@ impl SwitchController {
         t3: f64,
         per_box: Value,
         pre: Option<Value>,
+        group: Option<&str>,
     ) {
         let outcome = if ok { "ok" } else { why };
         let t1_t3_ms = t1.map(|s| ((t3 - s) * 1000.0 * 10.0).round() / 10.0);
@@ -1847,6 +1983,11 @@ impl SwitchController {
             rec.as_object_mut()
                 .unwrap()
                 .insert("preimport".to_string(), p);
+        }
+        if let Some(g) = group {
+            rec.as_object_mut()
+                .unwrap()
+                .insert("group".to_string(), json!(g));
         }
         if !ok {
             rec.as_object_mut()
@@ -1882,7 +2023,7 @@ impl SwitchController {
         }
     }
 
-    async fn policy(&self) {
+    fn sync_pin_state(&self) {
         if self.pin_on_disk() {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let changed = inner.unwritten_pin.is_some();
@@ -1898,8 +2039,13 @@ impl SwitchController {
                 inner.pin_persisted = false;
                 inner.failures.clear();
                 inner.backoff_until = 0.0;
+                inner.group_backoff.clear();
             }
         }
+    }
+
+    async fn policy(&self) {
+        self.sync_pin_state();
 
         let prompt_reason = self.admission.active_prompt_reason();
         let mode = self.layout_mode_n().0;
@@ -1963,6 +2109,9 @@ impl SwitchController {
     pub async fn tick(&self) {
         let _guard = self.tick_lock.lock().await;
         self.poll_all().await;
+        if self.grouped() {
+            return self.tick_groups().await;
+        }
         self.adopt();
         let adopted = self
             .inner
@@ -2079,6 +2228,14 @@ impl SwitchController {
 
     /// Structured status snapshot `{mode, N, state, leader, up_blocker, boxes, switches_up, switches_down, aborts, backoff_until, calm_until}`.
     pub fn stats(&self) -> Value {
+        let mut stats = self.base_stats();
+        if self.grouped() {
+            self.add_group_stats(&mut stats);
+        }
+        stats
+    }
+
+    fn base_stats(&self) -> Value {
         let total_inflight = self.host.total_inflight();
         let any_bd = self.any_borrowed_or_drained();
         let now = (self.clock)();
@@ -2501,6 +2658,9 @@ mod tests {
             recover_hold_s: 120.0,
             recover_hold_max: 32,
             tp4_floor_mib: 16384,
+            hold_s: 30.0,
+            tp2_floor_mib: 16384,
+            groups: None,
         }
     }
 
@@ -2956,3 +3116,10 @@ mod tests {
         srv.abort();
     }
 }
+
+#[path = "switcher_groups.rs"]
+mod groups;
+
+#[cfg(test)]
+#[path = "switcher_group_tests.rs"]
+mod group_tests;

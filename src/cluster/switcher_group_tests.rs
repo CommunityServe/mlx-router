@@ -1,0 +1,1288 @@
+//! 3-state (`4xTP1 <-> 2xTP2 <-> TP4`) controller scenarios, one per retained failure case of
+//! `tp2-pairs-plan.md` (F1..F17), driven against a fake 4-box cluster with a controlled clock.
+
+use super::*;
+use crate::types::SwitchGroupConfig;
+use async_trait::async_trait;
+use std::sync::atomic::AtomicU64;
+use tempfile::TempDir;
+use tokio::sync::Semaphore;
+
+const NAMES: [&str; 4] = ["S1", "S2", "S3", "S4"];
+const HOLD_S: f64 = 30.0;
+
+#[derive(Clone)]
+struct FakeBox {
+    mode: String,
+    group: Option<String>,
+    size: u32,
+    n: u64,
+    hw: u64,
+    state: String,
+    role: String,
+    quarantined: bool,
+    admitting: bool,
+    room_mib: u64,
+    skew_ms: i64,
+    dead: bool,
+    poll_status: Option<u16>,
+    fail: HashSet<&'static str>,
+    ignores_release: bool,
+    poisoned_by_abort: bool,
+}
+
+impl FakeBox {
+    fn tp1() -> Self {
+        Self {
+            mode: "tp1".to_string(),
+            group: None,
+            size: 1,
+            n: 0,
+            hw: 0,
+            state: "idle".to_string(),
+            role: "none".to_string(),
+            quarantined: false,
+            admitting: true,
+            room_mib: 32768,
+            skew_ms: 0,
+            dead: false,
+            poll_status: None,
+            fail: HashSet::new(),
+            ignores_release: false,
+            poisoned_by_abort: false,
+        }
+    }
+
+    fn formed(group: &str, size: u32, n: u64, role: &str) -> Self {
+        Self {
+            mode: format!("tp{size}"),
+            group: Some(group.to_string()),
+            size,
+            n,
+            hw: n,
+            state: "formed".to_string(),
+            role: role.to_string(),
+            admitting: role == "leader",
+            ..Self::tp1()
+        }
+    }
+
+    fn back_to_tp1(&mut self, state: &str) {
+        self.mode = "tp1".to_string();
+        self.group = None;
+        self.size = 1;
+        self.state = state.to_string();
+        self.role = "none".to_string();
+        self.admitting = true;
+    }
+
+    fn report(&self) -> Value {
+        json!({
+            "mode": self.mode,
+            "group": self.group,
+            "size": self.size,
+            "n": self.n,
+            "high_water": self.hw,
+            "state": self.state,
+            "role": self.role,
+            "peers": self.size - 1,
+            "progress": null,
+            "quarantined": self.quarantined,
+            "admitting": self.admitting,
+            "in_flight": 0,
+            "stalled_ms": 0,
+            "failure": "none",
+            "failure_rank": null,
+            "clock_ms": (unix_now_s() * 1000.0) as i64 + self.skew_ms,
+            "room_mib": self.room_mib,
+            "build_id": "test-build",
+            "cache_rdma": true,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Call {
+    backend: String,
+    cmd: String,
+    n: u64,
+    payload: Value,
+    switch_n_on_disk: Option<u64>,
+}
+
+struct Gate {
+    backend: String,
+    cmd: String,
+    reached: Arc<Semaphore>,
+    open: Arc<Semaphore>,
+}
+
+struct GateHandle {
+    reached: Arc<Semaphore>,
+    open: Arc<Semaphore>,
+}
+
+impl GateHandle {
+    async fn reached(&self) {
+        within(self.reached.acquire()).await.unwrap().forget();
+    }
+
+    fn open(&self) {
+        self.open.add_permits(1);
+    }
+}
+
+async fn within<F: std::future::Future>(fut: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(5), fut)
+        .await
+        .expect("timed out")
+}
+
+/// Four model servers speaking the `/v1/internal/*` contract, with injectable faults.
+struct FakeCluster {
+    layout_dir: PathBuf,
+    boxes: Mutex<HashMap<String, FakeBox>>,
+    calls: Mutex<Vec<Call>>,
+    gate: Mutex<Option<Gate>>,
+}
+
+impl FakeCluster {
+    /// Park the next `cmd` sent to `backend` until the returned handle opens it.
+    fn gate(&self, backend: &str, cmd: &str) -> GateHandle {
+        let handle = GateHandle {
+            reached: Arc::new(Semaphore::new(0)),
+            open: Arc::new(Semaphore::new(0)),
+        };
+        *self.gate.lock().unwrap() = Some(Gate {
+            backend: backend.to_string(),
+            cmd: cmd.to_string(),
+            reached: handle.reached.clone(),
+            open: handle.open.clone(),
+        });
+        handle
+    }
+
+    fn take_gate(&self, backend: &str, cmd: &str) -> Option<Gate> {
+        let mut gate = self.gate.lock().unwrap();
+        if gate.as_ref().is_some_and(|g| g.backend == backend && g.cmd == cmd) {
+            gate.take()
+        } else {
+            None
+        }
+    }
+
+    fn release_group(boxes: &mut HashMap<String, FakeBox>, caller: &str) {
+        let me = boxes[caller].clone();
+        for (name, bx) in boxes.iter_mut() {
+            let same_attempt = bx.group == me.group && bx.n == me.n && bx.state == "formed";
+            let reached = name == caller || me.role == "leader";
+            if same_attempt && reached && !bx.ignores_release {
+                bx.back_to_tp1("released");
+            }
+        }
+    }
+
+    fn apply(boxes: &mut HashMap<String, FakeBox>, backend: &str, cmd: &str, payload: &Value) -> (u16, Value) {
+        let n = payload.get("n").and_then(Value::as_u64).unwrap_or(0);
+        let b = boxes.get_mut(backend).unwrap();
+        if b.fail.contains(cmd) {
+            return (500, json!({"ok": false}));
+        }
+        if n < b.hw {
+            return (409, json!({"reason": "stale", "high_water": b.hw}));
+        }
+        match cmd {
+            "drain" => {
+                b.n = n;
+                b.hw = n;
+                b.state = "draining".to_string();
+                b.admitting = false;
+                (200, json!({"drained": true}))
+            }
+            "form" | "join" => {
+                if b.n != n || b.state != "draining" {
+                    return (409, json!({"reason": "not_drained"}));
+                }
+                let size = payload["size"].as_u64().unwrap() as u32;
+                b.mode = format!("tp{size}");
+                b.group = payload["group"].as_str().map(str::to_string);
+                b.size = size;
+                b.state = "formed".to_string();
+                b.role = if cmd == "form" { "leader" } else { "follower" }.to_string();
+                b.admitting = cmd == "form";
+                (200, b.report())
+            }
+            "tp1" => {
+                if b.state != "formed" || b.n != n {
+                    return (409, json!({"reason": "not_formed"}));
+                }
+                Self::release_group(boxes, backend);
+                (200, json!({"ok": true}))
+            }
+            "abort" => {
+                b.back_to_tp1("aborted");
+                b.n = n;
+                b.hw = n;
+                b.quarantined = b.quarantined || b.poisoned_by_abort;
+                (200, b.report())
+            }
+            _ => (404, json!({"error": "unknown"})),
+        }
+    }
+}
+
+#[async_trait]
+impl InternalApi for FakeCluster {
+    fn current_key(&self) -> Option<String> {
+        Some("k".to_string())
+    }
+
+    async fn call(
+        &self,
+        backend: &BackendSpec,
+        _method: &str,
+        path: &str,
+        payload: Option<&Value>,
+        _timeout: Duration,
+    ) -> (u16, Option<Value>, Option<String>) {
+        let cmd = path.rsplit('/').next().unwrap_or("");
+        let payload = payload.cloned().unwrap_or(Value::Null);
+        if cmd != "mode" {
+            let switch_n_on_disk = std::fs::read_to_string(self.layout_dir.join("switch.n"))
+                .ok()
+                .and_then(|s| s.trim().parse().ok());
+            self.calls.lock().unwrap().push(Call {
+                backend: backend.name.clone(),
+                cmd: cmd.to_string(),
+                n: payload.get("n").and_then(Value::as_u64).unwrap_or(0),
+                payload: payload.clone(),
+                switch_n_on_disk,
+            });
+        }
+        if let Some(gate) = self.take_gate(&backend.name, cmd) {
+            gate.reached.add_permits(1);
+            gate.open.acquire().await.unwrap().forget();
+        }
+
+        let mut boxes = self.boxes.lock().unwrap();
+        let b = &boxes[&backend.name];
+        if b.dead {
+            return (0, None, Some("connect: refused".to_string()));
+        }
+        if cmd == "mode" {
+            return match b.poll_status {
+                Some(status) => (status, None, None),
+                None => (200, Some(b.report()), None),
+            };
+        }
+        let (status, body) = Self::apply(&mut boxes, &backend.name, cmd, &payload);
+        (status, Some(body), None)
+    }
+}
+
+#[derive(Default)]
+struct GroupHost {
+    active: AtomicU64,
+    inflight: Mutex<HashMap<String, u64>>,
+    parked: Mutex<HashSet<String>>,
+    down: Mutex<HashSet<String>>,
+    credits_dropped: Mutex<Vec<String>>,
+    preimports: Mutex<Vec<String>>,
+    events: Mutex<Vec<Value>>,
+}
+
+#[async_trait]
+impl SwitchHost for GroupHost {
+    fn total_inflight(&self) -> u64 {
+        self.inflight.lock().unwrap().values().sum()
+    }
+    fn active_sessions(&self) -> u64 {
+        self.active.load(Ordering::Relaxed)
+    }
+    fn inflight_of(&self, backend_names: &[String]) -> u64 {
+        let inflight = self.inflight.lock().unwrap();
+        backend_names.iter().filter_map(|n| inflight.get(n)).sum()
+    }
+    fn is_borrowed_or_drained(&self, backend_name: &str) -> bool {
+        self.parked.lock().unwrap().contains(backend_name)
+    }
+    fn is_backend_down(&self, backend_name: &str) -> bool {
+        self.down.lock().unwrap().contains(backend_name)
+    }
+    fn mark_backend_down(&self, backend_name: &str) {
+        self.down.lock().unwrap().insert(backend_name.to_string());
+    }
+    fn invalidate_prompt_credits(&self, backend_names: &[String]) {
+        self.credits_dropped.lock().unwrap().extend(backend_names.iter().cloned());
+    }
+    async fn preimport(&self, leader: &BackendSpec, _budget_s: f64) -> Value {
+        self.preimports.lock().unwrap().push(leader.name.clone());
+        json!({"enabled": true, "candidates": 0, "moved": 0, "cold": 0})
+    }
+    fn log_event(&self, event: Value) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+fn group_cfg() -> SwitcherConfig {
+    let group = |members: &[&str], coordinator: &str| SwitchGroupConfig {
+        members: members.iter().map(|m| m.to_string()).collect(),
+        coordinator: coordinator.to_string(),
+    };
+    SwitcherConfig {
+        enabled: true,
+        leader: Some("S1".to_string()),
+        up_stable_s: 0.0,
+        calm_s: 120.0,
+        backoff_s: 60.0,
+        hold_max_s: 4.5,
+        down_drain_s: 60.0,
+        recover_hold_s: 120.0,
+        recover_hold_max: 32,
+        tp4_floor_mib: 16384,
+        hold_s: HOLD_S,
+        tp2_floor_mib: 16384,
+        groups: Some(BTreeMap::from([
+            ("T4".to_string(), group(&NAMES, "0.0.0.0:11440")),
+            ("P12".to_string(), group(&["S1", "S2"], "10.254.12.1:11442")),
+            ("P34".to_string(), group(&["S3", "S4"], "10.254.34.3:11444")),
+        ])),
+    }
+}
+
+fn backends_on(ports: [u16; 4]) -> Vec<BackendSpec> {
+    NAMES
+        .iter()
+        .zip(ports)
+        .enumerate()
+        .map(|(i, (name, port))| BackendSpec {
+            name: name.to_string(),
+            url: format!("http://127.0.0.1:{port}"),
+            scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            box_name: format!("studio{}", i + 1),
+            mem_total_gb: Some(512.0),
+        })
+        .collect()
+}
+
+/// Full mesh: the device studio`a` uses to reach studio`b` is `rdma_ab`.
+fn mesh_links() -> Vec<RdmaLinkConfig> {
+    let mut links = Vec::new();
+    for a in 1..=4 {
+        for b in (a + 1)..=4 {
+            links.push(RdmaLinkConfig {
+                a: format!("studio{a}"),
+                a_dev: format!("rdma_{a}{b}"),
+                a_ip: format!("10.254.{a}{b}.{a}"),
+                b: format!("studio{b}"),
+                b_dev: format!("rdma_{b}{a}"),
+                b_ip: format!("10.254.{a}{b}.{b}"),
+            });
+        }
+    }
+    links
+}
+
+struct Rig {
+    dir: TempDir,
+    fake: Arc<FakeCluster>,
+    host: Arc<GroupHost>,
+    now: Arc<Mutex<f64>>,
+    ctl: Arc<SwitchController>,
+}
+
+impl Rig {
+    fn new() -> Self {
+        Self::build(group_cfg(), [1; 4], |_, _| {})
+    }
+
+    fn seeded(seed: impl FnOnce(&Path, &mut HashMap<String, FakeBox>)) -> Self {
+        Self::build(group_cfg(), [1; 4], seed)
+    }
+
+    fn build(
+        cfg: SwitcherConfig,
+        ports: [u16; 4],
+        seed: impl FnOnce(&Path, &mut HashMap<String, FakeBox>),
+    ) -> Self {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("switch.on"), "").unwrap();
+        std::fs::write(dir.path().join("tp2.max_prompt_tokens"), "4096\n").unwrap();
+        std::fs::write(dir.path().join("tp4.max_prompt_tokens"), "4096\n").unwrap();
+        let mut boxes: HashMap<String, FakeBox> =
+            NAMES.iter().map(|n| (n.to_string(), FakeBox::tp1())).collect();
+        seed(dir.path(), &mut boxes);
+
+        let fake = Arc::new(FakeCluster {
+            layout_dir: dir.path().to_path_buf(),
+            boxes: Mutex::new(boxes),
+            calls: Mutex::new(Vec::new()),
+            gate: Mutex::new(None),
+        });
+        let host = Arc::new(GroupHost::default());
+        let now = Arc::new(Mutex::new(1000.0f64));
+        let now_ref = now.clone();
+        let clock: Clock = Arc::new(move || *now_ref.lock().unwrap());
+        let ctl = Arc::new(
+            SwitchController::new(
+                backends_on(ports),
+                dir.path(),
+                cfg,
+                BTreeMap::new(),
+                fake.clone(),
+                Arc::new(AdmissionQueue::default()),
+                host.clone(),
+            )
+            .with_clock(clock)
+            .with_tuning(SwitchTuning {
+                drain_s: 0.2,
+                down_s: 0.3,
+                formation_deadline_ms: 300,
+                ..SwitchTuning::default()
+            })
+            .with_rdma_links(mesh_links()),
+        );
+        Self {
+            dir,
+            fake,
+            host,
+            now,
+            ctl,
+        }
+    }
+
+    fn advance(&self, seconds: f64) {
+        *self.now.lock().unwrap() += seconds;
+    }
+
+    async fn tick(&self) {
+        within(self.ctl.tick()).await;
+    }
+
+    /// Report `sessions` active sessions and run the policy past its one hold.
+    async fn settle(&self, sessions: u64) {
+        self.host.active.store(sessions, Ordering::Relaxed);
+        self.tick().await;
+        self.advance(HOLD_S + 1.0);
+        self.tick().await;
+    }
+
+    /// Fresh cluster settled into `P12` at attempt 1 and `P34` at attempt 2.
+    async fn with_pairs() -> Self {
+        let rig = Self::new();
+        rig.settle(2).await;
+        assert_eq!(rig.formed(), pairs(1, 2));
+        rig.clear_calls();
+        rig
+    }
+
+    fn formed(&self) -> Vec<(String, u64)> {
+        self.ctl.formed_groups()
+    }
+
+    fn admitted(&self) -> Vec<&'static str> {
+        NAMES.into_iter().filter(|n| self.ctl.admits(n)).collect()
+    }
+
+    fn clear_calls(&self) {
+        self.fake.calls.lock().unwrap().clear();
+    }
+
+    fn calls(&self) -> Vec<Call> {
+        self.fake.calls.lock().unwrap().clone()
+    }
+
+    /// Commands as `backend:cmd:n`, in send order, for the named backends.
+    fn sent_to(&self, backends: &[&str]) -> Vec<String> {
+        self.calls()
+            .iter()
+            .filter(|c| backends.contains(&c.backend.as_str()))
+            .map(|c| format!("{}:{}:{}", c.backend, c.cmd, c.n))
+            .collect()
+    }
+
+    fn with_box(&self, name: &str, edit: impl FnOnce(&mut FakeBox)) {
+        edit(self.fake.boxes.lock().unwrap().get_mut(name).unwrap());
+    }
+
+    fn box_state(&self, name: &str) -> (String, String, Option<String>) {
+        let boxes = self.fake.boxes.lock().unwrap();
+        let b = &boxes[name];
+        (b.mode.clone(), b.state.clone(), b.group.clone())
+    }
+
+    fn restart_ordered(&self, box_name: &str) -> bool {
+        self.dir.path().join(format!("restart.{box_name}")).exists()
+    }
+
+    fn stat(&self, pointer: &str) -> Value {
+        self.ctl.stats().pointer(pointer).cloned().unwrap_or(Value::Null)
+    }
+
+    fn blocker(&self, group: &str) -> Value {
+        self.stat(&format!("/groups/{group}/blocker"))
+    }
+
+    fn spawn_tick(&self) -> tokio::task::JoinHandle<()> {
+        let ctl = self.ctl.clone();
+        tokio::spawn(async move { ctl.tick().await })
+    }
+
+    fn spawn_wait(
+        &self,
+        home: Option<&'static str>,
+        prompt: Option<&str>,
+        cancel: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> tokio::task::JoinHandle<Result<u64, String>> {
+        let ctl = self.ctl.clone();
+        let prompt = prompt.map(str::to_string);
+        tokio::spawn(async move { ctl.wait_admission_for(home, prompt, cancel).await })
+    }
+}
+
+fn pairs(n12: u64, n34: u64) -> Vec<(String, u64)> {
+    vec![("P12".to_string(), n12), ("P34".to_string(), n34)]
+}
+
+fn only(group: &str, n: u64) -> Vec<(String, u64)> {
+    vec![(group.to_string(), n)]
+}
+
+async fn quiesce_listeners() -> ([u16; 4], Arc<Mutex<Vec<u16>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let hits = Arc::new(Mutex::new(Vec::new()));
+    let mut ports = [0u16; 4];
+    for slot in &mut ports {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        *slot = port;
+        let hits = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if String::from_utf8_lossy(&buf[..n]).starts_with("POST /v1/cache/rdma/quiesce ") {
+                    hits.lock().unwrap().push(port);
+                }
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
+                    .await;
+                let _ = s.shutdown().await;
+            }
+        });
+    }
+    (ports, hits)
+}
+
+#[tokio::test]
+async fn demand_policy_maps_sessions_to_layout_under_one_hold() {
+    let rig = Rig::new();
+
+    // 0-1 sessions want T4, but only after the layout has been wanted for the whole hold.
+    rig.tick().await;
+    rig.advance(HOLD_S - 1.0);
+    rig.tick().await;
+    assert!(rig.formed().is_empty());
+    assert_eq!(rig.admitted(), NAMES);
+    rig.advance(2.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("T4", 1));
+    assert_eq!(rig.admitted(), ["S1"]);
+    assert_eq!(rig.ctl.layout_mode_n(), ("tp4".to_string(), 1));
+
+    // A change of mind inside the hold restarts it: 2 sessions at t, 3 sessions at t+20.
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.tick().await;
+    rig.advance(20.0);
+    rig.host.active.store(3, Ordering::Relaxed);
+    rig.tick().await;
+    rig.advance(15.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("T4", 1), "35 s after the first change, 15 s after the second");
+    rig.advance(16.0);
+    rig.tick().await;
+    assert!(rig.formed().is_empty(), "3+ sessions run 4xTP1");
+    assert_eq!(rig.admitted(), NAMES);
+    assert_eq!(rig.ctl.layout_mode_n().0, "tp1");
+
+    // 2 sessions run both pairs.
+    rig.settle(2).await;
+    assert_eq!(rig.formed(), pairs(2, 3));
+    assert_eq!(rig.admitted(), ["S1", "S3"]);
+    assert_eq!(rig.ctl.layout_mode_n(), ("tp2".to_string(), 3));
+    assert_eq!(rig.stat("/desired"), json!(["P12", "P34"]));
+
+    // 1 session with a borrowed S4: T4 is out, the healthy disjoint pair stays, S3 serves TP1.
+    // The borrow bypasses the hold.
+    rig.host.active.store(1, Ordering::Relaxed);
+    rig.host.parked.lock().unwrap().insert("S4".to_string());
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P12", 2));
+    assert_eq!(rig.stat("/desired"), json!(["P12"]));
+    assert!(rig.ctl.admits("S1") && rig.ctl.admits("S3") && !rig.ctl.admits("S2"));
+}
+
+#[tokio::test]
+async fn form_and_join_carry_group_rank_coordinator_and_devices_after_quiesce_and_drain() {
+    let rig = Rig::seeded(|dir, boxes| {
+        std::fs::write(dir.join("switch.n"), "10\n").unwrap();
+        boxes.get_mut("S3").unwrap().hw = 15;
+    });
+    rig.settle(2).await;
+
+    // One root counter: above the persisted switch.n and every observed high-water.
+    assert_eq!(rig.formed(), pairs(16, 17));
+    assert_eq!(std::fs::read_to_string(rig.dir.path().join("switch.n")).unwrap(), "17\n");
+    for call in rig.calls() {
+        assert!(
+            call.switch_n_on_disk.is_some_and(|disk| disk >= call.n),
+            "{call:?} was sent before its attempt was persisted"
+        );
+    }
+
+    assert_eq!(
+        rig.sent_to(&["S3", "S4"]),
+        ["S3:drain:17", "S4:drain:17", "S3:form:17", "S4:join:17"]
+    );
+    let calls = rig.calls();
+    let form = calls.iter().find(|c| c.backend == "S3" && c.cmd == "form").unwrap();
+    assert_eq!(form.payload["group"], "P34");
+    assert_eq!(form.payload["size"], 2);
+    assert_eq!(form.payload["rank"], 0);
+    assert_eq!(form.payload["coordinator"], "10.254.34.3:11444");
+    assert_eq!(form.payload["ibv_devices"], json!([[null, "rdma_34"], ["rdma_43", null]]));
+    assert!(form.payload["deadline_ms"].as_u64().unwrap() > 0);
+    let join = calls.iter().find(|c| c.backend == "S4" && c.cmd == "join").unwrap();
+    assert_eq!((join.payload["group"].as_str(), join.payload["rank"].as_u64()), (Some("P34"), Some(1)));
+    assert_eq!(join.payload["ibv_devices"], form.payload["ibv_devices"]);
+
+    // Drain carries n only: the group name belongs to form and join.
+    let drain = calls.iter().find(|c| c.cmd == "drain").unwrap();
+    assert!(drain.payload.get("group").is_none());
+
+    // T4: S1 leads at rank 0 on its wildcard coordinator, S3 joins at rank 2.
+    rig.settle(1).await;
+    assert_eq!(rig.formed(), only("T4", 18));
+    let calls = rig.calls();
+    let form = calls.iter().find(|c| c.cmd == "form" && c.n == 18).unwrap();
+    assert_eq!((form.backend.as_str(), form.payload["size"].as_u64()), ("S1", Some(4)));
+    assert_eq!(form.payload["coordinator"], "0.0.0.0:11440");
+    assert_eq!(form.payload["ibv_devices"][2], json!(["rdma_31", "rdma_32", null, "rdma_34"]));
+    let s3_join = calls.iter().find(|c| c.backend == "S3" && c.cmd == "join" && c.n == 18).unwrap();
+    assert_eq!(s3_join.payload["rank"], 2);
+    assert_eq!(rig.host.preimports.lock().unwrap().as_slice(), ["S1"], "only T4 preimports");
+}
+
+#[tokio::test]
+async fn switch_n_persist_failure_sends_nothing_and_unreadable_counter_freezes_formations() {
+    // Persist failure: switch.n cannot be replaced, so no member hears about the attempt.
+    let rig = Rig::new();
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.tick().await;
+    std::fs::create_dir(rig.dir.path().join("switch.n")).unwrap();
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert!(rig.calls().is_empty(), "{:?}", rig.sent_to(&NAMES));
+    assert!(rig.formed().is_empty());
+    assert_eq!(rig.admitted(), NAMES);
+    assert_eq!(rig.stat("/reserved"), json!([]));
+
+    // Unreadable counter: healthy pairs are adopted and keep serving, nothing new forms.
+    let rig = Rig::seeded(|dir, boxes| {
+        std::fs::write(dir.join("switch.n"), "garbage\n").unwrap();
+        boxes.insert("S1".into(), FakeBox::formed("P12", 2, 5, "leader"));
+        boxes.insert("S2".into(), FakeBox::formed("P12", 2, 5, "follower"));
+        boxes.insert("S3".into(), FakeBox::formed("P34", 2, 7, "leader"));
+        boxes.insert("S4".into(), FakeBox::formed("P34", 2, 7, "follower"));
+    });
+    rig.settle(1).await;
+    assert_eq!(rig.formed(), pairs(5, 7));
+    assert_eq!(rig.admitted(), ["S1", "S3"]);
+    assert!(rig.calls().is_empty(), "{:?}", rig.sent_to(&NAMES));
+    assert_eq!(rig.blocker("T4"), json!("off"));
+}
+
+#[tokio::test]
+async fn f1_p12_forms_touching_only_s1_s2_while_s3_keeps_streaming() {
+    let (ports, quiesced) = quiesce_listeners().await;
+    let rig = Rig::build(group_cfg(), ports, |_, _| {});
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+
+    let gate = rig.fake.gate("S1", "form");
+    let tick = rig.spawn_tick();
+    gate.reached().await;
+
+    // Mid-formation: only the pair's members are held.
+    assert_eq!(rig.admitted(), ["S3", "S4"]);
+    assert_eq!(rig.stat("/reserved"), json!(["S1", "S2"]));
+    let other_stream = within(rig.spawn_wait(Some("S3"), None, None)).await.unwrap();
+    assert_eq!(other_stream, Ok(0), "a request bound for S3 is not held");
+    let bound_for_pair = rig.spawn_wait(Some("S1"), None, None);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!bound_for_pair.is_finished(), "a request bound for S1 waits for the pair");
+    assert_eq!(rig.stat("/member_waiters"), json!(1));
+
+    gate.open();
+    within(tick).await.unwrap();
+    assert!(within(bound_for_pair).await.unwrap().is_ok());
+
+    // P12 committed; P34 waits for S3's stream instead of interrupting it.
+    assert_eq!(rig.formed(), only("P12", 1));
+    assert_eq!(rig.admitted(), ["S1", "S3", "S4"]);
+    assert_eq!(rig.blocker("P34"), json!("busy"));
+    assert_eq!(rig.sent_to(&["S3", "S4"]), Vec::<String>::new());
+    assert_eq!(
+        rig.sent_to(&["S1", "S2"]),
+        ["S1:drain:1", "S2:drain:1", "S1:form:1", "S2:join:1"]
+    );
+    let mut quiesced_ports = quiesced.lock().unwrap().clone();
+    quiesced_ports.sort_unstable();
+    let mut pair_ports = vec![ports[0], ports[1]];
+    pair_ports.sort_unstable();
+    assert_eq!(quiesced_ports, pair_ports, "quiesce reaches the target members only");
+
+    // An abort of the pair's attempt stays inside the pair too.
+    let rig = Rig::new();
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.with_box("S2", |b| {
+        b.fail.insert("join");
+    });
+    rig.settle(2).await;
+    assert!(rig.formed().is_empty());
+    assert_eq!(rig.sent_to(&["S3", "S4"]), Vec::<String>::new());
+    assert!(rig.sent_to(&["S1", "S2"]).ends_with(&["S1:abort:1".to_string(), "S2:abort:1".to_string()]));
+    assert_eq!(rig.admitted(), NAMES);
+}
+
+#[tokio::test]
+async fn f3_abort_during_form_never_routes_the_uncommitted_group_and_fences_late_joins() {
+    let rig = Rig::new();
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.with_box("S2", |b| {
+        b.fail.insert("join");
+    });
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+
+    let gate = rig.fake.gate("S2", "join");
+    let tick = rig.spawn_tick();
+    gate.reached().await;
+    // S1 already answered `form` and reports formed/leader, but the group is not committed.
+    assert_eq!(rig.box_state("S1").1, "formed");
+    assert!(!rig.ctl.admits("S1") && !rig.ctl.admits("S2"));
+    assert!(rig.formed().is_empty());
+    gate.open();
+    within(tick).await.unwrap();
+
+    assert_eq!(rig.formed(), only("P34", 2), "the disjoint pair still forms");
+    assert_eq!(
+        rig.sent_to(&["S1", "S2"]),
+        ["S1:drain:1", "S2:drain:1", "S1:form:1", "S2:join:1", "S1:abort:1", "S2:abort:1"]
+    );
+    assert_eq!(rig.box_state("S1"), ("tp1".to_string(), "aborted".to_string(), None));
+    assert!(rig.ctl.admits("S1") && rig.ctl.admits("S2"), "aborted members reopen as verified TP1");
+    assert_eq!(rig.blocker("P12"), json!("backoff"));
+
+    // The attempt is fenced at the box: a late join for attempt 1 is refused.
+    rig.with_box("S2", |b| b.fail.clear());
+    let s2 = backends_on([1; 4]).remove(1);
+    let late = json!({"n": 1, "group": "P12", "size": 2, "rank": 1});
+    let (status, _, _) = rig
+        .fake
+        .call(&s2, "POST", "/v1/internal/join", Some(&late), Duration::from_secs(1))
+        .await;
+    assert_eq!(status, 409);
+    assert_eq!(rig.box_state("S2").0, "tp1");
+
+    // Abort during drain: nothing is asked to form.
+    let rig = Rig::new();
+    rig.with_box("S4", |b| {
+        b.fail.insert("drain");
+    });
+    rig.settle(2).await;
+    assert_eq!(rig.formed(), only("P12", 1));
+    assert_eq!(rig.sent_to(&["S3", "S4"]), ["S3:drain:2", "S4:drain:2", "S3:abort:2", "S4:abort:2"]);
+}
+
+#[tokio::test]
+async fn f4_follower_death_closes_only_its_pair_and_restarts_the_poisoned_leader() {
+    let rig = Rig::with_pairs().await;
+    rig.with_box("S2", |b| b.dead = true);
+    rig.with_box("S1", |b| b.poisoned_by_abort = true);
+
+    rig.tick().await;
+    rig.tick().await;
+    assert_eq!(rig.formed(), pairs(1, 2), "two missed polls are not a fault yet");
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P34", 2));
+    assert_eq!(rig.sent_to(&["S1"]), ["S1:abort:1"], "aborted at P12's own attempt, not P34's");
+    assert_eq!(rig.sent_to(&["S3", "S4"]), Vec::<String>::new());
+    assert!(rig.ctl.admits("S3"));
+    assert!(!rig.ctl.admits("S1") && !rig.ctl.admits("S2"));
+
+    // Reconcile: the poisoned leader restarts now, the silent follower once the abort has gone unanswered.
+    rig.tick().await;
+    assert!(rig.restart_ordered("studio1"));
+    assert!(!rig.restart_ordered("studio2"));
+    rig.advance(3.0);
+    rig.tick().await;
+    assert!(rig.restart_ordered("studio2"));
+    assert!(!rig.restart_ordered("studio3") && !rig.restart_ordered("studio4"));
+    assert_eq!(rig.formed(), only("P34", 2));
+    assert_eq!(rig.sent_to(&["S3", "S4"]), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn f5_leader_death_or_wedge_never_routes_the_follower() {
+    // Death: the leader stops answering.
+    let rig = Rig::with_pairs().await;
+    rig.with_box("S3", |b| b.dead = true);
+    for _ in 0..2 {
+        rig.tick().await;
+        assert!(!rig.ctl.admits("S4"), "a follower is never a destination");
+    }
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P12", 1));
+    assert_eq!(rig.sent_to(&["S4"]), ["S4:abort:2"]);
+    assert_eq!(rig.sent_to(&["S1", "S2"]), Vec::<String>::new());
+    rig.tick().await;
+    assert!(rig.ctl.admits("S4"), "the follower reopens once it reports verified TP1");
+    assert!(!rig.ctl.admits("S3"));
+
+    // Wedge: the watchdog reports the pair leader stalled.
+    let rig = Rig::with_pairs().await;
+    assert!(rig.ctl.is_stall_leader("S3") && !rig.ctl.is_stall_leader("S4"));
+    rig.ctl.member_stalled_async("S3", "progress stalled").await;
+    assert!(rig.restart_ordered("studio3"));
+    assert_eq!(rig.formed(), only("P12", 1));
+    assert_eq!(rig.sent_to(&["S3", "S4"]), ["S3:abort:2", "S4:abort:2"]);
+    assert_eq!(rig.sent_to(&["S1", "S2"]), Vec::<String>::new());
+    assert!(rig.ctl.admits("S1"));
+
+    // A stalled follower is not a leader stall: nothing is torn down.
+    rig.ctl.member_stalled_async("S2", "progress stalled").await;
+    assert_eq!(rig.formed(), only("P12", 1));
+}
+
+#[tokio::test]
+async fn f6_t4_is_reached_through_tp1_and_a_lingering_link_blocks_it() {
+    let rig = Rig::with_pairs().await;
+    rig.host.active.store(1, Ordering::Relaxed);
+    rig.tick().await;
+    assert_eq!(rig.formed(), pairs(1, 2), "the hold keeps the pairs");
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("T4", 3));
+    assert_eq!(rig.admitted(), ["S1"]);
+    let sent = rig.sent_to(&NAMES);
+    let at = |needle: &str| sent.iter().position(|c| c == needle).unwrap_or_else(|| panic!("{needle} in {sent:?}"));
+    assert!(at("S1:tp1:1") < at("S1:drain:3"), "P12 is released at its own attempt first");
+    assert!(at("S3:tp1:2") < at("S1:drain:3"), "P34 is released at its own attempt first");
+    assert!(at("S4:drain:3") < at("S1:form:3"));
+
+    // Lingering link: S2 never leaves P12, so T4 must not form over it.
+    let rig = Rig::with_pairs().await;
+    rig.with_box("S2", |b| b.ignores_release = true);
+    rig.settle(1).await;
+    assert!(rig.formed().is_empty());
+    assert_eq!(rig.sent_to(&NAMES).iter().filter(|c| c.contains(":form:")).count(), 0);
+    assert!(rig.restart_ordered("studio2"), "recovery is ordered for the lingering box");
+    assert!(rig.host.down.lock().unwrap().contains("S2"));
+    assert_eq!(rig.blocker("T4"), json!("box"));
+    assert!(rig.ctl.admits("S1") && rig.ctl.admits("S3") && rig.ctl.admits("S4"));
+}
+
+#[tokio::test]
+async fn f7_failed_t4_after_pairs_release_reopens_verified_tp1_without_reforming_pairs() {
+    let rig = Rig::with_pairs().await;
+    rig.with_box("S4", |b| {
+        b.fail.insert("join");
+    });
+    rig.host.active.store(1, Ordering::Relaxed);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    let started = Instant::now();
+    rig.tick().await;
+    assert!(started.elapsed() < Duration::from_secs_f64(4.5), "inside the request-hold budget");
+
+    assert!(rig.formed().is_empty());
+    assert_eq!(rig.admitted(), NAMES, "every box is back to verified TP1");
+    let aborts: Vec<String> = rig.sent_to(&NAMES).into_iter().filter(|c| c.contains(":abort:")).collect();
+    assert_eq!(aborts, ["S1:abort:3", "S2:abort:3", "S3:abort:3", "S4:abort:3"]);
+
+    // The desired layout is still T4, so the pairs do not reform in the gap.
+    assert_eq!(rig.stat("/desired"), json!(["T4"]));
+    rig.clear_calls();
+    rig.tick().await;
+    rig.advance(10.0);
+    rig.tick().await;
+    assert!(rig.formed().is_empty());
+    assert!(rig.calls().is_empty(), "{:?}", rig.sent_to(&NAMES));
+    assert_eq!(rig.blocker("T4"), json!("backoff"));
+}
+
+#[tokio::test]
+async fn f9_stale_watcher_and_stale_abort_cannot_reach_a_newer_group() {
+    let rig = Rig::with_pairs().await;
+    rig.settle(3).await;
+    assert!(rig.formed().is_empty());
+    rig.settle(2).await;
+    assert_eq!(rig.formed(), pairs(3, 4));
+    rig.clear_calls();
+
+    // A watcher that observed P12 at attempt 1 no longer owns it.
+    assert!(!rig.ctl.fall_group_owned("P12", 1, "old watcher").await);
+    assert_eq!(rig.formed(), pairs(3, 4));
+    assert!(rig.calls().is_empty());
+
+    // P12 falls at its own attempt 3, never at the root counter's 4.
+    assert!(rig.ctl.fall_group_owned("P12", 3, "fault").await);
+    assert_eq!(rig.sent_to(&NAMES), ["S1:abort:3", "S2:abort:3"]);
+    assert_eq!(rig.formed(), only("P34", 4));
+    assert!(rig.ctl.admits("S3"));
+
+    // The box fences an abort from an older attempt.
+    let s3 = backends_on([1; 4]).remove(2);
+    let (status, body, _) = rig
+        .fake
+        .call(&s3, "POST", "/v1/internal/abort", Some(&json!({"n": 2})), Duration::from_secs(1))
+        .await;
+    assert_eq!((status, body.unwrap()["reason"].as_str()), (409, Some("stale")));
+    assert_eq!(rig.box_state("S3").1, "formed");
+}
+
+#[tokio::test]
+async fn f10_router_restart_adopts_pairs_independently_at_different_attempts() {
+    let seed_pairs = |boxes: &mut HashMap<String, FakeBox>| {
+        boxes.insert("S1".into(), FakeBox::formed("P12", 2, 5, "leader"));
+        boxes.insert("S2".into(), FakeBox::formed("P12", 2, 5, "follower"));
+        boxes.insert("S3".into(), FakeBox::formed("P34", 2, 7, "leader"));
+        boxes.insert("S4".into(), FakeBox::formed("P34", 2, 7, "follower"));
+    };
+
+    let rig = Rig::seeded(|dir, boxes| {
+        std::fs::write(dir.join("switch.n"), "7\n").unwrap();
+        seed_pairs(boxes);
+    });
+    rig.host.active.store(2, Ordering::Relaxed);
+    for _ in 0..3 {
+        rig.tick().await;
+        rig.advance(HOLD_S);
+    }
+    assert_eq!(rig.formed(), pairs(5, 7));
+    assert_eq!(rig.admitted(), ["S1", "S3"]);
+    assert_eq!(rig.ctl.layout_mode_n(), ("tp2".to_string(), 7));
+    assert!(rig.calls().is_empty(), "no teardown: {:?}", rig.sent_to(&NAMES));
+    assert_eq!(rig.stat("/mixed_falls"), json!(0));
+
+    // Roles must be exact: a P34 whose members both claim leader is not adopted.
+    let rig = Rig::seeded(|_, boxes| {
+        seed_pairs(boxes);
+        boxes.insert("S4".into(), FakeBox::formed("P34", 2, 7, "leader"));
+    });
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P12", 5));
+
+    // Uncertain members only: S2 left P12, so S1 is fenced at its own attempt while P34 serves on.
+    let rig = Rig::seeded(|dir, boxes| {
+        std::fs::write(dir.join("switch.n"), "7\n").unwrap();
+        seed_pairs(boxes);
+        boxes.insert("S2".into(), FakeBox::tp1());
+    });
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P34", 7));
+    assert!(rig.ctl.admits("S3"));
+    assert!(!rig.ctl.admits("S1"), "an uncertain leader stays fenced");
+    assert_eq!(rig.sent_to(&NAMES), ["S1:abort:5"]);
+    rig.tick().await;
+    assert!(rig.ctl.admits("S1"), "reopened as verified TP1");
+    assert_eq!(rig.sent_to(&["S3", "S4"]), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn f12_borrow_off_and_breaker_release_only_the_affected_group() {
+    // Borrow: S2 is claimed, so P12 goes back to verified TP1 at once while P34 serves.
+    let rig = Rig::with_pairs().await;
+    rig.host.parked.lock().unwrap().insert("S2".to_string());
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P34", 2));
+    assert_eq!(rig.sent_to(&["S1", "S2"]), ["S1:tp1:1", "S2:tp1:1"]);
+    assert_eq!(rig.sent_to(&["S3", "S4"]), Vec::<String>::new());
+    assert_eq!(rig.box_state("S2"), ("tp1".to_string(), "released".to_string(), None));
+    assert_eq!(rig.stat("/reserved"), json!([]));
+    assert!(rig.ctl.admits("S3"));
+
+    // Off: removing switch.on releases what is left, without waiting for the hold.
+    std::fs::remove_file(rig.dir.path().join("switch.on")).unwrap();
+    rig.tick().await;
+    assert!(rig.formed().is_empty());
+    assert_eq!(rig.box_state("S4").1, "released");
+
+    // A busy group is never interrupted: the release waits for its stream to end.
+    let rig = Rig::with_pairs().await;
+    rig.host.inflight.lock().unwrap().insert("S1".to_string(), 1);
+    rig.host.parked.lock().unwrap().insert("S2".to_string());
+    rig.tick().await;
+    assert_eq!(rig.formed(), pairs(1, 2));
+    assert!(rig.calls().is_empty());
+    assert!(!rig.ctl.admits("S1"), "the draining leader takes no new work");
+    assert!(rig.ctl.admits("S3"));
+    rig.host.inflight.lock().unwrap().clear();
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P34", 2));
+
+    // Breaker: three P12 failures pin switching off; P34 is then released safely.
+    let rig = Rig::new();
+    rig.with_box("S2", |b| {
+        b.fail.insert("join");
+    });
+    rig.settle(2).await;
+    assert_eq!(rig.formed(), only("P34", 2));
+    for _ in 0..2 {
+        rig.advance(61.0);
+        rig.tick().await;
+    }
+    assert!(rig.dir.path().join("switch.pinned").exists());
+    assert!(!rig.dir.path().join("switch.on").exists());
+    rig.clear_calls();
+    rig.tick().await;
+    assert!(rig.formed().is_empty());
+    assert_eq!(rig.sent_to(&NAMES), ["S3:tp1:2", "S4:tp1:2"]);
+    assert_eq!(rig.admitted(), NAMES);
+}
+
+#[tokio::test]
+async fn f13_prompt_cap_uses_the_candidate_leader_and_cannot_be_bypassed() {
+    let caps = |dir: &Path, tp2: &str, tp4: &str| {
+        std::fs::write(dir.join("tp2.max_prompt_tokens"), tp2).unwrap();
+        std::fs::write(dir.join("tp4.max_prompt_tokens"), tp4).unwrap();
+    };
+
+    // The candidate group's leader, not one global leader.
+    let rig = Rig::with_pairs().await;
+    caps(rig.dir.path(), "2000\n", "1000\n");
+    assert_eq!(rig.ctl.candidate_leader(Some("S4")), "S3");
+    assert_eq!(rig.ctl.candidate_leader(Some("S3")), "S3");
+    assert_eq!(rig.ctl.candidate_leader(Some("S2")), "S1");
+    assert_eq!(rig.ctl.prompt_limit_for(Some("S4")), Some(2000));
+    rig.settle(1).await;
+    assert_eq!(rig.formed(), only("T4", 3));
+    assert_eq!(rig.ctl.candidate_leader(Some("S4")), "S1");
+    assert_eq!(rig.ctl.prompt_limit_for(Some("S3")), Some(1000));
+
+    // A missing or malformed cap disables automatic formation for that width only.
+    for bad in [None, Some("lots\n")] {
+        let rig = Rig::new();
+        let cap = rig.dir.path().join("tp2.max_prompt_tokens");
+        match bad {
+            Some(text) => std::fs::write(&cap, text).unwrap(),
+            None => std::fs::remove_file(&cap).unwrap(),
+        }
+        rig.settle(2).await;
+        assert!(rig.formed().is_empty(), "cap {bad:?}");
+        assert!(rig.calls().is_empty());
+        assert_eq!(rig.blocker("P12"), json!("cap"));
+        assert_eq!(rig.blocker("T4"), Value::Null, "TP4 keeps its own valid cap");
+    }
+
+    // A formed group that loses its cap fails closed and takes the release path.
+    let rig = Rig::with_pairs().await;
+    std::fs::remove_file(rig.dir.path().join("tp2.max_prompt_tokens")).unwrap();
+    let limit = rig.ctl.prompt_limit_for(Some("S3"));
+    assert_eq!(limit, Some(0));
+    assert!(rig.ctl.tp1_only_reason(1, limit).is_some());
+    rig.tick().await;
+    assert!(rig.formed().is_empty());
+    assert_eq!(rig.admitted(), NAMES);
+
+    // An oversized cold prompt waits, releases the groups past the hold, and keeps them calm.
+    let rig = Rig::with_pairs().await;
+    let oversized = rig.spawn_wait(Some("S3"), Some("prompt_limit:6000>4096"), None);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!oversized.is_finished());
+    rig.tick().await;
+    assert!(rig.formed().is_empty());
+    assert!(within(oversized).await.unwrap().is_ok());
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert!(rig.formed().is_empty());
+    assert_eq!(rig.blocker("P12"), json!("calm"));
+    rig.advance(121.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), pairs(3, 4));
+}
+
+#[tokio::test]
+async fn f14_a_bad_box_blocks_only_the_groups_it_belongs_to() {
+    type Fault = (&'static str, &'static str, fn(&mut FakeBox));
+    let faults: [Fault; 5] = [
+        ("low memory", "S3", |b| b.room_mib = 100),
+        ("clock skew", "S4", |b| b.skew_ms = 5_000),
+        ("auth", "S3", |b| b.poll_status = Some(401)),
+        ("unsupported", "S4", |b| b.poll_status = Some(404)),
+        ("quarantined", "S4", |b| b.quarantined = true),
+    ];
+    for (label, bad_box, fault) in faults {
+        let rig = Rig::new();
+        rig.with_box(bad_box, fault);
+        rig.settle(2).await;
+        assert_eq!(rig.formed(), only("P12", 1), "{label}");
+        assert_eq!(rig.admitted().first(), Some(&"S1"), "{label}");
+        let touched: Vec<String> = rig
+            .sent_to(&["S3", "S4"])
+            .into_iter()
+            .filter(|c| !c.contains(":abort:"))
+            .collect();
+        assert_eq!(touched, Vec::<String>::new(), "{label}");
+    }
+
+    // Preflight verdicts are reported per group.
+    let rig = Rig::new();
+    rig.with_box("S3", |b| b.room_mib = 100);
+    rig.settle(2).await;
+    let skipped: Vec<Value> = rig
+        .host
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"] == "switch_skipped")
+        .cloned()
+        .collect();
+    assert_eq!(skipped.len(), 1);
+    assert_eq!((skipped[0]["group"].as_str(), skipped[0]["reason"].as_str()), (Some("P34"), Some("memory")));
+
+    // The pair floor is its own file.
+    let rig = Rig::new();
+    std::fs::write(rig.dir.path().join("tp2.floor_mib"), "65536\n").unwrap();
+    rig.settle(2).await;
+    assert!(rig.formed().is_empty());
+    rig.settle(1).await;
+    assert_eq!(rig.formed(), only("T4", 1), "tp4.floor_mib still admits T4");
+}
+
+#[tokio::test]
+async fn f15_failed_cleanup_quarantines_the_member_and_orders_a_restart() {
+    // Release cleanup fails: S2 neither releases nor accepts the abort.
+    let rig = Rig::with_pairs().await;
+    rig.with_box("S2", |b| {
+        b.ignores_release = true;
+        b.fail.insert("abort");
+    });
+    rig.settle(3).await;
+    assert!(rig.formed().is_empty());
+    assert!(rig.host.down.lock().unwrap().contains("S2"));
+    assert!(rig.restart_ordered("studio2"));
+    assert!(!rig.ctl.admits("S2"), "teardown is never assumed");
+    assert_eq!(rig.box_state("S2").1, "formed");
+    assert!(rig.ctl.admits("S1") && rig.ctl.admits("S3") && rig.ctl.admits("S4"));
+    assert!(!rig.restart_ordered("studio1"));
+
+    // Abort cleanup fails: the leader keeps its link after the group falls.
+    let rig = Rig::with_pairs().await;
+    rig.with_box("S1", |b| {
+        b.fail.insert("abort");
+    });
+    assert!(rig.ctl.fall_group_owned("P12", 1, "fault").await);
+    rig.tick().await;
+    assert!(!rig.ctl.admits("S1"));
+    assert!(rig.ctl.admits("S2"));
+    assert!(!rig.restart_ordered("studio1"));
+    rig.advance(3.0);
+    rig.tick().await;
+    assert!(rig.restart_ordered("studio1"));
+    assert!(!rig.ctl.admits("S1"));
+    assert_eq!(rig.formed(), only("P34", 2));
+}
+
+#[tokio::test]
+async fn f16_cancelled_timed_out_and_dropped_holds_release_exactly_once() {
+    let mut cfg = group_cfg();
+    cfg.hold_max_s = 0.3;
+    let rig = Rig::build(cfg, [1; 4], |_, _| {});
+    rig.host.active.store(1, Ordering::Relaxed);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    let gate = rig.fake.gate("S1", "form");
+    let tick = rig.spawn_tick();
+    gate.reached().await;
+    assert_eq!(rig.stat("/reserved"), json!(NAMES));
+
+    // Disconnect during the hold.
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let gone = rig.spawn_wait(Some("S2"), None, Some(cancel_rx));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(rig.stat("/member_waiters"), json!(1));
+    cancel_tx.send(()).unwrap();
+    assert_eq!(within(gone).await.unwrap(), Err("client_gone".to_string()));
+    assert_eq!(rig.stat("/member_waiters"), json!(0));
+
+    // Timeout during the hold: the request stops waiting after hold_max_s.
+    let timed_out = within(rig.spawn_wait(None, None, None)).await.unwrap();
+    assert!(timed_out.as_ref().is_ok_and(|ms| *ms >= 250), "{timed_out:?}");
+    assert_eq!(rig.stat("/member_waiters"), json!(0));
+
+    // Normal completion wakes the waiter and clears the reservation.
+    let waiter = rig.spawn_wait(Some("S3"), None, None);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    gate.open();
+    within(tick).await.unwrap();
+    assert!(within(waiter).await.unwrap().is_ok());
+    assert_eq!(rig.formed(), only("T4", 1));
+    assert_eq!(rig.stat("/reserved"), json!([]));
+    assert_eq!(rig.stat("/member_waiters"), json!(0));
+
+    // A transition whose task is dropped mid-flight leaves no reservation behind.
+    let rig = Rig::new();
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    let gate = rig.fake.gate("S1", "form");
+    let tick = rig.spawn_tick();
+    gate.reached().await;
+    assert_eq!(rig.stat("/reserved"), json!(["S1", "S2"]));
+    tick.abort();
+    assert!(tick.await.unwrap_err().is_cancelled());
+    assert_eq!(rig.stat("/reserved"), json!([]));
+    assert!(rig.formed().is_empty());
+    assert!(!rig.ctl.admits("S1"), "S1 answered form and is not verified TP1");
+    assert!(rig.ctl.admits("S3"));
+}
+
+#[tokio::test]
+async fn f17_width_changes_discard_follower_credit_and_keep_the_leader() {
+    let rig = Rig::new();
+    let dropped = |rig: &Rig| {
+        let mut names = std::mem::take(&mut *rig.host.credits_dropped.lock().unwrap());
+        names.sort();
+        names.dedup();
+        names
+    };
+
+    // TP1 -> pairs: followers lose credit, each pair leader keeps its committed sessions.
+    rig.settle(2).await;
+    assert_eq!(dropped(&rig), ["S2", "S4"]);
+
+    // Pairs -> TP1 -> T4: S3 led P34, so its credit is stale once it follows S1.
+    rig.settle(1).await;
+    assert_eq!(rig.formed(), only("T4", 3));
+    assert_eq!(dropped(&rig), ["S2", "S3", "S4"]);
+
+    // A clean release keeps the leader's credit; a fall keeps nobody's.
+    rig.settle(3).await;
+    assert_eq!(dropped(&rig), ["S2", "S3", "S4"]);
+    rig.settle(2).await;
+    dropped(&rig);
+    assert!(rig.ctl.fall_group_owned("P34", 5, "fault").await);
+    assert_eq!(dropped(&rig), ["S3", "S4"]);
+}

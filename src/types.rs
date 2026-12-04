@@ -163,6 +163,29 @@ pub struct SwitcherConfig {
     pub recover_hold_s: f64,
     pub recover_hold_max: usize,
     pub tp4_floor_mib: u64,
+    /// Seconds the demand-driven layout must stay unchanged before a width change (3-state mode).
+    #[serde(default = "default_hold_s")]
+    pub hold_s: f64,
+    #[serde(default = "default_tp2_floor_mib")]
+    pub tp2_floor_mib: u64,
+    /// Fixed TP groups. `None` keeps the 2-state `4xTP1 <-> TP4` controller.
+    #[serde(default)]
+    pub groups: Option<BTreeMap<String, SwitchGroupConfig>>,
+}
+
+pub fn default_hold_s() -> f64 {
+    30.0
+}
+
+pub fn default_tp2_floor_mib() -> u64 {
+    16384
+}
+
+/// One fixed TP group: `members` are backend names in rank order (rank 0 leads).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SwitchGroupConfig {
+    pub members: Vec<String>,
+    pub coordinator: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -335,6 +358,12 @@ pub struct ModeReport {
     pub room_mib: Option<u64>,
     pub build_id: Option<String>,
     pub cache_rdma: bool,
+    /// Configured group this box is formed into (absent on 2-state servers).
+    #[serde(default)]
+    pub group: Option<String>,
+    /// Width of that group (1 when plain TP1).
+    #[serde(default)]
+    pub size: Option<u32>,
 }
 
 /// Abstract internal HTTP client (`/v1/internal/*`) implemented by V2-U7, shared with V2-U6 (`PeerFetch` fresh build_id).
@@ -388,6 +417,12 @@ pub trait ClusterApi: Send + Sync {
         None
     }
 
+    /// Leader whose prompt credit applies to a request homed on `home`: the leader of the
+    /// group that will serve it. Defaults to the single 2-state leader.
+    fn candidate_leader(&self, _home: Option<&str>) -> Option<String> {
+        self.leader_name()
+    }
+
     /// True if backend is allowed to admit requests (`SwitchController::admits`).
     fn admits(&self, _backend_name: &str) -> bool {
         true
@@ -418,6 +453,21 @@ pub trait ClusterApi: Send + Sync {
         _max_wait: Duration,
     ) -> Result<u64, String> {
         Ok(0)
+    }
+
+    /// `wait_admission` for a request whose sticky home is `home`, so a member-scoped
+    /// transition holds only requests bound for the members it touches.
+    async fn wait_admission_for(
+        &self,
+        _home: Option<&str>,
+        prompt_tokens: usize,
+        uncached_tokens: usize,
+        tp1_only: Option<&str>,
+        cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+        max_wait: Duration,
+    ) -> Result<u64, String> {
+        self.wait_admission(prompt_tokens, uncached_tokens, tp1_only, cancel_rx, max_wait)
+            .await
     }
 
     /// True if cluster is switching or recovering and can hold requests for recovery.
