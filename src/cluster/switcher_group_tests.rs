@@ -556,6 +556,11 @@ fn only(group: &str, n: u64) -> Vec<(String, u64)> {
 }
 
 async fn quiesce_listeners() -> ([u16; 4], Arc<Mutex<Vec<u16>>>) {
+    quiesce_listeners_then(Arc::new(|| {})).await
+}
+
+/// Four quiesce endpoints; `on_quiesce` runs before each one answers.
+async fn quiesce_listeners_then(on_quiesce: Arc<dyn Fn() + Send + Sync>) -> ([u16; 4], Arc<Mutex<Vec<u16>>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -566,12 +571,14 @@ async fn quiesce_listeners() -> ([u16; 4], Arc<Mutex<Vec<u16>>>) {
         let port = listener.local_addr().unwrap().port();
         *slot = port;
         let hits = hits.clone();
+        let on_quiesce = on_quiesce.clone();
         tokio::spawn(async move {
             while let Ok((mut s, _)) = listener.accept().await {
                 let mut buf = [0u8; 2048];
                 let n = s.read(&mut buf).await.unwrap_or(0);
                 if String::from_utf8_lossy(&buf[..n]).starts_with("POST /v1/cache/rdma/quiesce ") {
                     hits.lock().unwrap().push(port);
+                    on_quiesce();
                 }
                 let _ = s
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}")
@@ -713,6 +720,69 @@ async fn switch_n_persist_failure_sends_nothing_and_unreadable_counter_freezes_f
     assert_eq!(rig.admitted(), ["S1", "S3"]);
     assert!(rig.calls().is_empty(), "{:?}", rig.sent_to(&NAMES));
     assert_eq!(rig.blocker("T4"), json!("off"));
+}
+
+#[tokio::test]
+async fn f1_a_cache_transfer_that_takes_a_slot_before_quiesce_stops_the_formation() {
+    let late_host: Arc<std::sync::OnceLock<Arc<GroupHost>>> = Arc::default();
+    let slot_taker = late_host.clone();
+    let (ports, _) = quiesce_listeners_then(Arc::new(move || {
+        if let Some(host) = slot_taker.get() {
+            host.inflight.lock().unwrap().insert("S1".to_string(), 1);
+        }
+    }))
+    .await;
+    let rig = Rig::build(group_cfg(), ports, |_, _| {});
+    assert!(late_host.set(rig.host.clone()).is_ok());
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+
+    assert!(rig.formed().is_empty(), "the transfer's slot was seen after quiesce");
+    let sent = rig.sent_to(&["S1", "S2"]);
+    assert!(
+        !sent.iter().any(|c| c.contains(":drain:") || c.contains(":form:") || c.contains(":join:")),
+        "no drain or formation reached the pair: {sent:?}"
+    );
+    assert_eq!(rig.stat("/reserved"), json!([]));
+    assert_eq!(rig.blocker("P12"), json!("busy"));
+    assert_eq!(rig.stat("/failed"), json!(0), "a busy member is not a formation failure");
+}
+
+#[tokio::test]
+async fn f3_an_attempt_superseded_before_it_is_published_aborts_at_its_own_n() {
+    type Change = (&'static str, fn(&Rig));
+    let changes: [Change; 3] = [
+        ("operator off", |rig| std::fs::remove_file(rig.dir.path().join("switch.on")).unwrap()),
+        ("overlapping borrow", |rig| {
+            rig.host.parked.lock().unwrap().insert("S2".to_string());
+        }),
+        ("demand moved on", |rig| rig.host.active.store(3, Ordering::Relaxed)),
+    ];
+    for (label, change) in changes {
+        let rig = Rig::new();
+        rig.host.active.store(2, Ordering::Relaxed);
+        rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+        rig.tick().await;
+        rig.advance(HOLD_S + 1.0);
+        let gate = rig.fake.gate("S2", "join");
+        let tick = rig.spawn_tick();
+        gate.reached().await;
+        change(&rig);
+        gate.open();
+        within(tick).await.unwrap();
+
+        assert!(rig.formed().is_empty(), "{label}: {:?}", rig.formed());
+        assert_eq!(
+            rig.sent_to(&["S1", "S2"]),
+            ["S1:drain:1", "S2:drain:1", "S1:form:1", "S2:join:1", "S1:abort:1", "S2:abort:1"],
+            "{label}"
+        );
+        assert_eq!(rig.stat("/reserved"), json!([]), "{label}");
+        assert_eq!(rig.stat("/failed"), json!(0), "{label}: standing down is no failure");
+    }
 }
 
 #[tokio::test]

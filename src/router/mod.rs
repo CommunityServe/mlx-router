@@ -914,8 +914,34 @@ impl Router {
         core.pick_locked(key, &live, now)
     }
 
-    /// Convenience helper collecting drained and non-admitting groups from `ClusterApi` outside `RouterCore` lock.
+    /// Pick a route that the cluster still admits once the slot is held.
+    ///
+    /// Eligibility is read before the slot is taken, and a group reservation reads inflight
+    /// after it reserves. Re-reading `admits` with the slot held means one side always sees
+    /// the other: a box reserved in that gap gives its slot back and the pick runs again.
     pub fn pick_route_with_cluster(
+        &self,
+        key: Option<&str>,
+        skip: &HashSet<String>,
+        strict_live: bool,
+        pin_group: Option<&str>,
+        cluster: &dyn ClusterApi,
+    ) -> (Option<BackendSpec>, Option<BackendSpec>) {
+        let mut prev = None;
+        for _ in 0..=self.backend_specs().len() {
+            let (chosen, before) = self.pick_from_snapshot(key, skip, strict_live, pin_group, cluster);
+            prev = before;
+            let reserved = chosen.as_ref().filter(|b| !cluster.admits(&b.name));
+            let Some(backend) = reserved else {
+                return (chosen, prev);
+            };
+            self.release_inflight(&backend.name);
+            self.restore_after_all_refused(key, prev.as_ref().map(|b| b.name.as_str()));
+        }
+        (None, prev)
+    }
+
+    fn pick_from_snapshot(
         &self,
         key: Option<&str>,
         skip: &HashSet<String>,
@@ -2787,6 +2813,50 @@ mod tests {
         assert_eq!((inflight("S1"), inflight("S2")), (Some(2), Some(2)));
         assert_eq!((inflight("S3"), inflight("S4")), (Some(1), Some(1)));
         assert_eq!(r.total_inflight(), 3, "the mirrored view never adds work");
+    }
+
+    #[test]
+    fn f1_a_box_reserved_between_the_snapshot_and_the_slot_is_never_routed() {
+        /// S1 admits for its first `open_asks` answers, then is reserved. S3 always admits.
+        struct ReservingCluster {
+            open_asks: usize,
+            asked: Mutex<usize>,
+        }
+        #[async_trait]
+        impl ClusterApi for ReservingCluster {
+            fn admits(&self, name: &str) -> bool {
+                if name != "S1" {
+                    return name == "S3";
+                }
+                let mut asked = self.asked.lock().unwrap();
+                *asked += 1;
+                *asked <= self.open_asks
+            }
+            fn switcher_active(&self) -> bool {
+                true
+            }
+        }
+        let racing = || ReservingCluster {
+            open_asks: 1,
+            asked: Mutex::new(0),
+        };
+        let s1 = ["S1".to_string()];
+        let r = four_boxes();
+        let (home, _) = r.pick_route(Some("k"), &Default::default(), false, Some("S1"), &[]);
+        assert_eq!(home.unwrap().name, "S1");
+        r.done("S1");
+
+        // The reservation lands after the eligibility snapshot: the slot is given back and re-picked.
+        let (chosen, prev) = r.pick_route_with_cluster(Some("k"), &Default::default(), false, None, &racing());
+        assert_eq!(chosen.map(|b| b.name).as_deref(), Some("S3"));
+        assert_eq!(prev.map(|b| b.name).as_deref(), Some("S1"));
+        assert_eq!(r.inflight_of(&s1), 0, "no stale slot on the reserved box");
+
+        // With nowhere else to go the request gets no route, no slot and no new home.
+        let (chosen, _) = r.pick_route_with_cluster(Some("pinned"), &Default::default(), false, Some("S1"), &racing());
+        assert!(chosen.is_none());
+        assert_eq!(r.inflight_of(&s1), 0);
+        assert_eq!(r.sticky_home("pinned"), None);
     }
 
     #[test]

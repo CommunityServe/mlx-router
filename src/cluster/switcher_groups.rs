@@ -1094,7 +1094,18 @@ impl SwitchController {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).last_attempt = n;
 
         self.quiesce_rdma(&targets).await;
-        let (ok, why, t1, per_box) = self.form_group(n, Some(g)).await;
+        let mut stood_down = self.stand_down_reason(g, true);
+        let (mut ok, mut why, t1, per_box) = match stood_down {
+            Some(_) => (false, String::new(), None, json!({})),
+            None => self.form_group(n, Some(g)).await,
+        };
+        if ok {
+            stood_down = self.stand_down_reason(g, false);
+        }
+        if let Some(reason) = &stood_down {
+            ok = false;
+            why = reason.clone();
+        }
         if ok {
             self.commit_group(g, n);
         } else {
@@ -1109,11 +1120,24 @@ impl SwitchController {
         if ok {
             return "ok".to_string();
         }
-        if why == "stale" {
-            return "stale".to_string();
+        if stood_down.is_some() || why == "stale" {
+            return why;
         }
         self.fail_group(g, &why);
         format!("failed:{why}")
+    }
+
+    /// Why the owned attempt on `g` must stop before it is published, through no fault of
+    /// `g`: work took a slot on a member before quiesce closed it, or the operator, a
+    /// borrow, a TP1-only request or the demand table no longer wants the group.
+    fn stand_down_reason(&self, g: &SwitchGroup, before_drain: bool) -> Option<String> {
+        if before_drain && self.host.inflight_of(&g.members) > 0 {
+            return Some("busy".to_string());
+        }
+        let borrows = read_all_borrows(&self.layout_dir);
+        let forced = self.forced_release(g, self.switch_on(), self.prompt_scope().holds(g), &borrows);
+        let unwanted = || (!self.demand_target(&borrows).contains(&g.name)).then_some("demand");
+        forced.or_else(unwanted).map(|why| format!("superseded:{why}"))
     }
 
     pub(super) fn add_group_stats(&self, stats: &mut Value) {
