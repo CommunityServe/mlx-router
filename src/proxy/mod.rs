@@ -1172,7 +1172,8 @@ async fn handle_request_with_stream(
     let home = pin_group
         .clone()
         .or_else(|| key.as_deref().and_then(|k| state.router.sticky_home(k)));
-    let uncached_est = match (is_generation && is_chat, key.as_deref(), session_id.as_deref()) {
+    // Judged again on every pick: the leader that holds the credit can change while waiting.
+    let uncached_now = || match (is_generation && is_chat, key.as_deref(), session_id.as_deref()) {
         (true, Some(k), Some(sid)) => {
             state
                 .router
@@ -1180,6 +1181,7 @@ async fn handle_request_with_stream(
         }
         _ => prompt_tokens,
     };
+    let uncached_est = uncached_now();
 
     // Wait for cluster admission if switching is active.
     let mut held_ms = if is_generation {
@@ -1302,7 +1304,7 @@ async fn handle_request_with_stream(
         let barred = if is_generation {
             state
                 .cluster
-                .barred_backends(home.as_deref(), prompt_tokens, uncached_est, tp1_only)
+                .barred_backends(home.as_deref(), prompt_tokens, uncached_now(), tp1_only)
         } else {
             Vec::new()
         };
@@ -3454,6 +3456,95 @@ mod tests {
 
         let _ = tx.send(true);
         let _ = handle.await;
+        sb.stop();
+    }
+
+    #[tokio::test]
+    async fn f13_credit_is_judged_again_for_the_leader_that_serves_after_the_wait() {
+        let sa = StubBackend::start("A", None).await;
+        let sb = StubBackend::start("B", None).await;
+        let specs = vec![
+            make_spec("A", sa.addr.port(), "studio1"),
+            make_spec("B", sb.addr.port(), "studio2"),
+        ];
+        let router = Router::builder(specs)
+            .prober(StaticProber::new(&[("A", true), ("B", true)]))
+            .build();
+
+        /// The layout changes while the request waits: its leader is A before, B after.
+        struct RelayoutCluster {
+            leader: Mutex<&'static str>,
+            relayout_on_wait: Mutex<bool>,
+            waited: Mutex<Vec<(usize, usize)>>,
+            judged: Mutex<Vec<(usize, usize)>>,
+        }
+        #[async_trait]
+        impl ClusterApi for RelayoutCluster {
+            fn leader_name(&self) -> Option<String> {
+                Some(self.leader.lock().unwrap().to_string())
+            }
+            fn switcher_active(&self) -> bool {
+                true
+            }
+            async fn wait_admission(
+                &self,
+                prompt_tokens: usize,
+                uncached_tokens: usize,
+                _tp1_only: Option<&str>,
+                _cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+                _max_wait: Duration,
+            ) -> Result<u64, String> {
+                self.waited.lock().unwrap().push((prompt_tokens, uncached_tokens));
+                if *self.relayout_on_wait.lock().unwrap() {
+                    *self.leader.lock().unwrap() = "B";
+                }
+                Ok(0)
+            }
+            fn barred_backends(
+                &self,
+                _home: Option<&str>,
+                prompt_tokens: usize,
+                uncached_tokens: usize,
+                _tp1_only: Option<&str>,
+            ) -> Vec<String> {
+                self.judged.lock().unwrap().push((prompt_tokens, uncached_tokens));
+                Vec::new()
+            }
+        }
+        let cluster = Arc::new(RelayoutCluster {
+            leader: Mutex::new("A"),
+            relayout_on_wait: Mutex::new(false),
+            waited: Mutex::new(Vec::new()),
+            judged: Mutex::new(Vec::new()),
+        });
+        let state = Arc::new(ProxyState::new(Arc::clone(&router)).with_cluster(cluster.clone()));
+        let (addr, tx, handle) = spawn_test_server(state).await;
+
+        let turn1 = br#"{"messages":[{"role":"user","content":"relayout-turn-1"}]}"#;
+        let pin = [(PIN_GROUP_HEADER, "A")];
+        let (st, _, _) = http_send(addr, "POST", "/v1/chat/completions", &pin, Some(turn1))
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        *cluster.relayout_on_wait.lock().unwrap() = true;
+        let turn2 = br#"{"messages":[{"role":"user","content":"relayout-turn-1"},{"role":"assistant","content":"ok"},{"role":"user","content":"turn-2"}]}"#;
+        let (st, _, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(turn2))
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        let (prompt, before_wait) = *cluster.waited.lock().unwrap().last().unwrap();
+        assert!(before_wait < prompt, "A's credit counts while A is the leader");
+        assert_eq!(
+            cluster.judged.lock().unwrap().last(),
+            Some(&(prompt, prompt)),
+            "A's credit cannot authorize the prompt once B leads"
+        );
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+        sa.stop();
         sb.stop();
     }
 }

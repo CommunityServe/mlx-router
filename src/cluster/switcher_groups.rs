@@ -340,6 +340,25 @@ impl SwitchController {
         self.width_cap(g.size()).unwrap_or(0)
     }
 
+    /// Why a request homed on `home` must run as TP1. A formed group without a valid cap has
+    /// nothing to judge a prompt against, so it refuses even a fully cached one.
+    pub fn prompt_reason_for(&self, home: Option<&str>, uncached_tokens: usize) -> Option<String> {
+        if !self.grouped() {
+            return self.tp1_only_reason(uncached_tokens, self.prompt_limit());
+        }
+        let formed = self.formed_snapshot();
+        let home_group = home.and_then(|h| formed.iter().find(|(g, _)| g.contains(h)));
+        let uncapped = |g: &SwitchGroup| self.width_cap(g.size()).is_none();
+        let cap_missing = match home_group {
+            Some((g, _)) => uncapped(g),
+            None => formed.iter().any(|(g, _)| uncapped(g)),
+        };
+        if cap_missing {
+            return Some("prompt_cap_missing".to_string());
+        }
+        self.tp1_only_reason(uncached_tokens, self.prompt_limit_for(home))
+    }
+
     /// Leaders of formed groups that must not take this request. The group holding `home`
     /// is judged on the uncached estimate, every other group on the full prompt.
     pub fn barred_leaders(
@@ -355,7 +374,7 @@ impl SwitchController {
             } else {
                 prompt_tokens
             };
-            tp1_only || cold > self.closed_cap(g)
+            tp1_only || self.width_cap(g.size()).is_none_or(|cap| cold > cap)
         };
         self.formed_snapshot()
             .iter()

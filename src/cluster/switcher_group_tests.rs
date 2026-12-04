@@ -1159,6 +1159,8 @@ async fn f13_prompt_cap_uses_the_candidate_leader_and_cannot_be_bypassed() {
     assert_eq!(rig.ctl.barred_leaders(Some("S4"), 6000, 2500, false), ["S1", "S3"]);
     assert_eq!(rig.ctl.barred_leaders(None, 1500, 100, false), Vec::<String>::new());
     assert_eq!(rig.ctl.barred_leaders(Some("S2"), 10, 10, true), ["S1", "S3"]);
+    assert_eq!(rig.ctl.prompt_reason_for(Some("S4"), 2000), None);
+    assert_eq!(rig.ctl.prompt_reason_for(Some("S4"), 2001).as_deref(), Some("prompt_limit:2001>2000"));
     rig.settle(1).await;
     assert_eq!(rig.formed(), only("T4", 3));
     assert_eq!(rig.ctl.candidate_leader(Some("S4")), "S1");
@@ -1185,6 +1187,10 @@ async fn f13_prompt_cap_uses_the_candidate_leader_and_cannot_be_bypassed() {
     let limit = rig.ctl.prompt_limit_for(Some("S3"));
     assert_eq!(limit, Some(0));
     assert!(rig.ctl.tp1_only_reason(1, limit).is_some());
+    // Even a fully cached prompt has no cap to pass: it runs as TP1 and no formed leader takes it.
+    assert_eq!(rig.ctl.prompt_reason_for(Some("S3"), 0).as_deref(), Some("prompt_cap_missing"));
+    assert_eq!(rig.ctl.prompt_reason_for(None, 0).as_deref(), Some("prompt_cap_missing"));
+    assert_eq!(rig.ctl.barred_leaders(Some("S3"), 0, 0, false), ["S1", "S3"]);
     rig.tick().await;
     assert!(rig.formed().is_empty());
     assert_eq!(rig.admitted(), NAMES);
