@@ -195,6 +195,10 @@ pub struct SwitchInner {
     pub prompt_homes: Vec<Option<String>>,
     /// Boxes placed since the router started: adopted into a group, or left as plain TP1.
     pub resolved: HashSet<String>,
+    /// Recent failure times per group, for the breaker that pins only that group.
+    pub group_failures: HashMap<String, Vec<f64>>,
+    /// Groups pinned off whose pin file could not be written.
+    pub unwritten_group_pins: HashSet<String>,
 }
 
 impl SwitchInner {
@@ -255,6 +259,8 @@ impl SwitchInner {
             member_waiters: 0,
             prompt_homes: Vec::new(),
             resolved: HashSet::new(),
+            group_failures: HashMap::new(),
+            unwritten_group_pins: HashSet::new(),
         }
     }
 

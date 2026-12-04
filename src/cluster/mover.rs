@@ -209,6 +209,11 @@ pub trait MoverHost: Send + Sync {
     ) -> (Vec<(String, IdleCandidate)>, usize);
     fn acquire_inflight(&self, backend_name: &str);
     fn release_inflight(&self, backend_name: &str);
+    /// False while a box is held for a layout transition or serves in a formed group:
+    /// no cache moves in or out of it.
+    fn transfer_open(&self, _backend_name: &str) -> bool {
+        true
+    }
     fn snapshot_credit(&self, key: &str, sid: &str, src: &str) -> Option<PromptCredit>;
     fn commit_flip(
         &self,
@@ -818,6 +823,9 @@ impl Mover {
         if src_snap.down {
             return Some("moved");
         }
+        if !self.host.transfer_open(&mv.src) || dst.is_some_and(|d| !self.host.transfer_open(&d.spec.name)) {
+            return Some("closed");
+        }
         if mv.kind.is_evacuation()
             && read_borrow(self.host.layout_dir(), &mv.src)
                 .and_then(|info| info.phase)
@@ -1312,6 +1320,7 @@ mod tests {
         active_keys: Mutex<HashMap<String, (f64, String)>>,
         inflight: Mutex<HashMap<String, usize>>,
         logs: Mutex<Vec<Value>>,
+        closed: Mutex<HashSet<String>>,
     }
 
     impl MockHost {
@@ -1347,6 +1356,7 @@ mod tests {
                 active_keys: Mutex::new(HashMap::new()),
                 inflight: Mutex::new(inf),
                 logs: Mutex::new(Vec::new()),
+                closed: Mutex::new(HashSet::new()),
             }
         }
 
@@ -1362,6 +1372,10 @@ mod tests {
 
         fn fetch_enabled(&self) -> bool {
             crate::cluster::layout::fetch_on(&self.layout_dir)
+        }
+
+        fn transfer_open(&self, backend_name: &str) -> bool {
+            !self.closed.lock().unwrap().contains(backend_name)
         }
 
         fn backends(&self) -> Vec<BackendMoverSnapshot> {
@@ -1790,6 +1804,13 @@ mod tests {
         assert_eq!((rep.candidates, rep.moved), (1, 1));
         assert_eq!(host.table_home("pair").as_deref(), Some("B"));
         assert_eq!(host.table_home("other").as_deref(), Some("C"), "a box outside the group keeps its session");
+
+        // A box held for a transition, or serving in a formed group, gives up no cache.
+        host.closed.lock().unwrap().insert("C".to_string());
+        let held = ["C".to_string()];
+        let rep = mover.preimport_from("B", Some(&held), Duration::from_millis(300)).await;
+        assert_eq!((rep.candidates, rep.moved), (1, 0));
+        assert_eq!(host.table_home("other").as_deref(), Some("C"));
 
         let _ = tx_stop.send(true);
         let _ = loop_task.await;

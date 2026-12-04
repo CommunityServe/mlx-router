@@ -1365,7 +1365,7 @@ async fn f12_borrow_off_and_breaker_release_only_the_affected_group() {
     rig.tick().await;
     assert_eq!(rig.formed(), only("P34", 2));
 
-    // Breaker: three P12 failures pin switching off; P34 is then released safely.
+    // Breaker: three P12 failures pin the groups on its boxes. P34 keeps serving.
     let rig = Rig::new();
     rig.with_box("S2", |b| {
         b.fail.insert("join");
@@ -1376,13 +1376,55 @@ async fn f12_borrow_off_and_breaker_release_only_the_affected_group() {
         rig.advance(61.0);
         rig.tick().await;
     }
-    assert!(rig.dir.path().join("switch.pinned").exists());
-    assert!(!rig.dir.path().join("switch.on").exists());
+    let pin = |name: &str| rig.dir.path().join(name);
+    assert!(pin("switch.pinned.P12").exists());
+    assert!(pin("switch.pinned.T4").exists(), "T4 needs the boxes that keep failing");
+    assert!(!pin("switch.pinned.P34").exists());
+    assert!(!pin("switch.pinned").exists());
+    assert!(pin("switch.on").exists(), "the operator switch is not the breaker's to remove");
+    assert_eq!(rig.blocker("P12"), json!("pinned"));
+    assert_eq!(rig.stat("/groups/P34/pinned"), json!(false));
     rig.clear_calls();
+    rig.advance(61.0);
     rig.tick().await;
-    assert!(rig.formed().is_empty());
-    assert_eq!(rig.sent_to(&NAMES), ["S3:tp1:2", "S4:tp1:2"]);
-    assert_eq!(rig.admitted(), NAMES);
+    assert_eq!(rig.formed(), only("P34", 2));
+    assert_eq!(rig.sent_to(&NAMES), Vec::<String>::new(), "a pinned group is not retried");
+    assert_eq!(rig.admitted(), ["S1", "S2", "S3"]);
+
+    // Removing the group's pin file lets it form again.
+    rig.with_box("S2", |b| {
+        b.fail.clear();
+    });
+    std::fs::remove_file(pin("switch.pinned.P12")).unwrap();
+    rig.tick().await;
+    assert_eq!(rig.blocker("P12"), Value::Null);
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), pairs(5, 2));
+    assert_eq!(rig.blocker("T4"), json!("pinned"));
+}
+
+#[tokio::test]
+async fn f12_cache_moves_only_between_plain_tp1_boxes_beside_a_pair() {
+    let (ports, _) = quiesce_listeners().await;
+    let rig = Rig::build(group_cfg(), ports, |_, _| {});
+    let open = |rig: &Rig| NAMES.iter().copied().filter(|b| rig.ctl.transfer_open(b)).collect::<Vec<_>>();
+    assert_eq!(open(&rig), Vec::<&str>::new(), "no box is verified before its first poll");
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.tick().await;
+    assert_eq!(open(&rig), NAMES);
+    rig.advance(HOLD_S + 1.0);
+
+    let gate = rig.fake.gate("S1", "form");
+    let tick = rig.spawn_tick();
+    gate.reached().await;
+    assert_eq!(open(&rig), ["S3", "S4"], "boxes held for a transition take no transfer");
+    gate.open();
+    within(tick).await.unwrap();
+
+    assert_eq!(rig.formed(), only("P12", 1));
+    assert_eq!(open(&rig), ["S3", "S4"], "the other pair's boxes still trade cache");
 }
 
 #[tokio::test]

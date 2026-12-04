@@ -129,7 +129,7 @@ fn round_ms(seconds: f64) -> u64 {
 }
 
 impl SwitchController {
-    pub(super) fn grouped(&self) -> bool {
+    pub fn grouped(&self) -> bool {
         !self.groups.is_empty()
     }
 
@@ -559,17 +559,92 @@ impl SwitchController {
 
     /// Count a failure and back off every group that shares a member with `g`.
     fn fail_group(&self, g: &SwitchGroup, reason: &str) {
-        let names: Vec<String> = self
-            .groups
-            .iter()
-            .filter(|other| other.overlaps(g))
-            .map(|other| other.name.clone())
-            .collect();
-        self.count_failure(reason, |inner, until| {
-            for name in names {
-                inner.group_backoff.insert(name, until);
+        self.count_group_failure(g, reason, true);
+    }
+
+    /// Count one failure against every group that shares a member with `g`, and pin off the
+    /// ones that reach the limit. Groups on other boxes keep switching.
+    fn count_group_failure(&self, g: &SwitchGroup, reason: &str, back_off: bool) {
+        let now = (self.clock)();
+        let retry_at = now + self.config.backoff_s;
+        let tripped: Vec<String> = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.failed_count = inner.failed_count.saturating_add(1);
+            let mut tripped = Vec::new();
+            for other in self.groups.iter().filter(|other| other.overlaps(g)) {
+                let seen = inner.group_failures.entry(other.name.clone()).or_default();
+                seen.retain(|&t| now - t <= self.tuning.pin_window_s);
+                seen.push(now);
+                if seen.len() >= self.tuning.pin_fails {
+                    tripped.push(other.name.clone());
+                }
+                if back_off {
+                    inner.group_backoff.insert(other.name.clone(), retry_at);
+                }
             }
-        });
+            tripped
+        };
+        for name in tripped {
+            self.pin_group(&name, reason);
+        }
+    }
+
+    fn group_pin_path(&self, group: &str) -> std::path::PathBuf {
+        self.path(&format!("switch.pinned.{group}"))
+    }
+
+    /// Pin `group` off until an operator removes `switch.pinned.<group>`.
+    fn pin_group(&self, group: &str, reason: &str) {
+        let why = format!(
+            "{} failures in {} s: {reason}",
+            self.tuning.pin_fails, self.tuning.pin_window_s as u64
+        );
+        let pin = json!({"since": unix_now_s(), "group": group, "reason": why});
+        let written = write_atomic_with_mode(&self.group_pin_path(group), &pin.to_string(), 0o600);
+        if written.is_err() {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.unwritten_group_pins.insert(group.to_string());
+        }
+        self.host.log_event(json!({
+            "ts": unix_now_s(),
+            "event": "switch_group_pinned",
+            "level": "error",
+            "group": group,
+            "reason": why,
+            "persisted": written.is_ok(),
+        }));
+    }
+
+    fn group_pinned(&self, inner: &SwitchInner, group: &str) -> bool {
+        inner.unwritten_group_pins.contains(group) || self.group_pin_path(group).exists()
+    }
+
+    /// Forget the failures of a group whose pin file an operator removed.
+    fn sync_group_pins(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let cleared: Vec<String> = inner
+            .group_failures
+            .iter()
+            .filter(|(name, seen)| seen.len() >= self.tuning.pin_fails && !self.group_pinned(&inner, name))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in cleared {
+            inner.group_failures.remove(&name);
+            inner.group_backoff.remove(&name);
+        }
+    }
+
+    /// True when cache may move in or out of `backend_name`: it is plain TP1, neither held
+    /// for a transition nor a member of a formed group.
+    pub fn transfer_open(&self, backend_name: &str) -> bool {
+        if !self.grouped() {
+            return true;
+        }
+        let plain_tp1 = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            !self.in_transition_or_group(&inner, backend_name)
+        };
+        plain_tp1 && self.admits(backend_name)
     }
 
     /// Notify the controller that `backend_name` stopped making progress (`ProgressWatchdog`).
@@ -761,6 +836,7 @@ impl SwitchController {
                 .groups
                 .iter()
                 .filter(|g| g.size() <= widest)
+                .filter(|g| !self.group_pinned(&inner, &g.name))
                 .filter(|g| g.members.iter().all(|m| self.member_healthy(&inner, m)));
             let mut fit = Vec::new();
             for g in healthy {
@@ -831,6 +907,7 @@ impl SwitchController {
 
     async fn policy_groups(&self) {
         self.sync_pin_state();
+        self.sync_group_pins();
         let switch_on = self.switch_on();
         let borrows = read_all_borrows(&self.layout_dir);
         let (target, unfit) = self.demand_plan(&borrows);
@@ -911,6 +988,9 @@ impl SwitchController {
         }
         if inner.next_wire_n().is_none() {
             return Some("counter");
+        }
+        if self.group_pinned(inner, &g.name) {
+            return Some("pinned");
         }
         let now = (self.clock)();
         if now < inner.group_backoff.get(&g.name).copied().unwrap_or(0.0) {
@@ -1146,7 +1226,7 @@ impl SwitchController {
             inner.switches_down = inner.switches_down.saturating_add(1);
             "ok".to_string()
         } else {
-            self.count_failure("release", |_, _| {});
+            self.count_group_failure(g, "release", false);
             format!("release:{}", missing.join(","))
         };
         self.finish_record(n, &from, "tp1", reason, ok, &why, t0, Some(t0), unix_now_s(), json!({}), None, Some(&g.name));
@@ -1307,6 +1387,7 @@ impl SwitchController {
                     "N": n,
                     "blocker": blocker,
                     "backoff_until": backoff,
+                    "pinned": self.group_pinned(&inner, &g.name),
                 }),
             );
         }

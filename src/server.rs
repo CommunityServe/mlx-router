@@ -242,12 +242,13 @@ impl MoverHost for ClusterMoverHost {
     }
 
     fn fetch_enabled(&self) -> bool {
-        let mode_tp1 = if self.switcher_enabled {
-            self.switcher.layout_mode_n().0 == "tp1"
-        } else {
-            true
-        };
+        let per_box = !self.switcher_enabled || self.switcher.grouped();
+        let mode_tp1 = per_box || self.switcher.layout_mode_n().0 == "tp1";
         self.peer_fetch_enabled && fetch_on(&self.layout_dir) && mode_tp1
+    }
+
+    fn transfer_open(&self, backend_name: &str) -> bool {
+        !self.switcher_enabled || self.switcher.transfer_open(backend_name)
     }
 
     fn backends(&self) -> Vec<BackendMoverSnapshot> {
@@ -870,9 +871,10 @@ impl ClusterApi for WiredCluster {
     }
 
     fn fetch_enabled(&self) -> bool {
+        let per_box = self.switcher_enabled && self.switcher.grouped();
         self.peer_fetch_enabled
             && fetch_on(&self.layout_dir)
-            && self.layout_mode_n().0 == "tp1"
+            && (per_box || self.layout_mode_n().0 == "tp1")
     }
 
     async fn peer_fetch(
@@ -886,8 +888,11 @@ impl ClusterApi for WiredCluster {
         if !self.fetch_enabled() {
             return None;
         }
+        let closed = |name: &str| self.switcher_enabled && !self.switcher.transfer_open(name);
         let skip_reason = if self.switcher_enabled && self.switcher.is_follower(&src.name) {
             Some("follower")
+        } else if closed(&src.name) || closed(&dst.name) {
+            Some("closed")
         } else if self.router.is_down(&src.name) {
             Some("down")
         } else {
