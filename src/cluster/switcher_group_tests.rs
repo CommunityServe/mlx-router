@@ -29,6 +29,8 @@ struct FakeBox {
     fail: HashSet<&'static str>,
     ignores_release: bool,
     poisoned_by_abort: bool,
+    /// Answers to successive polls while formed (`false` is a 503); the last one repeats.
+    formed_polls: Vec<bool>,
 }
 
 impl FakeBox {
@@ -50,6 +52,15 @@ impl FakeBox {
             fail: HashSet::new(),
             ignores_release: false,
             poisoned_by_abort: false,
+            formed_polls: Vec::new(),
+        }
+    }
+
+    fn next_formed_poll_ok(&mut self) -> bool {
+        match self.formed_polls.len() {
+            0 => true,
+            1 => self.formed_polls[0],
+            _ => self.formed_polls.remove(0),
         }
     }
 
@@ -265,12 +276,13 @@ impl InternalApi for FakeCluster {
         }
 
         let mut boxes = self.boxes.lock().unwrap();
-        let b = &boxes[&backend.name];
+        let b = boxes.get_mut(&backend.name).unwrap();
         if b.dead {
             return (0, None, Some("connect: refused".to_string()));
         }
         if cmd == "mode" {
-            return match b.poll_status {
+            let unanswered = b.state == "formed" && !b.next_formed_poll_ok();
+            return match b.poll_status.or(unanswered.then_some(503)) {
                 Some(status) => (status, None, None),
                 None => (200, Some(b.report()), None),
             };
@@ -749,6 +761,56 @@ async fn f1_a_cache_transfer_that_takes_a_slot_before_quiesce_stops_the_formatio
     assert_eq!(rig.stat("/reserved"), json!([]));
     assert_eq!(rig.blocker("P12"), json!("busy"));
     assert_eq!(rig.stat("/failed"), json!(0), "a busy member is not a formation failure");
+}
+
+#[tokio::test]
+async fn f10_a_complete_pair_is_adopted_without_waiting_on_an_unrelated_box() {
+    let p12_formed = |boxes: &mut HashMap<String, FakeBox>| {
+        boxes.insert("S1".into(), FakeBox::formed("P12", 2, 5, "leader"));
+        boxes.insert("S2".into(), FakeBox::formed("P12", 2, 5, "follower"));
+    };
+
+    // S4 does not answer. P12's own members do, so P12 serves at once.
+    let rig = Rig::seeded(|_, boxes| {
+        p12_formed(boxes);
+        boxes.get_mut("S4").unwrap().poll_status = Some(503);
+    });
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P12", 5));
+    assert_eq!(rig.admitted(), ["S1", "S3"]);
+    assert_eq!(rig.sent_to(&NAMES), Vec::<String>::new());
+
+    // A pair still waiting on its own follower is left alone: not adopted and not aborted.
+    let rig = Rig::seeded(|_, boxes| {
+        p12_formed(boxes);
+        boxes.get_mut("S2").unwrap().poll_status = Some(503);
+    });
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.tick().await;
+    assert!(rig.formed().is_empty());
+    assert_eq!(rig.admitted(), ["S3", "S4"]);
+    assert_eq!(rig.sent_to(&NAMES), Vec::<String>::new());
+    rig.with_box("S2", |b| b.poll_status = None);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P12", 5));
+    assert_eq!(rig.admitted(), ["S1", "S3", "S4"]);
+}
+
+#[tokio::test]
+async fn f10_formation_counts_only_members_seen_formed_on_the_same_poll() {
+    let rig = Rig::new();
+    rig.with_box("S1", |b| b.formed_polls = vec![true, false]);
+    rig.with_box("S2", |b| b.formed_polls = vec![false, true]);
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+
+    assert!(rig.formed().is_empty(), "S1 was last seen formed on an older poll than S2");
+    let sent = rig.sent_to(&["S1", "S2"]);
+    assert!(sent.ends_with(&["S1:abort:1".to_string(), "S2:abort:1".to_string()]), "{sent:?}");
 }
 
 #[tokio::test]

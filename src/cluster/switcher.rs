@@ -193,6 +193,8 @@ pub struct SwitchInner {
     pub member_waiters: usize,
     /// Sticky home of each request waiting to run as TP1 (`None`: no home yet).
     pub prompt_homes: Vec<Option<String>>,
+    /// Boxes placed since the router started: adopted into a group, or left as plain TP1.
+    pub resolved: HashSet<String>,
 }
 
 impl SwitchInner {
@@ -252,6 +254,7 @@ impl SwitchInner {
             release_retry_at: HashMap::new(),
             member_waiters: 0,
             prompt_homes: Vec::new(),
+            resolved: HashSet::new(),
         }
     }
 
@@ -1725,7 +1728,7 @@ impl SwitchController {
             let formed = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let fault = match group {
-                    Some(g) => self.group_fault(&inner, g, n),
+                    Some(g) => self.fresh_group_fault(&inner, g, n),
                     None => Self::tp4_fault_inner(
                         &inner,
                         &self.backends,

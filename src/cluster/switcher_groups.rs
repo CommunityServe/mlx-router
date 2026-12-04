@@ -16,6 +16,15 @@ struct GroupFacts {
     prompt: bool,
 }
 
+/// Whether a group found at router start can be adopted.
+enum Adoption {
+    /// Every member reports it on a current poll, at this attempt.
+    Ready(u64),
+    /// No member contradicts it, and at least one has not answered yet.
+    Waiting,
+    Never,
+}
+
 /// What a stalled backend takes down, captured when the stall is observed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StallScope {
@@ -163,7 +172,9 @@ impl SwitchController {
     }
 
     pub(super) fn in_transition_or_group(&self, inner: &SwitchInner, backend_name: &str) -> bool {
-        inner.reserved.contains_key(backend_name) || self.formed_group_of(inner, backend_name).is_some()
+        inner.reserved.contains_key(backend_name)
+            || self.formed_group_of(inner, backend_name).is_some()
+            || self.unresolved(inner, backend_name)
     }
 
     /// Attempt a TP1 box must have seen. Group members and boxes in a transition are not fenced.
@@ -602,7 +613,58 @@ impl SwitchController {
             })
     }
 
-    /// Adopt every group whose members all report it, each at its own attempt.
+    /// `group_fault`, judged only on reports from each member's latest poll.
+    pub(super) fn fresh_group_fault(&self, inner: &SwitchInner, g: &SwitchGroup, n: u64) -> Option<String> {
+        let unpolled = g
+            .members
+            .iter()
+            .find(|m| !inner.last_poll_ok.get(*m).copied().unwrap_or(false));
+        match unpolled {
+            Some(name) => Some(format!("mixed: {} unpolled", self.box_name(name))),
+            None => self.group_fault(inner, g, n),
+        }
+    }
+
+    /// A box the router has not placed since it started: it may still belong to a group
+    /// that is waiting on another member's first report.
+    fn unresolved(&self, inner: &SwitchInner, backend_name: &str) -> bool {
+        !inner.adopted && !inner.resolved.contains(backend_name)
+    }
+
+    /// Where `g` stands for a router that just started, judged on its own members only.
+    fn adoption_of(&self, inner: &SwitchInner, g: &SwitchGroup, any_formed: bool) -> Adoption {
+        if g.members.iter().any(|m| inner.resolved.contains(m)) {
+            return Adoption::Never;
+        }
+        let polled = |m: &String| inner.last_poll_ok.get(m).copied().unwrap_or(false);
+        if g.members.iter().all(polled) {
+            let n = inner.reports.get(g.leader()).map_or(0, |r| r.n);
+            return match self.group_fault(inner, g, n) {
+                None => Adoption::Ready(n),
+                Some(_) => Adoption::Never,
+            };
+        }
+        let claims = |m: &String| {
+            inner
+                .reports
+                .get(m)
+                .is_some_and(|r| r.mode != "tp1" && r.group.as_deref() == Some(g.name.as_str()))
+        };
+        let gone = |m: &String| {
+            inner.misses.get(m).copied().unwrap_or(0) >= self.tuning.miss_limit
+                || (!any_formed && inner.supported.get(m).copied().flatten() == Some(false))
+        };
+        let still_possible = g.members.iter().all(|m| if polled(m) { claims(m) } else { !gone(m) });
+        if still_possible {
+            Adoption::Waiting
+        } else {
+            Adoption::Never
+        }
+    }
+
+    /// Adopt each group as soon as all of its own members report it on a current poll, each
+    /// at its own attempt. A box stays unresolved only while a group it could belong to is
+    /// still waiting on another member, so an unreachable box delays nobody else.
     fn adopt_groups(&self) {
         let adopted: Vec<(String, u32, u64)> = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -610,28 +672,25 @@ impl SwitchController {
                 return;
             }
             let any_formed = inner.reports.values().any(|r| r.mode != "tp1");
-            let ready = self.backends.iter().all(|b| {
-                inner.reports.contains_key(&b.name)
-                    || inner.misses.get(&b.name).copied().unwrap_or(0) >= self.tuning.miss_limit
-                    || (!any_formed && inner.supported.get(&b.name).copied().flatten() == Some(false))
-            });
-            if !ready {
-                return;
+            let mut found = Vec::new();
+            let mut waiting: HashSet<&str> = HashSet::new();
+            for g in &self.groups {
+                match self.adoption_of(&inner, g, any_formed) {
+                    Adoption::Ready(n) => found.push((g.name.clone(), g.size(), n)),
+                    Adoption::Waiting => waiting.extend(g.members.iter().map(String::as_str)),
+                    Adoption::Never => {}
+                }
             }
-            inner.adopted = true;
-            let found: Vec<(String, u32, u64)> = self
-                .groups
-                .iter()
-                .filter_map(|g| {
-                    let n = inner.reports.get(g.leader())?.n;
-                    self.group_fault(&inner, g, n)
-                        .is_none()
-                        .then(|| (g.name.clone(), g.size(), n))
-                })
-                .collect();
             for (name, _, n) in &found {
                 inner.formed.insert(name.clone(), *n);
             }
+            let placed = self
+                .backends
+                .iter()
+                .filter(|b| !waiting.contains(b.name.as_str()))
+                .map(|b| b.name.clone());
+            inner.resolved.extend(placed);
+            inner.adopted = inner.resolved.len() >= self.backends.len();
             if !found.is_empty() {
                 self.refresh_summary(&mut inner);
             }
@@ -656,10 +715,6 @@ impl SwitchController {
     /// `adopt -> per-group fault -> chase -> fence -> policy`.
     pub(super) async fn tick_groups(&self) {
         self.adopt_groups();
-        let adopted = self.inner.lock().unwrap_or_else(|e| e.into_inner()).adopted;
-        if !adopted {
-            return;
-        }
         for (g, n) in self.formed_snapshot() {
             let fault = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
