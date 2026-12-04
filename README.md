@@ -58,7 +58,7 @@ When `cluster.enabled` and `cluster.peer_fetch.enabled` are active, the router c
                        │      mlx-router (Rust)       │
                        │  Control plane only (~1 KB)  │
                        │  • Single-flight dedup       │
-                       │  • Fresh build_id + link map │
+                       │  • Fresh /props + link map   │
                        │  • Inflight barrier & unpin  │
                        └──────┬────────────────┬──────┘
           1. POST /v1/cache/  │                │ 2. POST /v1/cache/
@@ -72,8 +72,8 @@ When `cluster.enabled` and `cluster.peer_fetch.enabled` are active, the router c
                        3. DELETE /v1/cache/rdma/offer/{id}?clean=1|0
 ```
 
-- **Two-tier transport ladder (`auto` / `rdma` / `relay`)**: Uses direct TB5 RDMA whenever a configured `rdma_links` pair exists, the cluster is in `tp1`, and `internal_key` is loaded. Automatically falls back to 2 MB buffered HTTP `relay` (`X-Cache-Export: 1` → `/v1/cache/import`) if either endpoint lacks RDMA routes (`404`/`501`) or has no direct link—so it works day-1 against unmodified `mlx-serve`.
-- **Strict terminal vs. fallback classification**: `400 import_no_room` / `507` / `memory_refused`, `cache_miss`, `409` duplicate, `409 mixed_build`, and `422` never waste bandwidth falling back to relay.
+- **Two-tier transport ladder (`auto` / `rdma` / `relay`)**: Probes `GET /props` for `cache_transfer.{enabled, http, rdma}` and `server_version`, and uses direct TB5 RDMA whenever a configured `rdma_links` pair exists and `cache_transfer.rdma` is true. Automatically falls back to 2 MB buffered HTTP `relay` (`POST /v1/cache/export` → `POST /v1/cache/import`) if either endpoint lacks RDMA routes (`404`/`501`) or has no direct link. Uses `cluster.cache_transfer_key_file` (when configured) as `Authorization: Bearer <key>` on `/v1/cache/*`.
+- **Strict terminal vs. fallback classification**: `400 import_no_room` / `507` / `memory_refused`, `cache_miss`, `409` duplicate, `409 mixed_build` / `409 version_mismatch`, and `422` never waste bandwidth falling back to relay.
 - **DMA-safe unpinning**: `OfferPinGuard` holds backend `inflight` guards across Step 3 `DELETE` unpin (including detached async `Drop` cleanup on cancelled futures), sending `?clean=1` only on clean completion or pre-DMA rejections and `?clean=0` on `5xx`/timeouts so `src` quarantines pinned pages until `offer.expires_ms`.
 - **TP4 QP coexistence**: `SwitchController` calls `POST /v1/cache/rdma/quiesce` after `begin_hold_if_idle()` succeeds and before sending `drain`/`tp4`/`join` so `jaccl` TP4 QPs never collide with KV-transfer QPs.
 - **Streaming & isolation guarantees**: Unbuffered chunked SSE relay; backend drops mid-stream deliberately abort the chunked stream without a terminating chunk (`cut`) so clients never see silent truncation; client hang-ups record `client_gone` without penalizing the backend; `/v1/cache*` and `/v1/internal*` always return `404` externally.
@@ -238,6 +238,7 @@ Full configuration schema with defaults (from [`src/config.rs`](src/config.rs)):
     "enabled": false,
     "layout_dir": "~/.mlx-router/layout",
     "internal_key_file": "~/.mlx-router/internal_key",
+    "cache_transfer_key_file": "~/.mlx-router/cache_transfer_key",
     "members": null,
     "node_addrs": {
       "studio1": "127.0.0.1",
@@ -320,7 +321,7 @@ Protected inspection and control routes use **feed auth**:
 | `POST /layout` | `X-Api-Key` == ingest key | Alias of `/display/select` for pixoticker scripts (refused if no ingest key configured). |
 | `POST /ingest` | `X-Api-Key` == ingest key | Accepts `pixostat` agent telemetry JSON (refused if no ingest key configured). |
 | `/display/*`, `/ingest`, `/layout` (display off) | — | Always `404`, **never forwarded** to backends. |
-| `/v1/cache*`, `/v1/internal*` | — | Always `404`, **never forwarded** to backends (used only by router ↔ `mlx-serve` with `internal_key`). |
+| `/v1/cache*`, `/v1/internal*` | — | Always `404`, **never forwarded** to backends (used only by router ↔ `mlx-serve` with `cache_transfer_key` / `internal_key`). |
 | Any other path | backend auth | Forwarded to selected backend with `X-DS41-Request-Id` and response `X-DS41-Group`. |
 
 ---

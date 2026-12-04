@@ -92,6 +92,8 @@ pub struct ClusterConfig {
     pub enabled: bool,
     pub layout_dir: String,
     pub internal_key_file: Option<String>,
+    #[serde(default)]
+    pub cache_transfer_key_file: Option<String>,
     pub members: BTreeMap<String, Vec<String>>,
     pub node_addrs: BTreeMap<String, String>,
     pub rdma_links: Vec<RdmaLinkConfig>,
@@ -263,7 +265,8 @@ pub struct RdmaRegion {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RdmaOffer {
     pub transfer_id: String,
-    pub build_id: String,
+    #[serde(alias = "build_id")]
+    pub server_version: String,
     pub byte_len: u64,
     pub import_peak: Option<u64>,
     pub token_count: Option<u64>,

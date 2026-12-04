@@ -1168,30 +1168,58 @@ async fn mover_preimport_never_loses_wakeup_and_concurrent_shutdown_does_not_lea
 
 #[tokio::test]
 async fn peer_fetch_different_dst_does_not_false_import_and_huge_content_length_never_panics() {
-    // Backend src serves /v1/chat/completions export with slight delay; dst S2 serves /v1/cache/import 200 OK.
+    // Backend src serves /props and /v1/cache/export with slight delay; dst S2 serves /props and /v1/cache/import 200 OK.
+    let props_json = r#"{"settings":{"version":"b1"},"cache_transfer":{"enabled":true,"http":true,"rdma":false}}"#;
+    let props_resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        props_json.len(),
+        props_json
+    );
     let src_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let src_port = src_l.local_addr().unwrap().port();
+    let src_props = props_resp.clone();
     let src_task = tokio::spawn(async move {
-        let Ok((mut sock, _)) = src_l.accept().await else {
-            return;
-        };
-        let mut buf = [0u8; 4096];
-        let _ = sock.read(&mut buf).await;
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata";
-        let _ = sock.write_all(resp.as_bytes()).await;
+        loop {
+            let Ok((mut sock, _)) = src_l.accept().await else {
+                return;
+            };
+            let p = src_props.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                if req_str.starts_with("GET /props ") {
+                    let _ = sock.write_all(p.as_bytes()).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
     });
 
     let dst_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dst_port = dst_l.local_addr().unwrap().port();
+    let dst_props = props_resp.clone();
     let dst_task = tokio::spawn(async move {
-        let Ok((mut sock, _)) = dst_l.accept().await else {
-            return;
-        };
-        let mut buf = [0u8; 4096];
-        let _ = sock.read(&mut buf).await;
-        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
-        let _ = sock.write_all(resp.as_bytes()).await;
+        loop {
+            let Ok((mut sock, _)) = dst_l.accept().await else {
+                return;
+            };
+            let p = dst_props.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                if req_str.starts_with("GET /props ") {
+                    let _ = sock.write_all(p.as_bytes()).await;
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
     });
 
     let auto = Arc::new(AutoTransport::new(

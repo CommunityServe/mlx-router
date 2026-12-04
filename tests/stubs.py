@@ -289,10 +289,24 @@ class StubBackend:
                     self._send_json(200, payload)
                     return
 
-                if parsed_path == "/v1/chat/completions" and self.command == "POST" and self.headers.get("X-Cache-Export") == "1":
+                if parsed_path == "/props" and self.command == "GET":
+                    with stub._lock:
+                        ver = stub.build_id
+                        rdma = stub.cache_rdma
+                    self._send_json(
+                        200,
+                        {
+                            "settings": {"version": ver},
+                            "cache_transfer": {"enabled": True, "http": True, "rdma": rdma},
+                        },
+                    )
+                    return
+
+                if parsed_path == "/v1/cache/export" and self.command == "POST":
                     if not self._authorized():
                         return
-                    sid = self.headers.get("X-Session-Key") or ""
+                    req_obj = json.loads(body.decode("utf-8")) if body else {}
+                    sid = req_obj.get("session_key") or ""
                     with stub._lock:
                         blob = stub.cached_sessions.get(sid)
                     if blob is None:
@@ -503,6 +517,9 @@ class StubBackend:
                         return
                     if parsed_path == "/v1/cache/rdma/offer" and self.command == "POST":
                         req_obj = json.loads(body.decode("utf-8")) if body else {}
+                        if not isinstance(req_obj.get("peer_id"), str) or not req_obj["peer_id"]:
+                            self._send_json(400, {"error": {"reason": "bad_request", "message": "Missing peer_id"}})
+                            return
                         sid = req_obj.get("session_key", "")
                         with stub._lock:
                             blob = stub.cached_sessions.get(sid)
@@ -512,7 +529,7 @@ class StubBackend:
                             tx_id = f"tx-{len(stub.active_rdma_offers) + 1}"
                             offer = {
                                 "transfer_id": tx_id,
-                                "build_id": stub.build_id,
+                                "server_version": stub.build_id,
                                 "byte_len": len(blob),
                                 "import_peak": len(blob) + 1024,
                                 "token_count": 1024,
@@ -536,9 +553,12 @@ class StubBackend:
                         return
                     if parsed_path == "/v1/cache/rdma/pull" and self.command == "POST":
                         req_obj = json.loads(body.decode("utf-8")) if body else {}
+                        if not isinstance(req_obj.get("peer_id"), str) or not req_obj["peer_id"]:
+                            self._send_json(400, {"error": {"reason": "bad_request", "message": "Missing peer_id"}})
+                            return
                         offer = req_obj.get("offer") or {}
-                        if offer.get("build_id") != stub.build_id:
-                            self._send_json(409, {"error": {"reason": "mixed_build"}})
+                        if offer.get("server_version") != stub.build_id:
+                            self._send_json(409, {"error": {"reason": "version_mismatch"}})
                             return
                         if stub.import_no_room:
                             self._send_json(400, {"error": {"reason": "import_no_room"}})

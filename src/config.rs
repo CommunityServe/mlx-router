@@ -55,6 +55,7 @@ const CLUSTER_KEYS: &[&str] = &[
     "enabled",
     "layout_dir",
     "internal_key_file",
+    "cache_transfer_key_file",
     "members",
     "node_addrs",
     "rdma_links",
@@ -281,6 +282,7 @@ pub fn default_config() -> AppConfig {
             enabled: false,
             layout_dir: "~/bench/layout".to_string(),
             internal_key_file: None,
+            cache_transfer_key_file: None,
             members: default_members,
             node_addrs: default_node_addrs,
             rdma_links: default_rdma_links,
@@ -810,6 +812,10 @@ fn validate_cluster(
             cluster.internal_key_file =
                 require_optional_nonempty_str(v, "cluster.internal_key_file")?;
         }
+        if let Some(v) = obj.get("cache_transfer_key_file") {
+            cluster.cache_transfer_key_file =
+                require_optional_nonempty_str(v, "cluster.cache_transfer_key_file")?;
+        }
         if let Some(v) = obj.get("members") {
             if !v.is_null() {
                 members_overridden = true;
@@ -1099,6 +1105,24 @@ where
     Ok(None)
 }
 
+/// Resolve and validate `cluster.cache_transfer_key_file` (trimmed UTF-8 secret, failing if unreadable or empty).
+pub fn resolve_cache_transfer_key(cfg: &AppConfig) -> Result<Option<String>, ConfigError> {
+    let Some(ref key_file) = cfg.cluster.cache_transfer_key_file else {
+        return Ok(None);
+    };
+    let val = read_secret_file(Some(key_file.as_str())).map_err(|e| {
+        ConfigError(format!(
+            "cannot read cluster.cache_transfer_key_file {key_file:?}: {e}"
+        ))
+    })?;
+    match val.filter(|s| !s.is_empty()) {
+        Some(secret) => Ok(Some(secret)),
+        None => Err(ConfigError(format!(
+            "cluster.cache_transfer_key_file {key_file:?} is empty"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1145,6 +1169,7 @@ mod tests {
         assert!(!cfg.cluster.enabled);
         assert_eq!(cfg.cluster.layout_dir, "~/bench/layout");
         assert_eq!(cfg.cluster.internal_key_file, None);
+        assert_eq!(cfg.cluster.cache_transfer_key_file, None);
         assert_eq!(
             cfg.cluster.members.get("S1"),
             Some(&vec!["studio1".to_string()])
@@ -1561,5 +1586,47 @@ mod tests {
 
         assert!(CliArgs::try_parse_from(["mlx-router", "--unknown"]).is_err());
         assert!(CliArgs::try_parse_from(["mlx-router", "-c"]).is_err());
+    }
+
+    #[test]
+    fn test_resolve_cache_transfer_key_validates_file() {
+        let dir = TempDir::new().unwrap();
+        let key_path = dir.path().join("ct.key");
+        fs::write(&key_path, "  ct-secret-123 \n").unwrap();
+
+        let cfg = validate_config_value(&json!({
+            "backends": [{"name": "S1", "url": "http://127.0.0.1:11311"}],
+            "cluster": {
+                "cache_transfer_key_file": key_path.to_str().unwrap()
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_cache_transfer_key(&cfg).unwrap(),
+            Some("ct-secret-123".to_string())
+        );
+
+        let empty_path = dir.path().join("empty.key");
+        fs::write(&empty_path, "   \n").unwrap();
+        let empty_cfg = validate_config_value(&json!({
+            "backends": [{"name": "S1", "url": "http://127.0.0.1:11311"}],
+            "cluster": {
+                "cache_transfer_key_file": empty_path.to_str().unwrap()
+            }
+        }))
+        .unwrap();
+        assert!(resolve_cache_transfer_key(&empty_cfg).is_err());
+
+        let missing_cfg = validate_config_value(&json!({
+            "backends": [{"name": "S1", "url": "http://127.0.0.1:11311"}],
+            "cluster": {
+                "cache_transfer_key_file": dir.path().join("missing.key").to_str().unwrap()
+            }
+        }))
+        .unwrap();
+        assert!(resolve_cache_transfer_key(&missing_cfg).is_err());
+
+        let unset_cfg = default_config();
+        assert_eq!(resolve_cache_transfer_key(&unset_cfg).unwrap(), None);
     }
 }
