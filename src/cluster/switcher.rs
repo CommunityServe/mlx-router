@@ -265,7 +265,22 @@ impl SwitchInner {
     fn next_n(&self) -> u64 {
         self.floor().max(self.last_attempt).max(self.max_seen) + 1
     }
+
+    /// The next attempt the model server can parse, or `None` once the counter is spent:
+    /// it reads `n` as a positive signed 64-bit integer.
+    fn next_wire_n(&self) -> Option<u64> {
+        self.floor()
+            .max(self.last_attempt)
+            .max(self.max_seen)
+            .checked_add(1)
+            .filter(|n| *n <= MAX_WIRE_N)
+    }
 }
+
+/// Largest attempt number the model server accepts.
+const MAX_WIRE_N: u64 = i64::MAX as u64;
+/// How far past its own clock the model server lets a formation deadline lie.
+const WIRE_DEADLINE_HORIZON_MS: f64 = 10_000.0;
 
 /// Live TP1 <-> TP4 SwitchController.
 pub struct SwitchController {
@@ -1493,7 +1508,19 @@ impl SwitchController {
         if max_o - min_o > self.tuning.skew_ms {
             return Err(("skew".to_string(), json!({"offsets_ms": offsets_map})));
         }
+        if group.is_some() && !vals.iter().all(|offset| self.deadline_reaches(*offset)) {
+            return Err(("skew".to_string(), json!({"offsets_ms": offsets_map})));
+        }
         Ok(())
+    }
+
+    /// The formation deadline is stamped on this router's clock and judged on each member's
+    /// own. A member too far ahead sees it as nearly or already past; one too far behind
+    /// sees it beyond the horizon it accepts. Members that agree with each other can still
+    /// all be off against the router.
+    fn deadline_reaches(&self, offset_ms: f64) -> bool {
+        let deadline_ms = self.tuning.formation_deadline_ms as f64;
+        offset_ms <= deadline_ms / 2.0 && offset_ms >= deadline_ms - WIRE_DEADLINE_HORIZON_MS
     }
 
     /// Execute one TP1 -> TP4 step-up attempt (retries once on `"stale"`).

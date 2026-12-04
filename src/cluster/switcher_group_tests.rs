@@ -854,6 +854,46 @@ async fn f6_a_release_counts_only_a_current_report_of_plain_tp1() {
 }
 
 #[tokio::test]
+async fn f15_members_that_agree_with_each_other_but_not_the_router_cannot_meet_the_wire_deadline() {
+    for (label, skew_ms) in [("ahead", 5_000), ("behind", -12_000)] {
+        let rig = Rig::seeded(|_, boxes| {
+            for b in boxes.values_mut() {
+                b.skew_ms = skew_ms;
+            }
+        });
+        rig.settle(2).await;
+        assert!(rig.formed().is_empty(), "{label}");
+        assert_eq!(rig.sent_to(&NAMES), Vec::<String>::new(), "{label}");
+        let events = rig.host.events.lock().unwrap();
+        let reasons: Vec<&str> = events
+            .iter()
+            .filter(|e| e["event"] == "switch_skipped")
+            .filter_map(|e| e["reason"].as_str())
+            .collect();
+        assert!(!reasons.is_empty() && reasons.iter().all(|r| *r == "skew"), "{label}: {reasons:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_spent_attempt_counter_sends_nothing_and_never_wraps() {
+    for (label, on_disk) in [("largest wire n", i64::MAX as u64), ("past the wire range", u64::MAX)] {
+        let rig = Rig::seeded(|dir, _| std::fs::write(dir.join("switch.n"), format!("{on_disk}\n")).unwrap());
+        rig.settle(2).await;
+        assert!(rig.formed().is_empty(), "{label}");
+        assert_eq!(rig.sent_to(&NAMES), Vec::<String>::new(), "{label}");
+        assert_eq!(rig.blocker("P12"), json!("counter"), "{label}");
+        assert_eq!(rig.admitted(), NAMES, "{label}: the boxes keep serving as TP1");
+    }
+
+    // One below the limit is the last attempt that can be sent.
+    let rig = Rig::seeded(|dir, _| std::fs::write(dir.join("switch.n"), format!("{}\n", i64::MAX - 1)).unwrap());
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.settle(2).await;
+    assert_eq!(rig.formed(), only("P12", i64::MAX as u64));
+    assert_eq!(rig.blocker("P34"), json!("counter"));
+}
+
+#[tokio::test]
 async fn f3_an_attempt_superseded_before_it_is_published_aborts_at_its_own_n() {
     type Change = (&'static str, fn(&Rig));
     let changes: [Change; 3] = [

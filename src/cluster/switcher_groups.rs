@@ -909,6 +909,9 @@ impl SwitchController {
         if inner.switch_n.is_none() || !self.switch_on_with_inner(inner) {
             return Some("off");
         }
+        if inner.next_wire_n().is_none() {
+            return Some("counter");
+        }
         let now = (self.clock)();
         if now < inner.group_backoff.get(&g.name).copied().unwrap_or(0.0) {
             return Some("backoff");
@@ -1214,7 +1217,9 @@ impl SwitchController {
             self.host.preimport_from(leader, &followers, self.tuning.preimport_s).await
         };
 
-        let n = self.inner.lock().unwrap_or_else(|e| e.into_inner()).next_n();
+        let Some(n) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).next_wire_n() else {
+            return "skipped:counter".to_string();
+        };
         let Some(held) = self.reserve(g, n) else {
             return "busy".to_string();
         };

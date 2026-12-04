@@ -91,6 +91,9 @@ const SWITCHER_KEYS: &[&str] = &[
 ];
 const SWITCH_GROUP_KEYS: &[&str] = &["members", "coordinator"];
 const SWITCH_GROUP_SIZES: &[usize] = &[2, 4];
+/// The group names and widths the model server's `/v1/internal/form` accepts; any other
+/// combination is answered 400.
+const WIRE_SWITCH_GROUPS: &[(&str, usize)] = &[("P12", 2), ("P34", 2), ("T4", 4)];
 const WATCHDOG_KEYS: &[&str] = &["enabled", "poll_s", "stall_s", "prefill_stall_s"];
 
 /// Configuration loading or validation failure.
@@ -1190,6 +1193,15 @@ fn validate_switch_groups(
             }
         }
     }
+    for (name, g) in &groups {
+        if !WIRE_SWITCH_GROUPS.contains(&(name.as_str(), g.members.len())) {
+            return Err(ConfigError(format!(
+                "cluster.switcher.groups.{name} with {} members is not a group the model server \
+                 forms: it accepts P12 and P34 with 2 members and T4 with 4",
+                g.members.len()
+            )));
+        }
+    }
     Ok(Some(groups))
 }
 
@@ -1695,6 +1707,15 @@ mod tests {
                     "B": {"members": ["S4", "S3", "S2", "S1"], "coordinator": "10.0.0.2:1"},
                 }),
                 "allows one 4-member group",
+            ),
+            (pair(json!(["S1", "S2"])), "is not a group the model server forms"),
+            (
+                json!({"P12": {"members": ["S1", "S2", "S3", "S4"], "coordinator": "10.0.0.1:1"}}),
+                "cluster.switcher.groups.P12 with 4 members is not a group the model server forms",
+            ),
+            (
+                json!({"T4": {"members": ["S1", "S2"], "coordinator": "10.0.0.1:1"}}),
+                "cluster.switcher.groups.T4 with 2 members is not a group the model server forms",
             ),
             (json!({}), "must define at least one group"),
             (json!(["P12"]), "must be a JSON object"),
