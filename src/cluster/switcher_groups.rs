@@ -16,6 +16,15 @@ struct GroupFacts {
     prompt: bool,
 }
 
+/// What a stalled backend takes down, captured when the stall is observed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StallScope {
+    /// The single 2-state leader.
+    Leader,
+    /// One formed group, at the attempt it was formed on.
+    Group { name: String, n: u64 },
+}
+
 /// Which groups the waiting TP1-only requests need released.
 struct PromptScope {
     everyone: bool,
@@ -550,37 +559,47 @@ impl SwitchController {
     }
 
     /// Notify the controller that `backend_name` stopped making progress (`ProgressWatchdog`).
-    pub async fn member_stalled_async(&self, backend_name: &str, reason: &str) {
-        if self.grouped() {
-            self.group_leader_stalled(backend_name, reason).await;
-        } else if backend_name == self.leader_name {
-            self.leader_stalled_async(reason).await;
+    /// `scope` is what the caller saw the stall take down, read before it waited on anything.
+    /// Returns false when the layout changed while the report waited, so the evidence is stale.
+    pub async fn member_stalled_async(&self, backend_name: &str, scope: StallScope, reason: &str) -> bool {
+        match scope {
+            StallScope::Leader => {
+                self.leader_stalled_async(reason).await;
+                true
+            }
+            StallScope::Group { name, n } => self.group_stalled(backend_name, &name, n, reason).await,
         }
     }
 
-    pub(super) async fn group_leader_stalled(&self, backend_name: &str, reason: &str) {
+    /// Restart the stalled leader and tear its group down, but only while the group still
+    /// stands at the attempt the stall was observed on.
+    pub(super) async fn group_stalled(&self, backend_name: &str, group: &str, n: u64, reason: &str) -> bool {
         let _guard = self.tick_lock.lock().await;
-        let led = self
-            .formed_snapshot()
-            .into_iter()
-            .find(|(g, _)| g.leader() == backend_name);
-        let Some((g, n)) = led else {
-            return;
+        let Some(g) = self.group(group).filter(|g| g.leader() == backend_name) else {
+            return false;
         };
+        let owned = self.inner.lock().unwrap_or_else(|e| e.into_inner()).formed.get(group) == Some(&n);
+        if !owned {
+            return false;
+        }
         if let Some(leader) = self.spec(backend_name) {
             self.order_restart(leader, &format!("leader_stall: {reason}"), n);
         }
-        self.fall_group(&g, n, &format!("mixed: leader stall: {reason}")).await;
+        self.fall_group(g, n, &format!("mixed: leader stall: {reason}")).await
     }
 
-    /// True if a stall of `backend_name` takes a whole group down with it.
-    pub fn is_stall_leader(&self, backend_name: &str) -> bool {
+    /// What a stall of `backend_name` takes down right now, or `None` when it leads nothing.
+    pub fn stall_scope(&self, backend_name: &str) -> Option<StallScope> {
         if !self.grouped() {
-            return backend_name == self.leader_name;
+            return (backend_name == self.leader_name).then_some(StallScope::Leader);
         }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.formed_group_of(&inner, backend_name)
-            .is_some_and(|(g, _)| g.leader() == backend_name)
+            .filter(|(g, _)| g.leader() == backend_name)
+            .map(|(g, n)| StallScope::Group {
+                name: g.name.clone(),
+                n,
+            })
     }
 
     /// Adopt every group whose members all report it, each at its own attempt.
@@ -993,7 +1012,7 @@ impl SwitchController {
         let (status, _) = self.command(leader, "tp1", Some(json!({"n": n})), down).await;
         if status != 200 {
             self.forget_group(g, &g.members);
-            self.abort_boxes(&targets, n, true).await;
+            self.abort_boxes(&targets, n, false).await;
             self.poll_targets(Some(g)).await;
             drop(held);
             let why = format!("tp1_refused:{status}");

@@ -938,17 +938,120 @@ async fn f5_leader_death_or_wedge_never_routes_the_follower() {
 
     // Wedge: the watchdog reports the pair leader stalled.
     let rig = Rig::with_pairs().await;
-    assert!(rig.ctl.is_stall_leader("S3") && !rig.ctl.is_stall_leader("S4"));
-    rig.ctl.member_stalled_async("S3", "progress stalled").await;
+    let observed = rig.ctl.stall_scope("S3").expect("S3 leads a formed pair");
+    assert_eq!(observed, StallScope::Group { name: "P34".to_string(), n: 2 });
+    assert_eq!(rig.ctl.stall_scope("S4"), None, "a stalled follower takes no group down");
+    assert!(rig.ctl.member_stalled_async("S3", observed, "progress stalled").await);
     assert!(rig.restart_ordered("studio3"));
     assert_eq!(rig.formed(), only("P12", 1));
     assert_eq!(rig.sent_to(&["S3", "S4"]), ["S3:abort:2", "S4:abort:2"]);
     assert_eq!(rig.sent_to(&["S1", "S2"]), Vec::<String>::new());
     assert!(rig.ctl.admits("S1"));
 
-    // A stalled follower is not a leader stall: nothing is torn down.
-    rig.ctl.member_stalled_async("S2", "progress stalled").await;
+    // A stall reported for an attempt that is gone tears nothing down.
+    let stale = StallScope::Group { name: "P12".to_string(), n: 7 };
+    assert!(!rig.ctl.member_stalled_async("S1", stale, "progress stalled").await);
     assert_eq!(rig.formed(), only("P12", 1));
+    assert!(!rig.restart_ordered("studio1"));
+}
+
+struct StuckSampler {
+    now: Arc<Mutex<f64>>,
+}
+
+impl crate::types::SamplerApi for StuckSampler {
+    fn snapshot(&self) -> Value {
+        json!({})
+    }
+    fn node_metrics(&self, _box_name: &str) -> Option<crate::types::NodeMetrics> {
+        None
+    }
+    fn raw_progress(&self, _backend_name: &str) -> Option<crate::types::RawProgressCounters> {
+        Some(crate::types::RawProgressCounters {
+            fetched_at: *self.now.lock().unwrap(),
+            inflight: 1,
+            prefilling: 0,
+            progress_sum: 42,
+        })
+    }
+}
+
+#[tokio::test]
+async fn f9_a_watchdog_stall_seen_on_p12_cannot_retire_the_t4_that_replaced_it() {
+    use crate::cluster::watchdog::{DefaultWatchdogHost, ProgressWatchdog};
+
+    let rig = Rig::with_pairs().await;
+    let s1 = BackendSpec {
+        name: "S1".to_string(),
+        url: "http://127.0.0.1:1".to_string(),
+        scheme: "http".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: 1,
+        box_name: "studio1".to_string(),
+        mem_total_gb: Some(512.0),
+    };
+    let clock_now = rig.now.clone();
+    let wd = Arc::new(
+        ProgressWatchdog::new(
+            vec![s1],
+            rig.dir.path(),
+            BTreeMap::new(),
+            crate::types::WatchdogConfig {
+                enabled: true,
+                poll_s: 5.0,
+                stall_s: 120.0,
+                prefill_stall_s: 300.0,
+            },
+            Some(Arc::new(StuckSampler { now: rig.now.clone() })),
+            Some(rig.ctl.clone()),
+            Arc::new(DefaultWatchdogHost),
+            None,
+        )
+        .with_clock(Arc::new(move || *clock_now.lock().unwrap()))
+        .with_http_fallback(false),
+    );
+
+    // No sessions: the pairs give way to T4 once the hold has passed.
+    rig.host.active.store(0, Ordering::Relaxed);
+    rig.tick().await;
+    assert!(wd.check_once().await.is_empty());
+    rig.advance(121.0);
+
+    // The watchdog sees S1 stalled as P12's leader while a tick is already replacing the layout.
+    let gate = rig.fake.gate("S1", "tp1");
+    let tick = rig.spawn_tick();
+    gate.reached().await;
+    let watchdog = wd.clone();
+    let stall = tokio::spawn(async move { watchdog.check_once().await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!stall.is_finished(), "the stall report waits for the transition");
+    gate.open();
+    within(tick).await.unwrap();
+    assert_eq!(within(stall).await.unwrap(), ["S1"]);
+
+    assert_eq!(rig.formed(), only("T4", 3), "the old P12 stall cannot touch the new T4");
+    assert!(!rig.restart_ordered("studio1"));
+    assert!(!rig.sent_to(&NAMES).iter().any(|c| c.contains(":abort:")));
+}
+
+#[tokio::test]
+async fn f9_a_refused_release_aborts_at_the_attempt_it_owns() {
+    let rig = Rig::with_pairs().await;
+    rig.with_box("S3", |b| {
+        b.fail.insert("tp1");
+    });
+    rig.host.parked.lock().unwrap().insert("S4".to_string());
+    let gate = rig.fake.gate("S3", "tp1");
+    let tick = rig.spawn_tick();
+    gate.reached().await;
+
+    // A newer report for S4 lands in the cache while the release is in flight.
+    rig.ctl.inner.lock().unwrap().reports.get_mut("S4").unwrap().n = 9;
+    gate.open();
+    within(tick).await.unwrap();
+
+    let sent = rig.sent_to(&["S3", "S4"]);
+    assert_eq!(sent, ["S3:tp1:2", "S3:abort:2", "S4:abort:2"], "{sent:?}");
 }
 
 #[tokio::test]

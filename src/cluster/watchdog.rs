@@ -366,7 +366,7 @@ impl ProgressWatchdog {
                 .unwrap_or(0);
 
             if let Some(sw) = &self.switcher {
-                if sw.is_stall_leader(&b.name) {
+                if let Some(scope) = sw.stall_scope(&b.name) {
                     self.leader_stalls.fetch_add(1, Ordering::Relaxed);
                     // Do NOT write restart.<box> before leader_stalled_async: in TP4 mode,
                     // SwitchController::order_restart writes it atomically and increments restarts_ordered.
@@ -375,7 +375,11 @@ impl ProgressWatchdog {
                         .get("restarts_ordered")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
-                    sw.member_stalled_async(&b.name, "progress stalled").await;
+                    if !sw.member_stalled_async(&b.name, scope, "progress stalled").await {
+                        // The group was replaced while this report waited: the box has drained
+                        // and re-formed since, so restarting it would take down a healthy group.
+                        continue;
+                    }
                     self.host.on_leader_stalled("progress stalled");
                     let after = sw
                         .stats()

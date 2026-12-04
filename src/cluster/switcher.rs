@@ -1270,7 +1270,10 @@ impl SwitchController {
     /// Notify controller that the TP4 leader stalled (called by `ProgressWatchdog`).
     pub async fn leader_stalled_async(&self, reason: &str) {
         if self.grouped() {
-            return self.group_leader_stalled(&self.leader_name, reason).await;
+            if let Some(StallScope::Group { name, n }) = self.stall_scope(&self.leader_name) {
+                let _ = self.group_stalled(&self.leader_name, &name, n, reason).await;
+            }
+            return;
         }
         let _guard = self.tick_lock.lock().await;
         let (mode, n) = self.layout_mode_n();
@@ -3127,6 +3130,7 @@ mod tests {
 
 #[path = "switcher_groups.rs"]
 mod groups;
+pub use groups::StallScope;
 
 #[cfg(test)]
 #[path = "switcher_group_tests.rs"]
