@@ -629,17 +629,15 @@ impl SwitchController {
         }
     }
 
-    /// True when cache may move in or out of `backend_name`: it is plain TP1, neither held
-    /// for a transition nor a member of a formed group.
+    /// True when cache may move in or out of `backend_name`: its current poll reports plain
+    /// TP1, and it is neither held for a transition nor a member of a formed group. A box that
+    /// only routes through the legacy fallback is not verified and takes no transfer.
     pub fn transfer_open(&self, backend_name: &str) -> bool {
         if !self.grouped() {
             return true;
         }
-        let plain_tp1 = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            !self.in_transition_or_group(&inner, backend_name)
-        };
-        plain_tp1 && self.admits(backend_name)
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.member_ready(&inner, backend_name)
     }
 
     /// Notify the controller that `backend_name` stopped making progress (`ProgressWatchdog`).

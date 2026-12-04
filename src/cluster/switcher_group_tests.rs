@@ -1577,6 +1577,21 @@ async fn f12_cache_moves_only_between_plain_tp1_boxes_beside_a_pair() {
 
     assert_eq!(rig.formed(), only("P12", 1));
     assert_eq!(open(&rig), ["S3", "S4"], "the other pair's boxes still trade cache");
+
+    // A box without the mode endpoint still routes as legacy TP1. That is not a verified report.
+    let rig = Rig::seeded(|_, boxes| {
+        boxes.get_mut("S4").unwrap().poll_status = Some(404);
+    });
+    rig.tick().await;
+    assert!(rig.ctl.admits("S4"), "generation keeps the legacy fallback");
+    assert_eq!(open(&rig), ["S1", "S2", "S3"]);
+
+    // Nor is a report the box has stopped refreshing.
+    let rig = Rig::new();
+    rig.tick().await;
+    rig.with_box("S4", |b| b.poll_status = Some(503));
+    rig.tick().await;
+    assert_eq!(open(&rig), ["S1", "S2", "S3"]);
 }
 
 #[tokio::test]
