@@ -914,11 +914,11 @@ impl Router {
         core.pick_locked(key, &live, now)
     }
 
-    /// Pick a route that the cluster still admits once the slot is held.
-    ///
-    /// Eligibility is read before the slot is taken, and a group reservation reads inflight
-    /// after it reserves. Re-reading `admits` with the slot held means one side always sees
-    /// the other: a box reserved in that gap gives its slot back and the pick runs again.
+    /// Pick a route and take its slot, then judge the pick again with the slot held. `barred`
+    /// names the backends this request may not use right now. It is read before the pick and
+    /// again under the slot: a layout change needs the box idle, so once the slot is held the
+    /// answer can no longer change behind the request. A pick that lost admission or became
+    /// barred gives its slot back and the pick is retried, at most once per backend.
     pub fn pick_route_with_cluster(
         &self,
         key: Option<&str>,
@@ -926,13 +926,17 @@ impl Router {
         strict_live: bool,
         pin_group: Option<&str>,
         cluster: &dyn ClusterApi,
+        barred: &dyn Fn() -> Vec<String>,
     ) -> (Option<BackendSpec>, Option<BackendSpec>) {
         let mut prev = None;
         for _ in 0..=self.backend_specs().len() {
-            let (chosen, before) = self.pick_from_snapshot(key, skip, strict_live, pin_group, cluster);
+            let avoid: HashSet<String> = skip.iter().cloned().chain(barred()).collect();
+            let (chosen, before) = self.pick_from_snapshot(key, &avoid, strict_live, pin_group, cluster);
             prev = before;
-            let reserved = chosen.as_ref().filter(|b| !cluster.admits(&b.name));
-            let Some(backend) = reserved else {
+            let lost = chosen
+                .as_ref()
+                .filter(|b| !cluster.admits(&b.name) || barred().contains(&b.name));
+            let Some(backend) = lost else {
                 return (chosen, prev);
             };
             self.release_inflight(&backend.name);
@@ -2678,6 +2682,7 @@ mod tests {
             false,
             None,
             &cluster_tp4_follower_only,
+            &Vec::new,
         );
         assert!(chosen.is_none(), "must never fall back to TP4 follower S2 when S1 is down");
     }
@@ -2791,7 +2796,7 @@ mod tests {
         let r = four_boxes();
         let pairs = GroupedCluster::pairs();
         let route = |key: &str, pin: Option<&str>| {
-            r.pick_route_with_cluster(Some(key), &Default::default(), false, pin, &pairs)
+            r.pick_route_with_cluster(Some(key), &Default::default(), false, pin, &pairs, &Vec::new)
                 .0
                 .map(|b| b.name)
         };
@@ -2847,16 +2852,58 @@ mod tests {
         r.done("S1");
 
         // The reservation lands after the eligibility snapshot: the slot is given back and re-picked.
-        let (chosen, prev) = r.pick_route_with_cluster(Some("k"), &Default::default(), false, None, &racing());
+        let (chosen, prev) =
+            r.pick_route_with_cluster(Some("k"), &Default::default(), false, None, &racing(), &Vec::new);
         assert_eq!(chosen.map(|b| b.name).as_deref(), Some("S3"));
         assert_eq!(prev.map(|b| b.name).as_deref(), Some("S1"));
         assert_eq!(r.inflight_of(&s1), 0, "no stale slot on the reserved box");
 
         // With nowhere else to go the request gets no route, no slot and no new home.
-        let (chosen, _) = r.pick_route_with_cluster(Some("pinned"), &Default::default(), false, Some("S1"), &racing());
+        let (chosen, _) =
+            r.pick_route_with_cluster(Some("pinned"), &Default::default(), false, Some("S1"), &racing(), &Vec::new);
         assert!(chosen.is_none());
         assert_eq!(r.inflight_of(&s1), 0);
         assert_eq!(r.sticky_home("pinned"), None);
+    }
+
+    #[test]
+    fn f13_a_pick_barred_once_its_slot_is_held_gives_the_slot_back() {
+        /// Nothing is barred when the candidates are read; `names` are barred from then on.
+        fn barred_after_the_snapshot(names: &[&str]) -> impl Fn() -> Vec<String> {
+            let late: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            let asked = Mutex::new(0);
+            move || {
+                let mut asked = asked.lock().unwrap();
+                *asked += 1;
+                if *asked == 1 {
+                    Vec::new()
+                } else {
+                    late.clone()
+                }
+            }
+        }
+        let s1 = ["S1".to_string()];
+        let r = four_boxes();
+        let (home, _) = r.pick_route(Some("k"), &Default::default(), false, Some("S1"), &[]);
+        assert_eq!(home.unwrap().name, "S1");
+        r.done("S1");
+
+        // A group formed on S1 between the barred set and the slot: the request moves on.
+        let barred = barred_after_the_snapshot(&["S1"]);
+        let (chosen, prev) =
+            r.pick_route_with_cluster(Some("k"), &Default::default(), false, None, &NoopCluster, &barred);
+        let landed = chosen.expect("another box takes it").name;
+        assert_ne!(landed, "S1");
+        assert_eq!(prev.map(|b| b.name).as_deref(), Some("S1"));
+        assert_eq!(r.inflight_of(&s1), 0, "the barred pick gave its slot back");
+        r.done(&landed);
+
+        // Barred everywhere under the slot: the request is refused and holds nothing.
+        let barred = barred_after_the_snapshot(&["S1", "S2", "S3", "S4"]);
+        let (chosen, _) =
+            r.pick_route_with_cluster(Some("k2"), &Default::default(), false, None, &NoopCluster, &barred);
+        assert!(chosen.is_none());
+        assert_eq!(r.total_inflight(), 0);
     }
 
     #[test]

@@ -1301,20 +1301,22 @@ async fn handle_request_with_stream(
             gen_guard = Some(state.router.generation_guard());
         }
         let strict_live = last_refusal.is_some();
-        let barred = if is_generation {
+        // Cap and credit are read together, before the pick and again once the slot is held.
+        let barred = || {
+            if !is_generation {
+                return Vec::new();
+            }
             state
                 .cluster
                 .barred_backends(home.as_deref(), prompt_tokens, uncached_now(), tp1_only)
-        } else {
-            Vec::new()
         };
-        let avoid: HashSet<String> = skip.iter().cloned().chain(barred).collect();
         let (chosen, prev) = state.router.pick_route_with_cluster(
             key.as_deref(),
-            &avoid,
+            &skip,
             strict_live,
             pin_group.as_deref(),
             state.cluster.as_ref(),
+            &barred,
         );
         if first_route {
             sticky_prev = prev.clone();
@@ -3390,6 +3392,58 @@ mod tests {
         let _ = handle.await;
         sa.stop();
         sb.stop();
+    }
+
+    #[tokio::test]
+    async fn f13_a_group_formed_between_the_barred_set_and_the_pick_is_refused() {
+        use std::sync::atomic::AtomicBool;
+        let backend = StubBackend::start("A", None).await;
+        let router = Router::builder(vec![make_spec("A", backend.addr.port(), "studio1")])
+            .prober(StaticProber::new(&[("A", true)]))
+            .build();
+
+        /// A becomes a group leader this prompt is barred from while the router is picking:
+        /// after the barred set was read, before the route slot is held.
+        #[derive(Default)]
+        struct FormsDuringThePick(AtomicBool);
+        #[async_trait]
+        impl ClusterApi for FormsDuringThePick {
+            fn switcher_active(&self) -> bool {
+                true
+            }
+            fn is_drained(&self, _backend_name: &str) -> bool {
+                self.0.store(true, Ordering::SeqCst);
+                false
+            }
+            fn barred_backends(
+                &self,
+                _home: Option<&str>,
+                _prompt_tokens: usize,
+                _uncached_tokens: usize,
+                _tp1_only: Option<&str>,
+            ) -> Vec<String> {
+                if self.0.load(Ordering::SeqCst) {
+                    vec!["A".to_string()]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+
+        let cluster = Arc::new(FormsDuringThePick::default());
+        let state = Arc::new(ProxyState::new(Arc::clone(&router)).with_cluster(cluster.clone()));
+        let (addr, tx, handle) = spawn_test_server(state).await;
+        let body = br#"{"messages":[{"role":"user","content":"cold prompt"}]}"#;
+        let (status, _, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(body))
+            .await
+            .unwrap();
+        let _ = tx.send(true);
+        let _ = handle.await;
+        backend.stop();
+
+        assert!(cluster.0.load(Ordering::SeqCst));
+        assert_eq!(status, 503, "the leader that formed during the pick is barred");
+        assert_eq!(router.total_inflight(), 0, "the refused pick holds no slot");
     }
 
     #[tokio::test]
