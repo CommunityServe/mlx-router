@@ -1089,7 +1089,10 @@ async fn f5_leader_death_or_wedge_never_routes_the_follower() {
     let rig = Rig::with_pairs().await;
     let observed = rig.ctl.stall_scope("S3").expect("S3 leads a formed pair");
     assert_eq!(observed, StallScope::Group { name: "P34".to_string(), n: 2 });
-    assert_eq!(rig.ctl.stall_scope("S4"), None, "a stalled follower takes no group down");
+    assert!(
+        matches!(rig.ctl.stall_scope("S4"), Some(StallScope::Member { .. })),
+        "a stalled follower takes no group down"
+    );
     assert!(rig.ctl.member_stalled_async("S3", observed, "progress stalled", || {}).await);
     assert!(rig.restart_ordered("studio3"));
     assert_eq!(rig.formed(), only("P12", 1));
@@ -1148,10 +1151,14 @@ impl crate::types::SamplerApi for StuckSampler {
 #[derive(Default)]
 struct WatchdogEffects {
     marked_down: Mutex<Vec<String>>,
+    before_mark: Mutex<Option<MidSample>>,
 }
 
 impl crate::cluster::watchdog::WatchdogHost for WatchdogEffects {
     fn mark_down(&self, backend_name: &str) {
+        if let Some(before_mark) = self.before_mark.lock().unwrap().take() {
+            before_mark();
+        }
         self.marked_down.lock().unwrap().push(backend_name.to_string());
     }
     fn log_event(&self, _event: Value) {}
@@ -1163,24 +1170,32 @@ impl WatchdogEffects {
     }
 }
 
-/// The real watchdog over S1, with a 120 s stall limit on the rig's clock.
 fn watchdog_on_s1(
     rig: &Rig,
     sampler: Arc<StuckSampler>,
 ) -> (Arc<crate::cluster::watchdog::ProgressWatchdog>, Arc<WatchdogEffects>) {
-    let s1 = BackendSpec {
-        name: "S1".to_string(),
+    watchdog_on(rig, "S1", sampler)
+}
+
+/// The real watchdog over one backend, with a 120 s stall limit on the rig's clock.
+fn watchdog_on(
+    rig: &Rig,
+    name: &str,
+    sampler: Arc<StuckSampler>,
+) -> (Arc<crate::cluster::watchdog::ProgressWatchdog>, Arc<WatchdogEffects>) {
+    let watched = BackendSpec {
+        name: name.to_string(),
         url: "http://127.0.0.1:1".to_string(),
         scheme: "http".to_string(),
         host: "127.0.0.1".to_string(),
         port: 1,
-        box_name: "studio1".to_string(),
+        box_name: name.replace('S', "studio"),
         mem_total_gb: Some(512.0),
     };
     let clock_now = rig.now.clone();
     let effects = Arc::new(WatchdogEffects::default());
     let wd = crate::cluster::watchdog::ProgressWatchdog::new(
-        vec![s1],
+        vec![watched],
         rig.dir.path(),
         BTreeMap::new(),
         crate::types::WatchdogConfig {
@@ -1253,6 +1268,166 @@ async fn f9_stall_time_is_counted_within_one_attempt_only() {
     assert!(rig.formed().is_empty());
     assert_eq!(effects.marked_down(), ["S1"]);
     assert!(rig.restart_ordered("studio1"));
+}
+
+#[tokio::test]
+async fn f9_a_tp1_stall_verdict_is_dropped_when_the_box_formed_before_it_could_act() {
+    // P34 serves. S1 is plain TP1 with a request that stopped making progress.
+    let rig = Rig::new();
+    rig.host.inflight.lock().unwrap().insert("S1".to_string(), 1);
+    rig.settle(2).await;
+    assert_eq!(rig.formed(), only("P34", 1));
+    let (wd, effects) = watchdog_on_s1(&rig, StuckSampler::new(&rig));
+    assert!(wd.check_once().await.is_empty());
+
+    // The request goes away and one session is left, so the next tick wants T4.
+    rig.host.inflight.lock().unwrap().clear();
+    rig.host.active.store(1, Ordering::Relaxed);
+    rig.tick().await;
+    rig.advance(121.0);
+
+    // The tick is releasing P34 and has not touched S1 yet when the watchdog reaches its verdict.
+    let gate = rig.fake.gate("S3", "tp1");
+    let tick = rig.spawn_tick();
+    gate.reached().await;
+    let watchdog = wd.clone();
+    let stall = tokio::spawn(async move { watchdog.check_once().await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!stall.is_finished(), "the verdict waits for the transition instead of acting beside it");
+    assert_eq!(effects.marked_down(), Vec::<String>::new());
+    gate.open();
+    within(tick).await.unwrap();
+    assert_eq!(rig.formed(), only("T4", 2));
+
+    assert!(within(stall).await.unwrap().is_empty(), "S1 leads T4 now: the TP1 verdict is not about it");
+    assert_eq!(effects.marked_down(), Vec::<String>::new());
+    assert!(!rig.restart_ordered("studio1"));
+    assert_eq!(rig.formed(), only("T4", 2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn f9_a_formation_waits_for_a_tp1_stall_verdict_that_is_being_applied() {
+    let rig = Rig::new();
+    rig.settle(3).await;
+    let (wd, effects) = watchdog_on_s1(&rig, StuckSampler::new(&rig));
+    assert!(wd.check_once().await.is_empty());
+    rig.advance(121.0);
+
+    // The watchdog is held at the moment it marks S1 down.
+    let reached = Arc::new(tokio::sync::Semaphore::new(0));
+    let notify = reached.clone();
+    let (resume, paused) = std::sync::mpsc::channel();
+    let paused = Mutex::new(paused);
+    *effects.before_mark.lock().unwrap() = Some(Box::new(move || {
+        notify.add_permits(1);
+        paused.lock().unwrap().recv_timeout(Duration::from_secs(3)).unwrap();
+    }));
+    let stall = tokio::spawn(async move { wd.check_once().await });
+    within(reached.acquire()).await.unwrap().forget();
+
+    // The stuck request is gone and one session is left: a tick wants T4 over S1 right now.
+    rig.host.active.store(1, Ordering::Relaxed);
+    let tick = rig.spawn_tick();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!tick.is_finished(), "no layout change starts while the verdict is being applied");
+    assert!(rig.formed().is_empty());
+    assert!(rig.sent_to(&NAMES).is_empty());
+
+    resume.send(()).unwrap();
+    assert_eq!(within(stall).await.unwrap(), ["S1"]);
+    assert!(rig.restart_ordered("studio1"), "S1 was plain TP1 for the whole verdict");
+    within(tick).await.unwrap();
+}
+
+#[tokio::test]
+async fn f9_a_stall_on_a_box_that_keeps_its_role_is_still_acted_on() {
+    // Plain TP1: three sessions want no group.
+    let rig = Rig::new();
+    rig.settle(3).await;
+    assert!(rig.formed().is_empty());
+    let (wd, effects) = watchdog_on_s1(&rig, StuckSampler::new(&rig));
+    assert!(wd.check_once().await.is_empty());
+    rig.advance(121.0);
+    rig.tick().await;
+    assert_eq!(wd.check_once().await, ["S1"]);
+    assert_eq!(effects.marked_down(), ["S1"]);
+    assert!(rig.restart_ordered("studio1"));
+
+    // A follower: the box is restarted, and the stall itself takes no group down.
+    let rig = Rig::with_pairs().await;
+    let (wd, effects) = watchdog_on(&rig, "S2", StuckSampler::new(&rig));
+    assert!(wd.check_once().await.is_empty());
+    rig.advance(121.0);
+    assert_eq!(wd.check_once().await, ["S2"]);
+    assert_eq!(effects.marked_down(), ["S2"]);
+    assert!(rig.restart_ordered("studio2"));
+    assert_eq!(rig.formed(), pairs(1, 2));
+}
+
+/// Whether a stall seen on `name` in the role `seen` is still acted on.
+async fn still_acted_on(rig: &Rig, name: &str, seen: Option<StallScope>) -> bool {
+    let acted = AtomicBool::new(false);
+    let act = || acted.store(true, Ordering::Relaxed);
+    let owned = within(rig.ctl.member_stalled_async(name, seen.unwrap(), "progress stalled", act)).await;
+    assert_eq!(owned, acted.load(Ordering::Relaxed));
+    owned
+}
+
+#[tokio::test]
+async fn f9_every_role_change_retires_what_was_seen_on_the_box_before_it() {
+    // Reserved for P12: S2 has been drained, so what was seen on it in TP1 is over.
+    let rig = Rig::new();
+    let plain = rig.ctl.stall_scope("S2");
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    let gate = rig.fake.gate("S1", "drain");
+    let tick = rig.spawn_tick();
+    gate.reached().await;
+    let reserved = rig.ctl.stall_scope("S2");
+    assert!(rig.formed().is_empty());
+    assert_ne!(reserved, plain);
+    gate.open();
+    within(tick).await.unwrap();
+
+    // Formed, as P12's follower.
+    assert_eq!(rig.formed(), pairs(1, 2));
+    let follower = rig.ctl.stall_scope("S2");
+    assert_ne!(follower, reserved);
+    assert!(!still_acted_on(&rig, "S2", plain).await);
+
+    // Draining for a release, then released back to TP1.
+    rig.host.active.store(3, Ordering::Relaxed);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    let gate = rig.fake.gate("S1", "tp1");
+    let tick = rig.spawn_tick();
+    gate.reached().await;
+    let draining = rig.ctl.stall_scope("S2");
+    assert_ne!(draining, follower);
+    gate.open();
+    within(tick).await.unwrap();
+    assert!(rig.formed().is_empty());
+    assert!(!still_acted_on(&rig, "S2", draining).await);
+    assert!(still_acted_on(&rig, "S2", rig.ctl.stall_scope("S2")).await);
+
+    // Fallen with its group: P34's leader stalls and takes S4 down with it.
+    let rig = Rig::with_pairs().await;
+    let follower = rig.ctl.stall_scope("S4");
+    assert!(still_acted_on(&rig, "S3", rig.ctl.stall_scope("S3")).await);
+    assert_eq!(rig.formed(), only("P12", 1));
+    assert!(!still_acted_on(&rig, "S4", follower).await);
+
+    // Adopted: the router starts beside a pair that is already serving.
+    let rig = Rig::seeded(|_, boxes| {
+        boxes.insert("S1".into(), FakeBox::formed("P12", 2, 5, "leader"));
+        boxes.insert("S2".into(), FakeBox::formed("P12", 2, 5, "follower"));
+    });
+    let unknown = rig.ctl.stall_scope("S2");
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P12", 5));
+    assert!(!still_acted_on(&rig, "S2", unknown).await);
 }
 
 #[tokio::test]

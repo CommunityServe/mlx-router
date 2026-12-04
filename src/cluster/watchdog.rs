@@ -256,7 +256,7 @@ impl ProgressWatchdog {
         }
     }
 
-    /// What a stall of `b` would take down right now.
+    /// What a stall of `b` belongs to right now: the group it leads, or its own role.
     fn scope_of(&self, b: &BackendSpec) -> Option<StallScope> {
         self.switcher.as_ref().and_then(|sw| sw.stall_scope(&b.name))
     }
@@ -407,17 +407,28 @@ impl ProgressWatchdog {
             };
             // Do NOT write restart.<box> before the controller hears of the stall: in TP4 mode,
             // SwitchController::order_restart writes it atomically and increments restarts_ordered.
+            let leads = !matches!(scope, StallScope::Member { .. });
             let before = Self::restarts_ordered_by(sw);
-            let owned = sw
-                .member_stalled_async(&b.name, scope, "progress stalled", || self.record_stall(b, counters))
-                .await;
+            // The controller runs these under its transition lock, once it has confirmed the
+            // box still holds the role the stall was seen in. A box that leads nothing gets
+            // its restart order there too: no layout change can slip in ahead of it.
+            let act = || {
+                self.record_stall(b, counters);
+                if !leads {
+                    self.write_restart_marker(b, n);
+                }
+            };
+            let owned = sw.member_stalled_async(&b.name, scope, "progress stalled", act).await;
             if !owned {
-                // The group was replaced while this report waited: the box has drained and
-                // re-formed since, so nothing here describes the layout that stands.
+                // The box changed role while this report waited: it has drained and re-formed
+                // since, so nothing here describes the layout that stands.
                 self.forget(&b.name);
                 continue;
             }
             stalled.push(b.name.clone());
+            if !leads {
+                continue;
+            }
             self.leader_stalls.fetch_add(1, Ordering::Relaxed);
             self.host.on_leader_stalled("progress stalled");
             let ordered_by_sw = Self::restarts_ordered_by(sw).saturating_sub(before);

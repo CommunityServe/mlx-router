@@ -233,6 +233,9 @@ pub struct SwitchInner {
     pub group_failures: HashMap<String, Vec<f64>>,
     /// Groups pinned off whose pin file could not be written.
     pub unwritten_group_pins: HashSet<String>,
+    /// Counts the role changes of each box: reserved, formed, adopted, released or fallen.
+    /// Something observed on a box holds only while this number stays the same.
+    pub tenure: HashMap<String, u64>,
 }
 
 impl SwitchInner {
@@ -295,6 +298,13 @@ impl SwitchInner {
             resolved: HashSet::new(),
             group_failures: HashMap::new(),
             unwritten_group_pins: HashSet::new(),
+            tenure: HashMap::new(),
+        }
+    }
+
+    pub fn new_tenure(&mut self, members: &[String]) {
+        for member in members {
+            *self.tenure.entry(member.clone()).or_insert(0) += 1;
         }
     }
 

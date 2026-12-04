@@ -36,6 +36,8 @@ pub enum StallScope {
     Leader,
     /// One formed group, at the attempt it was formed on.
     Group { name: String, n: u64 },
+    /// A box that leads nothing, plain TP1 or a follower, for as long as its role is unchanged.
+    Member { tenure: u64 },
 }
 
 /// Which groups the waiting TP1-only requests need released.
@@ -531,6 +533,7 @@ impl SwitchController {
                 return false;
             }
             inner.formed.remove(&g.name);
+            inner.new_tenure(&g.members);
             inner.reserved.retain(|_, r| r.group != g.name);
             inner.recovery_needed.extend(g.members.iter().cloned());
             inner.mixed_falls = inner.mixed_falls.saturating_add(1);
@@ -659,7 +662,24 @@ impl SwitchController {
                 true
             }
             StallScope::Group { name, n } => self.group_stalled(backend_name, &name, n, reason, on_owned).await,
+            StallScope::Member { tenure } => self.member_stalled(backend_name, tenure, on_owned).await,
         }
+    }
+
+    /// A stall seen on a box that leads nothing. No transition runs while the tick lock is
+    /// held, so `on_owned` acts on the role the stall was seen in, or not at all.
+    async fn member_stalled(&self, backend_name: &str, tenure: u64, on_owned: impl FnOnce() + Send) -> bool {
+        let _guard = self.tick_lock.lock().await;
+        if self.tenure_of(backend_name) != tenure {
+            return false;
+        }
+        on_owned();
+        true
+    }
+
+    fn tenure_of(&self, backend_name: &str) -> u64 {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.tenure.get(backend_name).copied().unwrap_or(0)
     }
 
     /// Restart the stalled leader and tear its group down, but only while the group still
@@ -687,18 +707,22 @@ impl SwitchController {
         self.fall_group(g, n, &format!("mixed: leader stall: {reason}")).await
     }
 
-    /// What a stall of `backend_name` takes down right now, or `None` when it leads nothing.
+    /// What a stall of `backend_name` belongs to right now. `None` only in 2-state mode, for a
+    /// box that is not the leader.
     pub fn stall_scope(&self, backend_name: &str) -> Option<StallScope> {
         if !self.grouped() {
             return (backend_name == self.leader_name).then_some(StallScope::Leader);
         }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        self.formed_group_of(&inner, backend_name)
+        let led = self
+            .formed_group_of(&inner, backend_name)
             .filter(|(g, _)| g.leader() == backend_name)
             .map(|(g, n)| StallScope::Group {
                 name: g.name.clone(),
                 n,
-            })
+            });
+        let tenure = inner.tenure.get(backend_name).copied().unwrap_or(0);
+        Some(led.unwrap_or(StallScope::Member { tenure }))
     }
 
     /// `group_fault`, judged only on reports from each member's latest poll.
@@ -771,6 +795,9 @@ impl SwitchController {
             }
             for (name, _, n) in &found {
                 inner.formed.insert(name.clone(), *n);
+                if let Some(g) = self.group(name) {
+                    inner.new_tenure(&g.members);
+                }
             }
             let placed = self
                 .backends
@@ -1060,6 +1087,7 @@ impl SwitchController {
     }
 
     fn insert_reservation(inner: &mut SwitchInner, g: &SwitchGroup, n: u64, draining_since: Option<f64>) {
+        inner.new_tenure(&g.members);
         for member in &g.members {
             inner.reserved.insert(
                 member.clone(),
@@ -1204,6 +1232,7 @@ impl SwitchController {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.formed.remove(&g.name);
+            inner.new_tenure(&g.members);
             self.refresh_summary(&mut inner);
         }
         self.host.invalidate_prompt_credits(stale);
@@ -1309,6 +1338,7 @@ impl SwitchController {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.formed.insert(g.name.clone(), n);
+            inner.new_tenure(&g.members);
             for member in &g.members {
                 inner.recovery_needed.remove(member);
                 inner.abort_since.remove(member);
