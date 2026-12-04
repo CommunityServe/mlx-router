@@ -366,7 +366,7 @@ impl ProgressWatchdog {
                 .unwrap_or(0);
 
             if let Some(sw) = &self.switcher {
-                if sw.leader_name() == b.name {
+                if sw.is_stall_leader(&b.name) {
                     self.leader_stalls.fetch_add(1, Ordering::Relaxed);
                     // Do NOT write restart.<box> before leader_stalled_async: in TP4 mode,
                     // SwitchController::order_restart writes it atomically and increments restarts_ordered.
@@ -375,7 +375,7 @@ impl ProgressWatchdog {
                         .get("restarts_ordered")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(0);
-                    sw.leader_stalled_async("progress stalled").await;
+                    sw.member_stalled_async(&b.name, "progress stalled").await;
                     self.host.on_leader_stalled("progress stalled");
                     let after = sw
                         .stats()

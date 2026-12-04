@@ -1171,28 +1171,21 @@ async fn handle_request_with_stream(
 
     // Wait for cluster admission if switching is active.
     let mut held_ms = if is_generation {
-        let uncached_est = match (
-            is_chat,
-            key.as_deref(),
-            session_id.as_deref(),
-            state.cluster.leader_name(),
-        ) {
-            (true, Some(k), Some(sid), Some(leader)) => state
-                .router
-                .backend_by_name(&leader)
-                .map(|lb| {
-                    state
-                        .router
-                        .uncached_prompt_tokens(k, sid, &lb.box_name, prompt_tokens)
-                })
-                .unwrap_or(prompt_tokens),
+        let uncached_est = match (is_chat, key.as_deref(), session_id.as_deref()) {
+            (true, Some(k), Some(sid)) => {
+                state
+                    .router
+                    .uncached_for_home(state.cluster.as_ref(), k, sid, prompt_tokens)
+            }
             _ => prompt_tokens,
         };
+        let home = key.as_deref().and_then(|k| state.router.sticky_home(k));
         let t_wait = state.router.now();
         let (cancel_rx, _cancel_guard) = spawn_client_gone_monitor(peek_stream.as_ref());
         match state
             .cluster
-            .wait_admission(
+            .wait_admission_for(
+                home.as_deref(),
                 prompt_tokens,
                 uncached_est,
                 tp1_only,

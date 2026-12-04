@@ -992,9 +992,10 @@ impl SwitchController {
             return "skipped:empty".to_string();
         };
         let pre = if targets.len() == self.backends.len() {
-            Some(self.host.preimport(leader, self.tuning.preimport_s).await)
+            self.host.preimport(leader, self.tuning.preimport_s).await
         } else {
-            None
+            let followers: Vec<String> = g.members.iter().skip(1).cloned().collect();
+            self.host.preimport_from(leader, &followers, self.tuning.preimport_s).await
         };
 
         let n = self.inner.lock().unwrap_or_else(|e| e.into_inner()).next_n();
@@ -1020,7 +1021,7 @@ impl SwitchController {
         drop(held);
 
         let to = format!("tp{}", g.size());
-        self.finish_record(n, "tp1", &to, "demand", ok, &why, t0, t1, unix_now_s(), per_box, pre, Some(&g.name));
+        self.finish_record(n, "tp1", &to, "demand", ok, &why, t0, t1, unix_now_s(), per_box, Some(pre), Some(&g.name));
         if ok {
             return "ok".to_string();
         }

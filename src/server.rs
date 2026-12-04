@@ -154,6 +154,22 @@ struct ClusterSwitchHost {
     mover: OnceLock<Weak<Mover>>,
 }
 
+impl ClusterSwitchHost {
+    async fn preimport_scoped(&self, leader: &BackendSpec, sources: Option<&[String]>, budget_s: f64) -> Value {
+        let Some(mover) = self.mover.get().and_then(Weak::upgrade) else {
+            return json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0});
+        };
+        let budget = crate::util::safe_duration_secs(
+            budget_s,
+            0.1,
+            crate::util::MAX_SAFE_DURATION_SECS,
+        );
+        let rep = mover.preimport_from(&leader.name, sources, budget).await;
+        serde_json::to_value(rep)
+            .unwrap_or_else(|_| json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0}))
+    }
+}
+
 #[async_trait]
 impl SwitchHost for ClusterSwitchHost {
     fn total_inflight(&self) -> u64 {
@@ -162,6 +178,14 @@ impl SwitchHost for ClusterSwitchHost {
 
     fn take_generation_peak(&self) -> u64 {
         self.router.take_generation_peak() as u64
+    }
+
+    fn active_sessions(&self) -> u64 {
+        self.router.active_session_total()
+    }
+
+    fn inflight_of(&self, backend_names: &[String]) -> u64 {
+        self.router.inflight_of(backend_names)
     }
 
     fn is_borrowed_or_drained(&self, backend_name: &str) -> bool {
@@ -192,18 +216,11 @@ impl SwitchHost for ClusterSwitchHost {
     }
 
     async fn preimport(&self, leader: &BackendSpec, budget_s: f64) -> Value {
-        let Some(mover) = self.mover.get().and_then(Weak::upgrade) else {
-            return json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0});
-        };
-        let leader_name = leader.name.clone();
-        let budget = crate::util::safe_duration_secs(
-            budget_s,
-            0.1,
-            crate::util::MAX_SAFE_DURATION_SECS,
-        );
-        let rep = mover.preimport(&leader_name, budget).await;
-        serde_json::to_value(rep)
-            .unwrap_or_else(|_| json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0}))
+        self.preimport_scoped(leader, None, budget_s).await
+    }
+
+    async fn preimport_from(&self, leader: &BackendSpec, sources: &[String], budget_s: f64) -> Value {
+        self.preimport_scoped(leader, Some(sources), budget_s).await
     }
 
     fn log_event(&self, event: Value) {
@@ -571,7 +588,8 @@ impl WiredCluster {
                 Arc::clone(&admission),
                 Arc::clone(&switch_host) as Arc<dyn SwitchHost>,
             )
-            .with_cache_transfer_key(cache_transfer_key),
+            .with_cache_transfer_key(cache_transfer_key)
+            .with_rdma_links(cluster_cfg.rdma_links.clone()),
         );
         switcher.load_switch_n();
 
@@ -756,6 +774,11 @@ impl ClusterApi for WiredCluster {
         }
     }
 
+    fn candidate_leader(&self, home: Option<&str>) -> Option<String> {
+        self.switcher_enabled
+            .then(|| self.switcher.candidate_leader(home))
+    }
+
     fn admits(&self, backend_name: &str) -> bool {
         !self.switcher_enabled || self.switcher.admits(backend_name)
     }
@@ -774,6 +797,19 @@ impl ClusterApi for WiredCluster {
 
     async fn wait_admission(
         &self,
+        prompt_tokens: usize,
+        uncached_tokens: usize,
+        tp1_only: Option<&str>,
+        cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+        max_wait: Duration,
+    ) -> Result<u64, String> {
+        self.wait_admission_for(None, prompt_tokens, uncached_tokens, tp1_only, cancel_rx, max_wait)
+            .await
+    }
+
+    async fn wait_admission_for(
+        &self,
+        home: Option<&str>,
         _prompt_tokens: usize,
         uncached_tokens: usize,
         tp1_only: Option<&str>,
@@ -787,9 +823,9 @@ impl ClusterApi for WiredCluster {
             .map(String::from)
             .or_else(|| {
                 self.switcher
-                    .tp1_only_reason(uncached_tokens, self.switcher.prompt_limit())
+                    .tp1_only_reason(uncached_tokens, self.switcher.prompt_limit_for(home))
             });
-        let wait_fut = self.switcher.wait_admission(prompt_reason, cancel_rx);
+        let wait_fut = self.switcher.wait_admission_for(home, prompt_reason, cancel_rx);
         match tokio::time::timeout(max_wait, wait_fut).await {
             Ok(res) => res,
             Err(_) => Err("hold_timeout".to_string()),

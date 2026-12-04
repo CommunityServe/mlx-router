@@ -692,6 +692,16 @@ impl Mover {
 
     /// Move active sessions from all other backends onto `leader_name` before a TP4 step-up.
     pub async fn preimport(&self, leader_name: &str, budget: Duration) -> PreimportReport {
+        self.preimport_from(leader_name, None, budget).await
+    }
+
+    /// `preimport` limited to sessions homed on `sources`, for a group that covers only some boxes.
+    pub async fn preimport_from(
+        &self,
+        leader_name: &str,
+        sources: Option<&[String]>,
+        budget: Duration,
+    ) -> PreimportReport {
         if !self.enabled() {
             return PreimportReport {
                 enabled: false,
@@ -702,9 +712,12 @@ impl Mover {
             };
         }
 
-        let (tagged_items, untagged) = self
+        let (mut tagged_items, untagged) = self
             .host
             .preimport_candidates(leader_name, self.tuning.evac_active_s);
+        if let Some(sources) = sources {
+            tagged_items.retain(|(home, _)| sources.contains(home));
+        }
         let home_map: HashMap<String, String> = tagged_items
             .iter()
             .map(|(home, c)| (c.key.clone(), home.clone()))
@@ -1744,6 +1757,39 @@ mod tests {
         assert_eq!(rep.moved, 1);
         assert_eq!(rep.cold, 1);
         assert_eq!(host.table_home("k1").as_deref(), Some("B"));
+
+        let _ = tx_stop.send(true);
+        let _ = loop_task.await;
+    }
+
+    #[tokio::test]
+    async fn preimport_from_moves_only_sessions_homed_on_the_named_sources() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("fetch.on"), "").unwrap();
+        let host = Arc::new(MockHost::new(dir.path().to_path_buf(), &["A", "B", "C"]));
+        for (key, home) in [("pair", "A"), ("other", "C")] {
+            host.table.lock().unwrap().insert(key.into(), home.into());
+            host.sids.lock().unwrap().insert(key.into(), key.into());
+            host.active_keys.lock().unwrap().insert(key.into(), (100.0, home.into()));
+        }
+        let exec = Arc::new(ScriptedExecutor::new(|_k, _src, _dst| ok_res()));
+        let mover = Arc::new(Mover::new(
+            MoverConfig {
+                enabled: true,
+                interval_s: 0.1,
+                max_concurrent: 1,
+            },
+            Arc::clone(&host) as Arc<dyn MoverHost>,
+            Arc::clone(&exec) as Arc<dyn MoveTransferExecutor>,
+        ));
+        let (tx_stop, rx_stop) = watch::channel(false);
+        let loop_task = tokio::spawn(Arc::clone(&mover).run(rx_stop));
+
+        let sources = ["A".to_string()];
+        let rep = mover.preimport_from("B", Some(&sources), Duration::from_secs(2)).await;
+        assert_eq!((rep.candidates, rep.moved), (1, 1));
+        assert_eq!(host.table_home("pair").as_deref(), Some("B"));
+        assert_eq!(host.table_home("other").as_deref(), Some("C"), "a box outside the group keeps its session");
 
         let _ = tx_stop.send(true);
         let _ = loop_task.await;

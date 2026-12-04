@@ -82,6 +82,11 @@ pub trait SwitchHost: Send + Sync {
         json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0})
     }
 
+    /// `preimport` for a group that covers only some boxes: move sessions homed on `sources`.
+    async fn preimport_from(&self, _leader: &BackendSpec, _sources: &[String], _budget_s: f64) -> Value {
+        json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0})
+    }
+
     fn log_event(&self, event: Value) {
         if let Ok(line) = serde_json::to_string(&event) {
             println!("{line}");

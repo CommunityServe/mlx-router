@@ -319,6 +319,11 @@ impl SwitchHost for GroupHost {
         self.preimports.lock().unwrap().push(leader.name.clone());
         json!({"enabled": true, "candidates": 0, "moved": 0, "cold": 0})
     }
+    async fn preimport_from(&self, leader: &BackendSpec, sources: &[String], _budget_s: f64) -> Value {
+        let entry = format!("{}<-{}", leader.name, sources.join(","));
+        self.preimports.lock().unwrap().push(entry);
+        json!({"enabled": true, "candidates": 0, "moved": 0, "cold": 0})
+    }
     fn log_event(&self, event: Value) {
         self.events.lock().unwrap().push(event);
     }
@@ -674,7 +679,11 @@ async fn form_and_join_carry_group_rank_coordinator_and_devices_after_quiesce_an
     assert_eq!(form.payload["ibv_devices"][2], json!(["rdma_31", "rdma_32", null, "rdma_34"]));
     let s3_join = calls.iter().find(|c| c.backend == "S3" && c.cmd == "join" && c.n == 18).unwrap();
     assert_eq!(s3_join.payload["rank"], 2);
-    assert_eq!(rig.host.preimports.lock().unwrap().as_slice(), ["S1"], "only T4 preimports");
+    assert_eq!(
+        rig.host.preimports.lock().unwrap().as_slice(),
+        ["S1<-S2", "S3<-S4", "S1"],
+        "a pair preimports from its own follower only, T4 from every box"
+    );
 }
 
 #[tokio::test]
