@@ -196,6 +196,13 @@ impl FakeCluster {
     fn apply(boxes: &mut HashMap<String, FakeBox>, backend: &str, cmd: &str, payload: &Value) -> (u16, Value) {
         let n = payload.get("n").and_then(Value::as_u64).unwrap_or(0);
         let b = boxes.get_mut(backend).unwrap();
+        // The model server checks any wall deadline it is sent against its own clock first.
+        if let Some(deadline_ms) = payload.get("deadline_ms").and_then(Value::as_i64) {
+            let ahead = deadline_ms - ((unix_now_s() * 1000.0) as i64 + b.skew_ms);
+            if ahead <= 0 || ahead > 10_000 {
+                return (400, json!({"reason": "deadline"}));
+            }
+        }
         if b.fail.contains(cmd) {
             return (500, json!({"ok": false}));
         }
@@ -1351,8 +1358,8 @@ async fn f7_failed_t4_after_pairs_release_reopens_verified_tp1_without_reforming
     assert_eq!(rig.blocker("T4"), json!("backoff"));
 }
 
-/// A two second hold on this rig: 0.7 s is set aside for a rollback, the rest is work time,
-/// and a formation needs 0.4 s of it.
+/// A two second hold on this rig: 0.7 s is set aside for a rollback, the rest is work time.
+/// A formation needs 0.4 s of it and the drain before it at least 0.5 s.
 fn two_second_hold() -> SwitcherConfig {
     SwitcherConfig {
         hold_max_s: 2.0,
@@ -1401,16 +1408,20 @@ async fn f7_a_formation_that_no_longer_fits_the_shared_hold_waits_for_the_next_t
     assert_eq!(rig.formed(), only("T4", 3));
 }
 
+/// A quiesce hook whose first call blocks for `ms`. The sleep is a floor on the time the
+/// formation spends in quiesce, so what it leaves of the hold has a known ceiling.
+fn slow_first_quiesce(ms: u64) -> Arc<dyn Fn() + Send + Sync> {
+    let first_call = AtomicBool::new(true);
+    Arc::new(move || {
+        if first_call.swap(false, Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(ms));
+        }
+    })
+}
+
 #[tokio::test]
 async fn f7_a_slow_step_inside_the_hold_stands_the_formation_down_before_the_drain() {
-    let slow_once = Arc::new(AtomicBool::new(true));
-    let first_call = slow_once.clone();
-    let (ports, _) = quiesce_listeners_then(Arc::new(move || {
-        if first_call.swap(false, Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(1000));
-        }
-    }))
-    .await;
+    let (ports, _) = quiesce_listeners_then(slow_first_quiesce(1000)).await;
     let rig = Rig::build(two_second_hold(), ports, |_, _| {});
     rig.host.active.store(1, Ordering::Relaxed);
     rig.tick().await;
@@ -1432,6 +1443,18 @@ async fn f7_a_slow_step_inside_the_hold_stands_the_formation_down_before_the_dra
     rig.tick().await;
     assert_eq!(rig.formed(), only("T4", 2));
 
+    // Quiesce leaves less than a drain needs to answer: the drain is not sent and nothing fails.
+    let (ports, _) = quiesce_listeners_then(slow_first_quiesce(600)).await;
+    let rig = Rig::build(two_second_hold(), ports, |_, _| {});
+    rig.host.active.store(1, Ordering::Relaxed);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert!(rig.formed().is_empty());
+    assert_eq!(rig.sent_to(&NAMES), ["S1:abort:1", "S2:abort:1", "S3:abort:1", "S4:abort:1"]);
+    assert_eq!(rig.stat("/failed"), json!(0));
+    assert_eq!(rig.blocker("T4"), Value::Null);
+
     // A drain that answers late leaves no room for the formation deadline: form is never sent.
     let rig = Rig::build(two_second_hold(), [1; 4], |_, _| {});
     rig.host.active.store(1, Ordering::Relaxed);
@@ -1449,6 +1472,49 @@ async fn f7_a_slow_step_inside_the_hold_stands_the_formation_down_before_the_dra
     assert!(rig.formed().is_empty());
     assert_eq!(rig.admitted(), NAMES);
     assert_eq!(rig.stat("/failed"), json!(0));
+}
+
+#[tokio::test]
+async fn f7_a_grouped_drain_carries_no_wall_deadline_for_a_skewed_box_to_refuse() {
+    let ahead_100ms = |_: &Path, boxes: &mut HashMap<String, FakeBox>| {
+        for b in boxes.values_mut() {
+            b.skew_ms = 100;
+        }
+    };
+    let drains = |rig: &Rig| -> Vec<Value> {
+        rig.calls().into_iter().filter(|c| c.cmd == "drain").map(|c| c.payload).collect()
+    };
+
+    // Every box runs 100 ms ahead of the router, which preflight allows.
+    let rig = Rig::build(group_cfg(), [1; 4], ahead_100ms);
+    rig.settle(2).await;
+    assert_eq!(rig.formed(), pairs(1, 2));
+    assert_eq!(drains(&rig).len(), 4);
+    for payload in drains(&rig) {
+        assert!(payload.get("deadline_ms").is_none(), "{payload}");
+        assert_eq!(payload["wait_ms"], json!(200));
+    }
+
+    // 1.7 s leaves the drain a wait window of at most 100 ms. A wall deadline that short is
+    // already past on these boxes; the wait alone is not theirs to refuse.
+    let mut cfg = group_cfg();
+    cfg.hold_max_s = 1.7;
+    let rig = Rig::build(cfg, [1; 4], ahead_100ms);
+    rig.settle(2).await;
+    assert_eq!(rig.stat("/failed"), json!(0));
+    for payload in drains(&rig) {
+        assert!(payload.get("deadline_ms").is_none(), "{payload}");
+        assert!(payload["wait_ms"].as_u64().is_some_and(|ms| ms <= 100), "{payload}");
+    }
+
+    // A hold with no room for the drain's answer never sends one, so no failure is charged.
+    let mut cfg = group_cfg();
+    cfg.hold_max_s = 1.5;
+    let rig = Rig::build(cfg, [1; 4], ahead_100ms);
+    rig.settle(2).await;
+    assert_eq!(rig.stat("/failed"), json!(0));
+    assert!(rig.calls().is_empty());
+    assert_eq!(rig.blocker("P12"), json!("budget"));
 }
 
 #[tokio::test]
@@ -1870,9 +1936,9 @@ async fn f15_failed_cleanup_quarantines_the_member_and_orders_a_restart() {
 
 #[tokio::test]
 async fn f16_cancelled_timed_out_and_dropped_holds_release_exactly_once() {
-    // The shortest hold that still contains one formation and its rollback on this rig.
+    // A short hold that still contains one drain, one formation and its rollback on this rig.
     let mut cfg = group_cfg();
-    cfg.hold_max_s = 1.3;
+    cfg.hold_max_s = 1.8;
     let rig = Rig::build(cfg, [1; 4], |_, _| {});
     rig.host.active.store(1, Ordering::Relaxed);
     rig.tick().await;
@@ -1893,16 +1959,26 @@ async fn f16_cancelled_timed_out_and_dropped_holds_release_exactly_once() {
 
     // Timeout during the hold: the request stops waiting after hold_max_s.
     let timed_out = within(rig.spawn_wait(None, None, None)).await.unwrap();
-    assert!(timed_out.as_ref().is_ok_and(|ms| (1250..2500).contains(ms)), "{timed_out:?}");
+    assert!(timed_out.as_ref().is_ok_and(|ms| (1750..3000).contains(ms)), "{timed_out:?}");
     assert_eq!(rig.stat("/member_waiters"), json!(0));
 
+    // The form reaches S1 long after its deadline: the box refuses it and the attempt rolls back.
+    gate.open();
+    within(tick).await.unwrap();
+    assert!(rig.formed().is_empty());
+    assert_eq!(rig.stat("/reserved"), json!([]));
+
     // Normal completion wakes the waiter and clears the reservation.
+    rig.advance(61.0);
+    let gate = rig.fake.gate("S1", "form");
+    let tick = rig.spawn_tick();
+    gate.reached().await;
     let waiter = rig.spawn_wait(Some("S3"), None, None);
     tokio::time::sleep(Duration::from_millis(30)).await;
     gate.open();
     within(tick).await.unwrap();
     assert!(within(waiter).await.unwrap().is_ok());
-    assert_eq!(rig.formed(), only("T4", 1));
+    assert_eq!(rig.formed(), only("T4", 2));
     assert_eq!(rig.stat("/reserved"), json!([]));
     assert_eq!(rig.stat("/member_waiters"), json!(0));
 

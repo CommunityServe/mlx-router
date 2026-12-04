@@ -980,9 +980,10 @@ impl SwitchController {
         HoldBudget::starting_now(hold, self.cleanup_reserve())
     }
 
-    /// False when the configured hold cannot contain one formation and its rollback.
+    /// False when the configured hold cannot contain one drain, one formation and its rollback.
     fn hold_fits_a_formation(&self) -> bool {
-        self.config.hold_max_s > (self.cleanup_reserve() + self.formation_need()).as_secs_f64()
+        let least = DRAIN_RESPONSE_MARGIN + self.formation_need() + self.cleanup_reserve();
+        self.config.hold_max_s > least.as_secs_f64()
     }
 
     fn defer_form(&self, g: &SwitchGroup) {

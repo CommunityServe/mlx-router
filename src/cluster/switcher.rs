@@ -31,7 +31,7 @@ pub const FORMATION_DEADLINE_MS: u64 = 1900;
 /// Poll grace added past formation epoch deadline (seconds).
 pub const FORMATION_POLL_GRACE_S: f64 = 0.1;
 /// Time a drain command may take to answer after its wait window closes.
-const DRAIN_RESPONSE_MARGIN: Duration = Duration::from_millis(500);
+pub(crate) const DRAIN_RESPONSE_MARGIN: Duration = Duration::from_millis(500);
 /// Outcome of a formation leg that did not fit the hold its members share.
 pub(crate) const DEFERRED_BUDGET: &str = "deferred:budget";
 const POLL_TIMEOUT: Duration = Duration::from_millis(500);
@@ -1710,14 +1710,26 @@ impl SwitchController {
         let need = self.formation_need();
         let spare = |want: Duration| budget.map_or(want, |b| want.min(b.spare(need)));
         let drain_timeout = spare(Duration::from_secs_f64((self.tuning.drain_s + 0.5).max(0.2)));
+        if budget.is_some() && drain_timeout < DRAIN_RESPONSE_MARGIN {
+            return (false, DEFERRED_BUDGET.to_string(), None, Value::Object(per_box));
+        }
         let drain_window = spare(Duration::from_secs_f64(self.tuning.drain_s.max(0.0)))
             .min(drain_timeout.saturating_sub(DRAIN_RESPONSE_MARGIN));
         let window_ms = drain_window.as_millis() as u64;
-        let deadline_ms = (unix_now_s() * 1000.0) as u64 + window_ms.max(1);
         let wait_ms = window_ms.min(1000);
+        // A grouped drain is bounded by `wait_ms` on the box's own monotonic clock. The model
+        // server checks any wall deadline it is sent against its clock before it drains, and
+        // a deadline as short as the wait window fails that check under ordinary clock skew.
+        let drain_payload = match group {
+            Some(_) => json!({"n": n, "wait_ms": wait_ms}),
+            None => {
+                let deadline_ms = (unix_now_s() * 1000.0) as u64 + window_ms.max(1);
+                json!({"n": n, "deadline_ms": deadline_ms, "wait_ms": wait_ms})
+            }
+        };
 
         let drain_futs = targets.iter().map(|b| {
-            let payload = json!({"n": n, "deadline_ms": deadline_ms, "wait_ms": wait_ms});
+            let payload = drain_payload.clone();
             async move {
                 let t = Instant::now();
                 let (st, obj) = self.command(b, "drain", Some(payload), drain_timeout).await;
