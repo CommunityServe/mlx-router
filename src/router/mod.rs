@@ -691,6 +691,45 @@ impl Router {
         core.backends.iter().map(|b| b.inflight).sum()
     }
 
+    /// Inflight requests on the named backends only.
+    pub fn inflight_of(&self, names: &[String]) -> u64 {
+        let core = self.core.lock().expect("router core poisoned");
+        core.backends
+            .iter()
+            .filter(|b| names.contains(&b.spec.name))
+            .map(|b| b.inflight)
+            .sum()
+    }
+
+    /// Active sticky sessions across the cluster, each counted once.
+    pub fn active_session_total(&self) -> u64 {
+        let now = self.now();
+        let core = self.core.lock().expect("router core poisoned");
+        core.active_sessions_locked(now).values().sum::<usize>() as u64
+    }
+
+    /// Backend the sticky table currently maps `key` to.
+    pub fn sticky_home(&self, key: &str) -> Option<String> {
+        let core = self.core.lock().expect("router core poisoned");
+        core.table.get(key).cloned()
+    }
+
+    /// Prompt tokens not yet cached on the leader that would serve `key`: the leader of the
+    /// group that `home` (its pin, else its sticky home) belongs to.
+    pub fn uncached_for_home(
+        &self,
+        cluster: &dyn ClusterApi,
+        home: Option<&str>,
+        key: &str,
+        sid: &str,
+        tokens: usize,
+    ) -> usize {
+        cluster
+            .candidate_leader(home)
+            .and_then(|leader| self.backend_by_name(&leader))
+            .map_or(tokens, |leader| self.uncached_prompt_tokens(key, sid, &leader.box_name, tokens))
+    }
+
     /// Acquire an inflight slot on backend `name` (used by `PeerFetch`/`Mover`).
     pub fn acquire_inflight(&self, name: &str) -> bool {
         let mut core = self.core.lock().expect("router core poisoned");
@@ -875,8 +914,38 @@ impl Router {
         core.pick_locked(key, &live, now)
     }
 
-    /// Convenience helper collecting drained and non-admitting groups from `ClusterApi` outside `RouterCore` lock.
+    /// Pick a route and take its slot, then judge the pick again with the slot held. `barred`
+    /// names the backends this request may not use right now. It is read before the pick and
+    /// again under the slot: a layout change needs the box idle, so once the slot is held the
+    /// answer can no longer change behind the request. A pick that lost admission or became
+    /// barred gives its slot back and the pick is retried, at most once per backend.
     pub fn pick_route_with_cluster(
+        &self,
+        key: Option<&str>,
+        skip: &HashSet<String>,
+        strict_live: bool,
+        pin_group: Option<&str>,
+        cluster: &dyn ClusterApi,
+        barred: &dyn Fn() -> Vec<String>,
+    ) -> (Option<BackendSpec>, Option<BackendSpec>) {
+        let mut prev = None;
+        for _ in 0..=self.backend_specs().len() {
+            let avoid: HashSet<String> = skip.iter().cloned().chain(barred()).collect();
+            let (chosen, before) = self.pick_from_snapshot(key, &avoid, strict_live, pin_group, cluster);
+            prev = before;
+            let lost = chosen
+                .as_ref()
+                .filter(|b| !cluster.admits(&b.name) || barred().contains(&b.name));
+            let Some(backend) = lost else {
+                return (chosen, prev);
+            };
+            self.release_inflight(&backend.name);
+            self.restore_after_all_refused(key, prev.as_ref().map(|b| b.name.as_str()));
+        }
+        (None, prev)
+    }
+
+    fn pick_from_snapshot(
         &self,
         key: Option<&str>,
         skip: &HashSet<String>,
@@ -1350,7 +1419,9 @@ impl Router {
             (core.table.len(), gm)
         };
 
-        if mode == "tp4" {
+        if let Some(formed) = cluster_snap.pointer("/switcher/formed").and_then(Value::as_array) {
+            mirror_group_occupancy(&mut groups_map, formed);
+        } else if mode == "tp4" {
             let leader_inflight = cluster_snap
                 .get("leader")
                 .and_then(|v| v.as_str())
@@ -1751,6 +1822,27 @@ pub async fn fetch_metrics(
 
 // --- Hashing, Parsing & Memory-Refusal Helpers ---
 
+/// A formed group works as one unit, so every member shows its leader's occupancy.
+fn mirror_group_occupancy(groups_map: &mut Map<String, Value>, formed: &[Value]) {
+    for group in formed {
+        let leader_inflight = group
+            .get("leader")
+            .and_then(Value::as_str)
+            .and_then(|leader| groups_map.get(leader))
+            .and_then(|g| g.get("inflight"))
+            .cloned();
+        let Some(inflight) = leader_inflight else {
+            continue;
+        };
+        let members = group.get("members").and_then(Value::as_array);
+        for member in members.into_iter().flatten().filter_map(Value::as_str) {
+            if let Some(obj) = groups_map.get_mut(member).and_then(Value::as_object_mut) {
+                obj.insert("inflight".into(), inflight.clone());
+            }
+        }
+    }
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(bytes);
@@ -2083,16 +2175,6 @@ pub fn chat_cache_variant(body: &[u8]) -> IndexMap<String, String> {
     out
 }
 
-/// Returns `Some("ablation")` when request asks for non-null/non-false ablation (TP1-only).
-pub fn tp1_only_reason(variant: &IndexMap<String, String>) -> Option<&'static str> {
-    let asked = variant.get("ablation").map(|s| s.trim()).unwrap_or("null");
-    if asked == "null" || asked == "false" {
-        None
-    } else {
-        Some("ablation")
-    }
-}
-
 fn sort_json_keys(v: &Value) -> Value {
     match v {
         Value::Object(map) => {
@@ -2293,11 +2375,11 @@ mod tests {
         assert_eq!(variant["model"], "\"ds41\"");
         assert_eq!(variant["tools"], "[ {\"b\": 1, \"a\": 2} ]");
 
-        // UTF-8 BOM + escaped key
+        // UTF-8 BOM + escaped key (ablation stays in cache variant for key isolation)
         let bom_body = "\u{FEFF}{\"mo\\u0064el\": \"x\", \"ablation\": true}".as_bytes();
         let v_bom = raw_cache_variant(bom_body).unwrap();
         assert_eq!(v_bom["model"], "\"x\"");
-        assert_eq!(tp1_only_reason(&v_bom), Some("ablation"));
+        assert_eq!(v_bom["ablation"], "true");
     }
 
     #[test]
@@ -2590,6 +2672,7 @@ mod tests {
             false,
             None,
             &cluster_tp4_follower_only,
+            &Vec::new,
         );
         assert!(chosen.is_none(), "must never fall back to TP4 follower S2 when S1 is down");
     }
@@ -2624,5 +2707,221 @@ mod tests {
         let (gen2, meta2) = r.key_meta_snapshot();
         assert!(gen2 > gen1);
         assert_eq!(meta2.get(&key).unwrap().group, "S2");
+    }
+
+    /// A cluster with formed groups: leaders admit, followers are drained.
+    struct GroupedCluster {
+        groups: Vec<(&'static str, Vec<&'static str>)>,
+    }
+
+    impl GroupedCluster {
+        fn pairs() -> Self {
+            Self {
+                groups: vec![("P12", vec!["S1", "S2"]), ("P34", vec!["S3", "S4"])],
+            }
+        }
+
+        fn t4() -> Self {
+            Self {
+                groups: vec![("T4", vec!["S1", "S2", "S3", "S4"])],
+            }
+        }
+
+        fn leader_of(&self, name: &str) -> Option<&'static str> {
+            self.groups
+                .iter()
+                .find(|(_, members)| members.contains(&name))
+                .map(|(_, members)| members[0])
+        }
+    }
+
+    #[async_trait]
+    impl ClusterApi for GroupedCluster {
+        fn layout_mode_n(&self) -> (String, u64) {
+            (format!("tp{}", self.groups[0].1.len()), 2)
+        }
+        fn is_drained(&self, name: &str) -> bool {
+            !self.admits(name)
+        }
+        fn admits(&self, name: &str) -> bool {
+            self.leader_of(name) == Some(name)
+        }
+        fn switcher_active(&self) -> bool {
+            true
+        }
+        fn leader_name(&self) -> Option<String> {
+            Some("S1".to_string())
+        }
+        fn candidate_leader(&self, home: Option<&str>) -> Option<String> {
+            home.and_then(|h| self.leader_of(h))
+                .map(String::from)
+                .or_else(|| self.leader_name())
+        }
+        fn cluster_stats(&self) -> Value {
+            let formed: Vec<Value> = self
+                .groups
+                .iter()
+                .map(|(name, members)| {
+                    serde_json::json!({"group": name, "members": members, "leader": members[0], "N": 2})
+                })
+                .collect();
+            serde_json::json!({"switcher": {"leader": "S1", "formed": formed}})
+        }
+    }
+
+    fn four_boxes() -> Arc<Router> {
+        let names = ["S1", "S2", "S3", "S4"];
+        let specs = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| make_spec(name, 11301 + i as u16, &format!("studio{}", i + 1)))
+            .collect();
+        Router::builder(specs)
+            .prober(StaticProber::new(&names.map(|n| (n, true))))
+            .build()
+    }
+
+    #[test]
+    fn pairs_route_to_leaders_only_and_count_their_work_once() {
+        let r = four_boxes();
+        let pairs = GroupedCluster::pairs();
+        let route = |key: &str, pin: Option<&str>| {
+            r.pick_route_with_cluster(Some(key), &Default::default(), false, pin, &pairs, &Vec::new)
+                .0
+                .map(|b| b.name)
+        };
+
+        // Followers are never destinations; three streams stay open on the two leaders.
+        let landed: Vec<Option<String>> = ["a", "b", "c"].iter().map(|k| route(k, None)).collect();
+        assert_eq!(landed, [Some("S1".into()), Some("S3".into()), Some("S1".into())]);
+
+        // Physical pins still work for a leader, and never reach a follower.
+        assert_eq!(route("pinned", Some("S3")), Some("S3".to_string()));
+        r.done("S3");
+        assert_eq!(route("pinned-follower", Some("S4")), None);
+
+        // Demand counts each session once; followers mirror their own leader's occupancy.
+        assert_eq!(r.active_session_total(), 4);
+        assert_eq!(r.total_inflight(), 3);
+        let rep = r.report(&pairs);
+        let inflight = |name: &str| rep["groups"][name]["inflight"].as_u64();
+        assert_eq!((inflight("S1"), inflight("S2")), (Some(2), Some(2)));
+        assert_eq!((inflight("S3"), inflight("S4")), (Some(1), Some(1)));
+        assert_eq!(r.total_inflight(), 3, "the mirrored view never adds work");
+    }
+
+    #[test]
+    fn f1_a_box_reserved_between_the_snapshot_and_the_slot_is_never_routed() {
+        /// S1 admits for its first `open_asks` answers, then is reserved. S3 always admits.
+        struct ReservingCluster {
+            open_asks: usize,
+            asked: Mutex<usize>,
+        }
+        #[async_trait]
+        impl ClusterApi for ReservingCluster {
+            fn admits(&self, name: &str) -> bool {
+                if name != "S1" {
+                    return name == "S3";
+                }
+                let mut asked = self.asked.lock().unwrap();
+                *asked += 1;
+                *asked <= self.open_asks
+            }
+            fn switcher_active(&self) -> bool {
+                true
+            }
+        }
+        let racing = || ReservingCluster {
+            open_asks: 1,
+            asked: Mutex::new(0),
+        };
+        let s1 = ["S1".to_string()];
+        let r = four_boxes();
+        let (home, _) = r.pick_route(Some("k"), &Default::default(), false, Some("S1"), &[]);
+        assert_eq!(home.unwrap().name, "S1");
+        r.done("S1");
+
+        // The reservation lands after the eligibility snapshot: the slot is given back and re-picked.
+        let (chosen, prev) =
+            r.pick_route_with_cluster(Some("k"), &Default::default(), false, None, &racing(), &Vec::new);
+        assert_eq!(chosen.map(|b| b.name).as_deref(), Some("S3"));
+        assert_eq!(prev.map(|b| b.name).as_deref(), Some("S1"));
+        assert_eq!(r.inflight_of(&s1), 0, "no stale slot on the reserved box");
+
+        // With nowhere else to go the request gets no route, no slot and no new home.
+        let (chosen, _) =
+            r.pick_route_with_cluster(Some("pinned"), &Default::default(), false, Some("S1"), &racing(), &Vec::new);
+        assert!(chosen.is_none());
+        assert_eq!(r.inflight_of(&s1), 0);
+        assert_eq!(r.sticky_home("pinned"), None);
+    }
+
+    #[test]
+    fn f13_a_pick_barred_once_its_slot_is_held_gives_the_slot_back() {
+        /// Nothing is barred when the candidates are read; `names` are barred from then on.
+        fn barred_after_the_snapshot(names: &[&str]) -> impl Fn() -> Vec<String> {
+            let late: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+            let asked = Mutex::new(0);
+            move || {
+                let mut asked = asked.lock().unwrap();
+                *asked += 1;
+                if *asked == 1 {
+                    Vec::new()
+                } else {
+                    late.clone()
+                }
+            }
+        }
+        let s1 = ["S1".to_string()];
+        let r = four_boxes();
+        let (home, _) = r.pick_route(Some("k"), &Default::default(), false, Some("S1"), &[]);
+        assert_eq!(home.unwrap().name, "S1");
+        r.done("S1");
+
+        // A group formed on S1 between the barred set and the slot: the request moves on.
+        let barred = barred_after_the_snapshot(&["S1"]);
+        let (chosen, prev) =
+            r.pick_route_with_cluster(Some("k"), &Default::default(), false, None, &NoopCluster, &barred);
+        let landed = chosen.expect("another box takes it").name;
+        assert_ne!(landed, "S1");
+        assert_eq!(prev.map(|b| b.name).as_deref(), Some("S1"));
+        assert_eq!(r.inflight_of(&s1), 0, "the barred pick gave its slot back");
+        r.done(&landed);
+
+        // Barred everywhere under the slot: the request is refused and holds nothing.
+        let barred = barred_after_the_snapshot(&["S1", "S2", "S3", "S4"]);
+        let (chosen, _) =
+            r.pick_route_with_cluster(Some("k2"), &Default::default(), false, None, &NoopCluster, &barred);
+        assert!(chosen.is_none());
+        assert_eq!(r.total_inflight(), 0);
+    }
+
+    #[test]
+    fn f13_f17_prompt_credit_is_judged_against_the_candidate_group_leader() {
+        let r = four_boxes();
+        let (pairs, t4) = (GroupedCluster::pairs(), GroupedCluster::t4());
+        let key = "conv";
+        let (home, _) = r.pick_route(Some(key), &Default::default(), false, Some("S4"), &[]);
+        assert_eq!(home.unwrap().name, "S4");
+        r.done("S4");
+        assert_eq!(r.sticky_home(key).as_deref(), Some("S4"));
+        assert_eq!(r.sticky_home("unknown"), None);
+        let sid = r.assign_session(key, &[serde_json::json!({"role": "user", "content": "hi"})], None);
+
+        // F13: credit on S1 does not count for a request that P34's leader S3 would serve.
+        let home = Some("S4");
+        r.remember_prompt(key, &sid, "studio1", 5000);
+        assert_eq!(r.uncached_for_home(&pairs, home, key, &sid, 6000), 6000);
+        assert_eq!(r.uncached_for_home(&t4, home, key, &sid, 6000), 1000);
+        r.remember_prompt(key, &sid, "studio3", 5000);
+        assert_eq!(r.uncached_for_home(&pairs, home, key, &sid, 6000), 1000);
+
+        // F17: S3 becomes a T4 follower, so its credit is discarded and S1's is kept.
+        r.invalidate_prompt_credit(&["studio2", "studio3", "studio4"]);
+        assert_eq!(r.uncached_for_home(&pairs, home, key, &sid, 6000), 6000);
+        assert_eq!(r.uncached_for_home(&t4, home, key, &sid, 6000), 1000);
+
+        // Without a switcher there is no leader to credit against.
+        assert_eq!(r.uncached_for_home(&NoopCluster, home, key, &sid, 6000), 6000);
     }
 }

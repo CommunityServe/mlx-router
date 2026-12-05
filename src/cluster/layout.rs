@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::net::TcpStream;
 
-use crate::types::{unix_now_s, BackendSpec, ClusterConfig};
+use crate::types::{unix_now_s, BackendSpec, ClusterConfig, RdmaLinkConfig, SwitcherConfig};
 
 /// TTL for cached window-server metrics probes (matches `ds41-router.py` `WINDOW_TTL_S`).
 pub const WINDOW_TTL_S: f64 = 5.0;
@@ -124,38 +124,116 @@ pub fn fetch_on(layout_dir: &Path) -> bool {
     fs::metadata(layout_dir.join("fetch.on")).is_ok()
 }
 
-/// Read `layout_dir/tp4.max_prompt_tokens`.
-/// Returns `Ok(None)` if missing, `Ok(Some(limit))` if valid, or `Err(reason)` if unreadable/malformed.
-pub fn read_tp4_max_prompt_tokens(layout_dir: &Path) -> Result<Option<usize>, String> {
-    let path = layout_dir.join("tp4.max_prompt_tokens");
-    match fs::read_to_string(&path) {
+fn read_width_file(layout_dir: &Path, name: &str) -> Result<Option<i64>, String> {
+    match fs::read_to_string(layout_dir.join(name)) {
         Ok(raw) => {
             let trimmed = raw.trim();
-            let val: i64 = trimmed
-                .parse()
-                .map_err(|e| format!("invalid tp4.max_prompt_tokens {:?}: {}", trimmed, e))?;
-            Ok(Some(val.max(0) as usize))
+            trimmed
+                .parse::<i64>()
+                .map(Some)
+                .map_err(|e| format!("invalid {name} {trimmed:?}: {e}"))
         }
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("unreadable tp4.max_prompt_tokens: {}", e)),
+        Err(e) => Err(format!("unreadable {name}: {e}")),
     }
 }
 
-/// Read `layout_dir/tp4.floor_mib`.
+/// Read `layout_dir/tp<size>.max_prompt_tokens`.
+/// Returns `Ok(None)` if missing, `Ok(Some(limit))` if valid, or `Err(reason)` if unreadable/malformed.
+pub fn read_width_max_prompt_tokens(layout_dir: &Path, size: u32) -> Result<Option<usize>, String> {
+    read_width_file(layout_dir, &format!("tp{size}.max_prompt_tokens"))
+        .map(|v| v.map(|n| n.max(0) as usize))
+}
+
+/// Read `layout_dir/tp<size>.floor_mib`.
 /// Returns `Ok(None)` if missing, `Ok(Some(mib))` if valid, or `Err(reason)` if unreadable/malformed.
+pub fn read_width_floor_mib(layout_dir: &Path, size: u32) -> Result<Option<u64>, String> {
+    read_width_file(layout_dir, &format!("tp{size}.floor_mib")).map(|v| v.map(|n| n.max(0) as u64))
+}
+
+/// Read `layout_dir/tp4.max_prompt_tokens`.
+pub fn read_tp4_max_prompt_tokens(layout_dir: &Path) -> Result<Option<usize>, String> {
+    read_width_max_prompt_tokens(layout_dir, 4)
+}
+
+/// Read `layout_dir/tp4.floor_mib`.
 pub fn read_tp4_floor_mib(layout_dir: &Path) -> Result<Option<u64>, String> {
-    let path = layout_dir.join("tp4.floor_mib");
-    match fs::read_to_string(&path) {
-        Ok(raw) => {
-            let trimmed = raw.trim();
-            let val: i64 = trimmed
-                .parse()
-                .map_err(|e| format!("invalid tp4.floor_mib {:?}: {}", trimmed, e))?;
-            Ok(Some(val.max(0) as u64))
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("unreadable tp4.floor_mib: {}", e)),
+    read_width_floor_mib(layout_dir, 4)
+}
+
+/// A fixed TP group from `cluster.switcher.groups`. Rank is the position in `members`; rank 0 leads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwitchGroup {
+    pub name: String,
+    pub members: Vec<String>,
+    pub coordinator: String,
+}
+
+impl SwitchGroup {
+    pub fn leader(&self) -> &str {
+        self.members.first().map(String::as_str).unwrap_or("")
     }
+
+    pub fn size(&self) -> u32 {
+        self.members.len() as u32
+    }
+
+    pub fn rank_of(&self, backend: &str) -> Option<usize> {
+        self.members.iter().position(|m| m == backend)
+    }
+
+    pub fn contains(&self, backend: &str) -> bool {
+        self.rank_of(backend).is_some()
+    }
+
+    pub fn role_of(&self, backend: &str) -> &'static str {
+        if self.leader() == backend {
+            "leader"
+        } else {
+            "follower"
+        }
+    }
+
+    pub fn overlaps(&self, other: &SwitchGroup) -> bool {
+        self.members.iter().any(|m| other.contains(m))
+    }
+}
+
+/// Configured groups in name order; empty when the config keeps the 2-state controller.
+pub fn resolve_switch_groups(cfg: &SwitcherConfig) -> Vec<SwitchGroup> {
+    cfg.groups
+        .iter()
+        .flatten()
+        .filter(|(_, g)| g.members.len() >= 2)
+        .map(|(name, g)| SwitchGroup {
+            name: name.clone(),
+            members: g.members.clone(),
+            coordinator: g.coordinator.clone(),
+        })
+        .collect()
+}
+
+/// JACCL device matrix for a group: row `i`, column `j` is the RDMA device the box at rank `i`
+/// uses to reach rank `j`. `null` on the diagonal and where `rdma_links` has no cable.
+pub fn group_device_matrix(member_boxes: &[String], links: &[RdmaLinkConfig]) -> Value {
+    let device = |src: &String, dst: &String| {
+        links
+            .iter()
+            .find_map(|l| l.match_pair(src, dst))
+            .map(|(src_dev, _, _, _)| Value::from(src_dev))
+            .unwrap_or(Value::Null)
+    };
+    let rows = member_boxes.iter().enumerate().map(|(i, src)| {
+        let row = member_boxes.iter().enumerate().map(|(j, dst)| {
+            if i == j {
+                Value::Null
+            } else {
+                device(src, dst)
+            }
+        });
+        Value::Array(row.collect())
+    });
+    Value::Array(rows.collect())
 }
 
 /// True if `layout_dir/switch.pinned` exists (even if unreadable, to fail closed).
@@ -728,6 +806,74 @@ mod tests {
         let restart_txt = fs::read_to_string(p.join("restart.studio2")).unwrap();
         assert!(restart_txt.contains("n=7\n"));
         assert!(restart_txt.contains("reason=progress stalled\n"));
+    }
+
+    #[test]
+    fn switch_groups_resolve_in_name_order_with_ranks_and_device_matrix() {
+        use crate::types::SwitchGroupConfig;
+
+        let mut cfg = crate::config::default_config().cluster.switcher;
+        assert!(resolve_switch_groups(&cfg).is_empty());
+
+        let group = |members: &[&str], coordinator: &str| SwitchGroupConfig {
+            members: members.iter().map(|m| m.to_string()).collect(),
+            coordinator: coordinator.to_string(),
+        };
+        cfg.groups = Some(BTreeMap::from([
+            ("T4".to_string(), group(&["S1", "S2", "S3", "S4"], "0.0.0.0:11440")),
+            ("P34".to_string(), group(&["S3", "S4"], "10.254.34.3:11444")),
+            ("P12".to_string(), group(&["S1", "S2"], "10.254.12.1:11442")),
+        ]));
+        let groups = resolve_switch_groups(&cfg);
+        assert_eq!(
+            groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
+            vec!["P12", "P34", "T4"]
+        );
+        let p34 = &groups[1];
+        assert_eq!((p34.leader(), p34.size()), ("S3", 2));
+        assert_eq!((p34.rank_of("S3"), p34.rank_of("S4"), p34.rank_of("S1")), (Some(0), Some(1), None));
+        assert_eq!((p34.role_of("S3"), p34.role_of("S4")), ("leader", "follower"));
+        let t4 = &groups[2];
+        assert_eq!((t4.leader(), t4.rank_of("S3")), ("S1", Some(2)));
+        assert!(t4.overlaps(p34) && !groups[0].overlaps(p34));
+
+        let link = |a: &str, a_dev: &str, b: &str, b_dev: &str| RdmaLinkConfig {
+            a: a.to_string(),
+            a_dev: a_dev.to_string(),
+            a_ip: "10.0.0.1".to_string(),
+            b: b.to_string(),
+            b_dev: b_dev.to_string(),
+            b_ip: "10.0.0.2".to_string(),
+        };
+        let links = vec![
+            link("studio3", "rdma_en5", "studio4", "rdma_en2"),
+            link("studio1", "rdma_en3", "studio3", "rdma_en4"),
+        ];
+        let boxes = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            group_device_matrix(&boxes(&["studio3", "studio4"]), &links),
+            json!([[null, "rdma_en5"], ["rdma_en2", null]])
+        );
+        assert_eq!(
+            group_device_matrix(&boxes(&["studio1", "studio3", "studio4"]), &links),
+            json!([[null, "rdma_en3", null], ["rdma_en4", null, "rdma_en5"], [null, "rdma_en2", null]])
+        );
+    }
+
+    #[test]
+    fn width_readers_cover_tp2_and_tp4_files() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path();
+        assert_eq!(read_width_max_prompt_tokens(p, 2), Ok(None));
+        assert_eq!(read_width_floor_mib(p, 2), Ok(None));
+        fs::write(p.join("tp2.max_prompt_tokens"), "2048\n").unwrap();
+        fs::write(p.join("tp2.floor_mib"), "8192\n").unwrap();
+        fs::write(p.join("tp4.max_prompt_tokens"), "-5\n").unwrap();
+        assert_eq!(read_width_max_prompt_tokens(p, 2), Ok(Some(2048)));
+        assert_eq!(read_width_floor_mib(p, 2), Ok(Some(8192)));
+        assert_eq!(read_tp4_max_prompt_tokens(p), Ok(Some(0)));
+        fs::write(p.join("tp2.max_prompt_tokens"), "lots\n").unwrap();
+        assert!(read_width_max_prompt_tokens(p, 2).unwrap_err().contains("invalid tp2.max_prompt_tokens"));
     }
 
     #[tokio::test]
