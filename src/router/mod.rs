@@ -2175,16 +2175,6 @@ pub fn chat_cache_variant(body: &[u8]) -> IndexMap<String, String> {
     out
 }
 
-/// Returns `Some("ablation")` when request asks for non-null/non-false ablation (TP1-only).
-pub fn tp1_only_reason(variant: &IndexMap<String, String>) -> Option<&'static str> {
-    let asked = variant.get("ablation").map(|s| s.trim()).unwrap_or("null");
-    if asked == "null" || asked == "false" {
-        None
-    } else {
-        Some("ablation")
-    }
-}
-
 fn sort_json_keys(v: &Value) -> Value {
     match v {
         Value::Object(map) => {
@@ -2385,11 +2375,11 @@ mod tests {
         assert_eq!(variant["model"], "\"ds41\"");
         assert_eq!(variant["tools"], "[ {\"b\": 1, \"a\": 2} ]");
 
-        // UTF-8 BOM + escaped key
+        // UTF-8 BOM + escaped key (ablation stays in cache variant for key isolation)
         let bom_body = "\u{FEFF}{\"mo\\u0064el\": \"x\", \"ablation\": true}".as_bytes();
         let v_bom = raw_cache_variant(bom_body).unwrap();
         assert_eq!(v_bom["model"], "\"x\"");
-        assert_eq!(tp1_only_reason(&v_bom), Some("ablation"));
+        assert_eq!(v_bom["ablation"], "true");
     }
 
     #[test]

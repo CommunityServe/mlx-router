@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use crate::router::{
-    chat_cache_variant, fetch_metrics, is_memory_refusal, parse_request, tp1_only_reason,
+    chat_cache_variant, fetch_metrics, is_memory_refusal, parse_request,
     GenerationGuard, InflightGuard, Router, CONNECT_S, GENERATION_PATHS,
 };
 use crate::types::{unix_now_s, BackendSpec, ClusterApi, DisplayApi, NoopCluster, SamplerApi};
@@ -1161,7 +1161,6 @@ async fn handle_request_with_stream(
     } else {
         Default::default()
     };
-    let tp1_only = tp1_only_reason(&variant);
 
     let session_id = match (is_chat, key.as_deref(), messages.as_deref()) {
         (true, Some(k), Some(msgs)) => Some(state.router.assign_session(k, msgs, Some(&variant))),
@@ -1193,7 +1192,7 @@ async fn handle_request_with_stream(
                 home.as_deref(),
                 prompt_tokens,
                 uncached_est,
-                tp1_only,
+                None,
                 cancel_rx,
                 Duration::from_secs(120),
             )
@@ -1308,7 +1307,7 @@ async fn handle_request_with_stream(
             }
             state
                 .cluster
-                .barred_backends(home.as_deref(), prompt_tokens, uncached_now(), tp1_only)
+                .barred_backends(home.as_deref(), prompt_tokens, uncached_now(), None)
         };
         let (chosen, prev) = state.router.pick_route_with_cluster(
             key.as_deref(),
@@ -3286,7 +3285,7 @@ mod tests {
         let state = Arc::new(ProxyState::new(Arc::clone(&router)).with_cluster(cluster.clone()));
         let (addr, tx, handle) = spawn_test_server(state).await;
 
-        // 1. Ablation request passes Some("ablation") and triggers begin/finish key hooks.
+        // 1. Ablation request stays eligible for TP2/TP4 (tp1_only = None) and triggers begin/finish key hooks.
         let body_ablation = br#"{"ablation":true,"messages":[{"role":"user","content":"ablate-only"}]}"#;
         let (st, hdrs, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(body_ablation))
             .await
@@ -3296,7 +3295,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         {
             let wc = cluster.wait_calls.lock().unwrap();
-            assert_eq!(wc[0].2.as_deref(), Some("ablation"));
+            assert_eq!(wc[0].2.as_deref(), None);
             assert_eq!(wc[0].0, wc[0].1);
             assert_eq!(cluster.begin_calls.lock().unwrap().len(), 1);
             assert!(cluster.begin_calls.lock().unwrap()[0].1);
