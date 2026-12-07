@@ -31,8 +31,7 @@
   let lastRequests = null;
   let lastDisplay = null;
   let backendsPollOk = false;
-  const lastBackendObs = new Map();
-  const lastDisplayObs = new Map();
+  const obsWatermarks = new Map();
   const lastDisplayAges = new Map();
   let frameTick = 0;
 
@@ -913,68 +912,108 @@
     return el("div", { className: "seg-meter" }, cells);
   }
 
-  function nodeHasLiveBackendSampler(nodeName, backends) {
-    if (!backendsPollOk) return false;
-    let matched = false;
-    for (const bName of Object.keys(backends)) {
-      const b = backends[bName] || {};
-      if (b.box === nodeName || bName === nodeName) {
-        matched = true;
-        if (b.ok !== true || b.fetched_at == null) return false;
-      }
+  function maxSeenSamplerTs(host, hostKey) {
+    let best = null;
+    const dispName = (host.dn && host.dn.name) || hostKey;
+    if (dispName) {
+      const ds = obsWatermarks.get("ds:" + dispName);
+      if (ds != null && (best == null || ds > best)) best = ds;
     }
-    return matched;
+    for (const bName of host.backends) {
+      const bs = obsWatermarks.get("b:" + bName);
+      if (bs != null && (best == null || bs > best)) best = bs;
+    }
+    return best;
   }
 
-  function recordClusterHistory(source, vals) {
-    const backends = (lastBackends && lastBackends.backends) || {};
-    const bNames = Object.keys(backends).sort();
-    const dispNodes = (lastDisplay && Array.isArray(lastDisplay.nodes)) ? lastDisplay.nodes : [];
+  function advanceDisplayNodeWatermark(dn, host, hostKey) {
+    if (!dn || !dn.name) return false;
+    const st = String(dn.state || "").toLowerCase();
+    if (st === "absent" || st === "stale") return false;
 
+    if (dn.seen_at != null && Number.isFinite(dn.seen_at)) {
+      if (dn.source === "agent") {
+        const key = "a:" + dn.name;
+        const prev = obsWatermarks.get(key);
+        if (prev == null || dn.seen_at > prev) {
+          obsWatermarks.set(key, dn.seen_at);
+          return true;
+        }
+        return false;
+      }
+      if (dn.source === "sampler") {
+        const prev = host ? maxSeenSamplerTs(host, hostKey) : obsWatermarks.get("ds:" + dn.name);
+        if (prev == null || dn.seen_at > prev) {
+          obsWatermarks.set("ds:" + dn.name, dn.seen_at);
+          return true;
+        }
+        return false;
+      }
+      const key = "d:" + (dn.source || "") + ":" + dn.name;
+      const prev = obsWatermarks.get(key);
+      if (prev == null || dn.seen_at > prev) {
+        obsWatermarks.set(key, dn.seen_at);
+        return true;
+      }
+      return false;
+    }
+
+    if (!("seen_at" in dn) && dn.source !== "none") {
+      // Legacy fallback when an older server omits seen_at altogether.
+      const prevAge = lastDisplayAges.get(dn.name);
+      const ageReset = dn.age != null && Number.isFinite(dn.age) && prevAge != null && dn.age < prevAge;
+      if (dn.age != null && Number.isFinite(dn.age)) {
+        lastDisplayAges.set(dn.name, dn.age);
+      }
+      const key = "legacy:" + dn.name;
+      const valKey = [dn.source, dn.state, dn.gpu, dn.cpu, dn.mem, dn.watts, dn.temp, dn.dec, dn.pre].join(",");
+      if (ageReset || obsWatermarks.get(key) !== valKey) {
+        obsWatermarks.set(key, valKey);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function recordClusterHistory(source, vals, hosts, dispNodes) {
+    const backends = (lastBackends && lastBackends.backends) || {};
     let shouldPush = false;
+
     if (source === "backends") {
       if (backendsPollOk) {
-        // Track each backend's latest successful fetched_at independently so a failed
-        // sampler poll neither counts as a measurement nor triggers a false history point.
-        for (const n of bNames) {
-          const b = backends[n] || {};
-          if (b.ok === true && b.fetched_at != null) {
-            if (lastBackendObs.get(n) !== b.fetched_at) {
-              lastBackendObs.set(n, b.fetched_at);
-              shouldPush = true;
+        // Track each backend's latest successful fetched_at monotonically and deduplicate
+        // against any fresher sampler timestamp already recorded via display for that host.
+        for (const [hostKey, h] of hosts.entries()) {
+          const dispName = (h.dn && h.dn.name) || hostKey;
+          const dispSamplerTs = dispName ? obsWatermarks.get("ds:" + dispName) : null;
+          for (const bName of h.backends) {
+            const b = backends[bName] || {};
+            if (b.ok === true && b.fetched_at != null && Number.isFinite(b.fetched_at)) {
+              const key = "b:" + bName;
+              const prev = obsWatermarks.get(key);
+              if (prev == null || b.fetched_at > prev) {
+                obsWatermarks.set(key, b.fetched_at);
+                if (dispSamplerTs == null || b.fetched_at > dispSamplerTs) {
+                  shouldPush = true;
+                }
+              }
             }
           }
         }
       }
     } else if (source === "display") {
-      for (const n of dispNodes) {
-        if (!n || !n.name) continue;
-        const st = String(n.state || "").toLowerCase();
-        if (st === "absent" || st === "stale") continue;
-
-        let nodeAdvanced = false;
-        if (n.seen_at != null) {
-          const nodeKey = (n.source || "") + ":" + n.seen_at;
-          if (lastDisplayObs.get(n.name) !== nodeKey) {
-            lastDisplayObs.set(n.name, nodeKey);
-            nodeAdvanced = true;
-          }
-        } else if (!("seen_at" in n) && n.source !== "none") {
-          // Legacy fallback when an older server omits seen_at altogether.
-          const prevAge = lastDisplayAges.get(n.name);
-          const ageReset = n.age != null && Number.isFinite(n.age) && prevAge != null && n.age < prevAge;
-          if (n.age != null && Number.isFinite(n.age)) {
-            lastDisplayAges.set(n.name, n.age);
-          }
-          const valKey = [n.source, n.state, n.gpu, n.cpu, n.mem, n.watts, n.temp, n.dec, n.pre].join(",");
-          if (ageReset || lastDisplayObs.get(n.name) !== valKey) {
-            lastDisplayObs.set(n.name, valKey);
-            nodeAdvanced = true;
+      // Only consider display nodes that actually contribute to the aggregate.
+      if (hosts.size > 0) {
+        for (const [hostKey, h] of hosts.entries()) {
+          if (h.dn && advanceDisplayNodeWatermark(h.dn, h, hostKey)) {
+            shouldPush = true;
           }
         }
-
-        if (nodeAdvanced && (n.source === "agent" || !nodeHasLiveBackendSampler(n.name, backends))) {
-          shouldPush = true;
+      } else {
+        for (const dn of dispNodes) {
+          if (advanceDisplayNodeWatermark(dn, null, null)) {
+            shouldPush = true;
+          }
         }
       }
     }
@@ -1015,6 +1054,7 @@
         const dn = findDisplayNode(name, b.box);
         h = {
           dn,
+          backends: [],
           gpu: dn && dn.gpu != null && Number.isFinite(dn.gpu) ? dn.gpu : null,
           cpu: dn && dn.cpu != null && Number.isFinite(dn.cpu) ? dn.cpu : null,
           watts: dn && dn.watts != null && Number.isFinite(dn.watts) ? dn.watts : null,
@@ -1029,6 +1069,7 @@
         };
         hosts.set(hostKey, h);
       }
+      h.backends.push(name);
       if (liveSampler && h.gpu == null && l.gpu_pct != null && Number.isFinite(l.gpu_pct)) h.gpu = l.gpu_pct;
       if (liveSampler && l.memory_gb != null && Number.isFinite(l.memory_gb)) {
         h.memUsed += l.memory_gb;
@@ -1113,7 +1154,7 @@
         watts: wattsN ? wattsSum : null,
         dec: decTotal,
         pre: preTotal,
-      });
+      }, hosts, dispNodes);
     }
 
     const hostCount = hosts.size || dispNodes.length;

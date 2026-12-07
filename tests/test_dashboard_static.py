@@ -393,6 +393,7 @@ let displayEnabled = false;
 let displayLayout = "auto";
 let displaySeenAt = 1000.0;
 let displayS2SeenAt = null;
+let displayExtraSeenAt = null;
 let backendsOk = true;
 let backendS2Enabled = false;
 let backendS2Ok = true;
@@ -500,6 +501,8 @@ async function fakeFetch(url, opts) {
             { name: "studio1", state: "LIVE", source: "sampler", age: 0.4, seen_at: displaySeenAt, rates_seen_at: displaySeenAt, gpu: 78, mem: 50, dec: 44.2, pre: 310.5, temp: null, watts: null, cpu: null, tp: null },
           ].concat(displayS2SeenAt != null ? [
             { name: "studio2", state: "LIVE", source: "sampler", age: 0.4, seen_at: displayS2SeenAt, rates_seen_at: displayS2SeenAt, gpu: 42, mem: 30, dec: 22.0, pre: 110.0, temp: null, watts: null, cpu: null, tp: null },
+          ] : []).concat(displayExtraSeenAt != null ? [
+            { name: "studio99", state: "LIVE", source: "agent", age: 0.2, seen_at: displayExtraSeenAt, rates_seen_at: displayExtraSeenAt, gpu: 11, mem: 20, dec: 5.0, pre: 10.0, temp: 55, watts: 90, cpu: 12, tp: null },
           ] : []),
           mirror: { enabled: mirrorEnabled, sent: mirrorEnabled ? 3 : 2, last_sent_at: 999, last_ok: true, url: "http://relay.local", last_error: null },
         };
@@ -832,6 +835,40 @@ sandbox.window.document = sandbox.document;
   await new Promise(r => setTimeout(r, 20));
   const sparkAfterS2DispRepeat = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
   assert.strictEqual(sparkAfterS2DispRepeat[0], sparkAfterS2Disp[0], "identical studio2 display seen_at must not duplicate history");
+
+  // Stale backend ok:true at 1020 must NOT suppress a fresher display sampler reading at 1021,
+  // and catching up backend fetched_at to 1021 must NOT duplicate it.
+  backendS2Ok = true;
+  backendS2FetchedAt = 1020.0;
+  displayS2SeenAt = 1020.0;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkAt1020 = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+
+  displayS2SeenAt = 1021.0; // display sees 1021 while backend S2 still holds ok:true @ 1020
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkAt1021Disp = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  assert(sparkAt1021Disp[0] > sparkAt1020[0], "fresher display sampler reading at 1021 must not be suppressed by cached backend @ 1020 (" + sparkAt1020[0] + " -> " + sparkAt1021Disp[0] + ")");
+
+  backendS2FetchedAt = 1021.0; // backend catches up to 1021 -> must not duplicate 1021
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkAt1021Backend = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  assert.strictEqual(sparkAt1021Backend[0], sparkAt1021Disp[0], "backend catching up to 1021 already recorded by display must not duplicate history");
+
+  // Unrelated display-only node (studio99, not in backend hosts) advancing seen_at must NOT add history points
+  displayExtraSeenAt = 2000.0;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkExtra1 = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  assert.strictEqual(sparkExtra1[0], sparkAt1021Backend[0], "unrelated display node studio99 must not add cluster history points");
+
+  displayExtraSeenAt = 2005.0;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkExtra2 = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  assert.strictEqual(sparkExtra2[0], sparkExtra1[0], "advancing unrelated display node studio99 must not add cluster history points");
 })();
 """
         proc = subprocess.run(
