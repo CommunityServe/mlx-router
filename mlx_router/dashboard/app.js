@@ -31,7 +31,8 @@
   let lastRequests = null;
   let lastDisplay = null;
   let backendsPollOk = false;
-  let lastBackendObsKey = null;
+  let lastOkBackendObsKey = null;
+  let hasOkBackendTelemetry = false;
   let lastDisplayObsKey = null;
   let lastDisplayAges = new Map();
   let frameTick = 0;
@@ -726,6 +727,7 @@
 
     // Draw only explicitly configured RDMA mesh edges (never invent edges from node count)
     const edgesToDraw = [];
+    const configuredEdgeSet = new Set();
     if (Array.isArray(rdmaEdges) && rdmaEdges.length > 0) {
       for (const pair of rdmaEdges) {
         if (!pair) continue;
@@ -733,6 +735,7 @@
         const bName = pair[1];
         if (aName && bName && aName !== bName && pos.has(aName) && pos.has(bName)) {
           edgesToDraw.push([pos.get(aName), pos.get(bName)]);
+          configuredEdgeSet.add([aName, bName].sort().join("<>"));
         }
       }
     }
@@ -746,8 +749,10 @@
       ctx.stroke();
     }
 
-    // Highlight active/last transfer edge
-    if (lastTx && lastTx.src && lastTx.dst && pos.has(lastTx.src) && pos.has(lastTx.dst)) {
+    // Highlight active/last transfer ONLY along a configured RDMA edge (never draw unconfigured relay links)
+    const txEdgeKey = lastTx && lastTx.src && lastTx.dst ? [lastTx.src, lastTx.dst].sort().join("<>") : null;
+    const isRdmaTx = lastTx && String(lastTx.transport || "rdma").toLowerCase() !== "relay";
+    if (txEdgeKey && isRdmaTx && configuredEdgeSet.has(txEdgeKey)) {
       const a = pos.get(lastTx.src);
       const b = pos.get(lastTx.dst);
       ctx.strokeStyle = "#00c8ff";
@@ -916,18 +921,18 @@
 
     let shouldPush = false;
     if (source === "backends") {
-      let hasObservation = false;
-      const obsKey = bNames
-        .map((n) => {
-          const b = backends[n] || {};
-          const tArr = b.series && Array.isArray(b.series.t) ? b.series.t : null;
-          const lastT = tArr && tArr.length ? tArr[tArr.length - 1] : "";
-          if (b.fetched_at != null || lastT !== "") hasObservation = true;
-          return n + ":" + (b.fetched_at != null ? b.fetched_at : "") + ":" + lastT;
-        })
-        .join("|");
-      if (hasObservation && obsKey && obsKey !== lastBackendObsKey) {
-        lastBackendObsKey = obsKey;
+      // Only treat successful sampler observations (b.ok === true with fetched_at) as live backend measurements
+      const okParts = [];
+      for (const n of bNames) {
+        const b = backends[n] || {};
+        if (b.ok === true && b.fetched_at != null) {
+          okParts.push(n + ":" + b.fetched_at);
+        }
+      }
+      hasOkBackendTelemetry = backendsPollOk && okParts.length > 0;
+      const obsKey = okParts.join("|");
+      if (hasOkBackendTelemetry && obsKey !== lastOkBackendObsKey) {
+        lastOkBackendObsKey = obsKey;
         shouldPush = true;
       }
     } else if (source === "display") {
@@ -961,7 +966,7 @@
           isFreshDisplayObs = true;
         }
       }
-      if (isFreshDisplayObs && (!backendsPollOk || !lastBackendObsKey)) {
+      if (isFreshDisplayObs && (!backendsPollOk || !hasOkBackendTelemetry)) {
         shouldPush = true;
       }
     }
@@ -987,13 +992,15 @@
 
     // Deduplicate host-level measurements/capacities by box so multiple backends on one host are never multiplied
     const hosts = new Map();
-    let decSum = 0, preSum = 0;
+    let decSum = 0, decN = 0;
+    let preSum = 0, preN = 0;
     let activeNodes = 0, prefillNodes = 0;
     const countedDispDecHosts = new Set();
 
     for (const name of bNames) {
       const b = backends[name] || {};
       const l = b.latest || {};
+      const liveSampler = Boolean(backendsPollOk && b.ok !== false);
       const hostKey = b.box || name;
       let h = hosts.get(hostKey);
       if (!h) {
@@ -1014,8 +1021,8 @@
         };
         hosts.set(hostKey, h);
       }
-      if (h.gpu == null && l.gpu_pct != null && Number.isFinite(l.gpu_pct)) h.gpu = l.gpu_pct;
-      if (l.memory_gb != null && Number.isFinite(l.memory_gb)) {
+      if (liveSampler && h.gpu == null && l.gpu_pct != null && Number.isFinite(l.gpu_pct)) h.gpu = l.gpu_pct;
+      if (liveSampler && l.memory_gb != null && Number.isFinite(l.memory_gb)) {
         h.memUsed += l.memory_gb;
         h.hasMemUsed = true;
       }
@@ -1028,25 +1035,27 @@
 
       const dn = h.dn;
       const isTpFollower = dn && dn.tp != null;
-      let dec = l.decode_tps;
-      let pre = l.prefill_tps;
-      if ((dec == null || pre == null) && dn && !countedDispDecHosts.has(hostKey)) {
+      let decRate = liveSampler && l.decode_tps != null && Number.isFinite(l.decode_tps) ? l.decode_tps : null;
+      let preRate = liveSampler && l.prefill_tps != null && Number.isFinite(l.prefill_tps) ? l.prefill_tps : null;
+      if ((decRate == null || preRate == null) && dn && !countedDispDecHosts.has(hostKey)) {
         countedDispDecHosts.add(hostKey);
-        if (dec == null && dn.dec != null) dec = dn.dec;
-        if (pre == null && dn.pre != null) pre = dn.pre;
+        if (decRate == null && dn.dec != null && Number.isFinite(dn.dec)) decRate = dn.dec;
+        if (preRate == null && dn.pre != null && Number.isFinite(dn.pre)) preRate = dn.pre;
       }
       if (!isTpFollower) {
-        if (dec != null && Number.isFinite(dec)) decSum += dec;
-        if (pre != null && Number.isFinite(pre)) preSum += pre;
+        if (decRate != null) { decSum += decRate; decN += 1; }
+        if (preRate != null) { preSum += preRate; preN += 1; }
       }
-      if ((l.running || 0) > 0 || (dec || 0) > 0.5) activeNodes += 1;
-      if ((l.prefilling || 0) > 0 || (pre || 0) > 50) prefillNodes += 1;
+      const runningCount = liveSampler ? (l.running || 0) : 0;
+      const prefillCount = liveSampler ? (l.prefilling || 0) : 0;
+      if (runningCount > 0 || (decRate || 0) > 0.5) activeNodes += 1;
+      if (prefillCount > 0 || (preRate || 0) > 50) prefillNodes += 1;
     }
 
     let gpuSum = 0, gpuN = 0;
     let cpuSum = 0, cpuN = 0;
     let memMatchedUsed = 0, memMatchedCap = 0, memAnyUsed = 0;
-    let memPctSum = 0, memPctN = 0;
+    let dispMemPctSum = 0, dispMemPctN = 0;
     let wattsSum = 0, wattsN = 0, tempSum = 0, tempN = 0;
     let cpuCoresTot = 0, gpuCoresTot = 0;
     const chips = new Set();
@@ -1065,32 +1074,28 @@
           memMatchedUsed += h.memUsed;
           memMatchedCap += h.memCap;
         }
-        const hostPct = h.dispMemPct != null
-          ? h.dispMemPct
-          : (h.hasMemUsed && h.memCap != null ? Math.min(100, (100 * h.memUsed) / h.memCap) : null);
-        if (hostPct != null && Number.isFinite(hostPct)) {
-          memPctSum += hostPct;
-          memPctN += 1;
-        }
       }
     } else if (dispNodes.length) {
       for (const dn of dispNodes) {
         if (dn.gpu != null) { gpuSum += dn.gpu; gpuN += 1; }
         if (dn.cpu != null) { cpuSum += dn.cpu; cpuN += 1; }
-        if (dn.mem != null) { memPctSum += dn.mem; memPctN += 1; }
+        if (dn.mem != null) { dispMemPctSum += dn.mem; dispMemPctN += 1; }
         if (dn.watts != null) { wattsSum += dn.watts; wattsN += 1; }
         if (dn.temp != null) { tempSum += dn.temp; tempN += 1; }
-        if (!dn.tp && dn.dec != null) decSum += dn.dec;
-        if (!dn.tp && dn.pre != null) preSum += dn.pre;
+        if (!dn.tp && dn.dec != null && Number.isFinite(dn.dec)) { decSum += dn.dec; decN += 1; }
+        if (!dn.tp && dn.pre != null && Number.isFinite(dn.pre)) { preSum += dn.pre; preN += 1; }
       }
     }
 
     const avgGpu = gpuN ? gpuSum / gpuN : null;
     const avgCpu = cpuN ? cpuSum / cpuN : null;
-    const avgMem = memMatchedCap > 0
-      ? Math.min(100, (100 * memMatchedUsed) / memMatchedCap)
-      : (memPctN ? memPctSum / memPctN : null);
+    // Match memory numerator & denominator strictly when backend hosts are present; only use display % in display-only mode
+    const avgMem = hosts.size > 0
+      ? (memMatchedCap > 0 ? Math.min(100, (100 * memMatchedUsed) / memMatchedCap) : null)
+      : (dispMemPctN > 0 ? dispMemPctSum / dispMemPctN : null);
     const avgTemp = tempN ? tempSum / tempN : null;
+    const decTotal = decN > 0 ? decSum : null;
+    const preTotal = preN > 0 ? preSum : null;
 
     if (source) {
       recordClusterHistory(source, {
@@ -1098,8 +1103,8 @@
         cpu: avgCpu,
         mem: avgMem,
         watts: wattsN ? wattsSum : null,
-        dec: decSum,
-        pre: preSum,
+        dec: decTotal,
+        pre: preTotal,
       });
     }
 
@@ -1116,8 +1121,8 @@
       { label: "CPU", val: avgCpu != null ? Math.round(avgCpu) : "—", unit: avgCpu != null ? "%" : "", sub: coreSub, color: "#95adff", hist: clusterHist.cpu },
       { label: "Memory", val: avgMem != null ? Math.round(avgMem) : "—", unit: avgMem != null ? "%" : "", sub: memSub, color: "#c77dff", hist: clusterHist.mem },
       { label: "Power", val: wattsN ? Math.round(wattsSum) : "—", unit: wattsN ? "W" : "", sub: pwrSub, color: "#cfd6e0", hist: clusterHist.watts },
-      { label: "Decode", val: fmtRateCompact(decSum), unit: "tok/s", sub: activeNodes + " active", color: "#00e178", valColor: "#00e178", hist: clusterHist.dec },
-      { label: "Prefill", val: fmtRateCompact(preSum), unit: "tok/s", sub: prefillNodes ? prefillNodes + " burst" : "quiet", color: "#ffbe28", valColor: "#ffbe28", hist: clusterHist.pre },
+      { label: "Decode", val: decTotal != null ? fmtRateCompact(decTotal) : "—", unit: decTotal != null ? "tok/s" : "", sub: decTotal != null ? activeNodes + " active" : "no sample", color: "#00e178", valColor: "#00e178", hist: clusterHist.dec },
+      { label: "Prefill", val: preTotal != null ? fmtRateCompact(preTotal) : "—", unit: preTotal != null ? "tok/s" : "", sub: preTotal != null ? (prefillNodes ? prefillNodes + " burst" : "quiet") : "no sample", color: "#ffbe28", valColor: "#ffbe28", hist: clusterHist.pre },
     ];
 
     const items = [];
@@ -1257,17 +1262,18 @@
 
       const isDown = Boolean(g.down || g.state === "down");
       const samplerDown = Boolean(!isDown && lastBackends && Object.prototype.hasOwnProperty.call(backends, name) && b.ok === false);
-      const dec = dn && dn.dec != null ? dn.dec : l.decode_tps;
-      const pre = dn && dn.pre != null ? dn.pre : l.prefill_tps;
-      const running = l.running != null ? l.running : (g.inflight || 0);
-      const prefilling = l.prefilling || 0;
+      const liveSampler = Boolean(backendsPollOk && b.ok !== false);
+      const dec = dn && dn.dec != null ? dn.dec : (liveSampler ? l.decode_tps : null);
+      const pre = dn && dn.pre != null ? dn.pre : (liveSampler ? l.prefill_tps : null);
+      const running = liveSampler && l.running != null ? l.running : (g.inflight || 0);
+      const prefilling = liveSampler ? (l.prefilling || 0) : 0;
       const isBurst = !isDown && (prefilling > 0 || (pre != null && pre > 100));
       const isActive = !isDown && (running > 0 || isBurst || (dec != null && dec > 0.5));
       const mood = isDown ? "down" : isBurst ? "burst" : isActive ? "busy" : "sleep";
 
-      const gpuPct = dn && dn.gpu != null ? dn.gpu : l.gpu_pct;
+      const gpuPct = dn && dn.gpu != null ? dn.gpu : (liveSampler ? l.gpu_pct : null);
       const cpuPct = dn && dn.cpu != null ? dn.cpu : null;
-      const memGb = l.memory_gb;
+      const memGb = liveSampler ? l.memory_gb : null;
       const memTotal = b.mem_total_gb;
       const memPct = dn && dn.mem != null ? dn.mem : (memGb != null && memTotal ? Math.min(100, (100 * memGb) / memTotal) : null);
 
@@ -1364,14 +1370,14 @@
                   el("span", { className: "rate-label dec", textContent: "Decode" }),
                   el("span", { className: "rate-num" }, [
                     isDown ? "OFF" : fmtRateCompact(dec),
-                    !isDown ? el("span", { className: "rate-unit", textContent: "t/s" }) : null,
+                    !isDown && dec != null ? el("span", { className: "rate-unit", textContent: "t/s" }) : null,
                   ]),
                 ]),
                 el("div", { className: "rate-block" }, [
                   el("span", { className: "rate-label pre", textContent: "Prefill" }),
                   el("span", { className: "rate-num" }, [
                     isDown ? "—" : fmtRateCompact(pre),
-                    !isDown ? el("span", { className: "rate-unit", textContent: "t/s" }) : null,
+                    !isDown && pre != null ? el("span", { className: "rate-unit", textContent: "t/s" }) : null,
                   ]),
                 ]),
               ]),
@@ -2491,6 +2497,7 @@
       const res = await fetchJson(ROUTES.backends);
       if (res.status === 401) {
         backendsPollOk = false;
+        hasOkBackendTelemetry = false;
         setBanner("backends", "Router API key required for /backends.json (401)", "warn", "key");
         return;
       }
@@ -2501,6 +2508,7 @@
       renderBackends(data);
     } catch (err) {
       backendsPollOk = false;
+      hasOkBackendTelemetry = false;
       setBanner("backends", "Failed to poll /backends.json (" + err.message + ")");
     } finally {
       busy.backends = false;

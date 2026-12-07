@@ -1267,8 +1267,8 @@ async fn peer_fetch_different_dst_does_not_false_import_and_huge_content_length_
     dst_task.abort();
 
     // RelayTransport receiving Content-Length: u64::MAX on POST /v1/cache/export with min_bytes_per_s = 1 must NEVER panic!
-    let export_hit = Arc::new(AtomicBool::new(false));
-    let export_hit_c = Arc::clone(&export_hit);
+    let export_reached = Arc::new(AtomicBool::new(false));
+    let export_reached_c = Arc::clone(&export_reached);
     let huge_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let huge_port = huge_l.local_addr().unwrap().port();
     let huge_task = tokio::spawn(async move {
@@ -1276,7 +1276,7 @@ async fn peer_fetch_different_dst_does_not_false_import_and_huge_content_length_
             let Ok((mut sock, _)) = huge_l.accept().await else {
                 break;
             };
-            let hit = Arc::clone(&export_hit_c);
+            let reached = Arc::clone(&export_reached_c);
             tokio::spawn(async move {
                 let mut buf = [0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -1289,13 +1289,17 @@ async fn peer_fetch_different_dst_does_not_false_import_and_huge_content_length_
                         body
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
-                } else {
-                    hit.store(true, Ordering::SeqCst);
+                } else if head.starts_with("POST /v1/cache/export ") {
+                    reached.store(true, Ordering::SeqCst);
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\nshort",
                         u64::MAX
                     );
                     let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
                 }
             });
         }
@@ -1336,7 +1340,7 @@ async fn peer_fetch_different_dst_does_not_false_import_and_huge_content_length_
     .await;
     assert!(!res.ok);
     assert!(
-        export_hit.load(Ordering::SeqCst),
+        export_reached.load(Ordering::SeqCst),
         "expected oversized-export test to pass /props and reach POST /v1/cache/export (got {res:?})"
     );
     huge_task.abort();

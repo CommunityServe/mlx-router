@@ -232,7 +232,7 @@ class Board:
                     seen_at[n] = self.sampler_seen.get(n)
                 else:
                     seen_at[n] = None
-            self._mirror(views)
+            self._mirror_snapshot(views, seen_at)
             self._attach_peaks(views)
             return views, sources, seen_at
 
@@ -252,8 +252,9 @@ class Board:
                 v.dec_peak = self.peaks.get(key, "dec", None)
                 v.pre_peak = self.peaks.get(key, "pre", None)
 
-    def _mirror(self, views: List[Node]) -> None:
+    def _mirror_snapshot(self, views: List[Node], seen_at: Dict[str, Optional[float]]) -> None:
         by_name = {v.name: v for v in views}
+        initial_seen = dict(seen_at)
         is_worker = {n: bool((self.reports.get(n) or {}).get("worker")) for n in self.names}
         servers = [v for v in views if v.fresh and not is_worker[v.name]]
         for v in views:
@@ -265,6 +266,12 @@ class Board:
                 continue
             v.dec, v.pre, v.dec_last, v.pre_last = lead.dec, lead.pre, lead.dec_last, lead.pre_last
             v.state, v.tp = lead.state, lead.name
+            own_ts = initial_seen.get(v.name)
+            lead_ts = initial_seen.get(lead.name)
+            if own_ts is not None and lead_ts is not None:
+                seen_at[v.name] = max(own_ts, lead_ts)
+            elif lead_ts is not None:
+                seen_at[v.name] = lead_ts
 
     def _view_from_agent(self, name: str, now: float) -> Node:
         node = Node(name, hist=list(self.hist[name]))

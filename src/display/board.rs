@@ -477,7 +477,7 @@ impl Board {
             sources.insert(n.clone(), src);
             seen_at.insert(n.clone(), ts);
         }
-        self.mirror(&mut views);
+        self.mirror_snapshot(&mut views, &mut seen_at);
         self.attach_peaks(&mut views);
         NodesSnapshot {
             views,
@@ -506,7 +506,11 @@ impl Board {
         }
     }
 
-    fn mirror(&self, views: &mut [Node]) {
+    fn mirror_snapshot(
+        &self,
+        views: &mut [Node],
+        seen_at: &mut HashMap<String, Option<f64>>,
+    ) {
         let is_worker: HashMap<&str, bool> = self
             .names
             .iter()
@@ -518,8 +522,9 @@ impl Board {
             })
             .collect();
 
-        // Snapshot servers to resolve leader rates cleanly without borrow conflicts.
+        // Snapshot servers and timestamps so mirrored follower rates also reflect the leader's observation timestamp.
         let snapshot: Vec<Node> = views.to_vec();
+        let initial_seen = seen_at.clone();
         let mut busiest: Option<&Node> = None;
         for s in &snapshot {
             if s.fresh() && !is_worker.get(s.name.as_str()).copied().unwrap_or(false) {
@@ -561,6 +566,15 @@ impl Board {
             v.pre_last = lead.pre_last;
             v.state = lead.state;
             v.tp = Some(lead.name.clone());
+            let lead_ts = initial_seen.get(&lead.name).copied().flatten();
+            let own_ts = initial_seen.get(&v.name).copied().flatten();
+            let merged_ts = match (own_ts, lead_ts) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            seen_at.insert(v.name.clone(), merged_ts);
         }
     }
 

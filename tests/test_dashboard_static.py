@@ -351,9 +351,13 @@ class FakeElement {
   }
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
   getContext() {
+    const el = this;
+    if (!el._drawStats) el._drawStats = { lineTo: 0, stroke: 0 };
     return {
-      setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
-      stroke() {}, fillRect() {}, fillText() {}, arc() {},
+      setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {},
+      lineTo() { el._drawStats.lineTo += 1; },
+      stroke() { el._drawStats.stroke += 1; },
+      fillRect() {}, fillText() {}, arc() {},
     };
   }
   focus() {}
@@ -762,15 +766,23 @@ sandbox.window.document = sandbox.document;
   assert(ovNodesText.includes("metrics off"), "expected metrics off badge on sampler failure");
   assert(!ovNodesText.includes("DOWN"), "healthy backend with sampler error must not show DOWN");
 
-  // Backend poll failure while display polls receive steady values with advancing seen_at must not throw or freeze
+  // Backend poll failure while display polls receive steady values with advancing seen_at must record new history points
+  // and render live display rates instead of stale backend rates, without duplicating at identical seen_at.
   backendsHttpFail = true;
   displaySeenAt = 1003.0;
   await intervalCb();
   await new Promise(r => setTimeout(r, 20));
+  const sparkLines1 = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
   displaySeenAt = 1006.0;
   await intervalCb();
   await new Promise(r => setTimeout(r, 20));
-  assert(byId.get("overview-cluster-kpis").children.length === 6, "expected 6 cluster KPIs under display fallback");
+  const sparkLines2 = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  assert(sparkLines2[0] > sparkLines1[0], "advancing display seen_at must append history and add sparkline segments (" + sparkLines1[0] + " -> " + sparkLines2[0] + ")");
+  // Repeating the same seen_at must NOT grow the history
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkLines3 = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  assert.strictEqual(sparkLines3[0], sparkLines2[0], "identical display seen_at must not duplicate history points");
 })();
 """
         proc = subprocess.run(
