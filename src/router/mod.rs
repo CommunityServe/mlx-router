@@ -1430,26 +1430,6 @@ impl Router {
                         );
                         sid
                     }
-                } else if let Some(exact_sid) = entry
-                    .sids
-                    .iter()
-                    .find(|(s, se)| se.count == count && se.tip == tip && !active_inflight.contains(*s))
-                    .map(|(s, _)| s.clone())
-                {
-                    // Identical chain already committed under another SID: converge without duplicating.
-                    entry.sids.shift_remove(&exact_sid);
-                    entry.sids.insert(
-                        exact_sid.clone(),
-                        SessionEntry {
-                            count,
-                            tip,
-                            parent_tip,
-                            tips: chain,
-                            committed_at: Some(now),
-                            backend: Some(backend_name.to_string()),
-                        },
-                    );
-                    exact_sid
                 } else {
                     entry.sids.insert(
                         candidate_sid.to_string(),
@@ -3786,5 +3766,32 @@ mod tests {
         assert_eq!(r.peek_session(fresh_key, &topic_a, None).as_deref(), Some(sa.as_str()));
         assert_eq!(r.peek_session(fresh_key, &topic_b, None).as_deref(), Some(sb.as_str()));
         assert_eq!(r.active_session_total(), 4);
+
+        // Regression (Round 7): a duplicate prompt that received distinct SID Y while X was
+        // occupied by an in-flight continuation must commit under Y even if X's continuation fails
+        // first, never rematching X and attaching Y's prompt credit to X.
+        let dup_key = "distinct-sid-no-rematch";
+        let p = [serde_json::json!({"role": "user", "content": "shared prompt P"})];
+        let p_cont = [
+            serde_json::json!({"role": "user", "content": "shared prompt P"}),
+            serde_json::json!({"role": "assistant", "content": "ans"}),
+            serde_json::json!({"role": "user", "content": "followup"}),
+        ];
+        let (cx, gx) = r.claim_branch_for_backend(dup_key, &p, None, "S1");
+        let sx = r.commit_session_branch(dup_key, &cx, &p, None, "S1");
+        drop(gx);
+        let (cx_cont, gx_cont) = r.claim_branch_for_backend(dup_key, &p_cont, None, "S1");
+        assert_eq!(cx_cont, sx, "continuation claims committed SID X");
+        let (cy, gy) = r.claim_branch_for_backend(dup_key, &p, None, "S1");
+        assert_ne!(cy, sx, "duplicate prompt while X is occupied gets distinct SID Y");
+        // Continuation on X fails and drops its guard before Y finishes.
+        drop(gx_cont);
+        let sy = r.commit_session_branch(dup_key, &cy, &p, None, "S1");
+        drop(gy);
+        assert_eq!(
+            sy, cy,
+            "commit must stay under candidate SID Y and never rematch X"
+        );
+        assert_ne!(sy, sx);
     }
 }
