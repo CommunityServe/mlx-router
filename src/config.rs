@@ -8,10 +8,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use crate::display::ha_dim::{build_template, parse_ws_url, DEFAULT_STALE_S};
 use crate::types::{
-    AppConfig, BackendConfig, BackendSpec, ClusterConfig, DisplayConfig, FeedConfig, MirrorConfig,
-    MoverConfig, PeerFetchConfig, RdmaLinkConfig, RequestLogConfig, SamplerConfig, StickyConfig,
-    SwitcherConfig, TransportMode, WatchdogConfig,
+    AppConfig, BackendConfig, BackendSpec, ClusterConfig, DisplayConfig, FeedConfig, HaDimConfig,
+    MirrorConfig, MoverConfig, PeerFetchConfig, RdmaLinkConfig, RequestLogConfig, SamplerConfig,
+    StickyConfig, SwitcherConfig, TransportMode, WatchdogConfig,
 };
 use crate::util::{expand_tilde, parse_listen, read_secret_file};
 
@@ -56,7 +57,18 @@ const DISPLAY_KEYS: &[&str] = &[
     "state_file",
     "dim",
     "tz",
+    "ha_dim",
     "mirror",
+];
+const HA_DIM_KEYS: &[&str] = &[
+    "url",
+    "token_file",
+    "lights",
+    "sun_entity",
+    "level",
+    "floor",
+    "stale_s",
+    "allow_insecure_http",
 ];
 const MIRROR_KEYS: &[&str] = &["enabled", "url", "key_file"];
 const CLUSTER_KEYS: &[&str] = &[
@@ -284,6 +296,7 @@ pub fn default_config() -> AppConfig {
             state_file: None,
             dim: None,
             tz: "UTC".to_string(),
+            ha_dim: None,
             mirror: MirrorConfig {
                 enabled: false,
                 url: None,
@@ -800,6 +813,104 @@ fn validate_display(val: &Value, display: &mut DisplayConfig) -> Result<(), Conf
         jiff::tz::TimeZone::get(&tz)
             .map_err(|_| ConfigError(format!("unknown timezone in display.tz: {tz:?}")))?;
         display.tz = tz;
+    }
+
+    if let Some(v) = obj.get("ha_dim") {
+        if v.is_null() {
+            display.ha_dim = None;
+        } else {
+            let h_obj = require_object(v, "display.ha_dim")?;
+            reject_unknown_keys(h_obj, HA_DIM_KEYS, "display.ha_dim")?;
+
+            let url = match h_obj.get("url") {
+                Some(u) => require_nonempty_str(u, "display.ha_dim.url")?,
+                None => {
+                    return Err(ConfigError(
+                        "display.ha_dim.url is required".to_string(),
+                    ));
+                }
+            };
+            let allow_insecure_http = match h_obj.get("allow_insecure_http") {
+                Some(v) => require_bool(v, "display.ha_dim.allow_insecure_http")?,
+                None => false,
+            };
+            parse_ws_url(&url, allow_insecure_http)
+                .map_err(|e| ConfigError(format!("display.ha_dim.url: {e}")))?;
+
+            let token_file = match h_obj.get("token_file") {
+                Some(tf) => require_nonempty_str(tf, "display.ha_dim.token_file")?,
+                None => {
+                    return Err(ConfigError(
+                        "display.ha_dim.token_file is required".to_string(),
+                    ));
+                }
+            };
+
+            let lights = match h_obj.get("lights") {
+                Some(ls) => require_nonempty_str(ls, "display.ha_dim.lights")?,
+                None => {
+                    return Err(ConfigError(
+                        "display.ha_dim.lights is required".to_string(),
+                    ));
+                }
+            };
+
+            let sun_entity = match h_obj.get("sun_entity") {
+                Some(se) => require_optional_nonempty_str(se, "display.ha_dim.sun_entity")?,
+                None => None,
+            };
+
+            build_template(&lights, sun_entity.as_deref())
+                .map_err(|e| ConfigError(format!("display.ha_dim: {e}")))?;
+
+            let level = match h_obj.get("level") {
+                Some(lv) if !lv.is_null() => {
+                    let lvl = require_positive_f64(lv, "display.ha_dim.level")?;
+                    if lvl > 1.0 {
+                        return Err(ConfigError(format!(
+                            "display.ha_dim.level {lvl} must be > 0 and <= 1"
+                        )));
+                    }
+                    Some(lvl)
+                }
+                _ => None,
+            };
+
+            let floor = match h_obj.get("floor") {
+                Some(fl) if !fl.is_null() => {
+                    let n = require_u64(fl, "display.ha_dim.floor")?;
+                    if n > 255 {
+                        return Err(ConfigError(format!(
+                            "display.ha_dim.floor {n} must be 0 to 255"
+                        )));
+                    }
+                    Some(n as u8)
+                }
+                _ => None,
+            };
+
+            let stale_s = match h_obj.get("stale_s") {
+                Some(ss) => require_positive_f64(ss, "display.ha_dim.stale_s")?,
+                None => DEFAULT_STALE_S,
+            };
+
+            if level.is_none() && display.dim.is_none() {
+                return Err(ConfigError(
+                    "display.ha_dim.level is required when display.dim is not set".to_string(),
+                ));
+            }
+
+            display.ha_dim = Some(HaDimConfig {
+                url,
+                token_file,
+                lights,
+                sun_entity,
+                level,
+                floor,
+                stale_s,
+                allow_insecure_http,
+            });
+        }
     }
 
     if let Some(v) = obj.get("mirror") {
@@ -1684,5 +1795,129 @@ mod tests {
 
         let unset_cfg = default_config();
         assert_eq!(resolve_cache_transfer_key(&unset_cfg).unwrap(), None);
+    }
+
+    #[test]
+    fn test_display_ha_dim_validation() {
+        // Valid with TLS https:// and fallback display.dim (inherits level/floor)
+        let cfg = validate_config_value(&json!({
+            "display": {
+                "enabled": true,
+                "nodes": ["studio1"],
+                "dim": "20:00-07:30@0.25",
+                "tz": "America/New_York",
+                "ha_dim": {
+                    "url": "https://ha.local:8123",
+                    "token_file": "/Users/test/.pxt_ha_token",
+                    "lights": "area:office"
+                }
+            }
+        }))
+        .unwrap();
+        let ha = cfg.display.ha_dim.unwrap();
+        assert_eq!(ha.url, "https://ha.local:8123");
+        assert_eq!(ha.lights, "area:office");
+        assert_eq!(ha.sun_entity, None);
+        assert_eq!(ha.level, None);
+        assert_eq!(ha.floor, None);
+        assert_eq!(ha.stale_s, 60.0);
+        assert!(!ha.allow_insecure_http);
+
+        // Valid LAN http:// when allow_insecure_http is explicitly opted in
+        let cfg_lan = validate_config_value(&json!({
+            "display": {
+                "enabled": true,
+                "nodes": ["studio1"],
+                "dim": "20:00-07:30@0.25",
+                "tz": "America/New_York",
+                "ha_dim": {
+                    "url": "http://192.168.86.251:8123",
+                    "token_file": "/Users/test/.pxt_ha_token",
+                    "lights": "area:office",
+                    "allow_insecure_http": true
+                }
+            }
+        }))
+        .unwrap();
+        assert!(cfg_lan.display.ha_dim.unwrap().allow_insecure_http);
+
+        // Valid without display.dim when level is explicitly provided (wss://)
+        let cfg2 = validate_config_value(&json!({
+            "display": {
+                "enabled": true,
+                "nodes": ["studio1"],
+                "ha_dim": {
+                    "url": "wss://ha.example.com:8123",
+                    "token_file": "/tmp/tok",
+                    "lights": "light.desk,light.overhead",
+                    "sun_entity": "sun.sun",
+                    "level": 0.3,
+                    "floor": 35,
+                    "stale_s": 90.0
+                }
+            }
+        }))
+        .unwrap();
+        let ha2 = cfg2.display.ha_dim.unwrap();
+        assert_eq!(ha2.level, Some(0.3));
+        assert_eq!(ha2.floor, Some(35));
+        assert_eq!(ha2.stale_s, 90.0);
+        assert_eq!(ha2.sun_entity.as_deref(), Some("sun.sun"));
+
+        // Loopback http:// allowed without allow_insecure_http
+        assert!(validate_config_value(&json!({
+            "display": {
+                "ha_dim": {
+                    "url": "http://127.0.0.1:8123",
+                    "token_file": "/tmp/tok",
+                    "lights": "area:office",
+                    "level": 0.25
+                }
+            }
+        }))
+        .is_ok());
+
+        // Rejects missing level when display.dim is unset
+        assert!(validate_config_value(&json!({
+            "display": {
+                "ha_dim": {
+                    "url": "https://ha.local:8123",
+                    "token_file": "/tmp/tok",
+                    "lights": "area:office"
+                }
+            }
+        }))
+        .is_err());
+
+        // Rejects unknown key with exact dotted path
+        let err = validate_config_value(&json!({
+            "display": {
+                "dim": "20:00-07:30@0.25",
+                "ha_dim": {
+                    "url": "https://ha.local:8123",
+                    "token_file": "/tmp/tok",
+                    "lights": "area:office",
+                    "bogus": true
+                }
+            }
+        }))
+        .unwrap_err();
+        assert!(err.0.contains("display.ha_dim.bogus"), "got: {}", err.0);
+
+        // Rejects cleartext non-loopback without opt-in, cleartext public IP even with opt-in,
+        // multibyte UTF-8 malformed lights, invalid lights, invalid floor/level
+        for bad in [
+            json!({"url": "http://192.168.86.251:8123", "token_file": "/t", "lights": "area:office", "level": 0.25}),
+            json!({"url": "ws://8.8.8.8:8123", "token_file": "/t", "lights": "area:office", "level": 0.25, "allow_insecure_http": true}),
+            json!({"url": "https://ha.local:8123", "token_file": "/t", "lights": "abcdé", "level": 0.25}),
+            json!({"url": "https://ha.local:8123", "token_file": "/t", "lights": "area:bad id", "level": 0.25}),
+            json!({"url": "https://ha.local:8123", "token_file": "/t", "lights": "area:office", "level": 1.5}),
+            json!({"url": "https://ha.local:8123", "token_file": "/t", "lights": "area:office", "level": 0.25, "floor": 256}),
+        ] {
+            assert!(
+                validate_config_value(&json!({"display": {"ha_dim": bad}})).is_err(),
+                "expected rejection for {bad}"
+            );
+        }
     }
 }

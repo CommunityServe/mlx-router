@@ -1148,6 +1148,7 @@ mod tests {
                 state_file: None,
                 dim: None,
                 tz: "UTC".to_string(),
+                ha_dim: None,
                 mirror: MirrorConfig {
                     enabled: false,
                     url: None,

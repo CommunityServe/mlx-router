@@ -13,6 +13,7 @@ use crate::display::board::{
     NIGHT_FLOOR, RATE_FIELDS, ROTATE_S, SAVE_EVERY_S, TICK_S, TTL_S,
 };
 use crate::display::canvas::{H, W};
+use crate::display::ha_dim::HaDimmer;
 use crate::display::layouts::{self, LAYOUTS};
 use crate::display::png;
 use crate::display::sink::FrameSink;
@@ -43,13 +44,34 @@ struct DisplayInner {
     state_saved_at: f64,
 }
 
+enum ActiveDimmer {
+    Schedule(Dimmer),
+    HomeAssistant(Arc<HaDimmer>),
+}
+
+impl ActiveDimmer {
+    fn factor_and_floor(&self, now: f64) -> (f64, u8) {
+        match self {
+            ActiveDimmer::Schedule(d) => (d.factor(now), d.floor),
+            ActiveDimmer::HomeAssistant(ha) => ha.factor_and_floor(now),
+        }
+    }
+
+    fn status(&self, now: f64, private: bool) -> Option<Value> {
+        match self {
+            ActiveDimmer::Schedule(_) => None,
+            ActiveDimmer::HomeAssistant(ha) => Some(ha.status(now, private)),
+        }
+    }
+}
+
 /// Manages cluster display state, rendering, caching, persistence, and mirroring.
 pub struct DisplayService {
     sampler: Option<Arc<dyn SamplerApi>>,
     clock: Clock,
     ingest_key_file: Option<String>,
     state_file: Option<String>,
-    dimmer: Option<Dimmer>,
+    dimmer: Option<ActiveDimmer>,
     sink: Option<Arc<FrameSink>>,
     inner: Mutex<DisplayInner>,
 }
@@ -80,9 +102,42 @@ impl DisplayService {
         };
         let ttl_s = if cfg.ttl_s >= 0.0 { cfg.ttl_s } else { TTL_S };
 
-        let dimmer = match cfg.dim.as_deref() {
+        let schedule_dimmer = match cfg.dim.as_deref() {
             Some(spec) if !spec.is_empty() => Some(Dimmer::new(spec, &cfg.tz)?),
             _ => None,
+        };
+
+        let dimmer = match cfg.ha_dim {
+            Some(ha_cfg) => {
+                let level = match ha_cfg.level {
+                    Some(lvl) => lvl,
+                    None => schedule_dimmer
+                        .as_ref()
+                        .map(|d| d.level)
+                        .ok_or_else(|| {
+                            "display.ha_dim.level is required when display.dim is not set"
+                                .to_string()
+                        })?,
+                };
+                let floor = ha_cfg
+                    .floor
+                    .or_else(|| schedule_dimmer.as_ref().map(|d| d.floor))
+                    .unwrap_or(NIGHT_FLOOR);
+                let ha = HaDimmer::new(
+                    &ha_cfg.url,
+                    ha_cfg.token_file,
+                    &ha_cfg.lights,
+                    ha_cfg.sun_entity,
+                    level,
+                    floor,
+                    ha_cfg.stale_s,
+                    ha_cfg.allow_insecure_http,
+                    schedule_dimmer,
+                    Arc::clone(&clock),
+                )?;
+                Some(ActiveDimmer::HomeAssistant(Arc::new(ha)))
+            }
+            None => schedule_dimmer.map(ActiveDimmer::Schedule),
         };
 
         let sink = match cfg.mirror.url.as_deref() {
@@ -200,9 +255,15 @@ impl DisplayService {
         updates
     }
 
-    /// Spawn the 1 Hz background display tick loop; saves state atomically on shutdown.
+    /// Spawn the 1 Hz background display tick loop (and HA dimmer loop when configured); saves state atomically on shutdown.
     pub fn start(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) -> JoinHandle<()> {
         let svc = Arc::clone(self);
+        let ha_handle = match svc.dimmer {
+            Some(ActiveDimmer::HomeAssistant(ref ha)) => {
+                Some(tokio::spawn(Arc::clone(ha).run(shutdown.clone())))
+            }
+            _ => None,
+        };
         tokio::spawn(async move {
             loop {
                 if *shutdown.borrow() {
@@ -220,6 +281,9 @@ impl DisplayService {
                         }
                     }
                 }
+            }
+            if let Some(h) = ha_handle {
+                let _ = h.await;
             }
             svc.save_state();
         })
@@ -251,12 +315,11 @@ impl DisplayService {
                 self.save_state_locked(&mut inner);
             }
 
-            let dim_factor = self.dimmer.as_ref().map(|d| d.factor(now)).unwrap_or(1.0);
-            let dim_floor = self
+            let (dim_factor, dim_floor) = self
                 .dimmer
                 .as_ref()
-                .map(|d| d.floor)
-                .unwrap_or(NIGHT_FLOOR);
+                .map(|d| d.factor_and_floor(now))
+                .unwrap_or((1.0, NIGHT_FLOOR));
 
             (inner.mirror_enabled, dim_factor, dim_floor, rgb)
         };
@@ -308,6 +371,7 @@ impl DisplayApi for DisplayService {
             current,
             rotate_s,
             dim_factor,
+            dim_status,
             views,
             sources,
             seen_map,
@@ -320,12 +384,18 @@ impl DisplayApi for DisplayService {
             }
             let now = (self.clock)();
             let snap = inner.board.nodes_snapshot();
-            let dim_factor = self.dimmer.as_ref().map(|d| d.factor(now)).unwrap_or(1.0);
+            let (dim_factor, _) = self
+                .dimmer
+                .as_ref()
+                .map(|d| d.factor_and_floor(now))
+                .unwrap_or((1.0, NIGHT_FLOOR));
+            let dim_status = self.dimmer.as_ref().and_then(|d| d.status(now, private));
             (
                 inner.board.pinned.clone(),
                 inner.board.layout(Some(now)),
                 inner.board.rotate_s,
                 dim_factor,
+                dim_status,
                 snap.views,
                 snap.sources,
                 snap.seen_at,
@@ -382,7 +452,7 @@ impl DisplayApi for DisplayService {
             })
             .collect();
 
-        json!({
+        let mut out = json!({
             "layouts": LAYOUTS,
             "layout": pinned,
             "current": current,
@@ -391,7 +461,11 @@ impl DisplayApi for DisplayService {
             "dim_factor": dim_factor,
             "nodes": nodes_json,
             "mirror": mirror_info,
-        })
+        });
+        if let Some(ds) = dim_status {
+            out["dim"] = ds;
+        }
+        out
     }
 
     fn frame_rgb(&self, layout: Option<&str>) -> Result<Vec<u8>, String> {
@@ -563,6 +637,7 @@ mod tests {
             state_file: None,
             dim: None,
             tz: "UTC".into(),
+            ha_dim: None,
             mirror: MirrorConfig {
                 enabled: false,
                 url: None,
@@ -896,5 +971,41 @@ mod tests {
         for bad in bad_payloads {
             assert!(svc.ingest(&bad).is_err(), "expected error for {:?}", bad);
         }
+    }
+
+    #[tokio::test]
+    async fn ha_dimmer_state_and_fallback_integration() {
+        let td = TempDir::new().unwrap();
+        let tok_path = td.path().join("ha_token");
+        std::fs::write(&tok_path, "dummy-token-123456\n").unwrap();
+
+        // 2026-01-01 23:00 UTC -> inside 20:00-07:30 UTC fallback window
+        let (_clk_ctrl, clk) = FakeClock::new(1767308400.0);
+        let mut cfg = base_cfg();
+        cfg.dim = Some("20:00-07:30@0.25:40".into());
+        cfg.ha_dim = Some(crate::types::HaDimConfig {
+            url: "http://127.0.0.1:1".into(),
+            token_file: tok_path.to_string_lossy().into_owned(),
+            lights: "area:office".into(),
+            sun_entity: None,
+            level: None,
+            floor: None,
+            stale_s: 60.0,
+            allow_insecure_http: false,
+        });
+
+        let svc = DisplayService::with_clock(cfg, None, clk).unwrap();
+        let pub_st = svc.state(false);
+        assert_eq!(pub_st["dim_factor"], 0.25);
+        assert_eq!(pub_st["dim"]["source"], "fallback");
+        assert_eq!(pub_st["dim"]["mode"], "night");
+        assert_eq!(pub_st["dim"]["ha_connected"], false);
+        assert_eq!(pub_st["dim"]["lights"], "area:office");
+        assert!(!pub_st["dim"].as_object().unwrap().contains_key("url"));
+
+        let priv_st = svc.state(true);
+        assert_eq!(priv_st["dim"]["url"], "ws://127.0.0.1:1/api/websocket");
+        assert!(!priv_st.to_string().contains("dummy-token"));
+        assert!(!priv_st.to_string().contains("ha_token"));
     }
 }
