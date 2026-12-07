@@ -2131,8 +2131,7 @@ impl SwitchController {
                 targets
                     .iter()
                     .filter(|b| {
-                        let current = (group.is_none() && polled_all)
-                            || inner.last_poll_ok.get(&b.name).copied().unwrap_or(false);
+                        let current = inner.last_poll_ok.get(&b.name).copied().unwrap_or(false);
                         !inner.reports.get(&b.name).is_some_and(|r| {
                             let plain_tp1 = group.is_none() || (r.group.is_none() && r.role == "none");
                             current

@@ -162,25 +162,30 @@ pub struct SessionEntry {
     pub count: usize,
     pub tip: String,
     pub parent_tip: String,
+    pub committed_at: Option<f64>,
 }
 
-/// CAS token for an active branch demand update recorded by `Router::tag_sent`.
-#[derive(Debug, Clone, Copy)]
-pub struct BranchLease {
-    gen: u64,
-    prev: Option<(f64, u64)>,
+/// RAII guard tracking an in-flight admitted branch under `(key, sid)`.
+/// Automatically decrements/removes the entry on Drop across retries, refusals, errors, and EOF.
+pub struct InflightBranchGuard {
+    router: Arc<Router>,
+    key: String,
+    sid: String,
 }
 
-impl BranchLease {
-    /// Combine an earlier attempt's lease with a retry's lease while preserving any
-    /// concurrent request's intervening write.
-    pub fn chain(earlier: Option<Self>, next: Self) -> Self {
-        match earlier {
-            Some(old) if next.prev.map(|(_, g)| g) == Some(old.gen) => Self {
-                gen: next.gen,
-                prev: old.prev,
-            },
-            _ => next,
+impl Drop for InflightBranchGuard {
+    fn drop(&mut self) {
+        let mut core = self.router.core.lock().expect("router core poisoned");
+        if let Some(branches) = core.inflight_branches.get_mut(&self.key) {
+            if let Some((cnt, _)) = branches.get_mut(&self.sid) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    branches.remove(&self.sid);
+                }
+            }
+            if branches.is_empty() {
+                core.inflight_branches.remove(&self.key);
+            }
         }
     }
 }
@@ -218,8 +223,7 @@ pub struct RouterCore {
     pub key_meta_generation: u64,
     pub key_refusals: IndexMap<String, HashSet<String>>,
     convs: IndexMap<String, ConvEntry>,
-    active_branches: HashMap<String, IndexMap<String, (f64, u64)>>,
-    branch_gen: u64,
+    inflight_branches: HashMap<String, HashMap<String, (usize, Option<String>)>>,
     pub records: VecDeque<TrafficRecord>,
     pub total_bytes_in: u64,
     pub total_bytes_out: u64,
@@ -240,8 +244,7 @@ impl RouterCore {
             key_meta_generation: 0,
             key_refusals: IndexMap::new(),
             convs: IndexMap::new(),
-            active_branches: HashMap::new(),
-            branch_gen: 1,
+            inflight_branches: HashMap::new(),
             records: VecDeque::with_capacity(history_size.min(1024)),
             total_bytes_in: 0,
             total_bytes_out: 0,
@@ -256,12 +259,6 @@ impl RouterCore {
     fn next_credit_gen(&mut self) -> u64 {
         let g = self.credit_gen;
         self.credit_gen = self.credit_gen.wrapping_add(1).max(1);
-        g
-    }
-
-    fn next_branch_gen(&mut self) -> u64 {
-        let g = self.branch_gen;
-        self.branch_gen = self.branch_gen.wrapping_add(1).max(1);
         g
     }
 
@@ -283,9 +280,7 @@ impl RouterCore {
             if !expired {
                 break;
             }
-            if let Some((evicted_key, _)) = self.sessions.shift_remove_index(0) {
-                self.active_branches.remove(&evicted_key);
-            }
+            self.sessions.shift_remove_index(0);
         }
     }
 
@@ -298,24 +293,44 @@ impl RouterCore {
         }
     }
 
-    fn active_key_sessions_locked(&self, key: &str, now: f64) -> usize {
-        let branches = self
-            .active_branches
+    fn has_inflight_branch_locked(&self, key: &str) -> bool {
+        self.inflight_branches
             .get(key)
-            .map(|sids| {
-                sids.values()
-                    .filter(|(ts, _)| now - *ts <= ACTIVE_S)
-                    .count()
-            })
-            .unwrap_or(0);
-        branches.max(1)
+            .is_some_and(|m| m.values().any(|(cnt, _)| *cnt > 0))
+    }
+
+    fn active_key_sessions_locked(&self, key: &str, now: f64) -> usize {
+        let mut active_sids: HashSet<&str> = HashSet::new();
+        let mut has_checkpoints = false;
+        if let Some(conv) = self.convs.get(key) {
+            if !conv.sids.is_empty() {
+                has_checkpoints = true;
+            }
+            for (sid, entry) in &conv.sids {
+                if entry.committed_at.is_some_and(|ts| now - ts <= ACTIVE_S) {
+                    active_sids.insert(sid.as_str());
+                }
+            }
+        }
+        if let Some(inflight) = self.inflight_branches.get(key) {
+            for (sid, (cnt, _)) in inflight {
+                if *cnt > 0 {
+                    active_sids.insert(sid.as_str());
+                }
+            }
+        }
+        if has_checkpoints {
+            active_sids.len()
+        } else {
+            active_sids.len().max(1)
+        }
     }
 
     pub fn active_sessions_locked(&self, now: f64) -> HashMap<String, usize> {
         let mut counts: HashMap<String, usize> =
             self.backends.iter().map(|b| (b.spec.name.clone(), 0)).collect();
         for (k, (ts, name)) in &self.sessions {
-            if now - *ts <= ACTIVE_S {
+            if now - *ts <= ACTIVE_S || self.has_inflight_branch_locked(k) {
                 if let Some(c) = counts.get_mut(name) {
                     *c += self.active_key_sessions_locked(k, now);
                 }
@@ -327,7 +342,10 @@ impl RouterCore {
     pub fn active_session_total_locked(&self, now: f64) -> u64 {
         self.sessions
             .iter()
-            .filter(|(_, (ts, name))| now - *ts <= ACTIVE_S && self.backend(name).is_some())
+            .filter(|(k, (ts, name))| {
+                (now - *ts <= ACTIVE_S || self.has_inflight_branch_locked(k))
+                    && self.backend(name).is_some()
+            })
             .map(|(k, _)| self.active_key_sessions_locked(k, now) as u64)
             .sum()
     }
@@ -1047,42 +1065,217 @@ impl Router {
             .collect()
     }
 
-    /// Assign or continue a session id along `messages` + `variant` hash chain.
-    pub fn assign_session(
+    /// Read-only lookup of an existing session branch matching `messages` + `variant`.
+    /// Safe before admission: never mutates `convs` or evicts checkpoints.
+    pub fn peek_session(
         &self,
         key: &str,
+        messages: &[Value],
+        variant: Option<&IndexMap<String, String>>,
+    ) -> Option<String> {
+        let chain = message_chain(messages, variant);
+        let core = self.core.lock().expect("router core poisoned");
+        core.convs
+            .get(key)
+            .and_then(|entry| continued_session(&entry.sids, &chain))
+    }
+
+    /// Resolve or allocate a candidate session ID after admission and route pick, and hold an
+    /// RAII in-flight branch guard. Concurrent identical tips reuse one ID; divergent tips get
+    /// distinct IDs without mutating committed checkpoints in `convs`.
+    pub fn prepare_session_branch(
+        self: &Arc<Self>,
+        key: &str,
+        messages: &[Value],
+        variant: Option<&IndexMap<String, String>>,
+    ) -> (String, InflightBranchGuard) {
+        let chain = message_chain(messages, variant);
+        let tip = chain[chain.len() - 1].clone();
+        let mut core = self.core.lock().expect("router core poisoned");
+        let existing_committed = core
+            .convs
+            .get(key)
+            .and_then(|entry| continued_session(&entry.sids, &chain));
+        let sid = if let Some(s) = existing_committed {
+            s
+        } else if let Some(s) = core.inflight_branches.get(key).and_then(|m| {
+            m.iter()
+                .find(|(_, (cnt, t))| *cnt > 0 && t.as_deref() == Some(tip.as_str()))
+                .map(|(sid, _)| sid.clone())
+        }) {
+            s
+        } else {
+            let conv_empty = core.convs.get(key).is_none_or(|e| e.sids.is_empty());
+            let inflight_empty = core.inflight_branches.get(key).is_none_or(|m| m.is_empty());
+            if conv_empty && inflight_empty {
+                key.to_string()
+            } else {
+                let prefix = &tip[..8.min(tip.len())];
+                let det = format!("{key}.{prefix}");
+                let taken = core.convs.get(key).is_some_and(|e| e.sids.contains_key(&det))
+                    || core
+                        .inflight_branches
+                        .get(key)
+                        .is_some_and(|m| m.contains_key(&det));
+                if !taken {
+                    det
+                } else {
+                    format!("{key}.{}", uuid_hex_8())
+                }
+            }
+        };
+        let entry = core
+            .inflight_branches
+            .entry(key.to_string())
+            .or_default()
+            .entry(sid.clone())
+            .or_insert((0, Some(tip.clone())));
+        entry.0 += 1;
+        if entry.1.is_none() {
+            entry.1 = Some(tip);
+        }
+        (
+            sid.clone(),
+            InflightBranchGuard {
+                router: Arc::clone(self),
+                key: key.to_string(),
+                sid,
+            },
+        )
+    }
+
+    /// Hold an RAII in-flight branch guard for chat requests that carry a sticky key without `messages`.
+    pub fn acquire_inflight_branch(
+        self: &Arc<Self>,
+        key: &str,
+        sid: &str,
+    ) -> InflightBranchGuard {
+        let mut core = self.core.lock().expect("router core poisoned");
+        let entry = core
+            .inflight_branches
+            .entry(key.to_string())
+            .or_default()
+            .entry(sid.to_string())
+            .or_insert((0, None));
+        entry.0 += 1;
+        InflightBranchGuard {
+            router: Arc::clone(self),
+            key: key.to_string(),
+            sid: sid.to_string(),
+        }
+    }
+
+    /// Commit a conversation branch checkpoint and durable activity timestamp once the upstream
+    /// completes a non-refused 2xx response. Returns the canonical committed `sid`.
+    pub fn commit_session_branch(
+        &self,
+        key: &str,
+        candidate_sid: &str,
         messages: &[Value],
         variant: Option<&IndexMap<String, String>>,
     ) -> String {
         let chain = message_chain(messages, variant);
         let count = chain.len() - 1;
+        let tip = chain[count].clone();
+        let parent_tip = chain[count.saturating_sub(1)].clone();
+        let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
         let entry = core.touch_conv_locked(key);
 
-        let sid = continued_session(&entry.sids, &chain).unwrap_or_else(|| {
-            if entry.sids.is_empty() {
-                key.to_string()
+        let canonical_sid = if let Some(existing_sid) = continued_session(&entry.sids, &chain) {
+            entry.sids.shift_remove(&existing_sid);
+            entry.sids.insert(
+                existing_sid.clone(),
+                SessionEntry {
+                    count,
+                    tip,
+                    parent_tip,
+                    committed_at: Some(now),
+                },
+            );
+            existing_sid
+        } else if let Some(existing) = entry.sids.get(candidate_sid).cloned() {
+            if existing.count > count {
+                // Slow earlier turn finishing after a later turn already committed:
+                // refresh committed_at without regressing the checkpoint backwards.
+                entry.sids.shift_remove(candidate_sid);
+                entry.sids.insert(
+                    candidate_sid.to_string(),
+                    SessionEntry {
+                        committed_at: Some(now),
+                        ..existing
+                    },
+                );
+                candidate_sid.to_string()
             } else {
-                format!("{key}.{}", uuid_hex_8())
+                // Incompatible chain collided on candidate_sid: allocate a fresh branch ID
+                // rather than overwriting the existing branch's checkpoint.
+                let prefix = &tip[..8.min(tip.len())];
+                let det = format!("{key}.{prefix}");
+                let sid = if !entry.sids.contains_key(&det) {
+                    det
+                } else {
+                    format!("{key}.{}", uuid_hex_8())
+                };
+                entry.sids.insert(
+                    sid.clone(),
+                    SessionEntry {
+                        count,
+                        tip,
+                        parent_tip,
+                        committed_at: Some(now),
+                    },
+                );
+                sid
             }
-        });
-
-        let session_entry = SessionEntry {
-            count,
-            tip: chain[count].clone(),
-            parent_tip: chain[count.saturating_sub(1)].clone(),
+        } else {
+            let sid = if candidate_sid.is_empty() {
+                if entry.sids.is_empty() {
+                    key.to_string()
+                } else {
+                    let prefix = &tip[..8.min(tip.len())];
+                    let det = format!("{key}.{prefix}");
+                    if !entry.sids.contains_key(&det) {
+                        det
+                    } else {
+                        format!("{key}.{}", uuid_hex_8())
+                    }
+                }
+            } else {
+                candidate_sid.to_string()
+            };
+            entry.sids.insert(
+                sid.clone(),
+                SessionEntry {
+                    count,
+                    tip,
+                    parent_tip,
+                    committed_at: Some(now),
+                },
+            );
+            sid
         };
-        entry.sids.shift_remove(&sid);
-        entry.sids.insert(sid.clone(), session_entry);
+
         while entry.sids.len() > CONV_PER_KEY {
             if let Some((evicted, _)) = entry.sids.shift_remove_index(0) {
                 entry.prompts.remove(&evicted);
             }
         }
-        sid
+
+        entry.sent = Some(canonical_sid.clone());
+        entry.tagged.shift_remove(&canonical_sid);
+        entry.tagged.insert(canonical_sid.clone(), ());
+        while entry.tagged.len() > CONV_PER_KEY {
+            entry.tagged.shift_remove_index(0);
+        }
+        if let Some((_, grp)) = core.sessions.shift_remove(key) {
+            core.sessions.insert(key.to_string(), (now, grp));
+        }
+        canonical_sid
     }
 
-    pub fn tag_sent(&self, key: &str, sid: &str) -> BranchLease {
+    /// Record sent/tagged metadata on a successful 2xx chat request that had no `messages` array.
+    pub fn commit_non_msg_chat_tag(&self, key: &str, sid: &str) {
         let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
         let entry = core.touch_conv_locked(key);
@@ -1092,45 +1285,8 @@ impl Router {
         while entry.tagged.len() > CONV_PER_KEY {
             entry.tagged.shift_remove_index(0);
         }
-        let gen = core.next_branch_gen();
-        let max_branches = core.sticky_size.max(CONV_PER_KEY);
-        let map = core.active_branches.entry(key.to_string()).or_default();
-        map.retain(|_, (ts, _)| now - *ts <= ACTIVE_S);
-        let prev = map.shift_remove(sid);
-        map.insert(sid.to_string(), (now, gen));
-        while map.len() > max_branches {
-            map.shift_remove_index(0);
-        }
-        BranchLease { gen, prev }
-    }
-
-    /// Roll back a branch activation if and only if no concurrent request overwrote `(key, sid)`.
-    pub fn rollback_branch_active(
-        &self,
-        key: Option<&str>,
-        sid: Option<&str>,
-        lease: Option<BranchLease>,
-    ) {
-        let (Some(k), Some(s), Some(lease)) = (key, sid, lease) else {
-            return;
-        };
-        let mut core = self.core.lock().expect("router core poisoned");
-        let Some(map) = core.active_branches.get_mut(k) else {
-            return;
-        };
-        if map.get(s).map(|(_, g)| *g) != Some(lease.gen) {
-            return;
-        }
-        match lease.prev {
-            Some(prev) => {
-                map.insert(s.to_string(), prev);
-            }
-            None => {
-                map.shift_remove(s);
-                if map.is_empty() {
-                    core.active_branches.remove(k);
-                }
-            }
+        if let Some((_, grp)) = core.sessions.shift_remove(key) {
+            core.sessions.insert(key.to_string(), (now, grp));
         }
     }
 
@@ -2516,11 +2672,16 @@ mod tests {
         let mut variant = IndexMap::new();
         variant.insert("model".to_string(), "\"m\"".to_string());
 
-        let sid1 = r.assign_session(&key, &t1, Some(&variant));
-        let sid2 = r.assign_session(&key, &t2, Some(&variant));
+        let (cand1, _g1) = r.prepare_session_branch(&key, &t1, Some(&variant));
+        let sid1 = r.commit_session_branch(&key, &cand1, &t1, Some(&variant));
+        assert_eq!(r.peek_session(&key, &t2, Some(&variant)).as_deref(), Some(sid1.as_str()));
+        let (cand2, _g2) = r.prepare_session_branch(&key, &t2, Some(&variant));
+        let sid2 = r.commit_session_branch(&key, &cand2, &t2, Some(&variant));
         assert_eq!(sid1, sid2);
 
-        let sid_b = r.assign_session(&key, &branch, Some(&variant));
+        assert_eq!(r.peek_session(&key, &branch, Some(&variant)), None);
+        let (cand_b, _gb) = r.prepare_session_branch(&key, &branch, Some(&variant));
+        let sid_b = r.commit_session_branch(&key, &cand_b, &branch, Some(&variant));
         assert_ne!(sid_b, sid1);
         assert!(sid_b.starts_with(&(key + ".")));
     }
@@ -2578,7 +2739,8 @@ mod tests {
 
         let t1 = vec![serde_json::json!({"role": "user", "content": "hi"})];
         let key = "conv-aba";
-        let sid = r.assign_session(key, &t1, None);
+        let (cand, _g) = r.prepare_session_branch(key, &t1, None);
+        let sid = r.commit_session_branch(key, &cand, &t1, None);
         r.remember_prompt(key, &sid, "studio1", 5000);
         let c1 = r.prompt_credit(key, &sid, "studio1").unwrap();
         assert_eq!(c1.tokens, 5000);
@@ -2788,8 +2950,8 @@ mod tests {
         let (key, msgs) = parse_conversation(req_bytes);
         let key = key.expect("conversation key");
         let msgs = msgs.expect("messages");
-        let sid = r.assign_session(&key, &msgs, None);
-        r.tag_sent(&key, &sid);
+        let (cand, _g) = r.prepare_session_branch(&key, &msgs, None);
+        let sid = r.commit_session_branch(&key, &cand, &msgs, None);
         assert_eq!(r.export_sid(&key).as_deref(), Some(sid.as_str()));
 
         // Recording usage=None (standard OpenAI SSE stream without include_usage) still populates key_meta
@@ -3004,7 +3166,9 @@ mod tests {
         r.done("S4");
         assert_eq!(r.sticky_home(key).as_deref(), Some("S4"));
         assert_eq!(r.sticky_home("unknown"), None);
-        let sid = r.assign_session(key, &[serde_json::json!({"role": "user", "content": "hi"})], None);
+        let msgs = [serde_json::json!({"role": "user", "content": "hi"})];
+        let (cand, _g) = r.prepare_session_branch(key, &msgs, None);
+        let sid = r.commit_session_branch(key, &cand, &msgs, None);
 
         // F13: credit on S1 does not count for a request that P34's leader S3 would serve.
         let home = Some("S4");
@@ -3046,71 +3210,92 @@ mod tests {
         let b1 = serde_json::json!({"role": "user", "content": "branch-1"});
         let b2 = serde_json::json!({"role": "user", "content": "branch-2"});
         let b3 = serde_json::json!({"role": "user", "content": "branch-3"});
+        let b_rej = serde_json::json!({"role": "user", "content": "branch-rejected"});
 
-        // Initial branch and linear continuation count as 1 active session once sent.
-        let sid1 = r.assign_session(key, std::slice::from_ref(&m1), None);
-        r.tag_sent(key, &sid1);
+        // Initial branch and linear continuation count as 1 active session once committed.
+        let (c1, g1) = r.prepare_session_branch(key, std::slice::from_ref(&m1), None);
+        let sid1 = r.commit_session_branch(key, &c1, std::slice::from_ref(&m1), None);
+        drop(g1);
         assert_eq!(r.active_session_total(), 1);
-        let sid1_cont = r.assign_session(key, &[m1.clone(), a1.clone(), b1.clone()], None);
+        let turn1_cont = [m1.clone(), a1.clone(), b1.clone()];
+        assert_eq!(r.peek_session(key, &turn1_cont, None).as_deref(), Some(sid1.as_str()));
+        let (c1b, g1b) = r.prepare_session_branch(key, &turn1_cont, None);
+        let sid1_cont = r.commit_session_branch(key, &c1b, &turn1_cont, None);
+        drop(g1b);
         assert_eq!(sid1_cont, sid1);
-        r.tag_sent(key, &sid1_cont);
         assert_eq!(r.active_session_total(), 1);
 
-        // Divergent branch rejected before dispatch (assign_session without tag_sent) must NOT raise demand.
-        let b_rejected = serde_json::json!({"role": "user", "content": "branch-rejected"});
-        let sid_rejected = r.assign_session(key, &[m1.clone(), a1.clone(), b_rejected], None);
-        assert_ne!(sid_rejected, sid1);
-        assert_eq!(r.active_session_total(), 1);
-
-        // Admitted & sent second and third branches under the same sticky key increase demand to 2 and 3.
-        let sid2 = r.assign_session(key, &[m1.clone(), a1.clone(), b2], None);
-        assert_ne!(sid2, sid1);
-        r.tag_sent(key, &sid2);
-        assert_eq!(r.active_session_total(), 2);
-
-        let sid3 = r.assign_session(key, &[m1.clone(), a1.clone(), b3], None);
-        assert_ne!(sid3, sid1);
-        assert_ne!(sid3, sid2);
-        r.tag_sent(key, &sid3);
-        assert_eq!(r.active_session_total(), 3);
-
-        // Rolling back an all-refused branch restores its previous state when no concurrent request intervened.
-        let lease_only = r.tag_sent(key, &sid_rejected);
-        assert_eq!(r.active_session_total(), 4);
-        r.rollback_branch_active(Some(key), Some(&sid_rejected), Some(lease_only));
-        assert_eq!(r.active_session_total(), 3);
-
-        // Concurrent request B succeeding on the same sid must NOT be erased by request A's rollback,
-        // even across retry interleavings.
-        let lease_a1 = r.tag_sent(key, &sid_rejected);
-        assert_eq!(r.active_session_total(), 4);
-        let _lease_b = r.tag_sent(key, &sid_rejected);
-        r.rollback_branch_active(Some(key), Some(&sid_rejected), Some(lease_a1));
-        assert_eq!(r.active_session_total(), 4, "concurrent B activity survives A rollback");
-
-        // Retry interleaving: A dispatches, B dispatches, A retries then rolls back -> B survives.
-        let b4 = serde_json::json!({"role": "user", "content": "branch-4"});
-        let sid4 = r.assign_session(key, &[m1.clone(), a1.clone(), b4], None);
-        let a_try1 = BranchLease::chain(None, r.tag_sent(key, &sid4));
-        let _b_win = r.tag_sent(key, &sid4);
-        let a_try2 = BranchLease::chain(Some(a_try1), r.tag_sent(key, &sid4));
-        r.rollback_branch_active(Some(key), Some(&sid4), Some(a_try2));
-        assert_eq!(r.active_session_total(), 5, "chained retry rollback preserves intervening B");
-
-        // Flooding assign_session with > CONV_PER_KEY rejected branches must NEVER evict active demand.
+        // Pre-admission peek_session flood (> CONV_PER_KEY) neither raises demand nor evicts checkpoints.
         for idx in 0..(CONV_PER_KEY + 4) {
             let rej = serde_json::json!({"role": "user", "content": format!("rejected-flood-{idx}")});
-            let _ = r.assign_session(key, &[m1.clone(), a1.clone(), rej], None);
+            assert_eq!(r.peek_session(key, &[m1.clone(), a1.clone(), rej], None), None);
         }
-        assert_eq!(r.active_session_total(), 5, "rejected branches cannot evict active demand");
-
-        // Aging out other branches while branch 1 continues drops active demand back to 1.
-        *now.lock().unwrap() += ACTIVE_S + 10.0;
-        let (chosen, _) = r.pick_route(Some(key), &Default::default(), false, None, &[]);
-        r.done(&chosen.unwrap().name);
-        let b1_next = serde_json::json!({"role": "user", "content": "branch-1-next"});
-        let sid1_again = r.assign_session(key, &[m1, a1, b1, b1_next], None);
-        r.tag_sent(key, &sid1_again);
         assert_eq!(r.active_session_total(), 1);
+        assert_eq!(
+            r.peek_session(key, &turn1_cont, None).as_deref(),
+            Some(sid1.as_str()),
+            "rejected peeks must not evict branch-1 checkpoint"
+        );
+
+        // Concurrent dual refusals on a new divergent branch share one tip-matched sid while in-flight
+        // and drop cleanly back to 1 when both guards drop without committing.
+        let rej_msgs = [m1.clone(), a1.clone(), b_rej];
+        let (cand_a, guard_a) = r.prepare_session_branch(key, &rej_msgs, None);
+        let (cand_b, guard_b) = r.prepare_session_branch(key, &rej_msgs, None);
+        assert_eq!(cand_a, cand_b, "identical concurrent new branches must share one sid");
+        assert_eq!(r.active_session_total(), 2, "counted once while both identical requests run");
+        drop(guard_a);
+        assert_eq!(r.active_session_total(), 2, "still active while B is in-flight");
+        drop(guard_b);
+        assert_eq!(r.active_session_total(), 1, "dual refusal leaves zero residual demand");
+
+        // Concurrent refusal + success on the same branch: B commits, A's drop never erases B.
+        let b2_msgs = [m1.clone(), a1.clone(), b2];
+        let (cand_a2, guard_a2) = r.prepare_session_branch(key, &b2_msgs, None);
+        let (cand_b2, guard_b2) = r.prepare_session_branch(key, &b2_msgs, None);
+        assert_eq!(cand_a2, cand_b2);
+        let sid2 = r.commit_session_branch(key, &cand_b2, &b2_msgs, None);
+        drop(guard_b2);
+        drop(guard_a2);
+        assert_ne!(sid2, sid1);
+        assert_eq!(r.active_session_total(), 2);
+
+        // Third committed branch increases demand to 3.
+        let b3_msgs = [m1.clone(), a1.clone(), b3];
+        let (c3, g3) = r.prepare_session_branch(key, &b3_msgs, None);
+        let sid3 = r.commit_session_branch(key, &c3, &b3_msgs, None);
+        drop(g3);
+        assert_ne!(sid3, sid1);
+        assert_ne!(sid3, sid2);
+        assert_eq!(r.active_session_total(), 3);
+
+        // Long in-flight stream (> ACTIVE_S) stays counted even after sessions[key].ts ages out.
+        let b1_next = serde_json::json!({"role": "user", "content": "branch-1-next"});
+        let long_msgs = [m1.clone(), a1.clone(), b1.clone(), b1_next.clone()];
+        let (c_long, g_long) = r.prepare_session_branch(key, &long_msgs, None);
+        *now.lock().unwrap() += ACTIVE_S + 10.0;
+        assert_eq!(r.active_session_total(), 1, "in-flight stream >120s stays counted");
+        let sid1_again = r.commit_session_branch(key, &c_long, &long_msgs, None);
+        drop(g_long);
+        assert_eq!(sid1_again, sid1);
+        assert_eq!(r.active_session_total(), 1);
+
+        // Concurrent divergent first-turn requests on a fresh key get distinct sids and never overwrite each other.
+        let fresh_key = "fresh-shared-key";
+        let (chosen, _) = r.pick_route(Some(fresh_key), &Default::default(), false, None, &[]);
+        r.done(&chosen.unwrap().name);
+        let topic_a = [serde_json::json!({"role": "user", "content": "topic A"})];
+        let topic_b = [serde_json::json!({"role": "user", "content": "topic B"})];
+        let (ca, ga) = r.prepare_session_branch(fresh_key, &topic_a, None);
+        let (cb, gb) = r.prepare_session_branch(fresh_key, &topic_b, None);
+        assert_ne!(ca, cb, "divergent concurrent first turns must get distinct sids");
+        let sa = r.commit_session_branch(fresh_key, &ca, &topic_a, None);
+        let sb = r.commit_session_branch(fresh_key, &cb, &topic_b, None);
+        drop(ga);
+        drop(gb);
+        assert_ne!(sa, sb);
+        assert_eq!(r.peek_session(fresh_key, &topic_a, None).as_deref(), Some(sa.as_str()));
+        assert_eq!(r.peek_session(fresh_key, &topic_b, None).as_deref(), Some(sb.as_str()));
+        assert_eq!(r.active_session_total(), 3);
     }
 }

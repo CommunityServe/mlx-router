@@ -1153,8 +1153,9 @@ async fn handle_request_with_stream(
         Default::default()
     };
 
-    let session_id = match (is_chat, key.as_deref(), messages.as_deref()) {
-        (true, Some(k), Some(msgs)) => Some(state.router.assign_session(k, msgs, Some(&variant))),
+    // Read-only session lookup before admission: never mutates conversation checkpoints or demand.
+    let pre_session_id = match (is_chat, key.as_deref(), messages.as_deref()) {
+        (true, Some(k), Some(msgs)) => state.router.peek_session(k, msgs, Some(&variant)),
         (_, Some(k), _) => Some(k.to_string()),
         _ => None,
     };
@@ -1163,7 +1164,7 @@ async fn handle_request_with_stream(
         .clone()
         .or_else(|| key.as_deref().and_then(|k| state.router.sticky_home(k)));
     // Judged again on every pick: the leader that holds the credit can change while waiting.
-    let uncached_now = || match (is_generation && is_chat, key.as_deref(), session_id.as_deref()) {
+    let uncached_now = || match (is_generation && is_chat, key.as_deref(), pre_session_id.as_deref()) {
         (true, Some(k), Some(sid)) => {
             state
                 .router
@@ -1259,8 +1260,6 @@ async fn handle_request_with_stream(
         0
     };
 
-    let mut branch_lease: Option<crate::router::BranchLease> = None;
-
     let t0 = state.router.now();
     let mut skip: HashSet<String> = HashSet::new();
     let mut sticky_prev: Option<BackendSpec> = None;
@@ -1327,13 +1326,6 @@ async fn handle_request_with_stream(
                 state
                     .router
                     .restore_after_all_refused(key.as_deref(), sticky_prev.as_ref().map(|b| b.name.as_str()));
-                if is_chat {
-                    state.router.rollback_branch_active(
-                        key.as_deref(),
-                        session_id.as_deref(),
-                        branch_lease,
-                    );
-                }
                 state.router.proxied(&rb.name);
                 state.router.status(&rb.name, 400);
                 let ttfb_ms = (state.router.now() - t0) * 1000.0;
@@ -1506,6 +1498,24 @@ async fn handle_request_with_stream(
             Arc::clone(&state.router),
             backend.name.clone(),
         );
+        // After admission and route pick, resolve/allocate the branch ID and hold an RAII
+        // in-flight branch guard that releases automatically on retry, refusal, error, or EOF.
+        let (session_id, mut branch_guard): (Option<String>, Option<crate::router::InflightBranchGuard>) = match (
+            is_chat,
+            key.as_deref(),
+            messages.as_deref(),
+        ) {
+            (true, Some(k), Some(msgs)) => {
+                let (sid, g) = state.router.prepare_session_branch(k, msgs, Some(&variant));
+                (Some(sid), Some(g))
+            }
+            (true, Some(k), None) => {
+                let sid = pre_session_id.clone().unwrap_or_else(|| k.to_string());
+                let g = state.router.acquire_inflight_branch(k, &sid);
+                (Some(sid), Some(g))
+            }
+            _ => (pre_session_id.clone(), None),
+        };
 
         // Peer KV-cache fetch when moving sticky key off a previous backend.
         if can_fetch {
@@ -1738,12 +1748,7 @@ async fn handle_request_with_stream(
             }
         };
 
-        if let (Some(k), true) = (key.as_deref(), is_chat) {
-            let lease = state
-                .router
-                .tag_sent(k, session_id.as_deref().unwrap_or(k));
-            branch_lease = Some(crate::router::BranchLease::chain(branch_lease, lease));
-        }
+        // Upstream request sent; durable checkpoint + demand commit happens in on_finish on 2xx.
 
         // Wait for upstream response headers with read_timeout, cancelling immediately if client disconnects.
         // Guard records `client_gone: true` both if `peek_client_gone` fires first AND if Hyper drops
@@ -2141,6 +2146,8 @@ async fn handle_request_with_stream(
         let key_c = key.clone();
         let key_hash_c = key_hash.clone();
         let sid_c = session_id.clone();
+        let messages_c = messages.clone();
+        let variant_c = variant.clone();
         let rid_c = rid.clone();
         let method_str = method.as_str().to_string();
         let path_c = path.clone();
@@ -2152,8 +2159,9 @@ async fn handle_request_with_stream(
         let bytes_in_len = body_bytes.len() as u64;
         let is_post = method == Method::POST;
         let status_u16 = status.as_u16();
-        // Transfer ownership of feed_guard, inflight_guard, gen_guard, and key_guard into the streaming finalizer!
+        // Transfer ownership of feed_guard, branch_guard, inflight_guard, gen_guard, and key_guard into the streaming finalizer!
         feed_guard.active = false;
+        let held_branch = branch_guard.take();
         let held_inflight = inflight_guard.take();
         let held_gen = gen_guard.take();
         let held_key = key_guard.take();
@@ -2167,18 +2175,31 @@ async fn handle_request_with_stream(
                 let drained = router_c.collect_drained_from(cluster_c.as_ref());
                 router_c.rehome_after_refusal(key_c.as_deref(), &backend_c.name, &drained);
             } else {
-                if let Some(ref k) = key_c {
-                    router_c.record_key_usage(k, &backend_c.name, usage.as_ref());
-                }
+                let mut committed_sid = sid_c.clone();
                 if (200..300).contains(&status_u16) && !outcome.was_cut {
                     if let Some(ref k) = key_c {
                         router_c.clear_refusals(Some(k));
                         if is_chat {
-                            if let Some(ref sid) = sid_c {
+                            if let Some(ref msgs) = messages_c {
+                                let cand = sid_c.as_deref().unwrap_or(k.as_str());
+                                let canonical = router_c.commit_session_branch(
+                                    k,
+                                    cand,
+                                    msgs,
+                                    Some(&variant_c),
+                                );
+                                committed_sid = Some(canonical);
+                            } else if let Some(ref sid) = sid_c {
+                                router_c.commit_non_msg_chat_tag(k, sid);
+                            }
+                            if let Some(ref sid) = committed_sid {
                                 router_c.remember_prompt(k, sid, &backend_c.box_name, prompt_tokens);
                             }
                         }
                     }
+                }
+                if let Some(ref k) = key_c {
+                    router_c.record_key_usage(k, &backend_c.name, usage.as_ref());
                 }
             }
 
@@ -2232,6 +2253,7 @@ async fn handle_request_with_stream(
             if is_post {
                 feed_c.write_log(&entry);
             }
+            drop(held_branch);
             drop(held_inflight);
             drop(held_gen);
             drop(held_key);

@@ -718,9 +718,8 @@ pub fn start_streaming_relay(
                 h.abort();
             }
         }
-        drop(tx);
-        // Yield once if client dropped isn't set so any buffered bytes in hyper are counted,
-        // or use bytes_from_upstream when clean EOF (not client_gone).
+        // Run on_finish BEFORE dropping tx so committed branch checkpoints, prompt credit,
+        // and updated demand are visible with happens-before ordering before the client sees EOF.
         let bytes_out = if client_gone {
             bytes_delivered_c.load(Ordering::Relaxed)
         } else {
@@ -735,6 +734,7 @@ pub fn start_streaming_relay(
             client_gone,
             tail,
         });
+        drop(tx);
     });
 
     let relay_body = RelayBody {
