@@ -100,6 +100,8 @@ pub struct ClusterConfig {
     pub internal_key_file: Option<String>,
     #[serde(default)]
     pub cache_transfer_key_file: Option<String>,
+    #[serde(default)]
+    pub backend_api_key_file: Option<String>,
     pub members: BTreeMap<String, Vec<String>>,
     pub node_addrs: BTreeMap<String, String>,
     pub rdma_links: Vec<RdmaLinkConfig>,

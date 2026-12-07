@@ -522,6 +522,12 @@ sandbox.window.document = sandbox.document;
 
   // 401 prompted API key without crashing despite SecurityError on sessionStorage
   assert.strictEqual(byId.get("req-key-prompt-btn").hidden, false);
+  const bannerKeyBtns = byId.get("banners").querySelectorAll("button.banner-action");
+  assert(bannerKeyBtns.length >= 1, "expected Add API key button in 401 banner");
+  const ovKeyBtns = byId.get("overview-req-stream").querySelectorAll("button.banner-action");
+  assert(ovKeyBtns.length >= 1, "expected Add API key button in overview 401 empty state");
+  await ovKeyBtns[0].trigger("click");
+  assert.strictEqual(byId.get("key-drawer").hidden, false, "clicking Add API key must open drawer");
 
   // Save API key via form -> triggers pollRequests
   byId.get("key-input").value = "secret-token";
@@ -529,14 +535,20 @@ sandbox.window.document = sandbox.document;
   await new Promise(r => setTimeout(r, 20));
   assert.strictEqual(byId.get("req-key-prompt-btn").hidden, true);
 
-  // Verify prompt_tail details open state is preserved across refreshes
+  // Verify prompt_tail details open state is preserved across refreshes (Requests + Overview)
   const tailDetails = byId.get("req-router-table").querySelectorAll("details[data-tail]");
   assert(tailDetails.length >= 2, "expected prompt_tail details");
   tailDetails[0].open = true;
+  const ovDetails = byId.get("overview-req-stream").querySelectorAll("details[data-tail]");
+  assert(ovDetails.length >= 1, "expected overview prompt_tail details");
+  ovDetails[0].open = true;
+  await ovDetails[0].trigger("toggle");
   await intervalCb();
   await new Promise(r => setTimeout(r, 20));
   const reopened = byId.get("req-router-table").querySelectorAll("details[data-tail]");
   assert.strictEqual(reopened[0].open, true, "open tail state must persist across refresh");
+  const ovReopened = byId.get("overview-req-stream").querySelectorAll("details[data-tail]");
+  assert.strictEqual(ovReopened[0].open, true, "open overview tail state must persist across refresh");
 
   // Verify Display disabled on 404
   assert.strictEqual(byId.get("display-disabled").hidden, false);

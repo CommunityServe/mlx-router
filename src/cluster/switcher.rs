@@ -829,6 +829,9 @@ impl SwitchController {
     async fn quiesce_rdma_all(&self) {
         let timeout = Duration::from_secs_f64(self.tuning.drain_s.clamp(0.1, 2.0));
         let futs = self.backends.iter().map(|b| async move {
+            if b.scheme != "http" {
+                return (b.name.clone(), 0);
+            }
             let (status, _val, _err) = crate::cluster::internal::http_json_request(
                 &b.addr(),
                 &b.addr(),

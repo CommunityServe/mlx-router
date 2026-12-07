@@ -65,7 +65,7 @@
         <button type="submit" class="btn btn-primary">Save key</button>
         <button type="button" class="btn btn-ghost" id="key-clear">Clear</button>
         <button type="button" class="btn btn-ghost" id="key-cancel">Close</button>
-        <span class="meta">Stored in sessionStorage (or tab memory if storage is blocked).</span>
+        <span class="meta">Stored in localStorage (falls back to sessionStorage / tab memory if blocked).</span>
       </form>
     </section>
 
@@ -163,7 +163,7 @@
               <div class="panel-sub mono" id="req-router-meta">Waiting for /requests.json…</div>
             </div>
             <div class="card-actions">
-              <button type="button" class="btn btn-ghost" id="req-key-prompt-btn" hidden>Enter API Key</button>
+              <button type="button" class="btn btn-primary" id="req-key-prompt-btn" hidden>Add API key</button>
             </div>
           </div>
           <div id="req-auth-notice" class="notice" hidden></div>

@@ -64,6 +64,7 @@ const CLUSTER_KEYS: &[&str] = &[
     "layout_dir",
     "internal_key_file",
     "cache_transfer_key_file",
+    "backend_api_key_file",
     "members",
     "node_addrs",
     "rdma_links",
@@ -294,6 +295,7 @@ pub fn default_config() -> AppConfig {
             layout_dir: "~/bench/layout".to_string(),
             internal_key_file: None,
             cache_transfer_key_file: None,
+            backend_api_key_file: None,
             members: default_members,
             node_addrs: default_node_addrs,
             rdma_links: default_rdma_links,
@@ -853,6 +855,10 @@ fn validate_cluster(
             cluster.cache_transfer_key_file =
                 require_optional_nonempty_str(v, "cluster.cache_transfer_key_file")?;
         }
+        if let Some(v) = obj.get("backend_api_key_file") {
+            cluster.backend_api_key_file =
+                require_optional_nonempty_str(v, "cluster.backend_api_key_file")?;
+        }
         if let Some(v) = obj.get("members") {
             if !v.is_null() {
                 members_overridden = true;
@@ -1144,19 +1150,32 @@ where
 
 /// Resolve and validate `cluster.cache_transfer_key_file` (trimmed UTF-8 secret, failing if unreadable or empty).
 pub fn resolve_cache_transfer_key(cfg: &AppConfig) -> Result<Option<String>, ConfigError> {
-    let Some(ref key_file) = cfg.cluster.cache_transfer_key_file else {
+    resolve_optional_cluster_key_file(
+        cfg.cluster.cache_transfer_key_file.as_deref(),
+        "cluster.cache_transfer_key_file",
+    )
+}
+
+/// Resolve and validate `cluster.backend_api_key_file` (trimmed UTF-8 backend serving credential, failing if unreadable or empty).
+pub fn resolve_backend_api_key(cfg: &AppConfig) -> Result<Option<String>, ConfigError> {
+    resolve_optional_cluster_key_file(
+        cfg.cluster.backend_api_key_file.as_deref(),
+        "cluster.backend_api_key_file",
+    )
+}
+
+fn resolve_optional_cluster_key_file(
+    key_file: Option<&str>,
+    field: &str,
+) -> Result<Option<String>, ConfigError> {
+    let Some(key_file) = key_file else {
         return Ok(None);
     };
-    let val = read_secret_file(Some(key_file.as_str())).map_err(|e| {
-        ConfigError(format!(
-            "cannot read cluster.cache_transfer_key_file {key_file:?}: {e}"
-        ))
-    })?;
+    let val = read_secret_file(Some(key_file))
+        .map_err(|e| ConfigError(format!("cannot read {field} {key_file:?}: {e}")))?;
     match val.filter(|s| !s.is_empty()) {
         Some(secret) => Ok(Some(secret)),
-        None => Err(ConfigError(format!(
-            "cluster.cache_transfer_key_file {key_file:?} is empty"
-        ))),
+        None => Err(ConfigError(format!("{field} {key_file:?} is empty"))),
     }
 }
 

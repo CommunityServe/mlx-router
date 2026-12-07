@@ -237,8 +237,9 @@ Full configuration schema with defaults (from [`src/config.rs`](src/config.rs)):
   "cluster": {
     "enabled": false,
     "layout_dir": "~/.mlx-router/layout",
-    "internal_key_file": "~/.mlx-router/internal_key",
-    "cache_transfer_key_file": "~/.mlx-router/cache_transfer_key",
+    "internal_key_file": null,
+    "cache_transfer_key_file": null,
+    "backend_api_key_file": null,
     "members": null,
     "node_addrs": {
       "studio1": "127.0.0.1",

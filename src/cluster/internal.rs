@@ -143,6 +143,9 @@ impl InternalApi for InternalClient {
         payload: Option<&Value>,
         timeout: Duration,
     ) -> (u16, Option<Value>, Option<String>) {
+        if backend.scheme != "http" {
+            return (0, None, Some(format!("unsupported scheme: {}", backend.scheme)));
+        }
         let Some(secret) = self.current_key() else {
             return (401, None, None);
         };

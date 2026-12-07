@@ -359,6 +359,13 @@ h1 {
   color: var(--warn);
 }
 
+.banner-action {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+
 .key-drawer {
   padding: 12px 16px;
 }
@@ -1705,6 +1712,13 @@ td.tail pre {
   padding: 28px 16px;
   text-align: center;
   color: var(--muted);
+}
+
+.empty-state-auth {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
 }
 
 .empty-state h2 {

@@ -30,6 +30,7 @@
   let lastBackends = null;
   let lastRequests = null;
   let lastDisplay = null;
+  let lastClusterSampleKey = null;
   let frameTick = 0;
 
   const openTails = new Map();
@@ -51,17 +52,46 @@
 
   function safeGetStorage(slot) {
     try {
-      return window.sessionStorage.getItem(slot);
+      if (window.localStorage) {
+        const v = window.localStorage.getItem(slot);
+        if (v != null) return v;
+      }
+    } catch (e) {
+      /* localStorage unavailable; try sessionStorage */
+    }
+    try {
+      const sv = window.sessionStorage.getItem(slot);
+      if (sv != null) {
+        try {
+          if (window.localStorage) window.localStorage.setItem(slot, sv);
+        } catch (e2) {
+          /* ignore migration error */
+        }
+      }
+      return sv;
     } catch (e) {
       return null;
     }
   }
 
   function safeSetStorage(slot, value) {
+    let wroteLocal = false;
+    try {
+      if (window.localStorage) {
+        if (value == null || value === "") {
+          window.localStorage.removeItem(slot);
+        } else {
+          window.localStorage.setItem(slot, value);
+        }
+        wroteLocal = true;
+      }
+    } catch (e) {
+      /* localStorage unavailable; fall back to sessionStorage */
+    }
     try {
       if (value == null || value === "") {
         window.sessionStorage.removeItem(slot);
-      } else {
+      } else if (!wroteLocal) {
         window.sessionStorage.setItem(slot, value);
       }
     } catch (e) {
@@ -149,13 +179,23 @@
     return node;
   }
 
-  function setBanner(source, message, level) {
+  function setBanner(source, message, level, action) {
     if (!message) {
       sourceErrors.delete(source);
     } else {
-      sourceErrors.set(source, { message, level: level || "error" });
+      sourceErrors.set(source, { message, level: level || "error", action: action || null });
     }
     renderBanners();
+  }
+
+  function makeAddKeyButton(label) {
+    const btn = el("button", {
+      type: "button",
+      className: "btn btn-primary banner-action",
+      textContent: label || "Add API key",
+    });
+    btn.addEventListener("click", () => showKeyDrawer(true));
+    return btn;
   }
 
   function renderBanners() {
@@ -164,11 +204,11 @@
     const nodes = [];
     for (const [src, info] of sourceErrors.entries()) {
       const cls = info.level === "warn" ? "banner warn" : "banner";
-      nodes.push(
-        el("div", { className: cls }, [
-          el("span", { textContent: src + ": " + info.message }),
-        ])
-      );
+      const children = [el("span", { textContent: src + ": " + info.message })];
+      if (info.action === "key") {
+        children.push(makeAddKeyButton(loadKey() ? "Update API key" : "Add API key"));
+      }
+      nodes.push(el("div", { className: cls }, children));
     }
     wrap.replaceChildren(...nodes);
   }
@@ -638,36 +678,69 @@
     }
   }
 
-  function drawMeshCanvas(canvas, nodeNames, leader, lastTx, borrowedSet, drainingSet, tp4Active) {
+  function drawMeshCanvas(canvas, nodeNames, leader, lastTx, borrowedSet, drainingSet, tp4Active, rdmaEdges, rdmaLinkCount) {
     const view = setupCanvas(canvas, 0, 170);
     if (!view) return;
     const { ctx, width, height } = view;
     ctx.clearRect(0, 0, width, height);
 
-    const names = nodeNames.length ? nodeNames.slice(0, 4) : ["S1", "S2", "S3", "S4"];
-    const coords = [
-      [width * 0.20, height * 0.26],
-      [width * 0.80, height * 0.26],
-      [width * 0.20, height * 0.74],
-      [width * 0.80, height * 0.74],
-    ];
+    const names = Array.isArray(nodeNames) && nodeNames.length ? nodeNames.slice() : [];
+    if (!names.length) {
+      ctx.fillStyle = "#859089";
+      ctx.font = "11px ui-monospace, monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("no cluster nodes", width / 2, height / 2);
+      return;
+    }
+
+    const coords = [];
+    if (names.length === 1) {
+      coords.push([width * 0.50, height * 0.50]);
+    } else if (names.length === 2) {
+      coords.push([width * 0.24, height * 0.50], [width * 0.76, height * 0.50]);
+    } else if (names.length <= 4) {
+      const grid = [
+        [width * 0.20, height * 0.26],
+        [width * 0.80, height * 0.26],
+        [width * 0.20, height * 0.74],
+        [width * 0.80, height * 0.74],
+      ];
+      for (let i = 0; i < names.length; i += 1) coords.push(grid[i]);
+    } else {
+      const rx = width * 0.36;
+      const ry = height * 0.34;
+      for (let i = 0; i < names.length; i += 1) {
+        const ang = -Math.PI / 2 + (i * Math.PI * 2) / names.length;
+        coords.push([width * 0.50 + Math.cos(ang) * rx, height * 0.50 + Math.sin(ang) * ry]);
+      }
+    }
+
     const pos = new Map();
     for (let i = 0; i < names.length; i += 1) {
       pos.set(names[i], coords[i]);
     }
 
-    // Draw all K_n mesh edges
-    for (let i = 0; i < names.length; i += 1) {
-      for (let j = i + 1; j < names.length; j += 1) {
-        const a = coords[i];
-        const b = coords[j];
-        ctx.strokeStyle = tp4Active ? "rgba(0, 225, 120, 0.45)" : "#2f3632";
-        ctx.lineWidth = tp4Active ? 2 : 1.4;
-        ctx.beginPath();
-        ctx.moveTo(a[0], a[1]);
-        ctx.lineTo(b[0], b[1]);
-        ctx.stroke();
+    // Draw only explicitly configured RDMA mesh edges (never invent edges from node count)
+    const edgesToDraw = [];
+    if (Array.isArray(rdmaEdges) && rdmaEdges.length > 0) {
+      for (const pair of rdmaEdges) {
+        if (!pair) continue;
+        const aName = pair[0];
+        const bName = pair[1];
+        if (aName && bName && aName !== bName && pos.has(aName) && pos.has(bName)) {
+          edgesToDraw.push([pos.get(aName), pos.get(bName)]);
+        }
       }
+    }
+
+    for (const [a, b] of edgesToDraw) {
+      ctx.strokeStyle = tp4Active ? "rgba(0, 225, 120, 0.45)" : "#2f3632";
+      ctx.lineWidth = tp4Active ? 2 : 1.4;
+      ctx.beginPath();
+      ctx.moveTo(a[0], a[1]);
+      ctx.lineTo(b[0], b[1]);
+      ctx.stroke();
     }
 
     // Highlight active/last transfer edge
@@ -833,7 +906,7 @@
     return el("div", { className: "seg-meter" }, cells);
   }
 
-  function renderTelemetryStrip() {
+  function renderTelemetryStrip(recordSample) {
     const strip = document.getElementById("overview-telemetry-strip");
     const kpisWrap = document.getElementById("overview-cluster-kpis");
     if (!kpisWrap) return;
@@ -845,43 +918,95 @@
     const bNames = Object.keys(backends).sort();
     const dispNodes = hasDisplay ? lastDisplay.nodes : [];
 
-    let gpuSum = 0, gpuN = 0;
-    let cpuSum = 0, cpuN = 0;
-    let memUsed = 0, memTot = 0, memPctSum = 0, memPctN = 0;
-    let wattsSum = 0, wattsN = 0, tempSum = 0, tempN = 0;
+    // Deduplicate host-level measurements/capacities by box so multiple backends on one host are never multiplied
+    const hosts = new Map();
     let decSum = 0, preSum = 0;
     let activeNodes = 0, prefillNodes = 0;
-    let cpuCoresTot = 0, gpuCoresTot = 0;
-    const chips = new Set();
+    const countedDispDecHosts = new Set();
 
     for (const name of bNames) {
       const b = backends[name] || {};
       const l = b.latest || {};
-      const dn = findDisplayNode(name, b.box);
-      const gpu = dn && dn.gpu != null ? dn.gpu : l.gpu_pct;
-      if (gpu != null && Number.isFinite(gpu)) { gpuSum += gpu; gpuN += 1; }
-      if (dn && dn.cpu != null && Number.isFinite(dn.cpu)) { cpuSum += dn.cpu; cpuN += 1; }
-      if (l.memory_gb != null && Number.isFinite(l.memory_gb)) memUsed += l.memory_gb;
-      if (b.mem_total_gb != null && Number.isFinite(b.mem_total_gb)) memTot += b.mem_total_gb;
-      const mPct = dn && dn.mem != null ? dn.mem : (l.memory_gb != null && b.mem_total_gb ? (100 * l.memory_gb / b.mem_total_gb) : null);
-      if (mPct != null && Number.isFinite(mPct)) { memPctSum += mPct; memPctN += 1; }
-      if (dn && dn.watts != null && Number.isFinite(dn.watts)) { wattsSum += dn.watts; wattsN += 1; }
-      if (dn && dn.temp != null && Number.isFinite(dn.temp)) { tempSum += dn.temp; tempN += 1; }
+      const hostKey = b.box || name;
+      let h = hosts.get(hostKey);
+      if (!h) {
+        const dn = findDisplayNode(name, b.box);
+        h = {
+          dn,
+          gpu: dn && dn.gpu != null && Number.isFinite(dn.gpu) ? dn.gpu : null,
+          cpu: dn && dn.cpu != null && Number.isFinite(dn.cpu) ? dn.cpu : null,
+          watts: dn && dn.watts != null && Number.isFinite(dn.watts) ? dn.watts : null,
+          temp: dn && dn.temp != null && Number.isFinite(dn.temp) ? dn.temp : null,
+          dispMemPct: dn && dn.mem != null && Number.isFinite(dn.mem) ? dn.mem : null,
+          memUsed: 0,
+          hasMemUsed: false,
+          memCap: null,
+          cpuCores: null,
+          gpuCores: null,
+          chip: null,
+        };
+        hosts.set(hostKey, h);
+      }
+      if (h.gpu == null && l.gpu_pct != null && Number.isFinite(l.gpu_pct)) h.gpu = l.gpu_pct;
+      if (l.memory_gb != null && Number.isFinite(l.memory_gb)) {
+        h.memUsed += l.memory_gb;
+        h.hasMemUsed = true;
+      }
+      if (h.memCap == null && b.mem_total_gb != null && Number.isFinite(b.mem_total_gb) && b.mem_total_gb > 0) {
+        h.memCap = b.mem_total_gb;
+      }
+      if (h.cpuCores == null && b.cpu_cores) h.cpuCores = b.cpu_cores;
+      if (h.gpuCores == null && b.gpu_cores) h.gpuCores = b.gpu_cores;
+      if (h.chip == null && b.chip) h.chip = b.chip;
+
+      const dn = h.dn;
       const isTpFollower = dn && dn.tp != null;
-      const dec = dn && dn.dec != null ? dn.dec : l.decode_tps;
-      const pre = dn && dn.pre != null ? dn.pre : l.prefill_tps;
+      let dec = l.decode_tps;
+      let pre = l.prefill_tps;
+      if ((dec == null || pre == null) && dn && !countedDispDecHosts.has(hostKey)) {
+        countedDispDecHosts.add(hostKey);
+        if (dec == null && dn.dec != null) dec = dn.dec;
+        if (pre == null && dn.pre != null) pre = dn.pre;
+      }
       if (!isTpFollower) {
         if (dec != null && Number.isFinite(dec)) decSum += dec;
         if (pre != null && Number.isFinite(pre)) preSum += pre;
       }
       if ((l.running || 0) > 0 || (dec || 0) > 0.5) activeNodes += 1;
       if ((l.prefilling || 0) > 0 || (pre || 0) > 50) prefillNodes += 1;
-      if (b.cpu_cores) cpuCoresTot += b.cpu_cores;
-      if (b.gpu_cores) gpuCoresTot += b.gpu_cores;
-      if (b.chip) chips.add(b.chip);
     }
 
-    if (!bNames.length && dispNodes.length) {
+    let gpuSum = 0, gpuN = 0;
+    let cpuSum = 0, cpuN = 0;
+    let memMatchedUsed = 0, memMatchedCap = 0, memAnyUsed = 0;
+    let memPctSum = 0, memPctN = 0;
+    let wattsSum = 0, wattsN = 0, tempSum = 0, tempN = 0;
+    let cpuCoresTot = 0, gpuCoresTot = 0;
+    const chips = new Set();
+
+    if (hosts.size > 0) {
+      for (const h of hosts.values()) {
+        if (h.gpu != null) { gpuSum += h.gpu; gpuN += 1; }
+        if (h.cpu != null) { cpuSum += h.cpu; cpuN += 1; }
+        if (h.watts != null) { wattsSum += h.watts; wattsN += 1; }
+        if (h.temp != null) { tempSum += h.temp; tempN += 1; }
+        if (h.cpuCores) cpuCoresTot += h.cpuCores;
+        if (h.gpuCores) gpuCoresTot += h.gpuCores;
+        if (h.chip) chips.add(h.chip);
+        if (h.hasMemUsed) memAnyUsed += h.memUsed;
+        if (h.hasMemUsed && h.memCap != null) {
+          memMatchedUsed += h.memUsed;
+          memMatchedCap += h.memCap;
+        }
+        const hostPct = h.dispMemPct != null
+          ? h.dispMemPct
+          : (h.hasMemUsed && h.memCap != null ? Math.min(100, (100 * h.memUsed) / h.memCap) : null);
+        if (hostPct != null && Number.isFinite(hostPct)) {
+          memPctSum += hostPct;
+          memPctN += 1;
+        }
+      }
+    } else if (dispNodes.length) {
       for (const dn of dispNodes) {
         if (dn.gpu != null) { gpuSum += dn.gpu; gpuN += 1; }
         if (dn.cpu != null) { cpuSum += dn.cpu; cpuN += 1; }
@@ -895,19 +1020,32 @@
 
     const avgGpu = gpuN ? gpuSum / gpuN : null;
     const avgCpu = cpuN ? cpuSum / cpuN : null;
-    const avgMem = memTot > 0 ? Math.min(100, (100 * memUsed) / memTot) : (memPctN ? memPctSum / memPctN : null);
+    const avgMem = memMatchedCap > 0
+      ? Math.min(100, (100 * memMatchedUsed) / memMatchedCap)
+      : (memPctN ? memPctSum / memPctN : null);
     const avgTemp = tempN ? tempSum / tempN : null;
 
-    pushHist(clusterHist.gpu, avgGpu);
-    pushHist(clusterHist.cpu, avgCpu);
-    pushHist(clusterHist.mem, avgMem);
-    pushHist(clusterHist.watts, wattsN ? wattsSum : null);
-    pushHist(clusterHist.dec, decSum);
-    pushHist(clusterHist.pre, preSum);
+    if (recordSample) {
+      const obsKey = lastBackends && lastBackends.now != null
+        ? "b:" + String(lastBackends.now)
+        : (dispNodes.length ? "d:" + dispNodes.map((n) => [n.name, n.age, n.gpu, n.dec].join(",")).join(";") : null);
+      if (obsKey && obsKey !== lastClusterSampleKey) {
+        lastClusterSampleKey = obsKey;
+        pushHist(clusterHist.gpu, avgGpu);
+        pushHist(clusterHist.cpu, avgCpu);
+        pushHist(clusterHist.mem, avgMem);
+        pushHist(clusterHist.watts, wattsN ? wattsSum : null);
+        pushHist(clusterHist.dec, decSum);
+        pushHist(clusterHist.pre, preSum);
+      }
+    }
 
-    const chipSub = chips.size === 1 ? bNames.length + "× " + Array.from(chips)[0] : (bNames.length ? bNames.length + " nodes" : "—");
+    const hostCount = hosts.size || dispNodes.length;
+    const chipSub = chips.size === 1 ? hostCount + "× " + Array.from(chips)[0] : (hostCount ? hostCount + " nodes" : "—");
     const coreSub = cpuCoresTot || gpuCoresTot ? (cpuCoresTot + "c / " + gpuCoresTot + "g") : (cpuN ? "host avg" : "agent off");
-    const memSub = memTot > 0 ? (Math.round(memUsed) + " / " + Math.round(memTot) + " GB") : (memUsed > 0 ? Math.round(memUsed) + " GB" : "—");
+    const memSub = memMatchedCap > 0
+      ? (Math.round(memMatchedUsed) + " / " + Math.round(memMatchedCap) + " GB")
+      : (memAnyUsed > 0 ? Math.round(memAnyUsed) + " GB" : "—");
     const pwrSub = avgTemp != null ? ("avg " + avgTemp.toFixed(1) + "°C") : "agent off";
 
     const specs = [
@@ -1008,13 +1146,12 @@
     const backends = (lastBackends && lastBackends.backends) || {};
     const names = Array.from(new Set([...Object.keys(groups), ...Object.keys(backends)])).sort();
 
-    // Exception-only header anomaly pill (Carbon #7)
+    // Exception-only header anomaly pill (Carbon #7: router health only, never sampler failures)
     const anomalyEl = document.getElementById("header-anomaly");
     if (anomalyEl) {
       const downNames = names.filter((n) => {
         const g = groups[n] || {};
-        const b = backends[n] || {};
-        return g.down || g.state === "down" || (lastBackends && b.ok === false);
+        return Boolean(g.down || g.state === "down");
       });
       if (downNames.length > 0) {
         anomalyEl.textContent = (names.length - downNames.length) + "/" + names.length + " · " + downNames.join(", ") + " down";
@@ -1055,7 +1192,8 @@
       const boxName = b.box || g.box || name;
       const dn = findDisplayNode(name, boxName);
 
-      const isDown = Boolean(g.down || g.state === "down" || (lastBackends && b.ok === false));
+      const isDown = Boolean(g.down || g.state === "down");
+      const samplerDown = Boolean(!isDown && lastBackends && Object.prototype.hasOwnProperty.call(backends, name) && b.ok === false);
       const dec = dn && dn.dec != null ? dn.dec : l.decode_tps;
       const pre = dn && dn.pre != null ? dn.pre : l.prefill_tps;
       const running = l.running != null ? l.running : (g.inflight || 0);
@@ -1136,6 +1274,8 @@
       }
       if (isDown) {
         headBadges.push(el("span", { className: "badge st-err", textContent: "DOWN" }));
+      } else if (samplerDown) {
+        headBadges.push(el("span", { className: "badge st-warn", title: b.note || "Metrics sampler unavailable", textContent: "metrics off" }));
       }
 
       const cardCls = "node-card" + (isDown ? " is-down" : !isActive ? " is-idle" : "");
@@ -1366,7 +1506,32 @@
     const rdmaPct = totalTx > 0 ? Math.round((rdmaCount / totalTx) * 100) : 100;
 
     const meshCanvas = el("canvas", { className: "mesh-canvas", height: "170" });
-    const nodeNames = Object.keys((d && d.groups) || {}).sort();
+    const groupsObj = (d && d.groups) || {};
+    const nodeNames = Object.keys(groupsObj).sort();
+    const boxToNode = new Map();
+    for (const nm of nodeNames) {
+      boxToNode.set(nm, nm);
+      const bx = groupsObj[nm] && groupsObj[nm].box;
+      if (bx) boxToNode.set(String(bx), nm);
+    }
+    const rawPairs = Array.isArray(cl.rdma_pairs)
+      ? cl.rdma_pairs
+      : (Array.isArray(rdmaLinksRaw) ? rdmaLinksRaw : null);
+    let resolvedEdges = null;
+    if (rawPairs) {
+      resolvedEdges = [];
+      for (const item of rawPairs) {
+        let a = null, b = null;
+        if (Array.isArray(item) && item.length >= 2) {
+          a = boxToNode.get(String(item[0])) || String(item[0]);
+          b = boxToNode.get(String(item[1])) || String(item[1]);
+        } else if (item && typeof item === "object" && item.a && item.b) {
+          a = boxToNode.get(String(item.a)) || String(item.a);
+          b = boxToNode.get(String(item.b)) || String(item.b);
+        }
+        if (a && b) resolvedEdges.push([a, b]);
+      }
+    }
 
     // Hardware TP1 <-> TP4 rocker + proportional phase bar + quiet inline summary (Carbon #4)
     const controlsCol = el("div", { className: "mesh-controls" }, [
@@ -1411,7 +1576,7 @@
         ])
       );
       if (activeTab === "overview") {
-        requestAnimationFrame(() => drawMeshCanvas(meshCanvas, nodeNames, leader, lastTx, borrowedSet, drainingSet, isTp4));
+        requestAnimationFrame(() => drawMeshCanvas(meshCanvas, nodeNames, leader, lastTx, borrowedSet, drainingSet, isTp4, resolvedEdges, rdmaLinks));
       }
     }
 
@@ -1534,7 +1699,7 @@
     renderWhiskers(wins);
     renderClusterStrip(d);
     renderOverviewNodes();
-    renderTelemetryStrip();
+    renderTelemetryStrip(false);
   }
 
   function renderOverviewRequests(d) {
@@ -1585,6 +1750,7 @@
 
     // Completed rows collapsed into 1-line trace strips (Carbon #1 + #7 exception-only badging)
     const maxRecent = Math.max(5, 10 - inflight.length);
+    const seenOvTails = new Set();
     for (const r of recent.slice(0, maxRecent)) {
       const pathStr = String(r.path || "");
       const isAnth = pathStr.indexOf("messages") !== -1;
@@ -1625,17 +1791,23 @@
       ]);
 
       if (r.prompt_tail) {
-        rows.push(
-          el("div", { className: "trace-row is-compact" }, [
-            el("details", { className: "trace-details" }, [
-              el("summary", null, line),
-              el("pre", { textContent: String(r.prompt_tail) }),
-            ]),
-          ])
-        );
+        const tailKey = "ov:" + String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"));
+        seenOvTails.add(tailKey);
+        const det = el("details", { className: "trace-details", dataset: { tail: tailKey }, open: openTails.get(tailKey) === true }, [
+          el("summary", null, line),
+          el("pre", { textContent: String(r.prompt_tail) }),
+        ]);
+        det.addEventListener("toggle", () => {
+          if (det.open) openTails.set(tailKey, true);
+          else openTails.delete(tailKey);
+        });
+        rows.push(el("div", { className: "trace-row is-compact" }, [det]));
       } else {
         rows.push(el("div", { className: "trace-row is-compact" }, line));
       }
+    }
+    for (const k of Array.from(openTails.keys())) {
+      if (k.startsWith("ov:") && !seenOvTails.has(k)) openTails.delete(k);
     }
 
     // Surface up to 1 recent direct bypass anomaly row
@@ -1798,7 +1970,7 @@
     }
 
     renderOverviewNodes();
-    renderTelemetryStrip();
+    renderTelemetryStrip(true);
   }
 
   function drawBackendCharts(name, series, cSpeed, cQueue, cGpu, cMem) {
@@ -2093,7 +2265,7 @@
       );
     }
 
-    renderTelemetryStrip();
+    renderTelemetryStrip(!(lastBackends && lastBackends.now != null));
     renderOverviewNodes();
   }
 
@@ -2163,7 +2335,7 @@
     const activeWrap = document.getElementById("display-active");
     if (disabledCard) disabledCard.hidden = false;
     if (activeWrap) activeWrap.hidden = true;
-    renderTelemetryStrip();
+    renderTelemetryStrip(false);
   }
 
   async function fetchJson(url, options) {
@@ -2182,6 +2354,10 @@
     busy.stats = true;
     try {
       const res = await fetchJson(ROUTES.stats);
+      if (res.status === 401) {
+        setBanner("stats", "Router API key required for /stats.json (401)", "warn", "key");
+        return;
+      }
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
       setBanner("stats", null);
@@ -2198,6 +2374,10 @@
     busy.backends = true;
     try {
       const res = await fetchJson(ROUTES.backends);
+      if (res.status === 401) {
+        setBanner("backends", "Router API key required for /backends.json (401)", "warn", "key");
+        return;
+      }
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
       setBanner("backends", null);
@@ -2219,17 +2399,26 @@
       const usedKey = loadKey();
       const res = await fetchJson(ROUTES.requests, { headers: authHeaders() });
       if (res.status === 401) {
-        if (usedKey && loadKey() === usedKey) saveKey(null);
         const msg = usedKey ? "Invalid router API key (401)" : "Router API key required to view request feed (401)";
         if (notice) {
           notice.textContent = msg;
           notice.hidden = false;
         }
-        if (promptBtn) promptBtn.hidden = false;
+        if (promptBtn) {
+          promptBtn.textContent = usedKey ? "Update API key" : "Add API key";
+          promptBtn.hidden = false;
+        }
         if (meta) meta.textContent = msg;
         const ovWrap = document.getElementById("overview-req-stream");
-        if (ovWrap) ovWrap.replaceChildren(el("div", { className: "empty-state", textContent: msg }));
-        setBanner("requests", msg, "warn");
+        if (ovWrap) {
+          ovWrap.replaceChildren(
+            el("div", { className: "empty-state empty-state-auth" }, [
+              el("div", { textContent: msg }),
+              makeAddKeyButton(usedKey ? "Update API key" : "Add API key"),
+            ])
+          );
+        }
+        setBanner("requests", msg, "warn", "key");
         return;
       }
       if (!res.ok) throw new Error("HTTP " + res.status);
@@ -2256,6 +2445,10 @@
         renderDisplayDisabled();
         return;
       }
+      if (res.status === 401) {
+        setBanner("display", "API key required to view display status (401)", "warn", "key");
+        return;
+      }
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
       setBanner("display", null);
@@ -2275,7 +2468,7 @@
         body: JSON.stringify({ layout }),
       });
       if (res.status === 401) {
-        setBanner("display", "API key required to select display layout (401)", "warn");
+        setBanner("display", "API key required to select display layout (401)", "warn", "key");
         showKeyDrawer(true);
         return;
       }
@@ -2298,7 +2491,7 @@
         body: JSON.stringify({ enabled: !currentlyEnabled }),
       });
       if (res.status === 401) {
-        setBanner("display", "API key required to toggle mirror (401)", "warn");
+        setBanner("display", "API key required to toggle mirror (401)", "warn", "key");
         showKeyDrawer(true);
         return;
       }
@@ -2317,7 +2510,7 @@
         drawSeriesBars(document.getElementById("overview-cluster-canvas"), (lastStats.total || {}).series_1h, 140);
         renderClusterStrip(lastStats);
       }
-      renderTelemetryStrip();
+      renderTelemetryStrip(false);
       renderOverviewNodes();
     }
     if (activeTab === "backends" && lastBackends) {
