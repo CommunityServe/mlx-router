@@ -1259,10 +1259,7 @@ async fn handle_request_with_stream(
         0
     };
 
-    let prev_sid_active = match (is_chat, key.as_deref(), session_id.as_deref()) {
-        (true, Some(k), Some(sid)) => state.router.session_last_active(k, sid),
-        _ => None,
-    };
+    let mut branch_lease: Option<crate::router::BranchLease> = None;
 
     let t0 = state.router.now();
     let mut skip: HashSet<String> = HashSet::new();
@@ -1331,10 +1328,10 @@ async fn handle_request_with_stream(
                     .router
                     .restore_after_all_refused(key.as_deref(), sticky_prev.as_ref().map(|b| b.name.as_str()));
                 if is_chat {
-                    state.router.restore_session_active(
+                    state.router.rollback_branch_active(
                         key.as_deref(),
                         session_id.as_deref(),
-                        prev_sid_active,
+                        branch_lease,
                     );
                 }
                 state.router.proxied(&rb.name);
@@ -1742,9 +1739,10 @@ async fn handle_request_with_stream(
         };
 
         if let (Some(k), true) = (key.as_deref(), is_chat) {
-            state
+            let lease = state
                 .router
                 .tag_sent(k, session_id.as_deref().unwrap_or(k));
+            branch_lease = Some(crate::router::BranchLease::chain(branch_lease, lease));
         }
 
         // Wait for upstream response headers with read_timeout, cancelling immediately if client disconnects.

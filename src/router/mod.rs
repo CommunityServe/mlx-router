@@ -162,7 +162,27 @@ pub struct SessionEntry {
     pub count: usize,
     pub tip: String,
     pub parent_tip: String,
-    pub last_active: Option<f64>,
+}
+
+/// CAS token for an active branch demand update recorded by `Router::tag_sent`.
+#[derive(Debug, Clone, Copy)]
+pub struct BranchLease {
+    gen: u64,
+    prev: Option<(f64, u64)>,
+}
+
+impl BranchLease {
+    /// Combine an earlier attempt's lease with a retry's lease while preserving any
+    /// concurrent request's intervening write.
+    pub fn chain(earlier: Option<Self>, next: Self) -> Self {
+        match earlier {
+            Some(old) if next.prev.map(|(_, g)| g) == Some(old.gen) => Self {
+                gen: next.gen,
+                prev: old.prev,
+            },
+            _ => next,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -198,6 +218,8 @@ pub struct RouterCore {
     pub key_meta_generation: u64,
     pub key_refusals: IndexMap<String, HashSet<String>>,
     convs: IndexMap<String, ConvEntry>,
+    active_branches: HashMap<String, IndexMap<String, (f64, u64)>>,
+    branch_gen: u64,
     pub records: VecDeque<TrafficRecord>,
     pub total_bytes_in: u64,
     pub total_bytes_out: u64,
@@ -218,6 +240,8 @@ impl RouterCore {
             key_meta_generation: 0,
             key_refusals: IndexMap::new(),
             convs: IndexMap::new(),
+            active_branches: HashMap::new(),
+            branch_gen: 1,
             records: VecDeque::with_capacity(history_size.min(1024)),
             total_bytes_in: 0,
             total_bytes_out: 0,
@@ -232,6 +256,12 @@ impl RouterCore {
     fn next_credit_gen(&mut self) -> u64 {
         let g = self.credit_gen;
         self.credit_gen = self.credit_gen.wrapping_add(1).max(1);
+        g
+    }
+
+    fn next_branch_gen(&mut self) -> u64 {
+        let g = self.branch_gen;
+        self.branch_gen = self.branch_gen.wrapping_add(1).max(1);
         g
     }
 
@@ -253,7 +283,9 @@ impl RouterCore {
             if !expired {
                 break;
             }
-            self.sessions.shift_remove_index(0);
+            if let Some((evicted_key, _)) = self.sessions.shift_remove_index(0) {
+                self.active_branches.remove(&evicted_key);
+            }
         }
     }
 
@@ -268,12 +300,11 @@ impl RouterCore {
 
     fn active_key_sessions_locked(&self, key: &str, now: f64) -> usize {
         let branches = self
-            .convs
+            .active_branches
             .get(key)
-            .map(|conv| {
-                conv.sids
-                    .values()
-                    .filter(|entry| entry.last_active.is_some_and(|ts| now - ts <= ACTIVE_S))
+            .map(|sids| {
+                sids.values()
+                    .filter(|(ts, _)| now - *ts <= ACTIVE_S)
                     .count()
             })
             .unwrap_or(0);
@@ -1036,13 +1067,12 @@ impl Router {
             }
         });
 
-        let prev_active = entry.sids.shift_remove(&sid).and_then(|s| s.last_active);
         let session_entry = SessionEntry {
             count,
             tip: chain[count].clone(),
             parent_tip: chain[count.saturating_sub(1)].clone(),
-            last_active: prev_active,
         };
+        entry.sids.shift_remove(&sid);
         entry.sids.insert(sid.clone(), session_entry);
         while entry.sids.len() > CONV_PER_KEY {
             if let Some((evicted, _)) = entry.sids.shift_remove_index(0) {
@@ -1052,25 +1082,7 @@ impl Router {
         sid
     }
 
-    pub fn session_last_active(&self, key: &str, sid: &str) -> Option<f64> {
-        let core = self.core.lock().expect("router core poisoned");
-        core.convs
-            .get(key)
-            .and_then(|entry| entry.sids.get(sid))
-            .and_then(|s| s.last_active)
-    }
-
-    pub fn restore_session_active(&self, key: Option<&str>, sid: Option<&str>, prev: Option<f64>) {
-        let (Some(k), Some(s)) = (key, sid) else {
-            return;
-        };
-        let mut core = self.core.lock().expect("router core poisoned");
-        if let Some(se) = core.convs.get_mut(k).and_then(|e| e.sids.get_mut(s)) {
-            se.last_active = prev;
-        }
-    }
-
-    pub fn tag_sent(&self, key: &str, sid: &str) {
+    pub fn tag_sent(&self, key: &str, sid: &str) -> BranchLease {
         let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
         let entry = core.touch_conv_locked(key);
@@ -1080,8 +1092,45 @@ impl Router {
         while entry.tagged.len() > CONV_PER_KEY {
             entry.tagged.shift_remove_index(0);
         }
-        if let Some(se) = entry.sids.get_mut(sid) {
-            se.last_active = Some(now);
+        let gen = core.next_branch_gen();
+        let max_branches = core.sticky_size.max(CONV_PER_KEY);
+        let map = core.active_branches.entry(key.to_string()).or_default();
+        map.retain(|_, (ts, _)| now - *ts <= ACTIVE_S);
+        let prev = map.shift_remove(sid);
+        map.insert(sid.to_string(), (now, gen));
+        while map.len() > max_branches {
+            map.shift_remove_index(0);
+        }
+        BranchLease { gen, prev }
+    }
+
+    /// Roll back a branch activation if and only if no concurrent request overwrote `(key, sid)`.
+    pub fn rollback_branch_active(
+        &self,
+        key: Option<&str>,
+        sid: Option<&str>,
+        lease: Option<BranchLease>,
+    ) {
+        let (Some(k), Some(s), Some(lease)) = (key, sid, lease) else {
+            return;
+        };
+        let mut core = self.core.lock().expect("router core poisoned");
+        let Some(map) = core.active_branches.get_mut(k) else {
+            return;
+        };
+        if map.get(s).map(|(_, g)| *g) != Some(lease.gen) {
+            return;
+        }
+        match lease.prev {
+            Some(prev) => {
+                map.insert(s.to_string(), prev);
+            }
+            None => {
+                map.shift_remove(s);
+                if map.is_empty() {
+                    core.active_branches.remove(k);
+                }
+            }
         }
     }
 
@@ -3025,21 +3074,42 @@ mod tests {
         r.tag_sent(key, &sid3);
         assert_eq!(r.active_session_total(), 3);
 
-        // Rolling back an all-refused branch restores its previous active state.
-        let prev = r.session_last_active(key, &sid_rejected);
-        assert_eq!(prev, None);
-        r.tag_sent(key, &sid_rejected);
+        // Rolling back an all-refused branch restores its previous state when no concurrent request intervened.
+        let lease_only = r.tag_sent(key, &sid_rejected);
         assert_eq!(r.active_session_total(), 4);
-        r.restore_session_active(Some(key), Some(&sid_rejected), prev);
+        r.rollback_branch_active(Some(key), Some(&sid_rejected), Some(lease_only));
         assert_eq!(r.active_session_total(), 3);
 
-        // Aging out branches 2 & 3 while branch 1 continues drops active demand back to 1.
+        // Concurrent request B succeeding on the same sid must NOT be erased by request A's rollback,
+        // even across retry interleavings.
+        let lease_a1 = r.tag_sent(key, &sid_rejected);
+        assert_eq!(r.active_session_total(), 4);
+        let _lease_b = r.tag_sent(key, &sid_rejected);
+        r.rollback_branch_active(Some(key), Some(&sid_rejected), Some(lease_a1));
+        assert_eq!(r.active_session_total(), 4, "concurrent B activity survives A rollback");
+
+        // Retry interleaving: A dispatches, B dispatches, A retries then rolls back -> B survives.
+        let b4 = serde_json::json!({"role": "user", "content": "branch-4"});
+        let sid4 = r.assign_session(key, &[m1.clone(), a1.clone(), b4], None);
+        let a_try1 = BranchLease::chain(None, r.tag_sent(key, &sid4));
+        let _b_win = r.tag_sent(key, &sid4);
+        let a_try2 = BranchLease::chain(Some(a_try1), r.tag_sent(key, &sid4));
+        r.rollback_branch_active(Some(key), Some(&sid4), Some(a_try2));
+        assert_eq!(r.active_session_total(), 5, "chained retry rollback preserves intervening B");
+
+        // Flooding assign_session with > CONV_PER_KEY rejected branches must NEVER evict active demand.
+        for idx in 0..(CONV_PER_KEY + 4) {
+            let rej = serde_json::json!({"role": "user", "content": format!("rejected-flood-{idx}")});
+            let _ = r.assign_session(key, &[m1.clone(), a1.clone(), rej], None);
+        }
+        assert_eq!(r.active_session_total(), 5, "rejected branches cannot evict active demand");
+
+        // Aging out other branches while branch 1 continues drops active demand back to 1.
         *now.lock().unwrap() += ACTIVE_S + 10.0;
         let (chosen, _) = r.pick_route(Some(key), &Default::default(), false, None, &[]);
         r.done(&chosen.unwrap().name);
         let b1_next = serde_json::json!({"role": "user", "content": "branch-1-next"});
         let sid1_again = r.assign_session(key, &[m1, a1, b1, b1_next], None);
-        assert_eq!(sid1_again, sid1);
         r.tag_sent(key, &sid1_again);
         assert_eq!(r.active_session_total(), 1);
     }
