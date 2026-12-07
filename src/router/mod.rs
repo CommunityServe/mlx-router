@@ -162,7 +162,7 @@ pub struct SessionEntry {
     pub count: usize,
     pub tip: String,
     pub parent_tip: String,
-    pub last_seen: f64,
+    pub last_active: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -273,7 +273,7 @@ impl RouterCore {
             .map(|conv| {
                 conv.sids
                     .values()
-                    .filter(|entry| now - entry.last_seen <= ACTIVE_S)
+                    .filter(|entry| entry.last_active.is_some_and(|ts| now - ts <= ACTIVE_S))
                     .count()
             })
             .unwrap_or(0);
@@ -1025,7 +1025,6 @@ impl Router {
     ) -> String {
         let chain = message_chain(messages, variant);
         let count = chain.len() - 1;
-        let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
         let entry = core.touch_conv_locked(key);
 
@@ -1037,13 +1036,13 @@ impl Router {
             }
         });
 
+        let prev_active = entry.sids.shift_remove(&sid).and_then(|s| s.last_active);
         let session_entry = SessionEntry {
             count,
             tip: chain[count].clone(),
             parent_tip: chain[count.saturating_sub(1)].clone(),
-            last_seen: now,
+            last_active: prev_active,
         };
-        entry.sids.shift_remove(&sid);
         entry.sids.insert(sid.clone(), session_entry);
         while entry.sids.len() > CONV_PER_KEY {
             if let Some((evicted, _)) = entry.sids.shift_remove_index(0) {
@@ -1053,7 +1052,26 @@ impl Router {
         sid
     }
 
+    pub fn session_last_active(&self, key: &str, sid: &str) -> Option<f64> {
+        let core = self.core.lock().expect("router core poisoned");
+        core.convs
+            .get(key)
+            .and_then(|entry| entry.sids.get(sid))
+            .and_then(|s| s.last_active)
+    }
+
+    pub fn restore_session_active(&self, key: Option<&str>, sid: Option<&str>, prev: Option<f64>) {
+        let (Some(k), Some(s)) = (key, sid) else {
+            return;
+        };
+        let mut core = self.core.lock().expect("router core poisoned");
+        if let Some(se) = core.convs.get_mut(k).and_then(|e| e.sids.get_mut(s)) {
+            se.last_active = prev;
+        }
+    }
+
     pub fn tag_sent(&self, key: &str, sid: &str) {
+        let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
         let entry = core.touch_conv_locked(key);
         entry.sent = Some(sid.to_string());
@@ -1061,6 +1079,9 @@ impl Router {
         entry.tagged.insert(sid.to_string(), ());
         while entry.tagged.len() > CONV_PER_KEY {
             entry.tagged.shift_remove_index(0);
+        }
+        if let Some(se) = entry.sids.get_mut(sid) {
+            se.last_active = Some(now);
         }
     }
 
@@ -2977,21 +2998,39 @@ mod tests {
         let b2 = serde_json::json!({"role": "user", "content": "branch-2"});
         let b3 = serde_json::json!({"role": "user", "content": "branch-3"});
 
-        // Initial branch and linear continuation still count as 1 active session.
+        // Initial branch and linear continuation count as 1 active session once sent.
         let sid1 = r.assign_session(key, std::slice::from_ref(&m1), None);
+        r.tag_sent(key, &sid1);
         assert_eq!(r.active_session_total(), 1);
         let sid1_cont = r.assign_session(key, &[m1.clone(), a1.clone(), b1.clone()], None);
         assert_eq!(sid1_cont, sid1);
+        r.tag_sent(key, &sid1_cont);
         assert_eq!(r.active_session_total(), 1);
 
-        // Second and third distinct branches under the same sticky key increase demand to 2 and 3.
+        // Divergent branch rejected before dispatch (assign_session without tag_sent) must NOT raise demand.
+        let b_rejected = serde_json::json!({"role": "user", "content": "branch-rejected"});
+        let sid_rejected = r.assign_session(key, &[m1.clone(), a1.clone(), b_rejected], None);
+        assert_ne!(sid_rejected, sid1);
+        assert_eq!(r.active_session_total(), 1);
+
+        // Admitted & sent second and third branches under the same sticky key increase demand to 2 and 3.
         let sid2 = r.assign_session(key, &[m1.clone(), a1.clone(), b2], None);
         assert_ne!(sid2, sid1);
+        r.tag_sent(key, &sid2);
         assert_eq!(r.active_session_total(), 2);
 
         let sid3 = r.assign_session(key, &[m1.clone(), a1.clone(), b3], None);
         assert_ne!(sid3, sid1);
         assert_ne!(sid3, sid2);
+        r.tag_sent(key, &sid3);
+        assert_eq!(r.active_session_total(), 3);
+
+        // Rolling back an all-refused branch restores its previous active state.
+        let prev = r.session_last_active(key, &sid_rejected);
+        assert_eq!(prev, None);
+        r.tag_sent(key, &sid_rejected);
+        assert_eq!(r.active_session_total(), 4);
+        r.restore_session_active(Some(key), Some(&sid_rejected), prev);
         assert_eq!(r.active_session_total(), 3);
 
         // Aging out branches 2 & 3 while branch 1 continues drops active demand back to 1.
@@ -3001,6 +3040,7 @@ mod tests {
         let b1_next = serde_json::json!({"role": "user", "content": "branch-1-next"});
         let sid1_again = r.assign_session(key, &[m1, a1, b1, b1_next], None);
         assert_eq!(sid1_again, sid1);
+        r.tag_sent(key, &sid1_again);
         assert_eq!(r.active_session_total(), 1);
     }
 }

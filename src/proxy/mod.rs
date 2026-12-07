@@ -1259,6 +1259,11 @@ async fn handle_request_with_stream(
         0
     };
 
+    let prev_sid_active = match (is_chat, key.as_deref(), session_id.as_deref()) {
+        (true, Some(k), Some(sid)) => state.router.session_last_active(k, sid),
+        _ => None,
+    };
+
     let t0 = state.router.now();
     let mut skip: HashSet<String> = HashSet::new();
     let mut sticky_prev: Option<BackendSpec> = None;
@@ -1325,6 +1330,13 @@ async fn handle_request_with_stream(
                 state
                     .router
                     .restore_after_all_refused(key.as_deref(), sticky_prev.as_ref().map(|b| b.name.as_str()));
+                if is_chat {
+                    state.router.restore_session_active(
+                        key.as_deref(),
+                        session_id.as_deref(),
+                        prev_sid_active,
+                    );
+                }
                 state.router.proxied(&rb.name);
                 state.router.status(&rb.name, 400);
                 let ttfb_ms = (state.router.now() - t0) * 1000.0;
@@ -3585,5 +3597,68 @@ mod tests {
         let _ = handle.await;
         sa.stop();
         sb.stop();
+    }
+
+    #[tokio::test]
+    async fn admission_rejected_branch_does_not_raise_active_session_demand() {
+        use std::sync::atomic::AtomicBool;
+        let sa = StubBackend::start("A", None).await;
+        let router = Router::builder(vec![make_spec("A", sa.addr.port(), "studio1")])
+            .prober(StaticProber::new(&[("A", true)]))
+            .build();
+
+        struct RejectSecondCluster(AtomicBool);
+        #[async_trait]
+        impl ClusterApi for RejectSecondCluster {
+            fn switcher_active(&self) -> bool {
+                true
+            }
+            async fn wait_admission(
+                &self,
+                _prompt_tokens: usize,
+                _uncached_tokens: usize,
+                _tp1_only: Option<&str>,
+                _cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+                _max_wait: Duration,
+            ) -> Result<u64, String> {
+                if self.0.load(Ordering::SeqCst) {
+                    Err("hold_timeout".to_string())
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+
+        let cluster = Arc::new(RejectSecondCluster(AtomicBool::new(false)));
+        let state = Arc::new(ProxyState::new(Arc::clone(&router)).with_cluster(cluster.clone()));
+        let (addr, tx, handle) = spawn_test_server(state).await;
+
+        let branch1 = br#"{"messages":[{"role":"user","content":"root"},{"role":"assistant","content":"ok"},{"role":"user","content":"branch-1"}]}"#;
+        let (st, _, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(branch1))
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(router.active_session_total(), 1);
+
+        // Divergent branch rejected during admission must NOT count toward active session demand.
+        cluster.0.store(true, Ordering::SeqCst);
+        let branch2 = br#"{"messages":[{"role":"user","content":"root"},{"role":"assistant","content":"ok"},{"role":"user","content":"branch-2"}]}"#;
+        let (st, _, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(branch2))
+            .await
+            .unwrap();
+        assert_eq!(st, 503);
+        assert_eq!(router.active_session_total(), 1);
+
+        // Once admitted and sent, branch 2 counts as a second active session.
+        cluster.0.store(false, Ordering::SeqCst);
+        let (st, _, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(branch2))
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(router.active_session_total(), 2);
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+        sa.stop();
     }
 }
