@@ -548,6 +548,7 @@ sandbox.window.document = sandbox.document;
   const reopened = byId.get("req-router-table").querySelectorAll("details[data-tail]");
   assert.strictEqual(reopened[0].open, true, "open tail state must persist across refresh");
   const ovReopened = byId.get("overview-req-stream").querySelectorAll("details[data-tail]");
+  assert.strictEqual(ovReopened[0], ovDetails[0], "overview prompt_tail DOM node must be reused across refresh");
   assert.strictEqual(ovReopened[0].open, true, "open overview tail state must persist across refresh");
 
   // Verify Display disabled on 404

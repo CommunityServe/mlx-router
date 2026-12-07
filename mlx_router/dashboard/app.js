@@ -30,7 +30,9 @@
   let lastBackends = null;
   let lastRequests = null;
   let lastDisplay = null;
-  let lastClusterSampleKey = null;
+  let backendsPollOk = false;
+  let lastBackendObsKey = null;
+  let lastDisplayObsKey = null;
   let frameTick = 0;
 
   const openTails = new Map();
@@ -906,7 +908,45 @@
     return el("div", { className: "seg-meter" }, cells);
   }
 
-  function renderTelemetryStrip(recordSample) {
+  function recordClusterHistory(source, vals) {
+    const backends = (lastBackends && lastBackends.backends) || {};
+    const bNames = Object.keys(backends).sort();
+    const dispNodes = (lastDisplay && Array.isArray(lastDisplay.nodes)) ? lastDisplay.nodes : [];
+
+    let shouldPush = false;
+    if (source === "backends") {
+      const obsKey = bNames
+        .map((n) => {
+          const b = backends[n] || {};
+          const tArr = b.series && Array.isArray(b.series.t) ? b.series.t : null;
+          const lastT = tArr && tArr.length ? tArr[tArr.length - 1] : "";
+          return n + ":" + (b.fetched_at != null ? b.fetched_at : "") + ":" + lastT;
+        })
+        .join("|");
+      if (obsKey && obsKey !== lastBackendObsKey) {
+        lastBackendObsKey = obsKey;
+        shouldPush = true;
+      }
+    } else if (source === "display") {
+      const dispKey = dispNodes
+        .map((n) => [n.name, n.state, n.gpu, n.cpu, n.mem, n.watts, n.temp, n.dec, n.pre].join(","))
+        .join("|");
+      if (dispKey && dispKey !== lastDisplayObsKey) {
+        lastDisplayObsKey = dispKey;
+        if (!backendsPollOk || !lastBackendObsKey) {
+          shouldPush = true;
+        }
+      }
+    }
+
+    if (shouldPush) {
+      for (const [metric, v] of Object.entries(vals)) {
+        if (clusterHist[metric]) pushHist(clusterHist[metric], v);
+      }
+    }
+  }
+
+  function renderTelemetryStrip(source) {
     const strip = document.getElementById("overview-telemetry-strip");
     const kpisWrap = document.getElementById("overview-cluster-kpis");
     if (!kpisWrap) return;
@@ -1025,19 +1065,15 @@
       : (memPctN ? memPctSum / memPctN : null);
     const avgTemp = tempN ? tempSum / tempN : null;
 
-    if (recordSample) {
-      const obsKey = lastBackends && lastBackends.now != null
-        ? "b:" + String(lastBackends.now)
-        : (dispNodes.length ? "d:" + dispNodes.map((n) => [n.name, n.age, n.gpu, n.dec].join(",")).join(";") : null);
-      if (obsKey && obsKey !== lastClusterSampleKey) {
-        lastClusterSampleKey = obsKey;
-        pushHist(clusterHist.gpu, avgGpu);
-        pushHist(clusterHist.cpu, avgCpu);
-        pushHist(clusterHist.mem, avgMem);
-        pushHist(clusterHist.watts, wattsN ? wattsSum : null);
-        pushHist(clusterHist.dec, decSum);
-        pushHist(clusterHist.pre, preSum);
-      }
+    if (source) {
+      recordClusterHistory(source, {
+        gpu: avgGpu,
+        cpu: avgCpu,
+        mem: avgMem,
+        watts: wattsN ? wattsSum : null,
+        dec: decSum,
+        pre: preSum,
+      });
     }
 
     const hostCount = hosts.size || dispNodes.length;
@@ -1699,7 +1735,7 @@
     renderWhiskers(wins);
     renderClusterStrip(d);
     renderOverviewNodes();
-    renderTelemetryStrip(false);
+    renderTelemetryStrip(null);
   }
 
   function renderOverviewRequests(d) {
@@ -1748,11 +1784,43 @@
       );
     }
 
+    // Index existing overview rows by stable key so unchanged completed rows keep their live DOM nodes and text selection
+    const existingByKey = new Map();
+    const curChildren = wrap.children || [];
+    for (let i = 0; i < curChildren.length; i += 1) {
+      const ch = curChildren[i];
+      if (ch && ch.dataset && ch.dataset.rowKey) {
+        existingByKey.set(ch.dataset.rowKey, ch);
+      }
+    }
+
     // Completed rows collapsed into 1-line trace strips (Carbon #1 + #7 exception-only badging)
     const maxRecent = Math.max(5, 10 - inflight.length);
     const seenOvTails = new Set();
     for (const r of recent.slice(0, maxRecent)) {
       const pathStr = String(r.path || "");
+      const rowKey = "rec:" + String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"));
+      const rowSig = [
+        r.group || "",
+        r.status || "",
+        r.error ? 1 : 0,
+        r.prompt_tokens || 0,
+        r.cached_tokens || 0,
+        r.completion_tokens || 0,
+        r.ttfb_ms || "",
+        r.dur_ms || "",
+        r.moved_from || "",
+        r.prompt_tail || "",
+      ].join("|");
+      const tailKey = "ov:" + String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"));
+      if (r.prompt_tail) seenOvTails.add(tailKey);
+
+      const prevRow = existingByKey.get(rowKey);
+      if (prevRow && prevRow.dataset && prevRow.dataset.rowSig === rowSig) {
+        rows.push(prevRow);
+        continue;
+      }
+
       const isAnth = pathStr.indexOf("messages") !== -1;
       const client = [r.ua, r.client].filter(Boolean)[0] || "client";
       const prompt = r.prompt_tokens || 0;
@@ -1791,8 +1859,6 @@
       ]);
 
       if (r.prompt_tail) {
-        const tailKey = "ov:" + String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"));
-        seenOvTails.add(tailKey);
         const det = el("details", { className: "trace-details", dataset: { tail: tailKey }, open: openTails.get(tailKey) === true }, [
           el("summary", null, line),
           el("pre", { textContent: String(r.prompt_tail) }),
@@ -1801,9 +1867,9 @@
           if (det.open) openTails.set(tailKey, true);
           else openTails.delete(tailKey);
         });
-        rows.push(el("div", { className: "trace-row is-compact" }, [det]));
+        rows.push(el("div", { className: "trace-row is-compact", dataset: { rowKey, rowSig } }, [det]));
       } else {
-        rows.push(el("div", { className: "trace-row is-compact" }, line));
+        rows.push(el("div", { className: "trace-row is-compact", dataset: { rowKey, rowSig } }, line));
       }
     }
     for (const k of Array.from(openTails.keys())) {
@@ -1843,9 +1909,30 @@
       rows.push(el("div", { className: "empty-state", textContent: "No requests yet" }));
     }
 
-    wrap.replaceChildren(...rows);
+    reconcileListChildren(wrap, rows);
     if (countEl) {
       countEl.textContent = (inflight.length + recent.length) + " shown" + (directCount ? " · " + directCount + " direct" : "");
+    }
+  }
+
+  function reconcileListChildren(container, nextNodes) {
+    if (typeof container.insertBefore !== "function" || typeof container.removeChild !== "function") {
+      container.replaceChildren(...nextNodes);
+      return;
+    }
+    const desired = new Set(nextNodes);
+    for (let i = container.children.length - 1; i >= 0; i -= 1) {
+      const ch = container.children[i];
+      if (!desired.has(ch)) {
+        container.removeChild(ch);
+      }
+    }
+    for (let i = 0; i < nextNodes.length; i += 1) {
+      const want = nextNodes[i];
+      const cur = container.children[i] || null;
+      if (cur !== want) {
+        container.insertBefore(want, cur);
+      }
     }
   }
 
@@ -1970,7 +2057,7 @@
     }
 
     renderOverviewNodes();
-    renderTelemetryStrip(true);
+    renderTelemetryStrip("backends");
   }
 
   function drawBackendCharts(name, series, cSpeed, cQueue, cGpu, cMem) {
@@ -2265,7 +2352,7 @@
       );
     }
 
-    renderTelemetryStrip(!(lastBackends && lastBackends.now != null));
+    renderTelemetryStrip("display");
     renderOverviewNodes();
   }
 
@@ -2335,7 +2422,7 @@
     const activeWrap = document.getElementById("display-active");
     if (disabledCard) disabledCard.hidden = false;
     if (activeWrap) activeWrap.hidden = true;
-    renderTelemetryStrip(false);
+    renderTelemetryStrip(null);
   }
 
   async function fetchJson(url, options) {
@@ -2375,14 +2462,17 @@
     try {
       const res = await fetchJson(ROUTES.backends);
       if (res.status === 401) {
+        backendsPollOk = false;
         setBanner("backends", "Router API key required for /backends.json (401)", "warn", "key");
         return;
       }
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
+      backendsPollOk = true;
       setBanner("backends", null);
       renderBackends(data);
     } catch (err) {
+      backendsPollOk = false;
       setBanner("backends", "Failed to poll /backends.json (" + err.message + ")");
     } finally {
       busy.backends = false;
@@ -2510,7 +2600,7 @@
         drawSeriesBars(document.getElementById("overview-cluster-canvas"), (lastStats.total || {}).series_1h, 140);
         renderClusterStrip(lastStats);
       }
-      renderTelemetryStrip(false);
+      renderTelemetryStrip(null);
       renderOverviewNodes();
     }
     if (activeTab === "backends" && lastBackends) {

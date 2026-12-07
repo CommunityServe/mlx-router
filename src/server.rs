@@ -217,6 +217,7 @@ struct ClusterMoverHost {
     peer_fetch_enabled: bool,
     switcher_enabled: bool,
     switcher: Arc<SwitchController>,
+    backend_api_key: Option<String>,
 }
 
 impl MoverHost for ClusterMoverHost {
@@ -410,7 +411,7 @@ impl MoverHost for ClusterMoverHost {
 
     fn auth_headers(&self) -> HeaderMap {
         let mut hdrs = HeaderMap::new();
-        if let Some(key) = self.router.api_key() {
+        if let Some(ref key) = self.backend_api_key {
             if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {key}")) {
                 hdrs.insert(http::header::AUTHORIZATION, hv);
             }
@@ -535,7 +536,7 @@ impl WiredCluster {
             Some(Arc::clone(&internal)),
             cluster_cfg.peer_fetch.min_bytes_per_s,
         )
-        .with_backend_api_key(backend_api_key)
+        .with_backend_api_key(backend_api_key.clone())
         .with_cache_transfer_key(cache_transfer_key.clone())
         .with_failure_hook(failure_hook);
 
@@ -583,6 +584,7 @@ impl WiredCluster {
             peer_fetch_enabled: cluster_cfg.peer_fetch.enabled,
             switcher_enabled: cluster_cfg.switcher.enabled,
             switcher: Arc::clone(&switcher),
+            backend_api_key,
         });
         let move_executor: Arc<dyn MoveTransferExecutor> =
             Arc::new(CoordinatorMoveExecutor::new(Arc::clone(&peer_fetch)));
