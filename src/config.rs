@@ -33,7 +33,15 @@ const TOP_KEYS: &[&str] = &[
     "cluster",
 ];
 
-const BACKEND_KEYS: &[&str] = &["name", "url", "box", "mem_total_gb"];
+const BACKEND_KEYS: &[&str] = &[
+    "name",
+    "url",
+    "box",
+    "mem_total_gb",
+    "chip",
+    "cpu_cores",
+    "gpu_cores",
+];
 const STICKY_KEYS: &[&str] = &["table_size", "file"];
 const REQUEST_LOG_KEYS: &[&str] = &["path", "max_mb"];
 const FEED_KEYS: &[&str] = &["size", "prompt_tail_chars"];
@@ -176,6 +184,9 @@ pub fn default_config() -> AppConfig {
         url: "http://127.0.0.1:11311".to_string(),
         box_name: "studio1".to_string(),
         mem_total_gb: Some(256.0),
+        chip: None,
+        cpu_cores: None,
+        gpu_cores: None,
     }];
 
     let default_members = default_members_from_backends(&default_backends);
@@ -684,11 +695,37 @@ fn validate_backends(val: &Value) -> Result<Vec<BackendConfig>, ConfigError> {
             _ => None,
         };
 
+        let chip = match obj.get("chip") {
+            Some(v) if !v.is_null() => {
+                Some(require_nonempty_str(v, &format!("{path}.chip"))?)
+            }
+            _ => None,
+        };
+
+        let cpu_cores = match obj.get("cpu_cores") {
+            Some(v) if !v.is_null() => {
+                let n = require_positive_usize(v, &format!("{path}.cpu_cores"))?;
+                Some(u32::try_from(n).map_err(|_| ConfigError(format!("{path}.cpu_cores out of range")))?)
+            }
+            _ => None,
+        };
+
+        let gpu_cores = match obj.get("gpu_cores") {
+            Some(v) if !v.is_null() => {
+                let n = require_positive_usize(v, &format!("{path}.gpu_cores"))?;
+                Some(u32::try_from(n).map_err(|_| ConfigError(format!("{path}.gpu_cores out of range")))?)
+            }
+            _ => None,
+        };
+
         let cfg = BackendConfig {
             name,
             url,
             box_name,
             mem_total_gb,
+            chip,
+            cpu_cores,
+            gpu_cores,
         };
         BackendSpec::from_config(&cfg).map_err(ConfigError)?;
         out.push(cfg);

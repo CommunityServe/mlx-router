@@ -494,6 +494,9 @@ mod tests {
             port,
             box_name: "studio1".to_string(),
             mem_total_gb: Some(512.0),
+            chip: None,
+            cpu_cores: None,
+            gpu_cores: None,
         }
     }
 
@@ -922,6 +925,9 @@ mod tests {
             port: 10,
             box_name: "studio2".to_string(),
             mem_total_gb: Some(512.0),
+            chip: None,
+            cpu_cores: None,
+            gpu_cores: None,
         };
         let b3 = BackendSpec {
             name: "S3".to_string(),
@@ -931,6 +937,9 @@ mod tests {
             port: 11,
             box_name: "studio3".to_string(),
             mem_total_gb: Some(512.0),
+            chip: None,
+            cpu_cores: None,
+            gpu_cores: None,
         };
         let b4 = BackendSpec {
             name: "S4".to_string(),
@@ -940,6 +949,9 @@ mod tests {
             port: 12,
             box_name: "studio4".to_string(),
             mem_total_gb: Some(512.0),
+            chip: None,
+            cpu_cores: None,
+            gpu_cores: None,
         };
         let backends = vec![b1, b2, b3, b4];
 

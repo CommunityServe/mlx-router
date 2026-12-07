@@ -2485,6 +2485,9 @@ mod tests {
                 port: 11300 + i as u16,
                 box_name: format!("studio{}", i + 1),
                 mem_total_gb: Some(512.0),
+                chip: None,
+                cpu_cores: None,
+                gpu_cores: None,
             })
             .collect()
     }
@@ -2917,6 +2920,9 @@ mod tests {
             port,
             box_name: "studio1".to_string(),
             mem_total_gb: None,
+            chip: None,
+            cpu_cores: None,
+            gpu_cores: None,
         };
         let internal = Arc::new(MockInternal::new(dir.path(), &["S1"]));
         let admission = Arc::new(AdmissionQueue::default());

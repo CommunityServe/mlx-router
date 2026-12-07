@@ -1098,12 +1098,18 @@ mod tests {
                     url: "http://127.0.0.1:11301".to_string(),
                     box_name: "studio1".to_string(),
                     mem_total_gb: Some(256.0),
+                    chip: None,
+                    cpu_cores: None,
+                    gpu_cores: None,
                 },
                 crate::types::BackendConfig {
                     name: "S2".to_string(),
                     url: "http://127.0.0.1:11302".to_string(),
                     box_name: "studio2".to_string(),
                     mem_total_gb: Some(256.0),
+                    chip: None,
+                    cpu_cores: None,
+                    gpu_cores: None,
                 },
             ],
             sticky: StickyConfig {

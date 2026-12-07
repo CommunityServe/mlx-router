@@ -3800,6 +3800,9 @@ mod tests {
             port,
             box_name: box_name.to_string(),
             mem_total_gb: None,
+            chip: None,
+            cpu_cores: None,
+            gpu_cores: None,
         }
     }
 

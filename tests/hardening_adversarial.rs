@@ -46,6 +46,9 @@ fn make_spec(name: &str, port: u16, box_name: &str) -> BackendSpec {
         port,
         box_name: box_name.to_string(),
         mem_total_gb: Some(256.0),
+        chip: None,
+        cpu_cores: None,
+        gpu_cores: None,
     }
 }
 

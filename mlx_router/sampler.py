@@ -302,6 +302,9 @@ class _BackendState:
         self.at = f"{backend.host}:{backend.port}"
         self.box = getattr(backend, "box", None) or ""
         self.mem_total_gb = _num(getattr(backend, "mem_total_gb", None))
+        self.chip = getattr(backend, "chip", None)
+        self.cpu_cores = getattr(backend, "cpu_cores", None)
+        self.gpu_cores = getattr(backend, "gpu_cores", None)
         self.rates = Rates()
         self.ok = False
         self.note = ""
@@ -563,7 +566,7 @@ class _BackendState:
         self.sessions = []
 
     def to_snapshot_dict(self) -> Dict[str, Any]:
-        return {
+        out = {
             "at": self.at,
             "box": self.box,
             "ok": self.ok,
@@ -574,6 +577,15 @@ class _BackendState:
             "window_5m": dict(self.window_5m),
             "sessions": [dict(s) for s in self.sessions],
         }
+        if self.mem_total_gb is not None:
+            out["mem_total_gb"] = self.mem_total_gb
+        if self.chip is not None:
+            out["chip"] = self.chip
+        if self.cpu_cores is not None:
+            out["cpu_cores"] = self.cpu_cores
+        if self.gpu_cores is not None:
+            out["gpu_cores"] = self.gpu_cores
+        return out
 
     def to_node_metrics(self, now: float) -> Dict[str, Any]:
         ages = self.rates._last(now)

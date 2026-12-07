@@ -10,25 +10,55 @@
 <body>
   <div class="shell">
     <header class="topbar">
-      <div class="brand">
-        <h1 id="router-title">mlx-router</h1>
-        <div class="meta" id="header-meta">Connecting…</div>
+      <div class="topbar-left">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"></polygon>
+              <polyline points="3 7 12 12 21 7"></polyline>
+              <line x1="12" y1="22" x2="12" y2="12"></line>
+            </svg>
+          </div>
+          <h1 id="router-title">mlx-router</h1>
+          <span class="brand-sub" id="router-sub" hidden>mlx-router</span>
+        </div>
+        <span class="anomaly-pill" id="header-anomaly" hidden></span>
+        <nav class="tabs" role="tablist" aria-label="Dashboard sections">
+          <button type="button" class="tab is-active" role="tab" aria-selected="true" aria-controls="panel-overview" data-tab="overview">Overview</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-backends" data-tab="backends">Backends</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-requests" data-tab="requests">Requests</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-display" data-tab="display">Display</button>
+        </nav>
       </div>
-      <nav class="tabs" role="tablist" aria-label="Dashboard sections">
-        <button type="button" class="tab is-active" role="tab" aria-selected="true" aria-controls="panel-overview" data-tab="overview">Overview</button>
-        <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-backends" data-tab="backends">Backends</button>
-        <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-requests" data-tab="requests">Requests</button>
-        <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-display" data-tab="display">Display</button>
-      </nav>
       <div class="controls">
-        <button type="button" class="btn btn-ghost" id="key-btn" title="Configure router API key">API Key</button>
-        <button type="button" class="btn btn-ghost" id="theme-toggle" title="Toggle light/dark theme">Theme: Auto</button>
+        <span class="uptime-meta" id="header-meta">Connecting…</span>
+        <button type="button" class="icon-btn" id="key-btn" title="Configure router API key" aria-label="Configure router API key">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="7.5" cy="15.5" r="4.5"></circle>
+            <path d="M11 12l9-9"></path>
+            <path d="M17 6l3 3"></path>
+          </svg>
+          <span class="icon-btn-dot" id="key-dot" hidden></span>
+        </button>
+        <button type="button" class="icon-btn" id="theme-toggle" title="Theme: Auto" aria-label="Toggle light or dark theme">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+          </svg>
+          <span class="sr-only" id="theme-toggle-text">Theme: Auto</span>
+        </button>
+        <button type="button" class="icon-btn" id="refresh-btn" title="Refresh now" aria-label="Refresh telemetry now">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="23 4 23 10 17 10"></polyline>
+            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+          </svg>
+        </button>
       </div>
     </header>
 
     <div class="banners" id="banners" aria-live="polite"></div>
 
-    <section class="card key-drawer" id="key-drawer" hidden>
+    <section class="panel key-drawer" id="key-drawer" hidden>
       <form id="key-form" class="key-form">
         <label for="key-input" class="key-label">Router API key</label>
         <input id="key-input" type="password" autocomplete="off" placeholder="Bearer / x-api-key">
@@ -41,54 +71,83 @@
 
     <main>
       <section id="panel-overview" class="tab-panel is-active" role="tabpanel">
-        <div class="kpi-grid" id="overview-kpis"></div>
-        <section class="card cluster-card" id="overview-cluster-card" hidden>
-          <div class="card-head">
-            <div>
-              <h2 class="card-title">Cluster Control &amp; TB5 RDMA</h2>
-              <div class="card-sub" id="overview-cluster-meta">Cluster state, KV-cache transfers, and mover/watchdog</div>
+        <!-- Cluster Telemetry Strip + Optional Pixoticker 128x64 Mirror -->
+        <section class="cluster-strip no-pixoticker" id="overview-telemetry-strip" aria-label="Cluster Telemetry Summary">
+          <div class="cluster-kpis" id="overview-cluster-kpis"></div>
+          <div class="pixo-unit" id="overview-pixo-unit">
+            <div class="pixo-toolbar">
+              <button type="button" class="mirror-toggle" id="overview-mirror-btn" title="Toggle hardware Pixoticker mirror">Mirror</button>
+              <div class="pixo-modes" id="overview-pixo-modes" role="group" aria-label="Pixoticker layout"></div>
             </div>
-            <div class="cluster-badges" id="overview-cluster-badges"></div>
-          </div>
-          <div class="cluster-grid" id="overview-cluster-body"></div>
-          <div class="card-foot" id="overview-cluster-foot" hidden></div>
-        </section>
-        <section class="card">
-          <div class="card-head">
-            <div>
-              <h2 class="card-title">Rolling Windows (1m / 5m / 1h)</h2>
-              <div class="card-sub">Cluster request volume, errors, TTFB, and total duration percentiles</div>
+            <div class="pixo-bezel">
+              <img id="overview-pixo-img" class="pixel-frame pixo-inline-img" alt="Live 128x64 Pixoticker frame">
             </div>
-          </div>
-          <div class="tbl-wrap">
-            <table class="data-table" id="overview-windows-table"></table>
           </div>
         </section>
-        <section class="card">
-          <div class="card-head">
-            <div>
-              <h2 class="card-title">Cluster Traffic (Last 60m)</h2>
-              <div class="card-sub" id="overview-series-meta">Waiting for /stats.json…</div>
-            </div>
-            <div class="legend">
-              <span><i class="dot dot-req"></i>Requests</span>
-              <span><i class="dot dot-err"></i>Errors</span>
-            </div>
+
+        <!-- Top Host Status Strip (4-column Apple Silicon OLED Node Cards) -->
+        <section class="nodes-grid" id="overview-nodes" aria-label="Cluster Nodes"></section>
+
+        <!-- Bottom 2-Column Reading Flow (Left: TB5 Mesh + Traffic/TTFB, Right: Live Trace Stream) -->
+        <div class="ops-grid">
+          <div class="ops-left">
+            <section class="panel cluster-card" id="overview-cluster-card" hidden>
+              <div class="panel-head">
+                <div class="panel-head-title">
+                  <span class="wd-dot" id="overview-wd-dot" title="Watchdog status"></span>
+                  <h2 class="panel-title">Thunderbolt 5 Mesh &amp; Cluster Mode</h2>
+                  <span class="panel-sub mono" id="overview-cluster-meta"></span>
+                </div>
+                <div class="cluster-badges" id="overview-cluster-badges"></div>
+              </div>
+              <div class="panel-body">
+                <div class="cluster-body" id="overview-cluster-body"></div>
+              </div>
+              <div class="panel-foot mono" id="overview-cluster-foot" hidden></div>
+            </section>
+
+            <section class="panel">
+              <div class="panel-head">
+                <h2 class="panel-title">Cluster Traffic &amp; TTFB</h2>
+                <div class="traffic-head-meta mono" id="overview-series-meta">Waiting for /stats.json…</div>
+              </div>
+              <div class="panel-body">
+                <div class="hist-box">
+                  <canvas id="overview-cluster-canvas" class="spark-canvas" height="140"></canvas>
+                  <div class="hist-axis mono" id="overview-series-axis">
+                    <span>-60m</span><span>-45m</span><span>-30m</span><span>-15m</span><span>now</span>
+                  </div>
+                </div>
+                <div class="whisker-section" id="overview-whiskers"></div>
+              </div>
+            </section>
           </div>
-          <canvas id="overview-cluster-canvas" class="spark-canvas" height="110"></canvas>
-        </section>
-        <section class="groups-grid" id="overview-groups"></section>
+
+          <section class="panel req-stream-panel">
+            <div class="panel-head">
+              <h2 class="panel-title">Live &amp; Recent Requests</h2>
+              <div class="panel-pills" id="overview-req-pills"></div>
+            </div>
+            <div class="req-stream" id="overview-req-stream"></div>
+            <div class="panel-foot mono" id="overview-req-foot">
+              <span class="legend-inline">
+                <span><i class="lg-sq lg-hit"></i>cached</span>
+                <span><i class="lg-sq lg-pre"></i>prefill</span>
+                <span><i class="lg-sq lg-dec"></i>decode</span>
+              </span>
+              <span id="overview-req-count">Waiting…</span>
+            </div>
+          </section>
+        </div>
       </section>
 
       <section id="panel-backends" class="tab-panel" role="tabpanel" hidden>
-        <div class="card-sub section-meta" id="backends-meta">Waiting for /backends.json…</div>
+        <div class="card-sub section-meta mono" id="backends-meta">Waiting for /backends.json…</div>
         <div class="backends-grid" id="backends-cards"></div>
-        <section class="card">
-          <div class="card-head">
-            <div>
-              <h2 class="card-title">Active Sessions</h2>
-              <div class="card-sub" id="backends-sessions-meta">Across all sampled backends</div>
-            </div>
+        <section class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Active Sessions</h2>
+            <span class="panel-sub mono" id="backends-sessions-meta">Across all sampled backends</span>
           </div>
           <div class="tbl-wrap">
             <table class="data-table" id="backends-sessions-table"></table>
@@ -97,11 +156,11 @@
       </section>
 
       <section id="panel-requests" class="tab-panel" role="tabpanel" hidden>
-        <section class="card">
-          <div class="card-head">
+        <section class="panel">
+          <div class="panel-head">
             <div>
-              <h2 class="card-title">Router Requests</h2>
-              <div class="card-sub" id="req-router-meta">Waiting for /requests.json…</div>
+              <h2 class="panel-title">Router Requests</h2>
+              <div class="panel-sub mono" id="req-router-meta">Waiting for /requests.json…</div>
             </div>
             <div class="card-actions">
               <button type="button" class="btn btn-ghost" id="req-key-prompt-btn" hidden>Enter API Key</button>
@@ -112,19 +171,19 @@
             <table class="data-table req-table" id="req-router-table"></table>
           </div>
         </section>
-        <section class="card">
-          <div class="card-head">
+        <section class="panel">
+          <div class="panel-head">
             <div>
-              <h2 class="card-title">Direct to mlx-serve</h2>
-              <div class="card-sub">Requests finished on backends without a router request ID</div>
+              <h2 class="panel-title">Direct to mlx-serve</h2>
+              <div class="panel-sub">Requests finished on backends without a router request ID</div>
             </div>
           </div>
-          <div id="req-direct-container"></div>
+          <div class="panel-body" id="req-direct-container"></div>
         </section>
       </section>
 
       <section id="panel-display" class="tab-panel" role="tabpanel" hidden>
-        <section class="card" id="display-disabled" hidden>
+        <section class="panel" id="display-disabled" hidden>
           <div class="empty-state">
             <h2>Display disabled</h2>
             <p class="meta">Enable <code>display.enabled</code> in your router configuration to activate the 128x64 pixel board and gallery.</p>
@@ -132,7 +191,7 @@
         </section>
 
         <div id="display-active">
-          <section class="card display-toolbar">
+          <section class="panel display-toolbar">
             <div class="toolbar-group">
               <button type="button" class="btn" id="display-auto-btn">Auto</button>
               <div class="toolbar-meta" id="display-layout-meta">Waiting for /display/state.json…</div>
@@ -143,21 +202,23 @@
             </div>
           </section>
 
-          <section class="card">
-            <div class="card-head">
+          <section class="panel">
+            <div class="panel-head">
               <div>
-                <h2 class="card-title">Layout Gallery (128x64)</h2>
-                <div class="card-sub">Click any tile to pin that layout; click Auto to resume rotation</div>
+                <h2 class="panel-title">Layout Gallery (128x64)</h2>
+                <div class="panel-sub">Click any tile to pin that layout; click Auto to resume rotation</div>
               </div>
             </div>
-            <div class="gallery-grid" id="display-gallery"></div>
+            <div class="panel-body">
+              <div class="gallery-grid" id="display-gallery"></div>
+            </div>
           </section>
 
-          <section class="card">
-            <div class="card-head">
+          <section class="panel">
+            <div class="panel-head">
               <div>
-                <h2 class="card-title">Display Nodes</h2>
-                <div class="card-sub">Live node state feeding the 128x64 renderer</div>
+                <h2 class="panel-title">Display Nodes</h2>
+                <div class="panel-sub">Live node state feeding the 128x64 renderer</div>
               </div>
             </div>
             <div class="tbl-wrap">

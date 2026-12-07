@@ -406,6 +406,9 @@ mod tests {
             port,
             box_name: "studio1".to_string(),
             mem_total_gb: Some(512.0),
+            chip: None,
+            cpu_cores: None,
+            gpu_cores: None,
         }
     }
 
