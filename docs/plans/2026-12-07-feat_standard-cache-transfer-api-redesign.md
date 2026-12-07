@@ -37,10 +37,10 @@ This document consolidates every blocking finding from review rounds 1–4 (`pr-
 - **R4 [P2] Capture display values and observation time atomically**: Python `DisplayService.state()` called `nodes_with_sources()` (releasing `board.lock`) and then read `node_seen_at()` under a separate lock acquisition, allowing a concurrent `ingest` to pair old values with a new `seen_at`.
 
 **Design rule**:
-1. Both Rust (`Board::nodes_snapshot`) and Python (`Board.nodes_snapshot`) capture `(views, sources, seen_at)` in a single critical section under the board mutex so every serialized node's values and `seen_at` come from the exact same report snapshot.
-2. Dashboard `renderTelemetryStrip` never mutates history on redraws; `recordClusterHistory(source, vals)` only records when:
-   - `source === "backends"`: backend `fetched_at` / latest `series.t` observation key advances.
-   - `source === "display"`: node `seen_at` timestamp key advances (with legacy age-reset/value fallback only if `seen_at` is absent) AND `(!backendsPollOk || !lastBackendObsKey)`.
+1. Both Rust (`Board::nodes_snapshot`) and Python (`Board.nodes_snapshot`) capture `(views, sources, seen_at, rates_seen_at)` in a single critical section under the board mutex so every serialized node's own fields carry its own `seen_at`, while mirrored TP follower rates carry the leader's observation time in `rates_seen_at` without altering the follower's `seen_at`.
+2. Dashboard `renderTelemetryStrip` never mutates history on redraws; `recordClusterHistory(source, vals)` tracks per-backend and per-node observation watermarks:
+   - `source === "backends"`: records only when `backendsPollOk` and at least one live (`b.ok === true`) backend's `fetched_at` advances past its own watermark; failed sampler polls never count as measurements.
+   - `source === "display"`: records when a fresh display node's `seen_at` advances past its own watermark (with legacy age-reset/value fallback only if `seen_at` is omitted) and either `source === "agent"` or that node has no matching live backend sampler.
 
 ### Group D — Dashboard Health, Aggregation, Topology & Interactive State
 - **R1 [P1] Keep sampler failures separate from backend health**: `b.ok === false` marked serving backends `DOWN`, added them to `#header-anomaly`, and replaced decode rate with `OFF`.

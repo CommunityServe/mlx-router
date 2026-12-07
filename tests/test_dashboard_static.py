@@ -392,7 +392,11 @@ let reqCall = 0;
 let displayEnabled = false;
 let displayLayout = "auto";
 let displaySeenAt = 1000.0;
+let displayS2SeenAt = null;
 let backendsOk = true;
+let backendS2Enabled = false;
+let backendS2Ok = true;
+let backendS2FetchedAt = 999.5;
 let backendsHttpFail = false;
 let mirrorEnabled = false;
 let clusterPayload = null;
@@ -441,7 +445,7 @@ async function fakeFetch(url, opts) {
       async json() {
         return {
           now: 1000.0, interval_s: 1,
-          backends: {
+          backends: Object.assign({
             S1: {
               at: "127.0.0.1:11311", box: "studio1", ok: backendsOk, note: backendsOk ? "" : "http 401", fetched_at: 999.5,
               latest: { decode_tps: 44.2, prefill_tps: 310.5, running: 1, waiting: 0, prefilling: 0, memory_gb: 64.5, gpu_pct: 78.0 },
@@ -449,7 +453,15 @@ async function fakeFetch(url, opts) {
               window_5m: { ttft_p50_ms: 42.0, ttft_p90_ms: 88.0, cache_hit_rate: 0.75, requests: 12 },
               sessions: [{ phase: "decode", context_tokens: 2048, cached_tokens: 1500, generated_tokens: 120, client: "127.0.0.1" }],
             },
-          },
+          }, backendS2Enabled ? {
+            S2: {
+              at: "127.0.0.1:11312", box: "studio2", ok: backendS2Ok, note: backendS2Ok ? "" : "http 503", fetched_at: backendS2FetchedAt,
+              latest: { decode_tps: 20.0, prefill_tps: 100.0, running: 1, waiting: 0, prefilling: 0, memory_gb: 32.0, gpu_pct: 40.0 },
+              series: { t: [998, 999, 1000], decode_tps: [20, 20, 20], prefill_tps: [100, 100, 100], running: [1, 1, 1], waiting: [0, 0, 0], memory_gb: [32, 32, 32], gpu_pct: [40, 40, 40] },
+              window_5m: { ttft_p50_ms: 30.0, ttft_p90_ms: 60.0, cache_hit_rate: 0.5, requests: 6 },
+              sessions: [],
+            },
+          } : {}),
         };
       },
     };
@@ -484,7 +496,11 @@ async function fakeFetch(url, opts) {
         return {
           layouts: ["rows", "cols", "quad", "spark", "focus"],
           layout: displayLayout, current: displayLayout === "auto" ? "quad" : displayLayout, rotate_s: 15, tick_s: 1, dim_factor: 1.0,
-          nodes: [{ name: "studio1", state: "LIVE", source: "sampler", age: 0.4, seen_at: displaySeenAt, gpu: 78, mem: 50, dec: 44.2, pre: 310.5, temp: null, watts: null, cpu: null, tp: null }],
+          nodes: [
+            { name: "studio1", state: "LIVE", source: "sampler", age: 0.4, seen_at: displaySeenAt, rates_seen_at: displaySeenAt, gpu: 78, mem: 50, dec: 44.2, pre: 310.5, temp: null, watts: null, cpu: null, tp: null },
+          ].concat(displayS2SeenAt != null ? [
+            { name: "studio2", state: "LIVE", source: "sampler", age: 0.4, seen_at: displayS2SeenAt, rates_seen_at: displayS2SeenAt, gpu: 42, mem: 30, dec: 22.0, pre: 110.0, temp: null, watts: null, cpu: null, tp: null },
+          ] : []),
           mirror: { enabled: mirrorEnabled, sent: mirrorEnabled ? 3 : 2, last_sent_at: 999, last_ok: true, url: "http://relay.local", last_error: null },
         };
       },
@@ -783,6 +799,39 @@ sandbox.window.document = sandbox.document;
   await new Promise(r => setTimeout(r, 20));
   const sparkLines3 = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
   assert.strictEqual(sparkLines3[0], sparkLines2[0], "identical display seen_at must not duplicate history points");
+
+  // Two-backend partial sampler failure:
+  // 1) S2 transitioning ok: true -> ok: false while S1 stays at the same fetched_at must NOT create a false history point.
+  // 2) While S1 remains ok: true and S2 is ok: false, advancing studio2 display seen_at MUST record new history points.
+  backendsHttpFail = false;
+  backendsOk = true;
+  backendS2Enabled = true;
+  backendS2Ok = true;
+  backendS2FetchedAt = 1010.0;
+  displayS2SeenAt = 1010.0;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkTwoOk = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+
+  // S2's sampler now fails while S1's fetched_at and display seen_at are unchanged -> MUST NOT append a false point
+  backendS2Ok = false;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkAfterS2Fail = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  assert.strictEqual(sparkAfterS2Fail[0], sparkTwoOk[0], "sampler failure on S2 must not create a false history observation");
+
+  // Fresh display observation for failed backend studio2 while S1 stays ok: true MUST NOT be suppressed
+  displayS2SeenAt = 1013.0;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkAfterS2Disp = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  assert(sparkAfterS2Disp[0] > sparkAfterS2Fail[0], "fresh display observation for failed backend S2 must advance history while S1 is ok (" + sparkAfterS2Fail[0] + " -> " + sparkAfterS2Disp[0] + ")");
+
+  // Repeating identical studio2 display seen_at must NOT duplicate history
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkAfterS2DispRepeat = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  assert.strictEqual(sparkAfterS2DispRepeat[0], sparkAfterS2Disp[0], "identical studio2 display seen_at must not duplicate history");
 })();
 """
         proc = subprocess.run(

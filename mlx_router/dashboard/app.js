@@ -31,10 +31,9 @@
   let lastRequests = null;
   let lastDisplay = null;
   let backendsPollOk = false;
-  let lastOkBackendObsKey = null;
-  let hasOkBackendTelemetry = false;
-  let lastDisplayObsKey = null;
-  let lastDisplayAges = new Map();
+  const lastBackendObs = new Map();
+  const lastDisplayObs = new Map();
+  const lastDisplayAges = new Map();
   let frameTick = 0;
 
   const openTails = new Map();
@@ -914,6 +913,19 @@
     return el("div", { className: "seg-meter" }, cells);
   }
 
+  function nodeHasLiveBackendSampler(nodeName, backends) {
+    if (!backendsPollOk) return false;
+    let matched = false;
+    for (const bName of Object.keys(backends)) {
+      const b = backends[bName] || {};
+      if (b.box === nodeName || bName === nodeName) {
+        matched = true;
+        if (b.ok !== true || b.fetched_at == null) return false;
+      }
+    }
+    return matched;
+  }
+
   function recordClusterHistory(source, vals) {
     const backends = (lastBackends && lastBackends.backends) || {};
     const bNames = Object.keys(backends).sort();
@@ -921,53 +933,49 @@
 
     let shouldPush = false;
     if (source === "backends") {
-      // Only treat successful sampler observations (b.ok === true with fetched_at) as live backend measurements
-      const okParts = [];
-      for (const n of bNames) {
-        const b = backends[n] || {};
-        if (b.ok === true && b.fetched_at != null) {
-          okParts.push(n + ":" + b.fetched_at);
-        }
-      }
-      hasOkBackendTelemetry = backendsPollOk && okParts.length > 0;
-      const obsKey = okParts.join("|");
-      if (hasOkBackendTelemetry && obsKey !== lastOkBackendObsKey) {
-        lastOkBackendObsKey = obsKey;
-        shouldPush = true;
-      }
-    } else if (source === "display") {
-      const hasSeenAt = dispNodes.some((n) => n && n.seen_at != null);
-      let isFreshDisplayObs = false;
-      if (hasSeenAt) {
-        const dispKey = dispNodes
-          .map((n) => n.name + ":" + (n.source || "") + ":" + (n.seen_at != null ? n.seen_at : ""))
-          .join("|");
-        if (dispKey && dispKey !== lastDisplayObsKey) {
-          lastDisplayObsKey = dispKey;
-          isFreshDisplayObs = true;
-        }
-      } else if (dispNodes.length > 0) {
-        // Legacy fallback when server omits seen_at: detect fresh report via age reset or value change
-        let ageReset = false;
-        const nextAges = new Map();
-        for (const n of dispNodes) {
-          const prevAge = lastDisplayAges.get(n.name);
-          if (n.age != null && Number.isFinite(n.age)) {
-            if (prevAge != null && n.age < prevAge) ageReset = true;
-            nextAges.set(n.name, n.age);
+      if (backendsPollOk) {
+        // Track each backend's latest successful fetched_at independently so a failed
+        // sampler poll neither counts as a measurement nor triggers a false history point.
+        for (const n of bNames) {
+          const b = backends[n] || {};
+          if (b.ok === true && b.fetched_at != null) {
+            if (lastBackendObs.get(n) !== b.fetched_at) {
+              lastBackendObs.set(n, b.fetched_at);
+              shouldPush = true;
+            }
           }
         }
-        lastDisplayAges = nextAges;
-        const valKey = dispNodes
-          .map((n) => [n.name, n.source, n.state, n.gpu, n.cpu, n.mem, n.watts, n.temp, n.dec, n.pre].join(","))
-          .join("|");
-        if (ageReset || (valKey && valKey !== lastDisplayObsKey)) {
-          lastDisplayObsKey = valKey;
-          isFreshDisplayObs = true;
-        }
       }
-      if (isFreshDisplayObs && (!backendsPollOk || !hasOkBackendTelemetry)) {
-        shouldPush = true;
+    } else if (source === "display") {
+      for (const n of dispNodes) {
+        if (!n || !n.name) continue;
+        const st = String(n.state || "").toLowerCase();
+        if (st === "absent" || st === "stale") continue;
+
+        let nodeAdvanced = false;
+        if (n.seen_at != null) {
+          const nodeKey = (n.source || "") + ":" + n.seen_at;
+          if (lastDisplayObs.get(n.name) !== nodeKey) {
+            lastDisplayObs.set(n.name, nodeKey);
+            nodeAdvanced = true;
+          }
+        } else if (!("seen_at" in n) && n.source !== "none") {
+          // Legacy fallback when an older server omits seen_at altogether.
+          const prevAge = lastDisplayAges.get(n.name);
+          const ageReset = n.age != null && Number.isFinite(n.age) && prevAge != null && n.age < prevAge;
+          if (n.age != null && Number.isFinite(n.age)) {
+            lastDisplayAges.set(n.name, n.age);
+          }
+          const valKey = [n.source, n.state, n.gpu, n.cpu, n.mem, n.watts, n.temp, n.dec, n.pre].join(",");
+          if (ageReset || lastDisplayObs.get(n.name) !== valKey) {
+            lastDisplayObs.set(n.name, valKey);
+            nodeAdvanced = true;
+          }
+        }
+
+        if (nodeAdvanced && (n.source === "agent" || !nodeHasLiveBackendSampler(n.name, backends))) {
+          shouldPush = true;
+        }
       }
     }
 
@@ -2497,7 +2505,6 @@
       const res = await fetchJson(ROUTES.backends);
       if (res.status === 401) {
         backendsPollOk = false;
-        hasOkBackendTelemetry = false;
         setBanner("backends", "Router API key required for /backends.json (401)", "warn", "key");
         return;
       }
@@ -2508,7 +2515,6 @@
       renderBackends(data);
     } catch (err) {
       backendsPollOk = false;
-      hasOkBackendTelemetry = false;
       setBanner("backends", "Failed to poll /backends.json (" + err.message + ")");
     } finally {
       busy.backends = false;
