@@ -109,6 +109,7 @@ pub struct UsageTail {
     stream_input_tokens: Option<u64>,
     stream_cached_tokens: Option<u64>,
     stream_output_tokens: Option<u64>,
+    stream_refused: bool,
 }
 
 impl UsageTail {
@@ -121,6 +122,7 @@ impl UsageTail {
             stream_input_tokens: None,
             stream_cached_tokens: None,
             stream_output_tokens: None,
+            stream_refused: false,
         }
     }
 
@@ -135,6 +137,9 @@ impl UsageTail {
         let payload = payload.trim();
         if payload.is_empty() || payload == "[DONE]" {
             return;
+        }
+        if !self.stream_refused && is_memory_refusal(trimmed, true) {
+            self.stream_refused = true;
         }
         // Quick byte prefilter so we only JSON-parse SSE lines mentioning usage.
         if !payload.contains("\"usage\"") {
@@ -215,9 +220,9 @@ impl UsageTail {
         };
         buf.extend_from_slice(chunk);
         if self.is_stream {
-            if buf.len() > USAGE_TAIL_BYTES {
-                let drop_n = buf.len() - USAGE_TAIL_BYTES;
-                buf.drain(..drop_n);
+            let excess = buf.len().saturating_sub(USAGE_TAIL_BYTES);
+            if excess > 0 {
+                buf.drain(..excess);
             }
         } else if buf.len() > USAGE_BODY_MAX_BYTES {
             self.data = None;
@@ -244,6 +249,7 @@ impl UsageTail {
                 stream_input_tokens: input,
                 stream_cached_tokens: cached,
                 stream_output_tokens: output,
+                stream_refused: self.stream_refused,
             };
             probe.inspect_sse_line(&self.sse_line_buf);
             input = probe.stream_input_tokens;
@@ -287,11 +293,22 @@ impl UsageTail {
         }
     }
 
-    pub fn refused(&self) -> bool {
-        let Some(buf) = self.data.as_ref() else {
-            return false;
-        };
-        is_memory_refusal(buf, self.is_stream)
+    pub fn has_refusal(&self) -> bool {
+        if self.stream_refused {
+            return true;
+        }
+        if self.is_stream && !self.sse_line_overflow && !self.sse_line_buf.is_empty() {
+            let trimmed = self
+                .sse_line_buf
+                .strip_suffix(b"\r")
+                .unwrap_or(&self.sse_line_buf);
+            if is_memory_refusal(trimmed, true) {
+                return true;
+            }
+        }
+        self.data
+            .as_deref()
+            .is_some_and(|buf| is_memory_refusal(buf, self.is_stream))
     }
 }
 

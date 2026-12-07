@@ -1153,23 +1153,29 @@ async fn handle_request_with_stream(
         Default::default()
     };
 
-    // Read-only session lookup before admission: never mutates conversation checkpoints or demand.
-    let pre_session_id = match (is_chat, key.as_deref(), messages.as_deref()) {
-        (true, Some(k), Some(msgs)) => state.router.peek_session(k, msgs, Some(&variant)),
-        (_, Some(k), _) => Some(k.to_string()),
-        _ => None,
-    };
-
     let home = pin_group
         .clone()
         .or_else(|| key.as_deref().and_then(|k| state.router.sticky_home(k)));
-    // Judged again on every pick: the leader that holds the credit can change while waiting.
-    let uncached_now = || match (is_generation && is_chat, key.as_deref(), pre_session_id.as_deref()) {
-        (true, Some(k), Some(sid)) => {
-            state
-                .router
-                .uncached_for_home(state.cluster.as_ref(), home.as_deref(), k, sid, prompt_tokens)
-        }
+    // Judged live on every pick (before admission AND under the held route slot):
+    // re-peeks the current committed branch so concurrent advances cannot authorize stale credit.
+    let uncached_now = || match (is_generation && is_chat, key.as_deref(), messages.as_deref()) {
+        (true, Some(k), Some(msgs)) => match state.router.peek_session(k, msgs, Some(&variant)) {
+            Some(live_sid) => state.router.uncached_for_home(
+                state.cluster.as_ref(),
+                home.as_deref(),
+                k,
+                &live_sid,
+                prompt_tokens,
+            ),
+            None => prompt_tokens,
+        },
+        (true, Some(k), None) => state.router.uncached_for_home(
+            state.cluster.as_ref(),
+            home.as_deref(),
+            k,
+            k,
+            prompt_tokens,
+        ),
         _ => prompt_tokens,
     };
     let uncached_est = uncached_now();
@@ -1263,6 +1269,7 @@ async fn handle_request_with_stream(
     let t0 = state.router.now();
     let mut skip: HashSet<String> = HashSet::new();
     let mut sticky_prev: Option<BackendSpec> = None;
+    let mut route_claim: Option<crate::router::RouteClaim> = None;
     let mut first_route = true;
     let mut last_refusal: Option<(BackendSpec, HeaderMap, Bytes)> = None;
     let mut can_fetch = is_chat;
@@ -1301,14 +1308,16 @@ async fn handle_request_with_stream(
                 .cluster
                 .barred_backends(home.as_deref(), prompt_tokens, uncached_now(), None)
         };
-        let (chosen, prev) = state.router.pick_route_with_cluster(
+        let (chosen, prev, next_claim, before_gen) = state.router.pick_route_for_request(
             key.as_deref(),
             &skip,
             strict_live,
             pin_group.as_deref(),
             state.cluster.as_ref(),
             &barred,
+            is_chat,
         );
+        route_claim = crate::router::RouteClaim::chain(route_claim, next_claim, before_gen);
         if first_route {
             sticky_prev = prev.clone();
             first_route = false;
@@ -1325,7 +1334,7 @@ async fn handle_request_with_stream(
             if let Some((rb, rhdrs, rbody)) = last_refusal {
                 state
                     .router
-                    .restore_after_all_refused(key.as_deref(), sticky_prev.as_ref().map(|b| b.name.as_str()));
+                    .revert_route_claim(key.as_deref(), route_claim.take());
                 state.router.proxied(&rb.name);
                 state.router.status(&rb.name, 400);
                 let ttfb_ms = (state.router.now() - t0) * 1000.0;
@@ -1506,15 +1515,18 @@ async fn handle_request_with_stream(
             messages.as_deref(),
         ) {
             (true, Some(k), Some(msgs)) => {
-                let (sid, g) = state.router.prepare_session_branch(k, msgs, Some(&variant));
+                let (sid, g) =
+                    state
+                        .router
+                        .claim_inflight_branch(k, msgs, Some(&variant), &backend.name);
                 (Some(sid), Some(g))
             }
             (true, Some(k), None) => {
-                let sid = pre_session_id.clone().unwrap_or_else(|| k.to_string());
-                let g = state.router.acquire_inflight_branch(k, &sid);
-                (Some(sid), Some(g))
+                let g = state.router.acquire_inflight_branch(k, k, &backend.name);
+                (Some(k.to_string()), Some(g))
             }
-            _ => (pre_session_id.clone(), None),
+            (_, Some(k), _) => (Some(k.to_string()), None),
+            _ => (None, None),
         };
 
         // Peer KV-cache fetch when moving sticky key off a previous backend.
@@ -2169,7 +2181,7 @@ async fn handle_request_with_stream(
         let on_finish = Box::new(move |outcome: RelayOutcome| {
             let usage = outcome.tail.usage();
             let stream_refused =
-                status_u16 == 200 && outcome.tail.is_stream && outcome.tail.refused();
+                (200..300).contains(&status_u16) && outcome.tail.is_stream && outcome.tail.has_refusal();
             if stream_refused {
                 router_c.refused(&backend_c.name);
                 let drained = router_c.collect_drained_from(cluster_c.as_ref());
@@ -2187,10 +2199,11 @@ async fn handle_request_with_stream(
                                     cand,
                                     msgs,
                                     Some(&variant_c),
+                                    &backend_c.name,
                                 );
                                 committed_sid = Some(canonical);
                             } else if let Some(ref sid) = sid_c {
-                                router_c.commit_non_msg_chat_tag(k, sid);
+                                router_c.commit_non_msg_chat_tag(k, sid, &backend_c.name);
                             }
                             if let Some(ref sid) = committed_sid {
                                 router_c.remember_prompt(k, sid, &backend_c.box_name, prompt_tokens);
@@ -3680,5 +3693,16 @@ mod tests {
         let _ = tx.send(true);
         let _ = handle.await;
         sa.stop();
+    }
+
+    #[test]
+    fn sse_usage_tail_retains_refusal_past_tail_window() {
+        let mut tail = UsageTail::new(true);
+        tail.feed(b"data: {\"error\":{\"message\":\"oom\",\"reason\":\"memory_refused\"}}\n\n");
+        let padding = format!(": {}\n", "x".repeat(200));
+        for _ in 0..60 {
+            tail.feed(padding.as_bytes());
+        }
+        assert!(tail.has_refusal(), "sticky SSE refusal must survive >8KB trailing comments");
     }
 }
