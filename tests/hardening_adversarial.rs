@@ -46,6 +46,9 @@ fn make_spec(name: &str, port: u16, box_name: &str) -> BackendSpec {
         port,
         box_name: box_name.to_string(),
         mem_total_gb: Some(256.0),
+        chip: None,
+        cpu_cores: None,
+        gpu_cores: None,
     }
 }
 
@@ -1168,30 +1171,58 @@ async fn mover_preimport_never_loses_wakeup_and_concurrent_shutdown_does_not_lea
 
 #[tokio::test]
 async fn peer_fetch_different_dst_does_not_false_import_and_huge_content_length_never_panics() {
-    // Backend src serves /v1/chat/completions export with slight delay; dst S2 serves /v1/cache/import 200 OK.
+    // Backend src serves /props and /v1/cache/export with slight delay; dst S2 serves /props and /v1/cache/import 200 OK.
+    let props_json = r#"{"settings":{"version":"b1"},"cache_transfer":{"enabled":true,"http":true,"rdma":false}}"#;
+    let props_resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        props_json.len(),
+        props_json
+    );
     let src_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let src_port = src_l.local_addr().unwrap().port();
+    let src_props = props_resp.clone();
     let src_task = tokio::spawn(async move {
-        let Ok((mut sock, _)) = src_l.accept().await else {
-            return;
-        };
-        let mut buf = [0u8; 4096];
-        let _ = sock.read(&mut buf).await;
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata";
-        let _ = sock.write_all(resp.as_bytes()).await;
+        loop {
+            let Ok((mut sock, _)) = src_l.accept().await else {
+                return;
+            };
+            let p = src_props.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                if req_str.starts_with("GET /props ") {
+                    let _ = sock.write_all(p.as_bytes()).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
     });
 
     let dst_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let dst_port = dst_l.local_addr().unwrap().port();
+    let dst_props = props_resp.clone();
     let dst_task = tokio::spawn(async move {
-        let Ok((mut sock, _)) = dst_l.accept().await else {
-            return;
-        };
-        let mut buf = [0u8; 4096];
-        let _ = sock.read(&mut buf).await;
-        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
-        let _ = sock.write_all(resp.as_bytes()).await;
+        loop {
+            let Ok((mut sock, _)) = dst_l.accept().await else {
+                return;
+            };
+            let p = dst_props.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                if req_str.starts_with("GET /props ") {
+                    let _ = sock.write_all(p.as_bytes()).await;
+                } else {
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
     });
 
     let auto = Arc::new(AutoTransport::new(
@@ -1235,36 +1266,85 @@ async fn peer_fetch_different_dst_does_not_false_import_and_huge_content_length_
     src_task.abort();
     dst_task.abort();
 
-    // RelayTransport receiving Content-Length: u64::MAX with min_bytes_per_s = 1 must NEVER panic!
+    // RelayTransport receiving Content-Length: u64::MAX on POST /v1/cache/export with min_bytes_per_s = 1 must NEVER panic!
+    let export_reached = Arc::new(AtomicBool::new(false));
+    let export_reached_c = Arc::clone(&export_reached);
     let huge_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let huge_port = huge_l.local_addr().unwrap().port();
     let huge_task = tokio::spawn(async move {
-        let Ok((mut sock, _)) = huge_l.accept().await else {
-            return;
-        };
-        let mut buf = [0u8; 4096];
-        let _ = sock.read(&mut buf).await;
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\nshort",
-            u64::MAX
-        );
-        let _ = sock.write_all(resp.as_bytes()).await;
+        loop {
+            let Ok((mut sock, _)) = huge_l.accept().await else {
+                break;
+            };
+            let reached = Arc::clone(&export_reached_c);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                if head.starts_with("GET /props ") {
+                    let body = r#"{"server_version":"v1","cache_transfer":{"enabled":true,"http":true,"rdma":false}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else if head.starts_with("POST /v1/cache/export ") {
+                    reached.store(true, Ordering::SeqCst);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\nshort",
+                        u64::MAX
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                }
+            });
+        }
+    });
+
+    let dst_props_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dst_props_port = dst_props_l.local_addr().unwrap().port();
+    let dst_props_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = dst_props_l.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"server_version":"v1","cache_transfer":{"enabled":true,"http":true,"rdma":false}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
     });
 
     let relay = RelayTransport::new(None, 1);
     let src_huge = make_spec("S1", huge_port, "studio1");
-    let dst_dead = make_spec("S2", 9, "studio2");
+    let dst_ok = make_spec("S2", dst_props_port, "studio2");
     let res = mlx_router::types::CacheTransport::transfer(
         &relay,
         &src_huge,
-        &dst_dead,
+        &dst_ok,
         "k",
         &HeaderMap::new(),
-        tokio::time::Instant::now() + Duration::from_millis(200),
+        tokio::time::Instant::now() + Duration::from_millis(500),
     )
     .await;
     assert!(!res.ok);
+    assert!(
+        export_reached.load(Ordering::SeqCst),
+        "expected oversized-export test to pass /props and reach POST /v1/cache/export (got {res:?})"
+    );
     huge_task.abort();
+    dst_props_task.abort();
 }
 
 // ---------------------------------------------------------------------------

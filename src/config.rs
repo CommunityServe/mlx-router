@@ -33,7 +33,15 @@ const TOP_KEYS: &[&str] = &[
     "cluster",
 ];
 
-const BACKEND_KEYS: &[&str] = &["name", "url", "box", "mem_total_gb"];
+const BACKEND_KEYS: &[&str] = &[
+    "name",
+    "url",
+    "box",
+    "mem_total_gb",
+    "chip",
+    "cpu_cores",
+    "gpu_cores",
+];
 const STICKY_KEYS: &[&str] = &["table_size", "file"];
 const REQUEST_LOG_KEYS: &[&str] = &["path", "max_mb"];
 const FEED_KEYS: &[&str] = &["size", "prompt_tail_chars"];
@@ -55,6 +63,8 @@ const CLUSTER_KEYS: &[&str] = &[
     "enabled",
     "layout_dir",
     "internal_key_file",
+    "cache_transfer_key_file",
+    "backend_api_key_file",
     "members",
     "node_addrs",
     "rdma_links",
@@ -175,6 +185,9 @@ pub fn default_config() -> AppConfig {
         url: "http://127.0.0.1:11311".to_string(),
         box_name: "studio1".to_string(),
         mem_total_gb: Some(256.0),
+        chip: None,
+        cpu_cores: None,
+        gpu_cores: None,
     }];
 
     let default_members = default_members_from_backends(&default_backends);
@@ -281,6 +294,8 @@ pub fn default_config() -> AppConfig {
             enabled: false,
             layout_dir: "~/bench/layout".to_string(),
             internal_key_file: None,
+            cache_transfer_key_file: None,
+            backend_api_key_file: None,
             members: default_members,
             node_addrs: default_node_addrs,
             rdma_links: default_rdma_links,
@@ -682,11 +697,37 @@ fn validate_backends(val: &Value) -> Result<Vec<BackendConfig>, ConfigError> {
             _ => None,
         };
 
+        let chip = match obj.get("chip") {
+            Some(v) if !v.is_null() => {
+                Some(require_nonempty_str(v, &format!("{path}.chip"))?)
+            }
+            _ => None,
+        };
+
+        let cpu_cores = match obj.get("cpu_cores") {
+            Some(v) if !v.is_null() => {
+                let n = require_positive_usize(v, &format!("{path}.cpu_cores"))?;
+                Some(u32::try_from(n).map_err(|_| ConfigError(format!("{path}.cpu_cores out of range")))?)
+            }
+            _ => None,
+        };
+
+        let gpu_cores = match obj.get("gpu_cores") {
+            Some(v) if !v.is_null() => {
+                let n = require_positive_usize(v, &format!("{path}.gpu_cores"))?;
+                Some(u32::try_from(n).map_err(|_| ConfigError(format!("{path}.gpu_cores out of range")))?)
+            }
+            _ => None,
+        };
+
         let cfg = BackendConfig {
             name,
             url,
             box_name,
             mem_total_gb,
+            chip,
+            cpu_cores,
+            gpu_cores,
         };
         BackendSpec::from_config(&cfg).map_err(ConfigError)?;
         out.push(cfg);
@@ -809,6 +850,14 @@ fn validate_cluster(
         if let Some(v) = obj.get("internal_key_file") {
             cluster.internal_key_file =
                 require_optional_nonempty_str(v, "cluster.internal_key_file")?;
+        }
+        if let Some(v) = obj.get("cache_transfer_key_file") {
+            cluster.cache_transfer_key_file =
+                require_optional_nonempty_str(v, "cluster.cache_transfer_key_file")?;
+        }
+        if let Some(v) = obj.get("backend_api_key_file") {
+            cluster.backend_api_key_file =
+                require_optional_nonempty_str(v, "cluster.backend_api_key_file")?;
         }
         if let Some(v) = obj.get("members") {
             if !v.is_null() {
@@ -1099,6 +1148,37 @@ where
     Ok(None)
 }
 
+/// Resolve and validate `cluster.cache_transfer_key_file` (trimmed UTF-8 secret, failing if unreadable or empty).
+pub fn resolve_cache_transfer_key(cfg: &AppConfig) -> Result<Option<String>, ConfigError> {
+    resolve_optional_cluster_key_file(
+        cfg.cluster.cache_transfer_key_file.as_deref(),
+        "cluster.cache_transfer_key_file",
+    )
+}
+
+/// Resolve and validate `cluster.backend_api_key_file` (trimmed UTF-8 backend serving credential, failing if unreadable or empty).
+pub fn resolve_backend_api_key(cfg: &AppConfig) -> Result<Option<String>, ConfigError> {
+    resolve_optional_cluster_key_file(
+        cfg.cluster.backend_api_key_file.as_deref(),
+        "cluster.backend_api_key_file",
+    )
+}
+
+fn resolve_optional_cluster_key_file(
+    key_file: Option<&str>,
+    field: &str,
+) -> Result<Option<String>, ConfigError> {
+    let Some(key_file) = key_file else {
+        return Ok(None);
+    };
+    let val = read_secret_file(Some(key_file))
+        .map_err(|e| ConfigError(format!("cannot read {field} {key_file:?}: {e}")))?;
+    match val.filter(|s| !s.is_empty()) {
+        Some(secret) => Ok(Some(secret)),
+        None => Err(ConfigError(format!("{field} {key_file:?} is empty"))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1145,6 +1225,7 @@ mod tests {
         assert!(!cfg.cluster.enabled);
         assert_eq!(cfg.cluster.layout_dir, "~/bench/layout");
         assert_eq!(cfg.cluster.internal_key_file, None);
+        assert_eq!(cfg.cluster.cache_transfer_key_file, None);
         assert_eq!(
             cfg.cluster.members.get("S1"),
             Some(&vec!["studio1".to_string()])
@@ -1561,5 +1642,47 @@ mod tests {
 
         assert!(CliArgs::try_parse_from(["mlx-router", "--unknown"]).is_err());
         assert!(CliArgs::try_parse_from(["mlx-router", "-c"]).is_err());
+    }
+
+    #[test]
+    fn test_resolve_cache_transfer_key_validates_file() {
+        let dir = TempDir::new().unwrap();
+        let key_path = dir.path().join("ct.key");
+        fs::write(&key_path, "  ct-secret-123 \n").unwrap();
+
+        let cfg = validate_config_value(&json!({
+            "backends": [{"name": "S1", "url": "http://127.0.0.1:11311"}],
+            "cluster": {
+                "cache_transfer_key_file": key_path.to_str().unwrap()
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            resolve_cache_transfer_key(&cfg).unwrap(),
+            Some("ct-secret-123".to_string())
+        );
+
+        let empty_path = dir.path().join("empty.key");
+        fs::write(&empty_path, "   \n").unwrap();
+        let empty_cfg = validate_config_value(&json!({
+            "backends": [{"name": "S1", "url": "http://127.0.0.1:11311"}],
+            "cluster": {
+                "cache_transfer_key_file": empty_path.to_str().unwrap()
+            }
+        }))
+        .unwrap();
+        assert!(resolve_cache_transfer_key(&empty_cfg).is_err());
+
+        let missing_cfg = validate_config_value(&json!({
+            "backends": [{"name": "S1", "url": "http://127.0.0.1:11311"}],
+            "cluster": {
+                "cache_transfer_key_file": dir.path().join("missing.key").to_str().unwrap()
+            }
+        }))
+        .unwrap();
+        assert!(resolve_cache_transfer_key(&missing_cfg).is_err());
+
+        let unset_cfg = default_config();
+        assert_eq!(resolve_cache_transfer_key(&unset_cfg).unwrap(), None);
     }
 }

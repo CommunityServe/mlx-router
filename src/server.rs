@@ -29,7 +29,7 @@ use crate::cluster::peer_fetch::{
 };
 use crate::cluster::switcher::{SwitchController, SwitchHost};
 use crate::cluster::watchdog::{ProgressWatchdog, WatchdogHost};
-use crate::config::resolve_api_key;
+use crate::config::{resolve_api_key, resolve_backend_api_key, resolve_cache_transfer_key};
 use crate::display::service::DisplayService;
 use crate::feed::direct::{DirectCache, DIRECT_DEADLINE_S, DIRECT_TIMEOUT_S};
 use crate::feed::tail::prompt_tail;
@@ -217,6 +217,7 @@ struct ClusterMoverHost {
     peer_fetch_enabled: bool,
     switcher_enabled: bool,
     switcher: Arc<SwitchController>,
+    backend_api_key: Option<String>,
 }
 
 impl MoverHost for ClusterMoverHost {
@@ -410,7 +411,7 @@ impl MoverHost for ClusterMoverHost {
 
     fn auth_headers(&self) -> HeaderMap {
         let mut hdrs = HeaderMap::new();
-        if let Some(key) = self.router.api_key() {
+        if let Some(ref key) = self.backend_api_key {
             if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {key}")) {
                 hdrs.insert(http::header::AUTHORIZATION, hv);
             }
@@ -469,6 +470,7 @@ pub struct WiredCluster {
     group_names: Vec<String>,
     transport_mode: TransportMode,
     rdma_link_count: usize,
+    rdma_pairs: Vec<(String, String)>,
     peer_fetch_enabled: bool,
     peer_fetch_timeout_s: f64,
     mover_enabled: bool,
@@ -511,6 +513,8 @@ impl WiredCluster {
         let internal_key_path = cluster_cfg.internal_key_file.as_deref().map(expand_tilde);
         let internal: Arc<dyn crate::types::InternalApi> =
             Arc::new(InternalClient::new(internal_key_path));
+        let cache_transfer_key = resolve_cache_transfer_key(cfg).map_err(|e| e.to_string())?;
+        let backend_api_key = resolve_backend_api_key(cfg).map_err(|e| e.to_string())?;
 
         let failure_hook: BackendFailureHook = {
             let r = Arc::clone(&router);
@@ -524,12 +528,16 @@ impl WiredCluster {
             Some(Arc::clone(&internal)),
             cluster_cfg.peer_fetch.offer_grace_ms,
         )
+        .with_backend_api_key(backend_api_key.clone())
+        .with_cache_transfer_key(cache_transfer_key.clone())
         .with_failure_hook(Arc::clone(&failure_hook));
 
         let relay = RelayTransport::new(
             Some(Arc::clone(&internal)),
             cluster_cfg.peer_fetch.min_bytes_per_s,
         )
+        .with_backend_api_key(backend_api_key.clone())
+        .with_cache_transfer_key(cache_transfer_key.clone())
         .with_failure_hook(failure_hook);
 
         let auto_transport = Arc::new(AutoTransport::new(
@@ -556,15 +564,18 @@ impl WiredCluster {
             mover: OnceLock::new(),
         });
 
-        let switcher = Arc::new(SwitchController::new(
-            specs.clone(),
-            layout_dir.clone(),
-            cluster_cfg.switcher.clone(),
-            members.clone(),
-            Arc::clone(&internal),
-            Arc::clone(&admission),
-            Arc::clone(&switch_host) as Arc<dyn SwitchHost>,
-        ));
+        let switcher = Arc::new(
+            SwitchController::new(
+                specs.clone(),
+                layout_dir.clone(),
+                cluster_cfg.switcher.clone(),
+                members.clone(),
+                Arc::clone(&internal),
+                Arc::clone(&admission),
+                Arc::clone(&switch_host) as Arc<dyn SwitchHost>,
+            )
+            .with_cache_transfer_key(cache_transfer_key),
+        );
         switcher.load_switch_n();
 
         let mover_host = Arc::new(ClusterMoverHost {
@@ -573,6 +584,7 @@ impl WiredCluster {
             peer_fetch_enabled: cluster_cfg.peer_fetch.enabled,
             switcher_enabled: cluster_cfg.switcher.enabled,
             switcher: Arc::clone(&switcher),
+            backend_api_key,
         });
         let move_executor: Arc<dyn MoveTransferExecutor> =
             Arc::new(CoordinatorMoveExecutor::new(Arc::clone(&peer_fetch)));
@@ -604,6 +616,11 @@ impl WiredCluster {
             group_names,
             transport_mode: cluster_cfg.peer_fetch.transport,
             rdma_link_count: cluster_cfg.rdma_links.len(),
+            rdma_pairs: cluster_cfg
+                .rdma_links
+                .iter()
+                .map(|l| (l.a.clone(), l.b.clone()))
+                .collect(),
             peer_fetch_enabled: cluster_cfg.peer_fetch.enabled,
             peer_fetch_timeout_s: cluster_cfg.peer_fetch.timeout_s,
             mover_enabled: cluster_cfg.mover.enabled,
@@ -703,6 +720,7 @@ impl WiredCluster {
             json!(transport_mode_str(self.transport_mode)),
         );
         out.insert("rdma_links".into(), json!(self.rdma_link_count));
+        out.insert("rdma_pairs".into(), json!(self.rdma_pairs));
         out.insert("fetch_enabled".into(), json!(self.fetch_enabled()));
         if let Some(boxes) = sw_stats.get("boxes") {
             out.insert("boxes".into(), boxes.clone());
@@ -919,6 +937,7 @@ fn format_bind_addr(host: &str, port: u16) -> String {
 /// Run the full `mlx-router` v2 server until SIGTERM or SIGINT, flushing state on shutdown.
 pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let api_key = resolve_api_key(&cfg)?;
+    let _cache_transfer_key = resolve_cache_transfer_key(&cfg)?;
 
     let mut specs = Vec::with_capacity(cfg.backends.len());
     for b in &cfg.backends {
@@ -1089,12 +1108,18 @@ mod tests {
                     url: "http://127.0.0.1:11301".to_string(),
                     box_name: "studio1".to_string(),
                     mem_total_gb: Some(256.0),
+                    chip: None,
+                    cpu_cores: None,
+                    gpu_cores: None,
                 },
                 crate::types::BackendConfig {
                     name: "S2".to_string(),
                     url: "http://127.0.0.1:11302".to_string(),
                     box_name: "studio2".to_string(),
                     mem_total_gb: Some(256.0),
+                    chip: None,
+                    cpu_cores: None,
+                    gpu_cores: None,
                 },
             ],
             sticky: StickyConfig {
@@ -1133,6 +1158,8 @@ mod tests {
                 enabled: true,
                 layout_dir: layout_dir.to_string_lossy().to_string(),
                 internal_key_file: None,
+                cache_transfer_key_file: None,
+                backend_api_key_file: None,
                 members: Default::default(),
                 node_addrs: Default::default(),
                 rdma_links: vec![],

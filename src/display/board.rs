@@ -345,6 +345,14 @@ pub struct Board {
     pub ticks: u64,
 }
 
+/// Atomic snapshot of node views, active sources, and observation timestamps.
+pub struct NodesSnapshot {
+    pub views: Vec<Node>,
+    pub sources: HashMap<String, &'static str>,
+    pub seen_at: HashMap<String, Option<f64>>,
+    pub rates_seen_at: HashMap<String, Option<f64>>,
+}
+
 impl Board {
     pub fn new(
         names: Vec<String>,
@@ -445,21 +453,40 @@ impl Board {
     }
 
     pub fn nodes(&self) -> Vec<Node> {
-        self.nodes_with_sources().0
+        self.nodes_snapshot().views
     }
 
     pub fn nodes_with_sources(&self) -> (Vec<Node>, HashMap<String, &'static str>) {
+        let snap = self.nodes_snapshot();
+        (snap.views, snap.sources)
+    }
+
+    /// Atomically snapshot node views, active sources, and observation timestamps from the same state.
+    pub fn nodes_snapshot(&self) -> NodesSnapshot {
         let now = (self.clock)();
         let mut views = Vec::with_capacity(self.names.len());
         let mut sources = HashMap::with_capacity(self.names.len());
+        let mut seen_at = HashMap::with_capacity(self.names.len());
         for n in &self.names {
             let (view, src) = self.view_with_source(n, now);
+            let ts = match src {
+                "agent" => self.seen.get(n).copied(),
+                "sampler" => self.sampler_seen.get(n).copied(),
+                _ => None,
+            };
             views.push(view);
             sources.insert(n.clone(), src);
+            seen_at.insert(n.clone(), ts);
         }
-        self.mirror(&mut views);
+        let mut rates_seen_at = seen_at.clone();
+        self.mirror_snapshot(&mut views, &seen_at, &mut rates_seen_at);
         self.attach_peaks(&mut views);
-        (views, sources)
+        NodesSnapshot {
+            views,
+            sources,
+            seen_at,
+            rates_seen_at,
+        }
     }
 
     pub fn peak_key(view: &Node, views: &[Node]) -> String {
@@ -482,7 +509,12 @@ impl Board {
         }
     }
 
-    fn mirror(&self, views: &mut [Node]) {
+    fn mirror_snapshot(
+        &self,
+        views: &mut [Node],
+        seen_at: &HashMap<String, Option<f64>>,
+        rates_seen_at: &mut HashMap<String, Option<f64>>,
+    ) {
         let is_worker: HashMap<&str, bool> = self
             .names
             .iter()
@@ -494,7 +526,8 @@ impl Board {
             })
             .collect();
 
-        // Snapshot servers to resolve leader rates cleanly without borrow conflicts.
+        // Snapshot servers before mutating followers; keep each follower's own seen_at intact
+        // and record the leader's observation timestamp separately in rates_seen_at.
         let snapshot: Vec<Node> = views.to_vec();
         let mut busiest: Option<&Node> = None;
         for s in &snapshot {
@@ -537,6 +570,8 @@ impl Board {
             v.pre_last = lead.pre_last;
             v.state = lead.state;
             v.tp = Some(lead.name.clone());
+            let lead_ts = seen_at.get(&lead.name).copied().flatten();
+            rates_seen_at.insert(v.name.clone(), lead_ts);
         }
     }
 

@@ -215,18 +215,33 @@ class Board:
         views, _ = self.nodes_with_sources()
         return views
 
-    def nodes_with_sources(self) -> Tuple[List[Node], Dict[str, str]]:
-        now = self.clock()
+    def nodes_snapshot(
+        self,
+    ) -> Tuple[List[Node], Dict[str, str], Dict[str, Optional[float]], Dict[str, Optional[float]]]:
+        """Atomically snapshot node views, active sources, and observation timestamps under one lock."""
         with self.lock:
+            now = self.clock()
             views = []
             sources: Dict[str, str] = {}
+            seen_at: Dict[str, Optional[float]] = {}
             for n in self.names:
                 view, src = self._view_with_source(n, now)
                 views.append(view)
                 sources[n] = src
-            self._mirror(views)
+                if src == "agent":
+                    seen_at[n] = self.seen.get(n)
+                elif src == "sampler":
+                    seen_at[n] = self.sampler_seen.get(n)
+                else:
+                    seen_at[n] = None
+            rates_seen_at = dict(seen_at)
+            self._mirror_snapshot(views, seen_at, rates_seen_at)
             self._attach_peaks(views)
-            return views, sources
+            return views, sources, seen_at, rates_seen_at
+
+    def nodes_with_sources(self) -> Tuple[List[Node], Dict[str, str]]:
+        views, sources, _, _ = self.nodes_snapshot()
+        return views, sources
 
     @staticmethod
     def peak_key(view: Node, views: List[Node]) -> str:
@@ -240,7 +255,12 @@ class Board:
                 v.dec_peak = self.peaks.get(key, "dec", None)
                 v.pre_peak = self.peaks.get(key, "pre", None)
 
-    def _mirror(self, views: List[Node]) -> None:
+    def _mirror_snapshot(
+        self,
+        views: List[Node],
+        seen_at: Dict[str, Optional[float]],
+        rates_seen_at: Dict[str, Optional[float]],
+    ) -> None:
         by_name = {v.name: v for v in views}
         is_worker = {n: bool((self.reports.get(n) or {}).get("worker")) for n in self.names}
         servers = [v for v in views if v.fresh and not is_worker[v.name]]
@@ -253,6 +273,7 @@ class Board:
                 continue
             v.dec, v.pre, v.dec_last, v.pre_last = lead.dec, lead.pre, lead.dec_last, lead.pre_last
             v.state, v.tp = lead.state, lead.name
+            rates_seen_at[v.name] = seen_at.get(lead.name)
 
     def _view_from_agent(self, name: str, now: float) -> Node:
         node = Node(name, hist=list(self.hist[name]))

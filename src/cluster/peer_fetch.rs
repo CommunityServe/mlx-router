@@ -26,7 +26,7 @@ use crate::types::{
 /// TCP connect timeout per peer-fetch leg (matches `ds41-router.py` `CONNECT_S`).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Fresh `/v1/internal/mode` probe timeout cap (matches `ds41-router.py:1105`).
+/// Fresh `/props` probe timeout cap.
 pub const BUILD_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// 2 MB buffered relay chunk size (docs/plan-v2.md §2).
@@ -71,73 +71,52 @@ pub fn positive_decimal_header(value: Option<&str>) -> Option<String> {
     }
 }
 
-/// Validates a `/v1/internal/mode` JSON payload per `ds41-router.py:2808-2822` and extracts `(build_id, cache_rdma, mode)`.
-pub fn parse_fresh_mode_report(val: &Value) -> Option<(String, bool, String)> {
-    let obj = val.as_object()?;
-    let mode = obj.get("mode")?.as_str()?;
-    if mode != "tp1" && mode != "tp4" {
-        return None;
-    }
-    let state = obj.get("state")?.as_str()?;
-    if !matches!(
-        state,
-        "idle"
-            | "draining"
-            | "forming"
-            | "formed"
-            | "releasing"
-            | "released"
-            | "aborting"
-            | "aborted"
-    ) {
-        return None;
-    }
-    let role = obj.get("role")?.as_str()?;
-    if !matches!(role, "none" | "leader" | "follower") {
-        return None;
-    }
-    let n = obj.get("n")?.as_u64()?;
-    let high_water = obj.get("high_water")?.as_u64()?;
-    let _peers = obj.get("peers")?.as_u64()?;
-    let _in_flight = obj.get("in_flight")?.as_u64()?;
-    let _stalled_ms = obj.get("stalled_ms")?.as_u64()?;
-    if high_water < n {
-        return None;
-    }
-    let _quarantined = obj.get("quarantined")?.as_bool()?;
-    let _admitting = obj.get("admitting")?.as_bool()?;
-    let _failure = obj.get("failure")?.as_str()?;
-
-    let failure_rank = obj.get("failure_rank")?;
-    if !(failure_rank.is_null() || failure_rank.is_i64()) {
-        return None;
-    }
-    let progress = obj.get("progress")?;
-    if !(progress.is_null() || progress.is_i64()) {
-        return None;
-    }
-
-    let build_id = obj
-        .get("build_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "unknown")?
-        .to_string();
-    let cache_rdma = obj
-        .get("cache_rdma")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-
-    Some((build_id, cache_rdma, mode.to_string()))
+/// Capabilities and version parsed from `GET /props`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropsCapabilities {
+    pub server_version: String,
+    pub enabled: bool,
+    pub http: bool,
+    pub rdma: bool,
 }
 
-fn raw_build_label(val: Option<&Value>) -> String {
-    val.and_then(|v| v.get("build_id"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("unknown")
-        .to_string()
+fn extract_props_version(val: &Value, reject_unknown: bool) -> Option<String> {
+    let usable = |v: &Value| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && (!reject_unknown || *s != "unknown"))
+            .map(ToString::to_string)
+    };
+    val.get("server_version")
+        .and_then(usable)
+        .or_else(|| {
+            val.get("settings")
+                .and_then(|s| s.get("version"))
+                .and_then(usable)
+        })
+}
+
+/// Parses `GET /props` JSON for `server_version` (or `settings.version`) and `cache_transfer.{enabled, http, rdma}`.
+pub fn parse_props_report(val: &Value) -> Option<PropsCapabilities> {
+    let obj = val.as_object()?;
+    let server_version = extract_props_version(val, true)?;
+
+    let ct = obj.get("cache_transfer")?.as_object()?;
+    let enabled = ct.get("enabled")?.as_bool()?;
+    let http = ct.get("http").and_then(|v| v.as_bool()).unwrap_or(enabled);
+    let rdma = ct.get("rdma").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    Some(PropsCapabilities {
+        server_version,
+        enabled,
+        http,
+        rdma,
+    })
+}
+
+fn raw_version_label(val: Option<&Value>) -> String {
+    val.and_then(|v| extract_props_version(v, false))
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn text_is_memory_refusal(text: &str) -> bool {
@@ -234,105 +213,178 @@ fn is_duplicate_409(status: u16, reason: Option<&str>, message: &str) -> bool {
 }
 
 #[derive(Debug, Clone)]
-enum BuildCheckError {
-    Connect(String),
+enum PropsCheckError {
+    Connect {
+        src_reason: Option<String>,
+        dst_reason: Option<String>,
+    },
+    UnsupportedScheme(String),
     Timeout,
     Unsupported,
     MixedBuild { msg: String },
-    Tp4Active { msg: String },
 }
 
-struct BuildGateOk {
-    build_id: String,
-    src_cache_rdma: bool,
-    dst_cache_rdma: bool,
+struct PropsGateOk {
+    server_version: String,
+    src_enabled: bool,
+    src_http: bool,
+    src_rdma: bool,
+    dst_enabled: bool,
+    dst_http: bool,
+    dst_rdma: bool,
 }
 
-async fn check_fresh_builds(
-    internal: &dyn InternalApi,
+fn connect_error_reason(err: Option<&str>) -> Option<String> {
+    err.filter(|e| e.starts_with("connect: "))
+        .map(str::to_string)
+}
+
+fn extract_props_auth_header(
+    auth_headers: &HeaderMap,
+    configured_backend_key: Option<&str>,
+) -> Option<(&'static str, String)> {
+    if let Some(k) = configured_backend_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(("Authorization", format!("Bearer {k}")));
+    }
+    for (hdr_name, canonical) in [
+        ("authorization", "Authorization"),
+        ("x-api-key", "X-Api-Key"),
+    ] {
+        let val = auth_headers
+            .get(hdr_name)
+            .and_then(|h| h.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(v) = val {
+            return Some((canonical, v.to_string()));
+        }
+    }
+    None
+}
+
+async fn probe_props(
+    backend: &BackendSpec,
+    auth_header: Option<(&'static str, &str)>,
+    timeout: Duration,
+) -> (u16, Option<Value>, Option<String>) {
+    match send_json_http_raw(backend, "GET", "/props", None, auth_header, timeout).await {
+        Ok((status, bytes)) => {
+            let val = serde_json::from_slice::<Value>(&bytes).ok();
+            (status, val, None)
+        }
+        Err(HttpCallErr::UnsupportedScheme(e)) => {
+            (0, None, Some(format!("unsupported scheme: {e}")))
+        }
+        Err(HttpCallErr::Connect(e)) => (0, None, Some(format!("connect: {e}"))),
+        Err(HttpCallErr::Timeout) => (0, None, Some("timeout".to_string())),
+        Err(HttpCallErr::Io(e)) => (0, None, Some(e)),
+    }
+}
+
+async fn check_fresh_props(
     src: &BackendSpec,
     dst: &BackendSpec,
+    auth_headers: &HeaderMap,
+    backend_api_key: Option<&str>,
     deadline: tokio::time::Instant,
     expected: Option<&str>,
-    require_tp1: bool,
-) -> Result<BuildGateOk, BuildCheckError> {
+) -> Result<PropsGateOk, PropsCheckError> {
+    if src.scheme != "http" {
+        return Err(PropsCheckError::UnsupportedScheme(format!(
+            "unsupported scheme: {}",
+            src.scheme
+        )));
+    }
+    if dst.scheme != "http" {
+        return Err(PropsCheckError::UnsupportedScheme(format!(
+            "unsupported scheme: {}",
+            dst.scheme
+        )));
+    }
     let now = tokio::time::Instant::now();
     if now >= deadline {
-        return Err(BuildCheckError::Timeout);
+        return Err(PropsCheckError::Timeout);
     }
     let remaining = deadline.saturating_duration_since(now);
     let probe_timeout = BUILD_PROBE_TIMEOUT.min(remaining);
+    let auth_owned = extract_props_auth_header(auth_headers, backend_api_key);
+    let auth_ref = auth_owned.as_ref().map(|(k, v)| (*k, v.as_str()));
 
     let (src_res, dst_res) = tokio::join!(
-        internal.call(src, "GET", "/v1/internal/mode", None, probe_timeout),
-        internal.call(dst, "GET", "/v1/internal/mode", None, probe_timeout),
+        probe_props(src, auth_ref, probe_timeout),
+        probe_props(dst, auth_ref, probe_timeout),
     );
 
     let (src_status, src_val, src_err) = src_res;
     let (dst_status, dst_val, dst_err) = dst_res;
 
-    if let Some(reason) = src_err.as_deref().filter(|e| e.starts_with("connect: ")) {
-        return Err(BuildCheckError::Connect(reason.to_string()));
+    let src_conn = connect_error_reason(src_err.as_deref());
+    let dst_conn = connect_error_reason(dst_err.as_deref());
+    if src_conn.is_some() || dst_conn.is_some() {
+        return Err(PropsCheckError::Connect {
+            src_reason: src_conn,
+            dst_reason: dst_conn,
+        });
     }
     let after = tokio::time::Instant::now();
     if (src_err.as_deref() == Some("timeout") || dst_err.as_deref() == Some("timeout"))
         && (after >= deadline || probe_timeout < BUILD_PROBE_TIMEOUT)
     {
-        return Err(BuildCheckError::Timeout);
+        return Err(PropsCheckError::Timeout);
     }
 
     if matches!(src_status, 404 | 501) || matches!(dst_status, 404 | 501) {
-        return Err(BuildCheckError::Unsupported);
+        return Err(PropsCheckError::Unsupported);
     }
 
     let src_parsed = (src_status == 200)
-        .then(|| src_val.as_ref().and_then(parse_fresh_mode_report))
+        .then(|| src_val.as_ref().and_then(parse_props_report))
         .flatten();
     let dst_parsed = (dst_status == 200)
-        .then(|| dst_val.as_ref().and_then(parse_fresh_mode_report))
+        .then(|| dst_val.as_ref().and_then(parse_props_report))
         .flatten();
 
     let src_label = src_parsed
         .as_ref()
-        .map(|(id, _, _)| id.clone())
-        .unwrap_or_else(|| raw_build_label(src_val.as_ref()));
+        .map(|c| c.server_version.clone())
+        .unwrap_or_else(|| raw_version_label(src_val.as_ref()));
     let dst_label = dst_parsed
         .as_ref()
-        .map(|(id, _, _)| id.clone())
-        .unwrap_or_else(|| raw_build_label(dst_val.as_ref()));
+        .map(|c| c.server_version.clone())
+        .unwrap_or_else(|| raw_version_label(dst_val.as_ref()));
     let msg = format!(
         "mixed build: {} {}, {} {}",
         src.name, src_label, dst.name, dst_label
     );
 
-    let (Some((src_id, src_rdma, src_mode)), Some((dst_id, dst_rdma, dst_mode))) =
-        (src_parsed, dst_parsed)
-    else {
-        return Err(BuildCheckError::MixedBuild {
-            msg: format!("{msg} (failed or stale mode poll)"),
+    let (Some(src_caps), Some(dst_caps)) = (src_parsed, dst_parsed) else {
+        return Err(PropsCheckError::MixedBuild {
+            msg: format!("{msg} (failed or invalid /props poll)"),
         });
     };
 
-    if src_id != dst_id {
-        return Err(BuildCheckError::MixedBuild { msg });
+    if src_caps.server_version != dst_caps.server_version {
+        return Err(PropsCheckError::MixedBuild { msg });
     }
     if let Some(exp) = expected {
-        if src_id != exp {
-            return Err(BuildCheckError::MixedBuild {
+        if src_caps.server_version != exp {
+            return Err(PropsCheckError::MixedBuild {
                 msg: format!("{msg} (both were {exp} at export)"),
             });
         }
     }
-    if require_tp1 && (src_mode != "tp1" || dst_mode != "tp1") {
-        return Err(BuildCheckError::Tp4Active {
-            msg: format!("rdma disabled in mode {src_mode}/{dst_mode}"),
-        });
-    }
 
-    Ok(BuildGateOk {
-        build_id: src_id,
-        src_cache_rdma: src_rdma,
-        dst_cache_rdma: dst_rdma,
+    Ok(PropsGateOk {
+        server_version: src_caps.server_version,
+        src_enabled: src_caps.enabled,
+        src_http: src_caps.http,
+        src_rdma: src_caps.rdma,
+        dst_enabled: dst_caps.enabled,
+        dst_http: dst_caps.http,
+        dst_rdma: dst_caps.rdma,
     })
 }
 
@@ -350,7 +402,7 @@ tokio::task_local! {
 struct OfferPinGuard {
     src: BackendSpec,
     transfer_id: String,
-    internal_key: String,
+    bearer_key: Option<String>,
     disarmed: bool,
     inflight_hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
@@ -359,13 +411,13 @@ impl OfferPinGuard {
     fn new(
         src: BackendSpec,
         transfer_id: String,
-        internal_key: String,
+        bearer_key: Option<String>,
         inflight_hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Self {
         Self {
             src,
             transfer_id,
-            internal_key,
+            bearer_key,
             disarmed: false,
             inflight_hold,
         }
@@ -375,7 +427,13 @@ impl OfferPinGuard {
         if self.disarmed {
             return;
         }
-        let _ = send_rdma_unpin(&self.src, &self.transfer_id, &self.internal_key, clean).await;
+        let _ = send_rdma_unpin(
+            &self.src,
+            &self.transfer_id,
+            self.bearer_key.as_deref(),
+            clean,
+        )
+        .await;
         // Mark disarmed ONLY after the DELETE attempt completes, so cancellation
         // mid-unpin still triggers the detached ?clean=0 Drop fallback with inflight_hold.
         self.disarmed = true;
@@ -398,12 +456,12 @@ impl Drop for OfferPinGuard {
         self.disarmed = true;
         let src = self.src.clone();
         let transfer_id = self.transfer_id.clone();
-        let internal_key = self.internal_key.clone();
+        let bearer_key = self.bearer_key.clone();
         let inflight_hold = self.inflight_hold.take();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let _hold = inflight_hold;
-                let _ = send_rdma_unpin(&src, &transfer_id, &internal_key, false).await;
+                let _ = send_rdma_unpin(&src, &transfer_id, bearer_key.as_deref(), false).await;
             });
         }
     }
@@ -428,7 +486,7 @@ fn encode_path_segment(s: &str) -> String {
 async fn send_rdma_unpin(
     src: &BackendSpec,
     transfer_id: &str,
-    internal_key: &str,
+    bearer_key: Option<&str>,
     clean: bool,
 ) -> Result<(), ()> {
     let clean_flag = if clean { "1" } else { "0" };
@@ -436,20 +494,13 @@ async fn send_rdma_unpin(
         "/v1/cache/rdma/offer/{}?clean={clean_flag}",
         encode_path_segment(transfer_id)
     );
-    let _ = post_json_http(
-        src,
-        "DELETE",
-        &path,
-        None,
-        Some(internal_key),
-        UNPIN_TIMEOUT,
-    )
-    .await;
+    let _ = post_json_http(src, "DELETE", &path, None, bearer_key, UNPIN_TIMEOUT).await;
     Ok(())
 }
 
 #[derive(Debug)]
 enum HttpCallErr {
+    UnsupportedScheme(String),
     Connect(String),
     Timeout,
     Io(String),
@@ -463,6 +514,22 @@ async fn post_json_http(
     bearer_key: Option<&str>,
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), HttpCallErr> {
+    let bearer_owned = bearer_key.map(|k| format!("Bearer {k}"));
+    let auth_hdr = bearer_owned.as_deref().map(|v| ("Authorization", v));
+    send_json_http_raw(backend, method, path, body, auth_hdr, timeout).await
+}
+
+async fn send_json_http_raw(
+    backend: &BackendSpec,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    auth_header: Option<(&'static str, &str)>,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), HttpCallErr> {
+    if backend.scheme != "http" {
+        return Err(HttpCallErr::UnsupportedScheme(backend.scheme.clone()));
+    }
     let addr = backend.addr();
     let payload_bytes = match body {
         Some(v) => serde_json::to_vec(v).map_err(|e| HttpCallErr::Io(e.to_string()))?,
@@ -474,7 +541,7 @@ async fn post_json_http(
         let stream = match tokio::time::timeout(connect_dur, TcpStream::connect(&addr)).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => return Err(HttpCallErr::Connect(e.to_string())),
-            Err(_) => return Err(HttpCallErr::Timeout),
+            Err(_) => return Err(HttpCallErr::Connect("timed out".to_string())),
         };
         let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
             .await
@@ -493,8 +560,8 @@ async fn post_json_http(
                 .header("Content-Type", "application/json")
                 .header("Content-Length", payload_bytes.len());
         }
-        if let Some(key) = bearer_key {
-            builder = builder.header("Authorization", format!("Bearer {key}"));
+        if let Some((hdr_name, hdr_val)) = auth_header {
+            builder = builder.header(hdr_name, hdr_val);
         }
         let req = builder
             .body(Full::new(Bytes::from(payload_bytes)))
@@ -567,7 +634,9 @@ type QpLockMap = std::sync::Mutex<HashMap<(String, String), Arc<tokio::sync::Mut
 /// Direct TB5 RDMA transport implementing `docs/plan-v2.md` §3.3.
 pub struct RdmaTransport {
     rdma_links: Vec<RdmaLinkConfig>,
-    internal: Option<Arc<dyn InternalApi>>,
+    _internal: Option<Arc<dyn InternalApi>>,
+    api_key: Option<String>,
+    cache_transfer_key: Option<String>,
     offer_grace_ms: u64,
     on_backend_failed: Option<BackendFailureHook>,
     qp_locks: QpLockMap,
@@ -581,16 +650,36 @@ impl RdmaTransport {
     ) -> Self {
         Self {
             rdma_links,
-            internal,
+            _internal: internal,
+            api_key: None,
+            cache_transfer_key: None,
             offer_grace_ms,
             on_backend_failed: None,
             qp_locks: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
+    pub fn with_backend_api_key(mut self, key: Option<String>) -> Self {
+        self.api_key = key;
+        self
+    }
+
+    pub fn with_api_key(self, key: Option<String>) -> Self {
+        self.with_backend_api_key(key)
+    }
+
+    pub fn with_cache_transfer_key(mut self, key: Option<String>) -> Self {
+        self.cache_transfer_key = key;
+        self
+    }
+
     pub fn with_failure_hook(mut self, hook: BackendFailureHook) -> Self {
         self.on_backend_failed = Some(hook);
         self
+    }
+
+    fn transfer_bearer_key(&self) -> Option<String> {
+        self.cache_transfer_key.clone()
     }
 
     fn qp_lock(&self, src_box: &str, dst_box: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -615,7 +704,7 @@ impl RdmaTransport {
         src_dev: &str,
         dst_dev: &str,
         offer: &RdmaOffer,
-        internal_key: &str,
+        bearer_key: Option<&str>,
         deadline: tokio::time::Instant,
         t0: Instant,
         offer_ms: f64,
@@ -664,7 +753,7 @@ impl RdmaTransport {
         // so dst always creates a fresh .recv QP (avoiding stale-PSN reuse on QPN collision and
         // bidirectional .send/.recv role ambiguity).
         let dst_body = json!({
-            "peer_box": src.box_name,
+            "peer_id": src.box_name,
             "rdma_dev": dst_dev,
             "peer_gid": offer_gid,
             "peer_qpn": offer_qpn,
@@ -676,7 +765,7 @@ impl RdmaTransport {
             "POST",
             "/v1/cache/rdma/accept",
             Some(&dst_body),
-            Some(internal_key),
+            bearer_key,
             rem,
         )
         .await
@@ -684,12 +773,15 @@ impl RdmaTransport {
 
         if dst_status != 200 {
             let (reason, msg) = extract_error_reason_and_message(&dst_bytes);
-            if reason.as_deref() == Some("rdma_tp4_active") {
+            if matches!(
+                reason.as_deref(),
+                Some("rdma_tp4_active" | "rdma_distributed_active")
+            ) {
                 return Err(Box::new(make_result(
                     false,
                     "rdma",
                     Some("accept"),
-                    "rdma_tp4_active",
+                    reason.as_deref().unwrap_or("rdma_tp4_active"),
                     msg,
                     0,
                     Some(offer_ms),
@@ -818,7 +910,7 @@ impl RdmaTransport {
         let rem2 = deadline.saturating_duration_since(now2);
         let src_body = json!({
             "transfer_id": offer.transfer_id,
-            "peer_box": dst.box_name,
+            "peer_id": dst.box_name,
             "rdma_dev": src_dev,
             "peer_gid": dst_gid,
             "peer_qpn": dst_qpn,
@@ -829,7 +921,7 @@ impl RdmaTransport {
             "POST",
             "/v1/cache/rdma/accept",
             Some(&src_body),
-            Some(internal_key),
+            bearer_key,
             rem2,
         )
         .await
@@ -837,12 +929,15 @@ impl RdmaTransport {
 
         if src_status != 200 {
             let (reason, msg) = extract_error_reason_and_message(&src_bytes);
-            if reason.as_deref() == Some("rdma_tp4_active") {
+            if matches!(
+                reason.as_deref(),
+                Some("rdma_tp4_active" | "rdma_distributed_active")
+            ) {
                 return Err(Box::new(make_result(
                     false,
                     "rdma",
                     Some("accept"),
-                    "rdma_tp4_active",
+                    reason.as_deref().unwrap_or("rdma_tp4_active"),
                     msg,
                     0,
                     Some(offer_ms),
@@ -937,7 +1032,7 @@ impl RdmaTransport {
         src_dev: &str,
         dst_dev: &str,
         offer: &mut RdmaOffer,
-        internal_key: &str,
+        bearer_key: Option<&str>,
         deadline: tokio::time::Instant,
         t0: Instant,
         offer_ms: f64,
@@ -962,7 +1057,7 @@ impl RdmaTransport {
         }
         let rem = deadline.saturating_duration_since(now);
         let reset_body = json!({
-            "peer_box": dst.box_name,
+            "peer_id": dst.box_name,
             "rdma_dev": src_dev,
             "reset": true,
         });
@@ -971,19 +1066,22 @@ impl RdmaTransport {
             "POST",
             "/v1/cache/rdma/accept",
             Some(&reset_body),
-            Some(internal_key),
+            bearer_key,
             rem,
         )
         .await
         .map_err(|e| Box::new(self.accept_http_err(&src.name, e, t0, offer_ms)))?;
         if st != 200 {
             let (reason, msg) = extract_error_reason_and_message(&bytes);
-            if reason.as_deref() == Some("rdma_tp4_active") {
+            if matches!(
+                reason.as_deref(),
+                Some("rdma_tp4_active" | "rdma_distributed_active")
+            ) {
                 return Err(Box::new(make_result(
                     false,
                     "rdma",
                     Some("accept"),
-                    "rdma_tp4_active",
+                    reason.as_deref().unwrap_or("rdma_tp4_active"),
                     msg,
                     0,
                     Some(offer_ms),
@@ -1101,7 +1199,7 @@ impl RdmaTransport {
             src_dev,
             dst_dev,
             offer,
-            internal_key,
+            bearer_key,
             deadline,
             t0,
             offer_ms,
@@ -1150,6 +1248,21 @@ impl RdmaTransport {
                 false,
                 false,
             ),
+            HttpCallErr::UnsupportedScheme(s) => make_result(
+                false,
+                "rdma",
+                Some("accept"),
+                "accept_error",
+                format!("unsupported scheme: {s}"),
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            ),
             HttpCallErr::Io(e) => make_result(
                 false,
                 "rdma",
@@ -1180,7 +1293,7 @@ impl CacheTransport for RdmaTransport {
         src: &BackendSpec,
         dst: &BackendSpec,
         session_key: &str,
-        _auth_headers: &HeaderMap,
+        auth_headers: &HeaderMap,
         deadline: tokio::time::Instant,
     ) -> PeerFetchResult {
         let t0 = Instant::now();
@@ -1215,53 +1328,57 @@ impl CacheTransport for RdmaTransport {
             );
         };
 
-        let Some(ref internal) = self.internal else {
-            return make_result(
-                false,
-                "rdma",
-                Some("offer"),
-                "rdma_no_internal_key",
-                "internal client unavailable".to_string(),
-                0,
-                None,
-                None,
-                None,
-                elapsed_ms(t0),
-                false,
-                false,
-                false,
-            );
-        };
+        let bearer_key = self.transfer_bearer_key();
 
-        let Some(internal_key) = internal.current_key() else {
-            return make_result(
-                false,
-                "rdma",
-                Some("offer"),
-                "rdma_no_internal_key",
-                "internal key missing".to_string(),
-                0,
-                None,
-                None,
-                None,
-                elapsed_ms(t0),
-                false,
-                false,
-                false,
-            );
-        };
-
-        // Fresh build_id + cache_rdma gate before Step 1 (Offer).
-        let gate = match check_fresh_builds(internal.as_ref(), src, dst, deadline, None, true).await
+        // Fresh server_version + cache_transfer gate before Step 1 (Offer).
+        let gate = match check_fresh_props(
+            src,
+            dst,
+            auth_headers,
+            self.api_key.as_deref(),
+            deadline,
+            None,
+        )
+        .await
         {
             Ok(g) => g,
-            Err(BuildCheckError::Connect(reason)) => {
-                self.mark_failed(&src.name, &reason);
+            Err(PropsCheckError::UnsupportedScheme(msg)) => {
                 return make_result(
                     false,
                     "rdma",
-                    Some("export"),
-                    "export_connect_error",
+                    Some("offer"),
+                    "offer_error",
+                    msg,
+                    0,
+                    Some(elapsed_ms(t0)),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(PropsCheckError::Connect {
+                src_reason,
+                dst_reason,
+            }) => {
+                if let Some(ref reason) = src_reason {
+                    self.mark_failed(&src.name, reason);
+                }
+                if let Some(ref reason) = dst_reason {
+                    self.mark_failed(&dst.name, reason);
+                }
+                let (stage, outcome) = if src_reason.is_some() {
+                    ("export", "export_connect_error")
+                } else {
+                    ("pull", "pull_connect_error")
+                };
+                return make_result(
+                    false,
+                    "rdma",
+                    Some(stage),
+                    outcome,
                     String::new(),
                     0,
                     Some(elapsed_ms(t0)),
@@ -1273,7 +1390,7 @@ impl CacheTransport for RdmaTransport {
                     false,
                 );
             }
-            Err(BuildCheckError::Timeout) => {
+            Err(PropsCheckError::Timeout) => {
                 return make_result(
                     false,
                     "rdma",
@@ -1290,13 +1407,13 @@ impl CacheTransport for RdmaTransport {
                     false,
                 );
             }
-            Err(BuildCheckError::Unsupported) => {
+            Err(PropsCheckError::Unsupported) => {
                 return make_result(
                     false,
                     "rdma",
                     Some("offer"),
                     "rdma_unsupported",
-                    "internal mode endpoint unsupported".to_string(),
+                    "props endpoint unsupported".to_string(),
                     0,
                     None,
                     None,
@@ -1307,24 +1424,7 @@ impl CacheTransport for RdmaTransport {
                     false,
                 );
             }
-            Err(BuildCheckError::Tp4Active { msg }) => {
-                return make_result(
-                    false,
-                    "rdma",
-                    Some("offer"),
-                    "rdma_tp4_active",
-                    msg,
-                    0,
-                    None,
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(BuildCheckError::MixedBuild { msg }) => {
+            Err(PropsCheckError::MixedBuild { msg }) => {
                 return make_result(
                     false,
                     "rdma",
@@ -1343,13 +1443,31 @@ impl CacheTransport for RdmaTransport {
             }
         };
 
-        if !gate.src_cache_rdma || !gate.dst_cache_rdma {
+        if !gate.src_enabled || !gate.dst_enabled {
+            return make_result(
+                false,
+                "rdma",
+                Some("offer"),
+                "cache_transfer_disabled",
+                "cache_transfer.enabled=false on endpoint".to_string(),
+                0,
+                None,
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            );
+        }
+
+        if !gate.src_rdma || !gate.dst_rdma {
             return make_result(
                 false,
                 "rdma",
                 Some("offer"),
                 "rdma_unsupported",
-                "cache_rdma=false on endpoint".to_string(),
+                "cache_transfer.rdma=false on endpoint".to_string(),
                 0,
                 None,
                 None,
@@ -1428,7 +1546,7 @@ impl CacheTransport for RdmaTransport {
         let expires_ms = pull_deadline_ms.saturating_add(self.offer_grace_ms);
         let offer_body = json!({
             "session_key": session_key,
-            "dst_box": dst.box_name,
+            "peer_id": dst.box_name,
             "rdma_dev": src_dev,
             "expires_ms": expires_ms,
         });
@@ -1438,7 +1556,7 @@ impl CacheTransport for RdmaTransport {
             "POST",
             "/v1/cache/rdma/offer",
             Some(&offer_body),
-            Some(&internal_key),
+            bearer_key.as_deref(),
             rem,
         )
         .await;
@@ -1471,6 +1589,23 @@ impl CacheTransport for RdmaTransport {
                     Some("offer"),
                     "offer_timeout",
                     "offer deadline exceeded".to_string(),
+                    0,
+                    Some(offer_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(HttpCallErr::UnsupportedScheme(s)) => {
+                return make_result(
+                    false,
+                    "rdma",
+                    Some("offer"),
+                    "offer_error",
+                    format!("unsupported scheme: {s}"),
                     0,
                     Some(offer_ms),
                     None,
@@ -1555,12 +1690,15 @@ impl CacheTransport for RdmaTransport {
                     false,
                 );
             }
-            if reason.as_deref() == Some("rdma_tp4_active") {
+            if matches!(
+                reason.as_deref(),
+                Some("rdma_tp4_active" | "rdma_distributed_active")
+            ) {
                 return make_result(
                     false,
                     "rdma",
                     Some("offer"),
-                    "rdma_tp4_active",
+                    reason.as_deref().unwrap_or("rdma_tp4_active"),
                     msg,
                     0,
                     Some(offer_ms),
@@ -1616,11 +1754,11 @@ impl CacheTransport for RdmaTransport {
         let mut pin_guard = OfferPinGuard::new(
             src.clone(),
             offer.transfer_id.clone(),
-            internal_key.clone(),
+            bearer_key.clone(),
             inflight_hold,
         );
 
-        if offer.build_id != gate.build_id {
+        if offer.server_version != gate.server_version {
             pin_guard.unpin_clean().await;
             return make_result(
                 false,
@@ -1628,8 +1766,8 @@ impl CacheTransport for RdmaTransport {
                 Some("offer"),
                 "mixed_build",
                 format!(
-                    "offer build_id {} != expected {}",
-                    offer.build_id, gate.build_id
+                    "offer server_version {} != expected {}",
+                    offer.server_version, gate.server_version
                 ),
                 0,
                 Some(offer_ms),
@@ -1642,32 +1780,44 @@ impl CacheTransport for RdmaTransport {
             );
         }
 
-        // Fresh build_id gate before Step 2 (Pull).
-        if let Err(err) = check_fresh_builds(
-            internal.as_ref(),
+        // Fresh server_version gate before Step 2 (Pull).
+        if let Err(err) = check_fresh_props(
             src,
             dst,
+            auth_headers,
+            self.api_key.as_deref(),
             deadline,
-            Some(&gate.build_id),
-            true,
+            Some(&gate.server_version),
         )
         .await
         {
             pin_guard.unpin_clean().await;
             let (stage, outcome, msg) = match err {
-                BuildCheckError::Connect(reason) => {
-                    self.mark_failed(&src.name, &reason);
-                    ("export", "export_connect_error", String::new())
+                PropsCheckError::UnsupportedScheme(msg) => ("pull", "pull_error", msg),
+                PropsCheckError::Connect {
+                    src_reason,
+                    dst_reason,
+                } => {
+                    if let Some(ref reason) = src_reason {
+                        self.mark_failed(&src.name, reason);
+                    }
+                    if let Some(ref reason) = dst_reason {
+                        self.mark_failed(&dst.name, reason);
+                    }
+                    if src_reason.is_some() {
+                        ("export", "export_connect_error", String::new())
+                    } else {
+                        ("pull", "pull_connect_error", String::new())
+                    }
                 }
-                BuildCheckError::Timeout => (
+                PropsCheckError::Timeout => (
                     "import",
                     "import_timeout",
                     "fetch deadline exceeded".to_string(),
                 ),
-                BuildCheckError::MixedBuild { msg } => ("import", "mixed_build", msg),
-                BuildCheckError::Tp4Active { msg } => ("import", "rdma_tp4_active", msg),
-                BuildCheckError::Unsupported => {
-                    ("import", "mixed_build", "mode endpoint unsupported".to_string())
+                PropsCheckError::MixedBuild { msg } => ("import", "mixed_build", msg),
+                PropsCheckError::Unsupported => {
+                    ("import", "mixed_build", "props endpoint unsupported".to_string())
                 }
             };
             return make_result(
@@ -1696,7 +1846,7 @@ impl CacheTransport for RdmaTransport {
                     &src_dev,
                     &dst_dev,
                     &offer,
-                    &internal_key,
+                    bearer_key.as_deref(),
                     deadline,
                     t0,
                     offer_ms,
@@ -1740,7 +1890,7 @@ impl CacheTransport for RdmaTransport {
             let pull_body = json!({
                 "transfer_id": offer.transfer_id,
                 "session_key": session_key,
-                "src_box": src.box_name,
+                "peer_id": src.box_name,
                 "rdma_dev": dst_dev,
                 "deadline_ms": pull_rem_ms,
                 "offer": offer,
@@ -1751,7 +1901,7 @@ impl CacheTransport for RdmaTransport {
                 "POST",
                 "/v1/cache/rdma/pull",
                 Some(&pull_body),
-                Some(&internal_key),
+                bearer_key.as_deref(),
                 pull_rem,
             )
             .await;
@@ -1786,6 +1936,24 @@ impl CacheTransport for RdmaTransport {
                         Some("pull"),
                         "pull_error",
                         "pull connect error".to_string(),
+                        0,
+                        Some(offer_ms),
+                        None,
+                        None,
+                        elapsed_ms(t0),
+                        true,
+                        false,
+                        false,
+                    );
+                }
+                Err(HttpCallErr::UnsupportedScheme(s)) => {
+                    pin_guard.unpin_clean().await;
+                    return make_result(
+                        false,
+                        "rdma",
+                        Some("pull"),
+                        "pull_error",
+                        format!("unsupported scheme: {s}"),
                         0,
                         Some(offer_ms),
                         None,
@@ -1850,7 +2018,7 @@ impl CacheTransport for RdmaTransport {
                             &src_dev,
                             &dst_dev,
                             &mut offer,
-                            &internal_key,
+                            bearer_key.as_deref(),
                             deadline,
                             t0,
                             offer_ms,
@@ -1941,7 +2109,7 @@ impl CacheTransport for RdmaTransport {
             );
         }
 
-        if pull_status == 409 && reason.as_deref() == Some("mixed_build") {
+        if pull_status == 409 && matches!(reason.as_deref(), Some("mixed_build" | "version_mismatch")) {
             return make_result(
                 false,
                 "rdma",
@@ -1977,12 +2145,15 @@ impl CacheTransport for RdmaTransport {
             );
         }
 
-        if reason.as_deref() == Some("rdma_tp4_active") {
+        if matches!(
+            reason.as_deref(),
+            Some("rdma_tp4_active" | "rdma_distributed_active")
+        ) {
             return make_result(
                 false,
                 "rdma",
                 Some("pull"),
-                "rdma_tp4_active",
+                reason.as_deref().unwrap_or("rdma_tp4_active"),
                 msg,
                 0,
                 Some(offer_ms),
@@ -2068,7 +2239,9 @@ impl http_body::Body for ChannelBody {
 /// Relay HTTP KV-cache transfer porting `ds41-router.py` `run_peer_fetch` with 2 MB buffers
 /// and concurrent early-status detection via `tokio::select!`.
 pub struct RelayTransport {
-    internal: Option<Arc<dyn InternalApi>>,
+    _internal: Option<Arc<dyn InternalApi>>,
+    api_key: Option<String>,
+    cache_transfer_key: Option<String>,
     min_bytes_per_s: u64,
     on_backend_failed: Option<BackendFailureHook>,
 }
@@ -2076,10 +2249,26 @@ pub struct RelayTransport {
 impl RelayTransport {
     pub fn new(internal: Option<Arc<dyn InternalApi>>, min_bytes_per_s: u64) -> Self {
         Self {
-            internal,
+            _internal: internal,
+            api_key: None,
+            cache_transfer_key: None,
             min_bytes_per_s,
             on_backend_failed: None,
         }
+    }
+
+    pub fn with_backend_api_key(mut self, key: Option<String>) -> Self {
+        self.api_key = key;
+        self
+    }
+
+    pub fn with_api_key(self, key: Option<String>) -> Self {
+        self.with_backend_api_key(key)
+    }
+
+    pub fn with_cache_transfer_key(mut self, key: Option<String>) -> Self {
+        self.cache_transfer_key = key;
+        self
     }
 
     pub fn with_failure_hook(mut self, hook: BackendFailureHook) -> Self {
@@ -2092,38 +2281,6 @@ impl RelayTransport {
             cb(backend_name, reason);
         }
     }
-}
-
-fn append_auth_headers(
-    mut builder: http::request::Builder,
-    auth_headers: &HeaderMap,
-) -> http::request::Builder {
-    for (name, val) in auth_headers {
-        let lower = name.as_str().to_ascii_lowercase();
-        if matches!(
-            lower.as_str(),
-            "connection"
-                | "keep-alive"
-                | "proxy-authenticate"
-                | "proxy-authorization"
-                | "te"
-                | "trailers"
-                | "transfer-encoding"
-                | "upgrade"
-                | "host"
-                | "content-length"
-                | "content-type"
-                | "x-cache-export"
-                | "x-session-key"
-                | "x-cache-deadline-ms"
-                | "x-cache-import-peak"
-                | "x-ds41-pin-group"
-        ) {
-            continue;
-        }
-        builder = builder.header(name.clone(), val.clone());
-    }
-    builder
 }
 
 async fn read_body_limited(
@@ -2199,86 +2356,159 @@ impl CacheTransport for RelayTransport {
     ) -> PeerFetchResult {
         let t0 = Instant::now();
 
-        // 1. Fresh build_id check before export (when internal client configured).
-        let mut expected_build: Option<String> = None;
-        if let Some(ref internal) = self.internal {
-            match check_fresh_builds(internal.as_ref(), src, dst, deadline, None, false).await {
-                Ok(g) => expected_build = Some(g.build_id),
-                Err(BuildCheckError::Connect(reason)) => {
-                    self.mark_failed(&src.name, &reason);
-                    return make_result(
-                        false,
-                        "relay",
-                        Some("export"),
-                        "export_connect_error",
-                        String::new(),
-                        0,
-                        Some(elapsed_ms(t0)),
-                        None,
-                        None,
-                        elapsed_ms(t0),
-                        true,
-                        false,
-                        false,
-                    );
-                }
-                Err(BuildCheckError::Timeout) => {
-                    return make_result(
-                        false,
-                        "relay",
-                        Some("export"),
-                        "export_timeout",
-                        "fetch deadline exceeded".to_string(),
-                        0,
-                        Some(elapsed_ms(t0)),
-                        None,
-                        None,
-                        elapsed_ms(t0),
-                        true,
-                        false,
-                        false,
-                    );
-                }
-                Err(BuildCheckError::MixedBuild { msg }) => {
-                    return make_result(
-                        false,
-                        "relay",
-                        Some("export"),
-                        "mixed_build",
-                        msg,
-                        0,
-                        None,
-                        None,
-                        None,
-                        elapsed_ms(t0),
-                        true,
-                        false,
-                        false,
-                    );
-                }
-                Err(BuildCheckError::Unsupported)
-                | Err(BuildCheckError::Tp4Active { msg: _ }) => {
-                    let msg = format!("mixed build: {} unknown, {} unknown", src.name, dst.name);
-                    return make_result(
-                        false,
-                        "relay",
-                        Some("export"),
-                        "mixed_build",
-                        msg,
-                        0,
-                        None,
-                        None,
-                        None,
-                        elapsed_ms(t0),
-                        true,
-                        false,
-                        false,
-                    );
-                }
-            }
+        if src.scheme != "http" || dst.scheme != "http" {
+            let bad = if src.scheme != "http" { &src.scheme } else { &dst.scheme };
+            return make_result(
+                false,
+                "relay",
+                Some("export"),
+                "export_error",
+                format!("unsupported scheme: {bad}"),
+                0,
+                Some(elapsed_ms(t0)),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            );
         }
 
-        // 2. Open export on src: POST /v1/chat/completions (X-Cache-Export: 1).
+        // 1. Fresh server_version + cache_transfer.http check before export.
+        let gate = match check_fresh_props(
+            src,
+            dst,
+            auth_headers,
+            self.api_key.as_deref(),
+            deadline,
+            None,
+        )
+        .await
+        {
+            Ok(g) => g,
+            Err(PropsCheckError::UnsupportedScheme(msg)) => {
+                return make_result(
+                    false,
+                    "relay",
+                    Some("export"),
+                    "export_error",
+                    msg,
+                    0,
+                    Some(elapsed_ms(t0)),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(PropsCheckError::Connect {
+                src_reason,
+                dst_reason,
+            }) => {
+                if let Some(ref reason) = src_reason {
+                    self.mark_failed(&src.name, reason);
+                }
+                if let Some(ref reason) = dst_reason {
+                    self.mark_failed(&dst.name, reason);
+                }
+                let (stage, outcome) = if src_reason.is_some() {
+                    ("export", "export_connect_error")
+                } else {
+                    ("import", "import_connect_error")
+                };
+                return make_result(
+                    false,
+                    "relay",
+                    Some(stage),
+                    outcome,
+                    String::new(),
+                    0,
+                    Some(elapsed_ms(t0)),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(PropsCheckError::Timeout) => {
+                return make_result(
+                    false,
+                    "relay",
+                    Some("export"),
+                    "export_timeout",
+                    "fetch deadline exceeded".to_string(),
+                    0,
+                    Some(elapsed_ms(t0)),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(PropsCheckError::MixedBuild { msg }) => {
+                return make_result(
+                    false,
+                    "relay",
+                    Some("export"),
+                    "mixed_build",
+                    msg,
+                    0,
+                    None,
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(PropsCheckError::Unsupported) => {
+                let msg = format!("mixed build: {} unknown, {} unknown", src.name, dst.name);
+                return make_result(
+                    false,
+                    "relay",
+                    Some("export"),
+                    "mixed_build",
+                    msg,
+                    0,
+                    None,
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+        };
+
+        if !gate.src_enabled || !gate.dst_enabled || !gate.src_http || !gate.dst_http {
+            return make_result(
+                false,
+                "relay",
+                Some("export"),
+                "cache_transfer_disabled",
+                "cache_transfer.http=false on endpoint".to_string(),
+                0,
+                None,
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            );
+        }
+        let expected_version = gate.server_version;
+
+        // 2. Open export on src: POST /v1/cache/export.
         let now = tokio::time::Instant::now();
         if now >= deadline {
             return make_result(
@@ -2384,18 +2614,21 @@ impl CacheTransport for RelayTransport {
         }
         let rem = deadline.saturating_duration_since(now);
         let export_deadline_ms = (rem.as_millis() as u64).max(1);
-        let export_body = Bytes::from_static(b"{}");
+        let export_payload = json!({
+            "session_key": session_key,
+            "deadline_ms": export_deadline_ms,
+        });
+        let export_body = Bytes::from(serde_json::to_vec(&export_payload).unwrap_or_default());
         let mut req_builder = Request::builder()
             .method("POST")
-            .uri("/v1/chat/completions")
+            .uri("/v1/cache/export")
             .header("Host", &src_addr)
             .header("Content-Type", "application/json")
             .header("Content-Length", export_body.len())
-            .header("X-Cache-Export", "1")
-            .header("X-Session-Key", session_key)
-            .header("X-Cache-Deadline-Ms", export_deadline_ms.to_string())
             .header("Connection", "close");
-        req_builder = append_auth_headers(req_builder, auth_headers);
+        if let Some(ref key) = self.cache_transfer_key {
+            req_builder = req_builder.header("Authorization", format!("Bearer {key}"));
+        }
         let export_req = match req_builder.body(Full::new(export_body)) {
             Ok(r) => r,
             Err(e) => {
@@ -2463,6 +2696,12 @@ impl CacheTransport for RelayTransport {
                 .get("x-cache-import-peak")
                 .and_then(|v| v.to_str().ok()),
         );
+        let _cache_tokens = positive_decimal_header(
+            src_resp
+                .headers()
+                .get("x-cache-tokens")
+                .and_then(|v| v.to_str().ok()),
+        );
         let content_len = src_resp
             .headers()
             .get(http::header::CONTENT_LENGTH)
@@ -2519,88 +2758,116 @@ impl CacheTransport for RelayTransport {
             }
         }
 
-        // 3. Fresh build_id check before import.
-        if let (Some(ref internal), Some(ref exp_id)) = (&self.internal, &expected_build) {
-            match check_fresh_builds(
-                internal.as_ref(),
-                src,
-                dst,
-                deadline,
-                Some(exp_id.as_str()),
-                false,
-            )
-            .await
-            {
-                Ok(_) => {}
-                Err(BuildCheckError::Connect(reason)) => {
-                    self.mark_failed(&src.name, &reason);
-                    return make_result(
-                        false,
-                        "relay",
-                        Some("export"),
-                        "export_connect_error",
-                        String::new(),
-                        0,
-                        Some(export_ms),
-                        None,
-                        None,
-                        elapsed_ms(t0),
-                        true,
-                        false,
-                        false,
-                    );
+        // 3. Fresh server_version check before import.
+        match check_fresh_props(
+            src,
+            dst,
+            auth_headers,
+            self.api_key.as_deref(),
+            deadline,
+            Some(expected_version.as_str()),
+        )
+        .await
+        {
+            Ok(_) => {}
+            Err(PropsCheckError::UnsupportedScheme(msg)) => {
+                return make_result(
+                    false,
+                    "relay",
+                    Some("import"),
+                    "import_error",
+                    msg,
+                    0,
+                    Some(export_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(PropsCheckError::Connect {
+                src_reason,
+                dst_reason,
+            }) => {
+                if let Some(ref reason) = src_reason {
+                    self.mark_failed(&src.name, reason);
                 }
-                Err(BuildCheckError::Timeout) => {
-                    return make_result(
-                        false,
-                        "relay",
-                        Some("import"),
-                        "import_timeout",
-                        "fetch deadline exceeded".to_string(),
-                        0,
-                        Some(export_ms),
-                        None,
-                        None,
-                        elapsed_ms(t0),
-                        true,
-                        false,
-                        false,
-                    );
+                if let Some(ref reason) = dst_reason {
+                    self.mark_failed(&dst.name, reason);
                 }
-                Err(BuildCheckError::MixedBuild { msg }) => {
-                    return make_result(
-                        false,
-                        "relay",
-                        Some("import"),
-                        "mixed_build",
-                        msg,
-                        0,
-                        Some(export_ms),
-                        None,
-                        None,
-                        elapsed_ms(t0),
-                        true,
-                        false,
-                        false,
-                    );
-                }
-                Err(BuildCheckError::Unsupported) | Err(BuildCheckError::Tp4Active { .. }) => {
-                    return make_result(
-                        false,
-                        "relay",
-                        Some("import"),
-                        "mixed_build",
-                        "mode poll failed before import".to_string(),
-                        0,
-                        Some(export_ms),
-                        None,
-                        None,
-                        elapsed_ms(t0),
-                        true,
-                        false,
-                        false,
-                    );
-                }
+                let (stage, outcome) = if src_reason.is_some() {
+                    ("export", "export_connect_error")
+                } else {
+                    ("import", "import_connect_error")
+                };
+                return make_result(
+                    false,
+                    "relay",
+                    Some(stage),
+                    outcome,
+                    String::new(),
+                    0,
+                    Some(export_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(PropsCheckError::Timeout) => {
+                return make_result(
+                    false,
+                    "relay",
+                    Some("import"),
+                    "import_timeout",
+                    "fetch deadline exceeded".to_string(),
+                    0,
+                    Some(export_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(PropsCheckError::MixedBuild { msg }) => {
+                return make_result(
+                    false,
+                    "relay",
+                    Some("import"),
+                    "mixed_build",
+                    msg,
+                    0,
+                    Some(export_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(PropsCheckError::Unsupported) => {
+                return make_result(
+                    false,
+                    "relay",
+                    Some("import"),
+                    "mixed_build",
+                    "props poll failed before import".to_string(),
+                    0,
+                    Some(export_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
             }
         }
 
@@ -2724,7 +2991,9 @@ impl CacheTransport for RelayTransport {
         if let Some(ref peak) = import_peak {
             imp_builder = imp_builder.header("X-Cache-Import-Peak", peak);
         }
-        imp_builder = append_auth_headers(imp_builder, auth_headers);
+        if let Some(ref key) = self.cache_transfer_key {
+            imp_builder = imp_builder.header("Authorization", format!("Bearer {key}"));
+        }
         let imp_req = match imp_builder.body(ChannelBody { rx }) {
             Ok(r) => r,
             Err(e) => {
@@ -3807,6 +4076,9 @@ mod tests {
             port,
             box_name: box_name.to_string(),
             mem_total_gb: None,
+            chip: None,
+            cpu_cores: None,
+            gpu_cores: None,
         }
     }
 
@@ -3858,6 +4130,22 @@ mod tests {
         (port, task)
     }
 
+    fn props_response(server_version: &str, enabled: bool, http: bool, rdma: bool) -> Response<Full<Bytes>> {
+        let body = json!({
+            "settings": { "version": server_version },
+            "cache_transfer": {
+                "enabled": enabled,
+                "http": http,
+                "rdma": rdma,
+            }
+        });
+        Response::builder()
+            .status(200)
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from(body.to_string())))
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn rdma_happy_path_offer_pull_and_clean_unpin() {
         let src_events = Arc::new(StubEvents::default());
@@ -3867,6 +4155,10 @@ mod tests {
             async move {
                 let path = req.uri().path().to_string();
                 let query = req.uri().query().unwrap_or("").to_string();
+                if path == "/props" {
+                    let _ = req.into_body().collect().await;
+                    return props_response("b1", true, true, true);
+                }
                 let auth = req
                     .headers()
                     .get("authorization")
@@ -3874,12 +4166,15 @@ mod tests {
                     .unwrap_or("")
                     .to_string();
                 ev.auth_seen.lock().unwrap().push(auth);
-                let _ = req.into_body().collect().await;
+                let body = req.into_body().collect().await.unwrap().to_bytes();
 
                 if path == "/v1/cache/rdma/offer" {
+                    let v: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(v["peer_id"], "studio2");
+                    assert!(v.get("dst_box").is_none());
                     let body = json!({
                         "transfer_id": "tx-1",
-                        "build_id": "b1",
+                        "server_version": "b1",
                         "byte_len": 4096,
                         "import_peak": 5120,
                         "token_count": 128,
@@ -3914,10 +4209,16 @@ mod tests {
             let ev = Arc::clone(&dst_ev);
             async move {
                 let path = req.uri().path().to_string();
+                if path == "/props" {
+                    let _ = req.into_body().collect().await;
+                    return props_response("b1", true, true, true);
+                }
                 let body = req.into_body().collect().await.unwrap().to_bytes();
                 if path == "/v1/cache/rdma/pull" {
                     let v: Value = serde_json::from_slice(&body).unwrap();
                     assert!(v.get("src_control_url").is_none());
+                    assert!(v.get("src_box").is_none());
+                    assert_eq!(v["peer_id"], "studio1");
                     assert_eq!(v["rdma_dev"], "rdma_en2");
                     ev.rdma_pulls.fetch_add(1, Ordering::SeqCst);
                     return Response::builder()
@@ -3936,7 +4237,8 @@ mod tests {
         .await;
 
         let internal: Arc<dyn InternalApi> = Arc::new(MockInternal::ok("b1", true, "S1"));
-        let transport = RdmaTransport::new(vec![link_s1_s2()], Some(internal), 5000);
+        let transport = RdmaTransport::new(vec![link_s1_s2()], Some(internal), 5000)
+            .with_cache_transfer_key(Some("transfer-secret".to_string()));
         let src = backend_spec("S1", src_port, "studio1");
         let dst = backend_spec("S2", dst_port, "studio2");
         let mut client_hdrs = HeaderMap::new();
@@ -3961,13 +4263,13 @@ mod tests {
             *src_events.unpins.lock().unwrap(),
             vec!["clean=1".to_string()]
         );
-        // Must use internal key, never client token!
+        // Must use cache_transfer_key, never client token or internal_key!
         assert!(src_events
             .auth_seen
             .lock()
             .unwrap()
             .iter()
-            .all(|h| h == "Bearer internal-secret"));
+            .all(|h| h == "Bearer transfer-secret"));
 
         src_task.abort();
         dst_task.abort();
@@ -3987,7 +4289,7 @@ mod tests {
             (
                 "import_no_room",
                 200,
-                r#"{"transfer_id":"tx-1","build_id":"b1","byte_len":1024,"rdma_dev":"rdma_en2","expires_ms":10000}"#,
+                r#"{"transfer_id":"tx-1","server_version":"b1","byte_len":1024,"rdma_dev":"rdma_en2","expires_ms":10000}"#,
                 400,
                 r#"{"error":{"reason":"import_no_room"}}"#,
                 true,
@@ -3995,9 +4297,9 @@ mod tests {
             (
                 "mixed_build_on_pull",
                 200,
-                r#"{"transfer_id":"tx-1","build_id":"b1","byte_len":1024,"rdma_dev":"rdma_en2","expires_ms":10000}"#,
+                r#"{"transfer_id":"tx-1","server_version":"b1","byte_len":1024,"rdma_dev":"rdma_en2","expires_ms":10000}"#,
                 409,
-                r#"{"error":{"reason":"mixed_build"}}"#,
+                r#"{"error":{"reason":"version_mismatch"}}"#,
                 false,
             ),
         ] {
@@ -4010,6 +4312,9 @@ mod tests {
                 async move {
                     let path = req.uri().path().to_string();
                     let _ = req.into_body().collect().await;
+                    if path == "/props" {
+                        return props_response("b1", true, true, true);
+                    }
                     if path == "/v1/cache/rdma/offer" {
                         return Response::builder()
                             .status(offer_status)
@@ -4023,7 +4328,7 @@ mod tests {
                             .body(Full::new(Bytes::from_static(b"{}")))
                             .unwrap();
                     }
-                    // If relay were called, it would hit /v1/chat/completions!
+                    // If relay were called, it would hit /v1/cache/export!
                     ev.exports.fetch_add(1, Ordering::SeqCst);
                     Response::builder()
                         .status(200)
@@ -4039,6 +4344,9 @@ mod tests {
                 async move {
                     let path = req.uri().path().to_string();
                     let _ = req.into_body().collect().await;
+                    if path == "/props" {
+                        return props_response("b1", true, true, true);
+                    }
                     if path == "/v1/cache/rdma/pull" {
                         return Response::builder()
                             .status(pull_status)
@@ -4096,13 +4404,16 @@ mod tests {
                 async move {
                     let path = req.uri().path().to_string();
                     let _ = req.into_body().collect().await;
+                    if path == "/props" {
+                        return props_response("b1", true, true, true);
+                    }
                     if path == "/v1/cache/rdma/offer" {
                         return Response::builder()
                             .status(status)
                             .body(Full::new(Bytes::from_static(b"{\"error\":\"not found\"}")))
                             .unwrap();
                     }
-                    if path == "/v1/chat/completions" {
+                    if path == "/v1/cache/export" {
                         ev.exports.fetch_add(1, Ordering::SeqCst);
                         return Response::builder()
                             .status(200)
@@ -4125,6 +4436,9 @@ mod tests {
                 async move {
                     let path = req.uri().path().to_string();
                     let body = req.into_body().collect().await.unwrap().to_bytes();
+                    if path == "/props" {
+                        return props_response("b1", true, true, true);
+                    }
                     if path == "/v1/cache/import" {
                         ev.imports.fetch_add(1, Ordering::SeqCst);
                         assert_eq!(body.as_ref(), b"KV-ENVELOPE");
@@ -4184,10 +4498,13 @@ mod tests {
                 let path = req.uri().path().to_string();
                 let query = req.uri().query().unwrap_or("").to_string();
                 let _ = req.into_body().collect().await;
+                if path == "/props" {
+                    return props_response("b1", true, true, true);
+                }
                 if path == "/v1/cache/rdma/offer" {
                     let body = json!({
                         "transfer_id": "tx-cancel",
-                        "build_id": "b1",
+                        "server_version": "b1",
                         "byte_len": 4096,
                         "rdma_dev": "rdma_en2",
                         "expires_ms": 20000
@@ -4215,7 +4532,11 @@ mod tests {
         let (dst_port, dst_task) = spawn_mock_backend(move |req| {
             let entered = Arc::clone(&pull_entered_c);
             async move {
+                let path = req.uri().path().to_string();
                 let _ = req.into_body().collect().await;
+                if path == "/props" {
+                    return props_response("b1", true, true, true);
+                }
                 entered.notify_one();
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 Response::builder().status(200).body(Full::new(Bytes::new())).unwrap()
@@ -4260,7 +4581,11 @@ mod tests {
     async fn relay_early_refusal_short_export_and_timeout() {
         // 1. Early 400 import_no_room while streaming 3 MB export.
         let (src_port, src_task) = spawn_mock_backend(|req| async move {
+            let path = req.uri().path().to_string();
             let _ = req.into_body().collect().await;
+            if path == "/props" {
+                return props_response("b1", true, true, false);
+            }
             let big = vec![b'Z'; 3 * 1024 * 1024];
             Response::builder()
                 .status(200)
@@ -4276,6 +4601,10 @@ mod tests {
         let (dst_port, dst_task) = spawn_mock_backend(move |req| {
             let sp = Arc::clone(&saw_peak_c);
             async move {
+                if req.uri().path() == "/props" {
+                    let _ = req.into_body().collect().await;
+                    return props_response("b1", true, true, false);
+                }
                 if req
                     .headers()
                     .get("x-cache-import-peak")
@@ -4318,20 +4647,37 @@ mod tests {
         let short_port = short_listener.local_addr().unwrap().port();
         let short_task = tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            if let Ok((mut s, _)) = short_listener.accept().await {
-                let mut buf = [0u8; 1024];
-                let _ = s.read(&mut buf).await;
-                let _ = s
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
-                let _ = s.write_all(&[b'A'; 100]).await;
-                let _ = s.shutdown().await;
+            let props_json = r#"{"settings":{"version":"b1"},"cache_transfer":{"enabled":true,"http":true,"rdma":false}}"#;
+            let props_hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                props_json.len(),
+                props_json
+            );
+            for _ in 0..3 {
+                if let Ok((mut s, _)) = short_listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    if req_str.starts_with("GET /props ") {
+                        let _ = s.write_all(props_hdr.as_bytes()).await;
+                    } else {
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let _ = s.write_all(&[b'A'; 100]).await;
+                    }
+                    let _ = s.shutdown().await;
+                }
             }
         });
         let (dst2_port, dst2_task) = spawn_mock_backend(|req| async move {
+            let path = req.uri().path().to_string();
             let _ = req.into_body().collect().await;
+            if path == "/props" {
+                return props_response("b1", true, true, false);
+            }
             Response::builder()
                 .status(200)
                 .body(Full::new(Bytes::from_static(b"{}")))
@@ -4353,7 +4699,11 @@ mod tests {
 
         // 3. Deadline timeout on slow export.
         let (slow_port, slow_task) = spawn_mock_backend(|req| async move {
+            let path = req.uri().path().to_string();
             let _ = req.into_body().collect().await;
+            if path == "/props" {
+                return props_response("b1", true, true, false);
+            }
             tokio::time::sleep(Duration::from_secs(2)).await;
             Response::builder()
                 .status(200)
@@ -4422,7 +4772,11 @@ mod tests {
             let proceed = Arc::clone(&export_proceed_c);
             let exps = Arc::clone(&exports_c);
             async move {
+                let path = req.uri().path().to_string();
                 let _ = req.into_body().collect().await;
+                if path == "/props" {
+                    return props_response("b1", true, true, false);
+                }
                 exps.fetch_add(1, Ordering::SeqCst);
                 entered.notify_one();
                 proceed.notified().await;
@@ -4440,7 +4794,11 @@ mod tests {
         let (dst_port, dst_task) = spawn_mock_backend(move |req| {
             let imps = Arc::clone(&imports_c);
             async move {
+                let path = req.uri().path().to_string();
                 let _ = req.into_body().collect().await;
+                if path == "/props" {
+                    return props_response("b1", true, true, false);
+                }
                 imps.fetch_add(1, Ordering::SeqCst);
                 Response::builder()
                     .status(200)
@@ -4535,10 +4893,13 @@ mod tests {
                 let path = req.uri().path().to_string();
                 let query = req.uri().query().unwrap_or("").to_string();
                 let _ = req.into_body().collect().await;
+                if path == "/props" {
+                    return props_response("b1", true, true, true);
+                }
                 if path == "/v1/cache/rdma/offer" {
                     let body = json!({
                         "transfer_id": "tx-barrier",
-                        "build_id": "b1",
+                        "server_version": "b1",
                         "byte_len": 4096,
                         "rdma_dev": "rdma_en2",
                         "expires_ms": 20000
@@ -4570,7 +4931,11 @@ mod tests {
             let entered = Arc::clone(&pull_entered_c);
             let cnt = Arc::clone(&pull_count_c);
             async move {
+                let path = req.uri().path().to_string();
                 let _ = req.into_body().collect().await;
+                if path == "/props" {
+                    return props_response("b1", true, true, true);
+                }
                 if cnt.fetch_add(1, Ordering::SeqCst) == 1 {
                     entered.notify_one();
                 }
@@ -4709,10 +5074,13 @@ mod tests {
                     let path = req.uri().path().to_string();
                     let query = req.uri().query().unwrap_or("").to_string();
                     let _ = req.into_body().collect().await;
+                    if path == "/props" {
+                        return props_response("b1", true, true, true);
+                    }
                     if path == "/v1/cache/rdma/offer" {
                         let body = json!({
                             "transfer_id": "tx-status",
-                            "build_id": "b1",
+                            "server_version": "b1",
                             "byte_len": 4096,
                             "rdma_dev": "rdma_en2",
                             "expires_ms": 20000
@@ -4738,7 +5106,11 @@ mod tests {
             let (dst_port, dst_task) = spawn_mock_backend(move |req| {
                 let b = body_s.clone();
                 async move {
+                    let path = req.uri().path().to_string();
                     let _ = req.into_body().collect().await;
+                    if path == "/props" {
+                        return props_response("b1", true, true, true);
+                    }
                     Response::builder()
                         .status(pull_status)
                         .body(Full::new(Bytes::from(b)))
@@ -4776,11 +5148,29 @@ mod tests {
 
     #[tokio::test]
     async fn dst_connect_failures_mark_dst_failed_in_rdma_and_relay() {
-        // Reserve an unused port on localhost by binding and immediately dropping a listener.
-        let closed_port = {
+        async fn spawn_props_then_close(props_count: usize) -> (u16, tokio::task::JoinHandle<()>) {
             let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            l.local_addr().unwrap().port()
-        };
+            let port = l.local_addr().unwrap().port();
+            let task = tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let props_json = r#"{"settings":{"version":"b1"},"cache_transfer":{"enabled":true,"http":true,"rdma":true}}"#;
+                let props_hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    props_json.len(),
+                    props_json
+                );
+                for _ in 0..props_count {
+                    if let Ok((mut s, _)) = l.accept().await {
+                        let mut buf = [0u8; 1024];
+                        let _ = s.read(&mut buf).await;
+                        let _ = s.write_all(props_hdr.as_bytes()).await;
+                        let _ = s.shutdown().await;
+                    }
+                }
+                drop(l);
+            });
+            (port, task)
+        }
 
         let unpin_queries = Arc::new(Mutex::new(Vec::<String>::new()));
         let unpin_queries_c = Arc::clone(&unpin_queries);
@@ -4790,10 +5180,13 @@ mod tests {
                 let path = req.uri().path().to_string();
                 let query = req.uri().query().unwrap_or("").to_string();
                 let _ = req.into_body().collect().await;
+                if path == "/props" {
+                    return props_response("b1", true, true, true);
+                }
                 if path == "/v1/cache/rdma/offer" {
                     let body = json!({
                         "transfer_id": "tx-conn",
-                        "build_id": "b1",
+                        "server_version": "b1",
                         "byte_len": 4096,
                         "rdma_dev": "rdma_en2",
                         "expires_ms": 20000
@@ -4810,7 +5203,7 @@ mod tests {
                         .body(Full::new(Bytes::from_static(b"{}")))
                         .unwrap();
                 }
-                if path == "/v1/chat/completions" {
+                if path == "/v1/cache/export" {
                     return Response::builder()
                         .status(200)
                         .header("Content-Length", "7")
@@ -4835,12 +5228,13 @@ mod tests {
         let relay = RelayTransport::new(Some(internal), 50_000_000).with_failure_hook(hook);
 
         let src = backend_spec("S1", src_port, "studio1");
-        let dst = backend_spec("S2", closed_port, "studio2");
+        let (dst1_port, dst1_task) = spawn_props_then_close(2).await;
+        let dst1 = backend_spec("S2", dst1_port, "studio2");
 
         let r_rdma = rdma
             .transfer(
                 &src,
-                &dst,
+                &dst1,
                 "sess-c1",
                 &HeaderMap::new(),
                 tokio::time::Instant::now() + Duration::from_secs(2),
@@ -4848,11 +5242,14 @@ mod tests {
             .await;
         assert_eq!(r_rdma.outcome, "pull_error");
         assert_eq!(*unpin_queries.lock().unwrap(), vec!["clean=0".to_string()]);
+        dst1_task.abort();
 
+        let (dst2_port, dst2_task) = spawn_props_then_close(2).await;
+        let dst2 = backend_spec("S2", dst2_port, "studio2");
         let r_relay = relay
             .transfer(
                 &src,
-                &dst,
+                &dst2,
                 "sess-c2",
                 &HeaderMap::new(),
                 tokio::time::Instant::now() + Duration::from_secs(2),
@@ -4862,6 +5259,7 @@ mod tests {
         assert_eq!(*failed.lock().unwrap(), vec!["S2".to_string(), "S2".to_string()]);
 
         src_task.abort();
+        dst2_task.abort();
     }
 
     #[tokio::test]
@@ -4875,6 +5273,10 @@ mod tests {
             let qpn = Arc::clone(&src_qpn);
             async move {
                 let path = req.uri().path().to_string();
+                if path == "/props" {
+                    let _ = req.into_body().collect().await;
+                    return props_response("b1", true, true, true);
+                }
                 let body = req.into_body().collect().await.unwrap().to_bytes();
                 let val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 if path == "/v1/cache/rdma/offer" {
@@ -4954,6 +5356,10 @@ mod tests {
             let peer_qpn = Arc::clone(&dst_expected_peer_qpn);
             async move {
                 let path = req.uri().path().to_string();
+                if path == "/props" {
+                    let _ = req.into_body().collect().await;
+                    return props_response("b1", true, true, true);
+                }
                 let body = req.into_body().collect().await.unwrap().to_bytes();
                 let val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 if path == "/v1/cache/rdma/accept" {
@@ -5059,13 +5465,16 @@ mod tests {
                 let path = req.uri().path().to_string();
                 let query = req.uri().query().unwrap_or("").to_string();
                 let body = req.into_body().collect().await.unwrap().to_bytes();
+                if path == "/props" {
+                    return props_response("b1", true, true, true);
+                }
                 let val: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 let cur_mode = mode.load(Ordering::SeqCst);
                 if path == "/v1/cache/rdma/offer" {
                     let qp_mode = if cur_mode == 3 { "persistent" } else { "accept" };
                     let resp = json!({
                         "transfer_id": format!("tx-edge-{cur_mode}"),
-                        "build_id": "b1",
+                        "server_version": "b1",
                         "byte_len": 4096,
                         "import_peak": 8192,
                         "rdma_dev": "rdma_en2",
@@ -5130,6 +5539,9 @@ mod tests {
             async move {
                 let path = req.uri().path().to_string();
                 let _ = req.into_body().collect().await.unwrap();
+                if path == "/props" {
+                    return props_response("b1", true, true, true);
+                }
                 let cur_mode = mode.load(Ordering::SeqCst);
                 if path == "/v1/cache/rdma/accept" {
                     if cur_mode == 2 {
@@ -5196,6 +5608,890 @@ mod tests {
         assert!(!r3.terminal);
         assert_eq!(pull_calls.load(Ordering::SeqCst), 2);
         assert_eq!(clean_dels.load(Ordering::SeqCst), 3);
+
+        src_task.abort();
+        dst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_posts_cache_export_json_body_and_uses_cache_transfer_key() {
+        let src_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+        let dst_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+        let saw_export_json = Arc::new(AtomicBool::new(false));
+        let saw_peak_on_import = Arc::new(AtomicBool::new(false));
+
+        let src_auth_c = Arc::clone(&src_auth);
+        let saw_export_c = Arc::clone(&saw_export_json);
+        let (src_port, src_task) = spawn_mock_backend(move |req| {
+            let auths = Arc::clone(&src_auth_c);
+            let saw = Arc::clone(&saw_export_c);
+            async move {
+                let path = req.uri().path().to_string();
+                if path == "/props" {
+                    let _ = req.into_body().collect().await;
+                    return props_response("v1.2.3", true, true, false);
+                }
+                assert_eq!(path, "/v1/cache/export", "unexpected export path: {path}");
+                assert!(
+                    req.headers().get("x-cache-export").is_none(),
+                    "X-Cache-Export header must not be sent"
+                );
+                assert_eq!(
+                    req.headers()
+                        .get(http::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("application/json")
+                );
+                if let Some(a) = req.headers().get("authorization").and_then(|v| v.to_str().ok()) {
+                    auths.lock().unwrap().push(a.to_string());
+                }
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                let v: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(v["session_key"], "sess-json");
+                assert!(v["deadline_ms"].as_u64().unwrap_or(0) > 0);
+                saw.store(true, Ordering::SeqCst);
+                Response::builder()
+                    .status(200)
+                    .header("Content-Length", "7")
+                    .header("X-Cache-Import-Peak", "4096")
+                    .header("X-Cache-Tokens", "128")
+                    .body(Full::new(Bytes::from_static(b"KV-BLOB")))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let dst_auth_c = Arc::clone(&dst_auth);
+        let saw_peak_c = Arc::clone(&saw_peak_on_import);
+        let (dst_port, dst_task) = spawn_mock_backend(move |req| {
+            let auths = Arc::clone(&dst_auth_c);
+            let saw_peak = Arc::clone(&saw_peak_c);
+            async move {
+                let path = req.uri().path().to_string();
+                if path == "/props" {
+                    let _ = req.into_body().collect().await;
+                    return props_response("v1.2.3", true, true, false);
+                }
+                assert_eq!(path, "/v1/cache/import");
+                if let Some(a) = req.headers().get("authorization").and_then(|v| v.to_str().ok()) {
+                    auths.lock().unwrap().push(a.to_string());
+                }
+                if req
+                    .headers()
+                    .get("x-cache-import-peak")
+                    .and_then(|v| v.to_str().ok())
+                    == Some("4096")
+                {
+                    saw_peak.store(true, Ordering::SeqCst);
+                }
+                let _ = req.into_body().collect().await;
+                Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::from_static(b"{\"status\":\"imported\"}")))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let relay = RelayTransport::new(None, 50_000_000)
+            .with_cache_transfer_key(Some("transfer-secret".to_string()));
+        let src = backend_spec("S1", src_port, "studio1");
+        let dst = backend_spec("S2", dst_port, "studio2");
+        let mut client_hdrs = HeaderMap::new();
+        client_hdrs.insert("authorization", HeaderValue::from_static("Bearer client-tok"));
+
+        let res = relay
+            .transfer(
+                &src,
+                &dst,
+                "sess-json",
+                &client_hdrs,
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            )
+            .await;
+
+        assert!(res.ok, "relay failed: {res:?}");
+        assert!(saw_export_json.load(Ordering::SeqCst));
+        assert!(saw_peak_on_import.load(Ordering::SeqCst));
+        assert_eq!(*src_auth.lock().unwrap(), vec!["Bearer transfer-secret".to_string()]);
+        assert_eq!(*dst_auth.lock().unwrap(), vec!["Bearer transfer-secret".to_string()]);
+
+        src_task.abort();
+        dst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn props_gate_version_mismatch_and_disabled_refusals() {
+        // 1. server_version mismatch -> mixed_build (terminal) on both RDMA and Relay.
+        let (s1_port, s1_task) = spawn_mock_backend(|req| async move {
+            let _ = req.into_body().collect().await;
+            props_response("v1", true, true, true)
+        })
+        .await;
+        let (s2_port, s2_task) = spawn_mock_backend(|req| async move {
+            let _ = req.into_body().collect().await;
+            props_response("v2", true, true, true)
+        })
+        .await;
+
+        let rdma = RdmaTransport::new(vec![link_s1_s2()], None, 5000);
+        let relay = RelayTransport::new(None, 50_000_000);
+        let src = backend_spec("S1", s1_port, "studio1");
+        let dst = backend_spec("S2", s2_port, "studio2");
+
+        let r_rdma = rdma
+            .transfer(
+                &src,
+                &dst,
+                "sess",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!r_rdma.ok);
+        assert_eq!(r_rdma.outcome, "mixed_build");
+        assert!(r_rdma.terminal);
+
+        let r_relay = relay
+            .transfer(
+                &src,
+                &dst,
+                "sess",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!r_relay.ok);
+        assert_eq!(r_relay.outcome, "mixed_build");
+        assert!(r_relay.terminal);
+
+        s1_task.abort();
+        s2_task.abort();
+
+        // 2. cache_transfer.enabled=false -> cache_transfer_disabled (terminal).
+        let (dis1_port, dis1_task) = spawn_mock_backend(|req| async move {
+            let _ = req.into_body().collect().await;
+            props_response("v1", false, false, false)
+        })
+        .await;
+        let (dis2_port, dis2_task) = spawn_mock_backend(|req| async move {
+            let _ = req.into_body().collect().await;
+            props_response("v1", true, true, true)
+        })
+        .await;
+
+        let dis_src = backend_spec("S1", dis1_port, "studio1");
+        let dis_dst = backend_spec("S2", dis2_port, "studio2");
+        let r_dis_rdma = rdma
+            .transfer(
+                &dis_src,
+                &dis_dst,
+                "sess",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert_eq!(r_dis_rdma.outcome, "cache_transfer_disabled");
+        assert!(r_dis_rdma.terminal);
+
+        let r_dis_relay = relay
+            .transfer(
+                &dis_src,
+                &dis_dst,
+                "sess",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert_eq!(r_dis_relay.outcome, "cache_transfer_disabled");
+        assert!(r_dis_relay.terminal);
+
+        dis1_task.abort();
+        dis2_task.abort();
+
+        // 3. cache_transfer.rdma=false with http=true -> non-terminal rdma_unsupported so Auto falls back to Relay.
+        let (no_rdma_port, no_rdma_task) = spawn_mock_backend(|req| async move {
+            let path = req.uri().path().to_string();
+            let _ = req.into_body().collect().await;
+            if path == "/props" {
+                return props_response("v1", true, true, false);
+            }
+            if path == "/v1/cache/export" {
+                return Response::builder()
+                    .status(200)
+                    .header("Content-Length", "4")
+                    .body(Full::new(Bytes::from_static(b"DATA")))
+                    .unwrap();
+            }
+            Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+        })
+        .await;
+        let (ok_dst_port, ok_dst_task) = spawn_mock_backend(|req| async move {
+            let path = req.uri().path().to_string();
+            let _ = req.into_body().collect().await;
+            if path == "/props" {
+                return props_response("v1", true, true, true);
+            }
+            if path == "/v1/cache/import" {
+                return Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::from_static(b"{\"status\":\"imported\"}")))
+                    .unwrap();
+            }
+            Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+        })
+        .await;
+
+        let auto = AutoTransport::new(
+            TransportMode::Auto,
+            RdmaTransport::new(vec![link_s1_s2()], None, 5000),
+            RelayTransport::new(None, 50_000_000),
+        );
+        let (auto_res, fell_back) = auto
+            .transfer_with_meta(
+                &backend_spec("S1", no_rdma_port, "studio1"),
+                &backend_spec("S2", ok_dst_port, "studio2"),
+                "sess",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(auto_res.ok);
+        assert!(fell_back);
+        assert_eq!(auto_res.transport, "relay");
+
+        no_rdma_task.abort();
+        ok_dst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rdma_uses_cache_transfer_key_and_allows_loopback_without_keys() {
+        let src_auth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let src_auth_c = Arc::clone(&src_auth);
+        let (src_port, src_task) = spawn_mock_backend(move |req| {
+            let auths = Arc::clone(&src_auth_c);
+            async move {
+                let path = req.uri().path().to_string();
+                if path == "/props" {
+                    let _ = req.into_body().collect().await;
+                    return props_response("v1", true, true, true);
+                }
+                auths.lock().unwrap().push(
+                    req.headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToString::to_string),
+                );
+                let _ = req.into_body().collect().await;
+                if path == "/v1/cache/rdma/offer" {
+                    let body = json!({
+                        "transfer_id": "tx-lb",
+                        "server_version": "v1",
+                        "byte_len": 1024,
+                        "rdma_dev": "rdma_en2",
+                        "qp_mode": "persistent",
+                        "expires_ms": 20000
+                    });
+                    return Response::builder()
+                        .status(200)
+                        .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                        .unwrap();
+                }
+                Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::from_static(b"{}")))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let (dst_port, dst_task) = spawn_mock_backend(|req| async move {
+            let path = req.uri().path().to_string();
+            let _ = req.into_body().collect().await;
+            if path == "/props" {
+                return props_response("v1", true, true, true);
+            }
+            Response::builder()
+                .status(200)
+                .body(Full::new(Bytes::from_static(
+                    b"{\"status\":\"imported\",\"bytes\":1024}",
+                )))
+                .unwrap()
+        })
+        .await;
+
+        let src = backend_spec("S1", src_port, "studio1");
+        let dst = backend_spec("S2", dst_port, "studio2");
+        let mut client_hdrs = HeaderMap::new();
+        client_hdrs.insert("authorization", HeaderValue::from_static("Bearer client-tok"));
+
+        // 1. With cache_transfer_key set: sends Bearer <transfer_key>, never client-tok.
+        let rdma_keyed = RdmaTransport::new(vec![link_s1_s2()], None, 5000)
+            .with_cache_transfer_key(Some("rdma-secret".to_string()));
+        let r1 = rdma_keyed
+            .transfer(
+                &src,
+                &dst,
+                "s1",
+                &client_hdrs,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(r1.ok);
+        assert_eq!(
+            *src_auth.lock().unwrap(),
+            vec![
+                Some("Bearer rdma-secret".to_string()),
+                Some("Bearer rdma-secret".to_string())
+            ]
+        );
+
+        // 2. With both cache_transfer_key and internal unset: loopback mode (no Authorization header).
+        src_auth.lock().unwrap().clear();
+        let rdma_loopback = RdmaTransport::new(vec![link_s1_s2()], None, 5000);
+        let r2 = rdma_loopback
+            .transfer(
+                &src,
+                &dst,
+                "s2",
+                &client_hdrs,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(r2.ok);
+        assert_eq!(*src_auth.lock().unwrap(), vec![None, None]);
+
+        src_task.abort();
+        dst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn props_enforces_serving_api_key_and_never_sends_cache_transfer_key() {
+        let props_auth_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let props_auth_c = Arc::clone(&props_auth_seen);
+        let (src_port, src_task) = spawn_mock_backend(move |req| {
+            let auths = Arc::clone(&props_auth_c);
+            async move {
+                let path = req.uri().path().to_string();
+                let auth = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                let _ = req.into_body().collect().await;
+                if path == "/props" {
+                    auths.lock().unwrap().push(auth.clone());
+                    if auth.as_deref() != Some("Bearer serving-secret") {
+                        return Response::builder()
+                            .status(401)
+                            .body(Full::new(Bytes::from_static(b"{\"error\":\"unauthorized\"}")))
+                            .unwrap();
+                    }
+                    return props_response("v1", true, true, false);
+                }
+                assert_eq!(path, "/v1/cache/export");
+                assert_eq!(auth.as_deref(), Some("Bearer ct-secret"));
+                Response::builder()
+                    .status(200)
+                    .header("Content-Length", "4")
+                    .body(Full::new(Bytes::from_static(b"BLOB")))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let (dst_port, dst_task) = spawn_mock_backend(|req| async move {
+            let path = req.uri().path().to_string();
+            let auth = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let _ = req.into_body().collect().await;
+            if path == "/props" {
+                if auth.as_deref() != Some("Bearer serving-secret") {
+                    return Response::builder()
+                        .status(401)
+                        .body(Full::new(Bytes::from_static(b"{\"error\":\"unauthorized\"}")))
+                        .unwrap();
+                }
+                return props_response("v1", true, true, false);
+            }
+            assert_eq!(path, "/v1/cache/import");
+            assert_eq!(auth.as_deref(), Some("Bearer ct-secret"));
+            Response::builder()
+                .status(200)
+                .body(Full::new(Bytes::from_static(b"{\"status\":\"imported\"}")))
+                .unwrap()
+        })
+        .await;
+
+        let src = backend_spec("S1", src_port, "studio1");
+        let dst = backend_spec("S2", dst_port, "studio2");
+
+        // 1. Missing serving api_key -> 401 on /props; cache_transfer_key must NEVER be sent to /props.
+        let relay_no_api = RelayTransport::new(None, 50_000_000)
+            .with_cache_transfer_key(Some("ct-secret".to_string()));
+        let r1 = relay_no_api
+            .transfer(
+                &src,
+                &dst,
+                "s1",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!r1.ok);
+        assert_eq!(r1.outcome, "mixed_build");
+        assert_eq!(*props_auth_seen.lock().unwrap(), vec![None]);
+
+        // 2. With serving api_key -> /props gets Bearer serving-secret, /v1/cache/* gets Bearer ct-secret.
+        props_auth_seen.lock().unwrap().clear();
+        let relay_ok = RelayTransport::new(None, 50_000_000)
+            .with_api_key(Some("serving-secret".to_string()))
+            .with_cache_transfer_key(Some("ct-secret".to_string()));
+        let r2 = relay_ok
+            .transfer(
+                &src,
+                &dst,
+                "s2",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(r2.ok, "expected ok with serving api_key, got {r2:?}");
+        assert_eq!(
+            *props_auth_seen.lock().unwrap(),
+            vec![
+                Some("Bearer serving-secret".to_string()),
+                Some("Bearer serving-secret".to_string()),
+            ]
+        );
+
+        src_task.abort();
+        dst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_loopback_never_leaks_client_auth_headers() {
+        let src_hdrs = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+        let dst_hdrs = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+
+        let src_h = Arc::clone(&src_hdrs);
+        let (src_port, src_task) = spawn_mock_backend(move |req| {
+            let hdrs = Arc::clone(&src_h);
+            async move {
+                let path = req.uri().path().to_string();
+                if path == "/props" {
+                    let _ = req.into_body().collect().await;
+                    return props_response("v1", true, true, false);
+                }
+                let auth = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                let x_api = req
+                    .headers()
+                    .get("x-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                hdrs.lock().unwrap().push((auth, x_api));
+                let _ = req.into_body().collect().await;
+                Response::builder()
+                    .status(200)
+                    .header("Content-Length", "4")
+                    .body(Full::new(Bytes::from_static(b"DATA")))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let dst_h = Arc::clone(&dst_hdrs);
+        let (dst_port, dst_task) = spawn_mock_backend(move |req| {
+            let hdrs = Arc::clone(&dst_h);
+            async move {
+                let path = req.uri().path().to_string();
+                if path == "/props" {
+                    let _ = req.into_body().collect().await;
+                    return props_response("v1", true, true, false);
+                }
+                let auth = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                let x_api = req
+                    .headers()
+                    .get("x-api-key")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToString::to_string);
+                hdrs.lock().unwrap().push((auth, x_api));
+                let _ = req.into_body().collect().await;
+                Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::from_static(b"{\"status\":\"imported\"}")))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let relay = RelayTransport::new(None, 50_000_000); // cache_transfer_key is None
+        let mut client_hdrs = HeaderMap::new();
+        client_hdrs.insert("authorization", HeaderValue::from_static("Bearer client-tok"));
+        client_hdrs.insert("x-api-key", HeaderValue::from_static("client-x-key"));
+
+        let res = relay
+            .transfer(
+                &backend_spec("S1", src_port, "studio1"),
+                &backend_spec("S2", dst_port, "studio2"),
+                "sess-noleak",
+                &client_hdrs,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(res.ok);
+        assert_eq!(*src_hdrs.lock().unwrap(), vec![(None, None)]);
+        assert_eq!(*dst_hdrs.lock().unwrap(), vec![(None, None)]);
+
+        src_task.abort();
+        dst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rdma_recognizes_rdma_distributed_active_and_never_leaks_internal_key() {
+        let auth_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let auth_c = Arc::clone(&auth_seen);
+        let (src_port, src_task) = spawn_mock_backend(move |req| {
+            let auths = Arc::clone(&auth_c);
+            async move {
+                let path = req.uri().path().to_string();
+                if path == "/props" {
+                    let _ = req.into_body().collect().await;
+                    return props_response("v1", true, true, true);
+                }
+                auths.lock().unwrap().push(
+                    req.headers()
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToString::to_string),
+                );
+                let _ = req.into_body().collect().await;
+                let err = json!({
+                    "error": {
+                        "reason": "rdma_distributed_active",
+                        "message": "distributed cluster active"
+                    }
+                });
+                Response::builder()
+                    .status(503)
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&err).unwrap())))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let (dst_port, dst_task) = spawn_mock_backend(|req| async move {
+            let _ = req.into_body().collect().await;
+            props_response("v1", true, true, true)
+        })
+        .await;
+
+        // Even with internal_key configured, RDMA must NOT send internal_key to /v1/cache/rdma/*.
+        let internal: Arc<dyn InternalApi> = Arc::new(MockInternal::ok("v1", true, "S1"));
+        let rdma = RdmaTransport::new(vec![link_s1_s2()], Some(internal), 5000);
+        let res = rdma
+            .transfer(
+                &backend_spec("S1", src_port, "studio1"),
+                &backend_spec("S2", dst_port, "studio2"),
+                "sess-dist",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!res.ok);
+        assert!(res.terminal);
+        assert_eq!(res.outcome, "rdma_distributed_active");
+        assert_eq!(*auth_seen.lock().unwrap(), vec![None]);
+
+        src_task.abort();
+        dst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn https_backend_refused_without_plaintext_tcp_or_secrets() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let (port, task) = spawn_mock_backend(move |req| {
+            let h = Arc::clone(&hits_c);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                let _ = req.into_body().collect().await;
+                props_response("v1", true, true, true)
+            }
+        })
+        .await;
+
+        let mut https_src = backend_spec("S1", port, "studio1");
+        https_src.scheme = "https".to_string();
+        let http_dst = backend_spec("S2", port, "studio2");
+
+        let relay = RelayTransport::new(None, 50_000_000)
+            .with_backend_api_key(Some("serving-secret".to_string()))
+            .with_cache_transfer_key(Some("ct-secret".to_string()));
+        let r_relay = relay
+            .transfer(
+                &https_src,
+                &http_dst,
+                "sess-https",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!r_relay.ok);
+        assert_eq!(r_relay.outcome, "export_error");
+        assert!(r_relay.message.contains("unsupported scheme"));
+
+        let rdma = RdmaTransport::new(vec![link_s1_s2()], None, 5000)
+            .with_backend_api_key(Some("serving-secret".to_string()))
+            .with_cache_transfer_key(Some("ct-secret".to_string()));
+        let r_rdma = rdma
+            .transfer(
+                &https_src,
+                &http_dst,
+                "sess-https",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!r_rdma.ok);
+        assert_eq!(r_rdma.outcome, "offer_error");
+        assert!(r_rdma.message.contains("unsupported scheme"));
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "HTTPS backend must never receive a plaintext TCP connection or secret"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn props_uses_client_auth_headers_and_falls_back_from_null_version() {
+        let (src_port, src_task) = spawn_mock_backend(|req| async move {
+            let path = req.uri().path().to_string();
+            let auth = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let _ = req.into_body().collect().await;
+            if path == "/props" {
+                if auth.as_deref() != Some("Bearer client-backend-key") {
+                    return Response::builder()
+                        .status(401)
+                        .body(Full::new(Bytes::from_static(b"{}")))
+                        .unwrap();
+                }
+                let body = json!({
+                    "server_version": Value::Null,
+                    "settings": { "version": "v-fallback" },
+                    "cache_transfer": { "enabled": true, "http": true, "rdma": false }
+                });
+                return Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                    .unwrap();
+            }
+            assert_eq!(path, "/v1/cache/export");
+            assert_eq!(auth.as_deref(), Some("Bearer ct-secret"));
+            Response::builder()
+                .status(200)
+                .header("Content-Length", "4")
+                .body(Full::new(Bytes::from_static(b"BLOB")))
+                .unwrap()
+        })
+        .await;
+
+        let (dst_port, dst_task) = spawn_mock_backend(|req| async move {
+            let path = req.uri().path().to_string();
+            let auth = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let _ = req.into_body().collect().await;
+            if path == "/props" {
+                if auth.as_deref() != Some("Bearer client-backend-key") {
+                    return Response::builder()
+                        .status(401)
+                        .body(Full::new(Bytes::from_static(b"{}")))
+                        .unwrap();
+                }
+                let body = json!({
+                    "server_version": "",
+                    "settings": { "version": "v-fallback" },
+                    "cache_transfer": { "enabled": true, "http": true, "rdma": false }
+                });
+                return Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                    .unwrap();
+            }
+            assert_eq!(path, "/v1/cache/import");
+            assert_eq!(auth.as_deref(), Some("Bearer ct-secret"));
+            Response::builder()
+                .status(200)
+                .body(Full::new(Bytes::from_static(b"{\"status\":\"imported\"}")))
+                .unwrap()
+        })
+        .await;
+
+        let mut client_hdrs = HeaderMap::new();
+        client_hdrs.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer client-backend-key"),
+        );
+        let relay = RelayTransport::new(None, 50_000_000)
+            .with_cache_transfer_key(Some("ct-secret".to_string()));
+        let res = relay
+            .transfer(
+                &backend_spec("S1", src_port, "studio1"),
+                &backend_spec("S2", dst_port, "studio2"),
+                "sess-client-props",
+                &client_hdrs,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(res.ok, "expected client auth + null/empty version fallback to succeed, got {res:?}");
+
+        src_task.abort();
+        dst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn dst_props_connect_refused_marks_dst_failed() {
+        let (src_port, src_task) = spawn_mock_backend(|req| async move {
+            let _ = req.into_body().collect().await;
+            props_response("v1", true, true, true)
+        })
+        .await;
+        // Allocate and immediately drop a listener to guarantee a closed loopback port.
+        let closed_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_l.local_addr().unwrap().port();
+        drop(closed_l);
+
+        let failed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let failed_c = Arc::clone(&failed);
+        let hook: BackendFailureHook = Arc::new(move |name, _reason| {
+            failed_c.lock().unwrap().push(name.to_string());
+        });
+
+        let relay = RelayTransport::new(None, 50_000_000).with_failure_hook(Arc::clone(&hook));
+        let res = relay
+            .transfer(
+                &backend_spec("S1", src_port, "studio1"),
+                &backend_spec("S2", closed_port, "studio2"),
+                "sess-dst-dead",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!res.ok);
+        assert_eq!(res.outcome, "import_connect_error");
+        assert_eq!(*failed.lock().unwrap(), vec!["S2".to_string()]);
+
+        // When BOTH src and dst refuse connection, BOTH backends must be marked failed.
+        failed.lock().unwrap().clear();
+        let closed_l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port2 = closed_l2.local_addr().unwrap().port();
+        drop(closed_l2);
+        let res_both = relay
+            .transfer(
+                &backend_spec("S1", closed_port2, "studio1"),
+                &backend_spec("S2", closed_port, "studio2"),
+                "sess-both-dead",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!res_both.ok);
+        assert_eq!(
+            *failed.lock().unwrap(),
+            vec!["S1".to_string(), "S2".to_string()]
+        );
+
+        src_task.abort();
+    }
+
+    #[tokio::test]
+    async fn configured_backend_api_key_overrides_router_auth_headers_on_props() {
+        let (src_port, src_task) = spawn_mock_backend(|req| async move {
+            let path = req.uri().path().to_string();
+            let auth = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let _ = req.into_body().collect().await;
+            if path == "/props" {
+                if auth.as_deref() != Some("Bearer backend-serving-key") {
+                    return Response::builder()
+                        .status(401)
+                        .body(Full::new(Bytes::from_static(b"{}")))
+                        .unwrap();
+                }
+                return props_response("v1", true, true, false);
+            }
+            Response::builder()
+                .status(200)
+                .header("Content-Length", "4")
+                .body(Full::new(Bytes::from_static(b"BLOB")))
+                .unwrap()
+        })
+        .await;
+
+        let (dst_port, dst_task) = spawn_mock_backend(|req| async move {
+            let path = req.uri().path().to_string();
+            let auth = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let _ = req.into_body().collect().await;
+            if path == "/props" {
+                if auth.as_deref() != Some("Bearer backend-serving-key") {
+                    return Response::builder()
+                        .status(401)
+                        .body(Full::new(Bytes::from_static(b"{}")))
+                        .unwrap();
+                }
+                return props_response("v1", true, true, false);
+            }
+            Response::builder()
+                .status(200)
+                .body(Full::new(Bytes::from_static(b"{\"status\":\"imported\"}")))
+                .unwrap()
+        })
+        .await;
+
+        let mut wrong_hdrs = HeaderMap::new();
+        wrong_hdrs.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer router-feed-key"),
+        );
+        let relay = RelayTransport::new(None, 50_000_000)
+            .with_backend_api_key(Some("backend-serving-key".to_string()));
+        let res = relay
+            .transfer(
+                &backend_spec("S1", src_port, "studio1"),
+                &backend_spec("S2", dst_port, "studio2"),
+                "sess-bg-move",
+                &wrong_hdrs,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(res.ok, "configured backend_api_key must win over router auth header: {res:?}");
 
         src_task.abort();
         dst_task.abort();
