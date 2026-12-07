@@ -33,6 +33,7 @@
   let backendsPollOk = false;
   let lastBackendObsKey = null;
   let lastDisplayObsKey = null;
+  let lastDisplayAges = new Map();
   let frameTick = 0;
 
   const openTails = new Map();
@@ -928,14 +929,38 @@
         shouldPush = true;
       }
     } else if (source === "display") {
-      const dispKey = dispNodes
-        .map((n) => [n.name, n.state, n.gpu, n.cpu, n.mem, n.watts, n.temp, n.dec, n.pre].join(","))
-        .join("|");
-      if (dispKey && dispKey !== lastDisplayObsKey) {
-        lastDisplayObsKey = dispKey;
-        if (!backendsPollOk || !lastBackendObsKey) {
-          shouldPush = true;
+      const hasSeenAt = dispNodes.some((n) => n && n.seen_at != null);
+      let isFreshDisplayObs = false;
+      if (hasSeenAt) {
+        const dispKey = dispNodes
+          .map((n) => n.name + ":" + (n.source || "") + ":" + (n.seen_at != null ? n.seen_at : ""))
+          .join("|");
+        if (dispKey && dispKey !== lastDisplayObsKey) {
+          lastDisplayObsKey = dispKey;
+          isFreshDisplayObs = true;
         }
+      } else if (dispNodes.length > 0) {
+        // Legacy fallback when server omits seen_at: detect fresh report via age reset or value change
+        let ageReset = false;
+        const nextAges = new Map();
+        for (const n of dispNodes) {
+          const prevAge = lastDisplayAges.get(n.name);
+          if (n.age != null && Number.isFinite(n.age)) {
+            if (prevAge != null && n.age < prevAge) ageReset = true;
+            nextAges.set(n.name, n.age);
+          }
+        }
+        lastDisplayAges = nextAges;
+        const valKey = dispNodes
+          .map((n) => [n.name, n.source, n.state, n.gpu, n.cpu, n.mem, n.watts, n.temp, n.dec, n.pre].join(","))
+          .join("|");
+        if (ageReset || (valKey && valKey !== lastDisplayObsKey)) {
+          lastDisplayObsKey = valKey;
+          isFreshDisplayObs = true;
+        }
+      }
+      if (isFreshDisplayObs && (!backendsPollOk || !lastBackendObsKey)) {
+        shouldPush = true;
       }
     }
 

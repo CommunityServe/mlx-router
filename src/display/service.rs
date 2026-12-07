@@ -310,6 +310,7 @@ impl DisplayApi for DisplayService {
             dim_factor,
             views,
             sources,
+            seen_map,
             mirror_enabled,
         ) = {
             let mut inner = self.inner.lock().expect("display mutex poisoned");
@@ -318,6 +319,13 @@ impl DisplayApi for DisplayService {
             }
             let now = (self.clock)();
             let (views, sources) = inner.board.nodes_with_sources();
+            let seen_map: std::collections::HashMap<String, Option<f64>> = views
+                .iter()
+                .map(|v| {
+                    let src = sources.get(&v.name).copied().unwrap_or("none");
+                    (v.name.clone(), inner.board.node_seen_at(&v.name, src))
+                })
+                .collect();
             let dim_factor = self.dimmer.as_ref().map(|d| d.factor(now)).unwrap_or(1.0);
             (
                 inner.board.pinned.clone(),
@@ -326,6 +334,7 @@ impl DisplayApi for DisplayService {
                 dim_factor,
                 views,
                 sources,
+                seen_map,
                 inner.mirror_enabled,
             )
         };
@@ -357,11 +366,13 @@ impl DisplayApi for DisplayService {
             .into_iter()
             .map(|v| {
                 let src = sources.get(&v.name).copied().unwrap_or("none");
+                let seen_at = seen_map.get(&v.name).copied().flatten();
                 json!({
                     "name": v.name,
                     "state": v.state.as_str(),
                     "source": src,
                     "age": v.age,
+                    "seen_at": seen_at,
                     "gpu": v.gpu,
                     "mem": v.mem,
                     "dec": v.dec,

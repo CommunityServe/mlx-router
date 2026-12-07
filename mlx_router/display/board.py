@@ -215,6 +215,14 @@ class Board:
         views, _ = self.nodes_with_sources()
         return views
 
+    def node_seen_at(self, name: str, source: str) -> Optional[float]:
+        with self.lock:
+            if source == "agent":
+                return self.seen.get(name)
+            if source == "sampler":
+                return self.sampler_seen.get(name)
+            return None
+
     def nodes_with_sources(self) -> Tuple[List[Node], Dict[str, str]]:
         now = self.clock()
         with self.lock:

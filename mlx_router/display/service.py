@@ -248,6 +248,7 @@ class DisplayService:
                         "state": v.state,
                         "source": sources[v.name],
                         "age": v.age,
+                        "seen_at": self._board.node_seen_at(v.name, sources[v.name]),
                         "gpu": v.gpu,
                         "mem": v.mem,
                         "dec": v.dec,

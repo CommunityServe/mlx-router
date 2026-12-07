@@ -444,6 +444,14 @@ impl Board {
         }
     }
 
+    pub fn node_seen_at(&self, name: &str, source: &str) -> Option<f64> {
+        match source {
+            "agent" => self.seen.get(name).copied(),
+            "sampler" => self.sampler_seen.get(name).copied(),
+            _ => None,
+        }
+    }
+
     pub fn nodes(&self) -> Vec<Node> {
         self.nodes_with_sources().0
     }
