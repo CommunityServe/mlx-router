@@ -1197,22 +1197,17 @@ impl WsClient {
                 let k = name.trim().to_ascii_lowercase();
                 let v = val.trim();
                 match k.as_str() {
-                    "upgrade" => {
-                        if v.eq_ignore_ascii_case("websocket") {
-                            upgrade_ok = true;
-                        }
+                    "upgrade" if v.eq_ignore_ascii_case("websocket") => {
+                        upgrade_ok = true;
                     }
-                    "connection" => {
+                    "connection"
                         if v.split(',')
-                            .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
-                        {
-                            conn_ok = true;
-                        }
+                            .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade")) =>
+                    {
+                        conn_ok = true;
                     }
-                    "sec-websocket-accept" => {
-                        if v == expected_accept {
-                            accept_ok = true;
-                        }
+                    "sec-websocket-accept" if v == expected_accept => {
+                        accept_ok = true;
                     }
                     _ => {}
                 }
@@ -1460,9 +1455,9 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
     let mut w = [0u32; 80];
-    for chunk in msg.chunks_exact(64) {
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+    for chunk in msg.as_chunks::<64>().0 {
+        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
