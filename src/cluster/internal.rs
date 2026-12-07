@@ -663,5 +663,21 @@ mod tests {
         assert_eq!(st2, 0);
         assert!(val2.is_none());
         assert!(err2.as_deref().is_some_and(|e| e.starts_with("connect: ") && e.contains("refused")), "{err2:?}");
+
+        // Non-http backend is refused before opening TCP or sending internal_key
+        let mut https_b = sample_backend(9);
+        https_b.scheme = "https".to_string();
+        let (st3, val3, err3) = client
+            .call(
+                &https_b,
+                "GET",
+                "/v1/internal/mode",
+                None,
+                Duration::from_millis(200),
+            )
+            .await;
+        assert_eq!(st3, 0);
+        assert!(val3.is_none());
+        assert_eq!(err3.as_deref(), Some("unsupported scheme: https"));
     }
 }

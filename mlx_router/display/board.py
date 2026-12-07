@@ -215,26 +215,30 @@ class Board:
         views, _ = self.nodes_with_sources()
         return views
 
-    def node_seen_at(self, name: str, source: str) -> Optional[float]:
+    def nodes_snapshot(self) -> Tuple[List[Node], Dict[str, str], Dict[str, Optional[float]]]:
+        """Atomically snapshot node views, active sources, and observation timestamps under one lock."""
         with self.lock:
-            if source == "agent":
-                return self.seen.get(name)
-            if source == "sampler":
-                return self.sampler_seen.get(name)
-            return None
-
-    def nodes_with_sources(self) -> Tuple[List[Node], Dict[str, str]]:
-        now = self.clock()
-        with self.lock:
+            now = self.clock()
             views = []
             sources: Dict[str, str] = {}
+            seen_at: Dict[str, Optional[float]] = {}
             for n in self.names:
                 view, src = self._view_with_source(n, now)
                 views.append(view)
                 sources[n] = src
+                if src == "agent":
+                    seen_at[n] = self.seen.get(n)
+                elif src == "sampler":
+                    seen_at[n] = self.sampler_seen.get(n)
+                else:
+                    seen_at[n] = None
             self._mirror(views)
             self._attach_peaks(views)
-            return views, sources
+            return views, sources, seen_at
+
+    def nodes_with_sources(self) -> Tuple[List[Node], Dict[str, str]]:
+        views, sources, _ = self.nodes_snapshot()
+        return views, sources
 
     @staticmethod
     def peak_key(view: Node, views: List[Node]) -> str:

@@ -541,7 +541,7 @@ async fn send_json_http_raw(
         let stream = match tokio::time::timeout(connect_dur, TcpStream::connect(&addr)).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => return Err(HttpCallErr::Connect(e.to_string())),
-            Err(_) => return Err(HttpCallErr::Timeout),
+            Err(_) => return Err(HttpCallErr::Connect("timed out".to_string())),
         };
         let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
             .await

@@ -270,8 +270,33 @@ class FakeElement {
     }
   }
   appendChild(c) {
+    if (c.parentNode && c.parentNode.children) {
+      const idx = c.parentNode.children.indexOf(c);
+      if (idx !== -1) c.parentNode.children.splice(idx, 1);
+    }
     c.parentNode = this;
     this.children.push(c);
+    return c;
+  }
+  insertBefore(c, ref) {
+    if (c.parentNode && c.parentNode.children) {
+      const prevIdx = c.parentNode.children.indexOf(c);
+      if (prevIdx !== -1) c.parentNode.children.splice(prevIdx, 1);
+    }
+    c.parentNode = this;
+    if (!ref) {
+      this.children.push(c);
+      return c;
+    }
+    const idx = this.children.indexOf(ref);
+    if (idx === -1) this.children.push(c);
+    else this.children.splice(idx, 0, c);
+    return c;
+  }
+  removeChild(c) {
+    const idx = this.children.indexOf(c);
+    if (idx !== -1) this.children.splice(idx, 1);
+    c.parentNode = null;
     return c;
   }
   replaceChildren(...nodes) {
@@ -362,6 +387,9 @@ buildStubTree();
 let reqCall = 0;
 let displayEnabled = false;
 let displayLayout = "auto";
+let displaySeenAt = 1000.0;
+let backendsOk = true;
+let backendsHttpFail = false;
 let mirrorEnabled = false;
 let clusterPayload = null;
 let posted = [];
@@ -403,6 +431,7 @@ async function fakeFetch(url, opts) {
     };
   }
   if (url === "/backends.json") {
+    if (backendsHttpFail) return { ok: false, status: 503 };
     return {
       ok: true, status: 200,
       async json() {
@@ -410,7 +439,7 @@ async function fakeFetch(url, opts) {
           now: 1000.0, interval_s: 1,
           backends: {
             S1: {
-              at: "127.0.0.1:11311", box: "studio1", ok: true, note: "", fetched_at: 999.5,
+              at: "127.0.0.1:11311", box: "studio1", ok: backendsOk, note: backendsOk ? "" : "http 401", fetched_at: 999.5,
               latest: { decode_tps: 44.2, prefill_tps: 310.5, running: 1, waiting: 0, prefilling: 0, memory_gb: 64.5, gpu_pct: 78.0 },
               series: { t: [998, 999, 1000], decode_tps: [40, 42, 44.2], prefill_tps: [300, 305, 310.5], running: [1, 1, 1], waiting: [0, 0, 0], memory_gb: [64, 64.2, 64.5], gpu_pct: [70, 75, 78] },
               window_5m: { ttft_p50_ms: 42.0, ttft_p90_ms: 88.0, cache_hit_rate: 0.75, requests: 12 },
@@ -451,7 +480,7 @@ async function fakeFetch(url, opts) {
         return {
           layouts: ["rows", "cols", "quad", "spark", "focus"],
           layout: displayLayout, current: displayLayout === "auto" ? "quad" : displayLayout, rotate_s: 15, tick_s: 1, dim_factor: 1.0,
-          nodes: [{ name: "studio1", state: "LIVE", source: "sampler", age: 0.4, gpu: 78, mem: 50, dec: 44.2, pre: 310.5, temp: null, watts: null, cpu: null, tp: null }],
+          nodes: [{ name: "studio1", state: "LIVE", source: "sampler", age: 0.4, seen_at: displaySeenAt, gpu: 78, mem: 50, dec: 44.2, pre: 310.5, temp: null, watts: null, cpu: null, tp: null }],
           mirror: { enabled: mirrorEnabled, sent: mirrorEnabled ? 3 : 2, last_sent_at: 999, last_ok: true, url: "http://relay.local", last_error: null },
         };
       },
@@ -723,6 +752,25 @@ sandbox.window.document = sandbox.document;
   await intervalCb();
   await new Promise(r => setTimeout(r, 20));
   assert.strictEqual(clusterCard.hidden, true, "cluster card must hide again when stats.cluster omitted");
+
+  // Sampler failure (b.ok === false) on healthy router backend must show 'metrics off' without DOWN or anomaly pill
+  backendsOk = false;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(byId.get("header-anomaly").hidden, true, "sampler failure must not trigger header-anomaly");
+  const ovNodesText = byId.get("overview-nodes").textContent;
+  assert(ovNodesText.includes("metrics off"), "expected metrics off badge on sampler failure");
+  assert(!ovNodesText.includes("DOWN"), "healthy backend with sampler error must not show DOWN");
+
+  // Backend poll failure while display polls receive steady values with advancing seen_at must not throw or freeze
+  backendsHttpFail = true;
+  displaySeenAt = 1003.0;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  displaySeenAt = 1006.0;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  assert(byId.get("overview-cluster-kpis").children.length === 6, "expected 6 cluster KPIs under display fallback");
 })();
 """
         proc = subprocess.run(

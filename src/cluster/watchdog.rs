@@ -180,6 +180,9 @@ impl ProgressWatchdog {
     }
 
     async fn fetch_metrics_http(&self, b: &BackendSpec, now: f64) -> Option<RawProgressCounters> {
+        if b.scheme != "http" {
+            return None;
+        }
         let (status, val, _) = http_json_request(
             &b.addr(),
             &b.addr(),

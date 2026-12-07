@@ -209,12 +209,14 @@ class TestDisplayService(unittest.TestCase):
         n1, n2 = st["nodes"]
         self.assertEqual(n1["source"], "sampler")
         self.assertEqual(n1["state"], "live")
+        self.assertEqual(n1["seen_at"], 1000.0)
         self.assertEqual(n1["gpu"], 55.0)
         self.assertEqual(n1["mem"], 50.0)
         self.assertEqual(n1["dec"], 30.0)
         self.assertIsNone(n1["temp"])
         self.assertEqual(n2["source"], "none")
         self.assertEqual(n2["state"], "absent")
+        self.assertIsNone(n2["seen_at"])
 
         # Fresh agent report wins WHOLE over sampler for studio1
         svc.ingest({
@@ -226,10 +228,12 @@ class TestDisplayService(unittest.TestCase):
         st = svc.state(private=False)
         n1, n2 = st["nodes"]
         self.assertEqual(n1["source"], "agent")
+        self.assertEqual(n1["seen_at"], 1000.0)
         self.assertEqual(n1["gpu"], 92.0)
         self.assertEqual(n1["temp"], 72.0)
         self.assertEqual(n1["dec"], 88.0)
         self.assertEqual(n2["source"], "agent")
+        self.assertEqual(n2["seen_at"], 1000.0)
         self.assertEqual(n2["tp"], "studio1")
         self.assertEqual(n2["dec"], 88.0)
 
@@ -240,6 +244,7 @@ class TestDisplayService(unittest.TestCase):
         st = svc.state(private=False)
         n1, n2 = st["nodes"]
         self.assertEqual(n1["source"], "sampler")
+        self.assertEqual(n1["seen_at"], 1011.0)
         self.assertEqual(n1["gpu"], 55.0)
         self.assertIsNone(n1["temp"])
         self.assertEqual(n2["state"], "stale")

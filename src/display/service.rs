@@ -318,23 +318,16 @@ impl DisplayApi for DisplayService {
                 inner.board.apply_sampler_updates(updates);
             }
             let now = (self.clock)();
-            let (views, sources) = inner.board.nodes_with_sources();
-            let seen_map: std::collections::HashMap<String, Option<f64>> = views
-                .iter()
-                .map(|v| {
-                    let src = sources.get(&v.name).copied().unwrap_or("none");
-                    (v.name.clone(), inner.board.node_seen_at(&v.name, src))
-                })
-                .collect();
+            let snap = inner.board.nodes_snapshot();
             let dim_factor = self.dimmer.as_ref().map(|d| d.factor(now)).unwrap_or(1.0);
             (
                 inner.board.pinned.clone(),
                 inner.board.layout(Some(now)),
                 inner.board.rotate_s,
                 dim_factor,
-                views,
-                sources,
-                seen_map,
+                snap.views,
+                snap.sources,
+                snap.seen_at,
                 inner.mirror_enabled,
             )
         };
@@ -787,6 +780,7 @@ mod tests {
         let n2 = &st["nodes"][1];
         assert_eq!(n1["source"], "sampler");
         assert_eq!(n1["gpu"], 55.0);
+        assert_eq!(n1["seen_at"], json!(clk_ctrl.now()));
         assert_eq!(n1["temp"], Value::Null);
         assert_eq!(n2["state"], "stale");
 

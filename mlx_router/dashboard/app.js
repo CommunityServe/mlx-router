@@ -916,15 +916,17 @@
 
     let shouldPush = false;
     if (source === "backends") {
+      let hasObservation = false;
       const obsKey = bNames
         .map((n) => {
           const b = backends[n] || {};
           const tArr = b.series && Array.isArray(b.series.t) ? b.series.t : null;
           const lastT = tArr && tArr.length ? tArr[tArr.length - 1] : "";
+          if (b.fetched_at != null || lastT !== "") hasObservation = true;
           return n + ":" + (b.fetched_at != null ? b.fetched_at : "") + ":" + lastT;
         })
         .join("|");
-      if (obsKey && obsKey !== lastBackendObsKey) {
+      if (hasObservation && obsKey && obsKey !== lastBackendObsKey) {
         lastBackendObsKey = obsKey;
         shouldPush = true;
       }
@@ -1842,6 +1844,7 @@
 
       const prevRow = existingByKey.get(rowKey);
       if (prevRow && prevRow.dataset && prevRow.dataset.rowSig === rowSig) {
+        existingByKey.delete(rowKey);
         rows.push(prevRow);
         continue;
       }
@@ -1884,7 +1887,7 @@
       ]);
 
       if (r.prompt_tail) {
-        const det = el("details", { className: "trace-details", dataset: { tail: tailKey }, open: openTails.get(tailKey) === true }, [
+        const det = el("details", { className: "trace-details", dataset: { tail: tailKey }, open: openTails.has(tailKey) }, [
           el("summary", null, line),
           el("pre", { textContent: String(r.prompt_tail) }),
         ]);
