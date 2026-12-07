@@ -83,7 +83,23 @@ pub struct DisplayConfig {
     pub state_file: Option<String>,
     pub dim: Option<String>,
     pub tz: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ha_dim: Option<HaDimConfig>,
     pub mirror: MirrorConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct HaDimConfig {
+    pub url: String,
+    pub token_file: String,
+    pub lights: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sun_entity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor: Option<u8>,
+    pub stale_s: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -2,6 +2,7 @@
 pub mod board;
 pub mod canvas;
 pub mod font46;
+pub mod ha_dim;
 pub mod layouts;
 pub mod png;
 pub mod service;
