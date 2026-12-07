@@ -209,6 +209,11 @@ pub trait MoverHost: Send + Sync {
     ) -> (Vec<(String, IdleCandidate)>, usize);
     fn acquire_inflight(&self, backend_name: &str);
     fn release_inflight(&self, backend_name: &str);
+    /// False while a box is held for a layout transition or serves in a formed group:
+    /// no cache moves in or out of it.
+    fn transfer_open(&self, _backend_name: &str) -> bool {
+        true
+    }
     fn snapshot_credit(&self, key: &str, sid: &str, src: &str) -> Option<PromptCredit>;
     fn commit_flip(
         &self,
@@ -692,6 +697,16 @@ impl Mover {
 
     /// Move active sessions from all other backends onto `leader_name` before a TP4 step-up.
     pub async fn preimport(&self, leader_name: &str, budget: Duration) -> PreimportReport {
+        self.preimport_from(leader_name, None, budget).await
+    }
+
+    /// `preimport` limited to sessions homed on `sources`, for a group that covers only some boxes.
+    pub async fn preimport_from(
+        &self,
+        leader_name: &str,
+        sources: Option<&[String]>,
+        budget: Duration,
+    ) -> PreimportReport {
         if !self.enabled() {
             return PreimportReport {
                 enabled: false,
@@ -702,9 +717,12 @@ impl Mover {
             };
         }
 
-        let (tagged_items, untagged) = self
+        let (mut tagged_items, untagged) = self
             .host
             .preimport_candidates(leader_name, self.tuning.evac_active_s);
+        if let Some(sources) = sources {
+            tagged_items.retain(|(home, _)| sources.contains(home));
+        }
         let home_map: HashMap<String, String> = tagged_items
             .iter()
             .map(|(home, c)| (c.key.clone(), home.clone()))
@@ -804,6 +822,9 @@ impl Mover {
         };
         if src_snap.down {
             return Some("moved");
+        }
+        if !self.host.transfer_open(&mv.src) || dst.is_some_and(|d| !self.host.transfer_open(&d.spec.name)) {
+            return Some("closed");
         }
         if mv.kind.is_evacuation()
             && read_borrow(self.host.layout_dir(), &mv.src)
@@ -925,6 +946,39 @@ impl Mover {
         self.pending_done.notify_waiters();
     }
 
+    /// The best destination not yet tried that may take a transfer right now.
+    fn next_target(&self, src: &str, tried: &HashSet<String>) -> Option<BackendSpec> {
+        let snapshots = self.host.backends();
+        Self::ranked_targets(&snapshots, src, tried)
+            .into_iter()
+            .find(|b| self.host.transfer_open(&b.spec.name))
+            .map(|b| b.spec.clone())
+    }
+
+    /// Give up a move whose slots are already held.
+    fn drop_claimed(
+        &self,
+        mv: &QueuedMove,
+        inflight_guard: ReservedInflightGuard,
+        dst: &str,
+        reason: &'static str,
+        started: Instant,
+    ) {
+        self.state.lock().expect("mover mutex poisoned").dropped += 1;
+        self.release_pending(&mv.key);
+        drop(inflight_guard);
+        self.log_move(MoveLog {
+            key: &mv.key,
+            src: &mv.src,
+            dst: Some(dst),
+            kind: mv.kind,
+            verdict: "drop",
+            outcome: reason,
+            started,
+            message: "",
+        });
+    }
+
     /// Process a single queued move if one is available. Returns `true` if a move was popped and handled.
     pub async fn process_next(&self) -> bool {
         let mv = {
@@ -986,7 +1040,7 @@ impl Mover {
                         } else {
                             Self::ranked_targets(&snapshots, &mv.src, &HashSet::new())
                                 .into_iter()
-                                .next()
+                                .find(|b| self.host.transfer_open(&b.spec.name))
                         };
 
                     if let Some(reason) =
@@ -1043,6 +1097,21 @@ impl Mover {
         let auth = self.host.auth_headers();
         let mut tried: HashSet<String> = HashSet::new();
         let (res, last_sid, last_credit) = loop {
+            // Both slots are held here. A layout transition reserves a box and then reads its
+            // slots, so one that began after this destination was chosen is visible now.
+            let src_open = self.host.transfer_open(&src_spec.name);
+            if !src_open || !self.host.transfer_open(&dst_spec.name) {
+                tried.insert(dst_spec.name.clone());
+                let retarget = src_open && mv.kind.is_evacuation();
+                let Some(next_dst) = retarget.then(|| self.next_target(&mv.src, &tried)).flatten() else {
+                    self.drop_claimed(&mv, inflight_guard, &dst_spec.name, "closed", started);
+                    return;
+                };
+                inflight_guard.retarget(Some(next_dst.name.clone()));
+                dst_spec = next_dst;
+                continue;
+            }
+
             let mut timeout_s = self.tuning.move_fetch_s;
             if mv.kind == MoveKind::EvacuateIdle {
                 let rem_budget = {
@@ -1056,22 +1125,7 @@ impl Mover {
                 };
                 timeout_s = timeout_s.min(rem_budget);
                 if timeout_s <= 0.0 {
-                    {
-                        let mut state = self.state.lock().expect("mover mutex poisoned");
-                        state.dropped += 1;
-                    }
-                    self.release_pending(&mv.key);
-                    drop(inflight_guard);
-                    self.log_move(MoveLog {
-                        key: &mv.key,
-                        src: &mv.src,
-                        dst: Some(&dst_spec.name),
-                        kind: mv.kind,
-                        verdict: "drop",
-                        outcome: "evac_budget",
-                        started,
-                        message: "",
-                    });
+                    self.drop_claimed(&mv, inflight_guard, &dst_spec.name, "evac_budget", started);
                     return;
                 }
             }
@@ -1104,12 +1158,7 @@ impl Mover {
                 res.memory_refused || import_memory_refusal(&res.outcome, &res.message);
 
             if !res.ok && mv.kind.is_evacuation() && is_mem_refusal {
-                let latest_snaps = self.host.backends();
-                let next_target = Self::ranked_targets(&latest_snaps, &mv.src, &tried)
-                    .into_iter()
-                    .next()
-                    .map(|b| b.spec.clone());
-                if let Some(next_dst) = next_target {
+                if let Some(next_dst) = self.next_target(&mv.src, &tried) {
                     {
                         let mut state = self.state.lock().expect("mover mutex poisoned");
                         *state.failed.entry(res.outcome.clone()).or_insert(0) += 1;
@@ -1299,6 +1348,8 @@ mod tests {
         active_keys: Mutex<HashMap<String, (f64, String)>>,
         inflight: Mutex<HashMap<String, usize>>,
         logs: Mutex<Vec<Value>>,
+        closed: Mutex<HashSet<String>>,
+        closes_once_held: Mutex<HashSet<String>>,
     }
 
     impl MockHost {
@@ -1337,6 +1388,8 @@ mod tests {
                 active_keys: Mutex::new(HashMap::new()),
                 inflight: Mutex::new(inf),
                 logs: Mutex::new(Vec::new()),
+                closed: Mutex::new(HashSet::new()),
+                closes_once_held: Mutex::new(HashSet::new()),
             }
         }
 
@@ -1352,6 +1405,10 @@ mod tests {
 
         fn fetch_enabled(&self) -> bool {
             crate::cluster::layout::fetch_on(&self.layout_dir)
+        }
+
+        fn transfer_open(&self, backend_name: &str) -> bool {
+            !self.closed.lock().unwrap().contains(backend_name)
         }
 
         fn backends(&self) -> Vec<BackendMoverSnapshot> {
@@ -1448,6 +1505,9 @@ mod tests {
         }
 
         fn acquire_inflight(&self, backend_name: &str) {
+            if self.closes_once_held.lock().unwrap().contains(backend_name) {
+                self.closed.lock().unwrap().insert(backend_name.to_string());
+            }
             *self
                 .inflight
                 .lock()
@@ -1639,6 +1699,83 @@ mod tests {
         assert_eq!(st["failed"]["import_no_room"], 2);
     }
 
+    fn evacuation_rig(names: &[&str]) -> (TempDir, Arc<MockHost>, Arc<ScriptedExecutor>, Mover) {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("fetch.on"), "").unwrap();
+        let host = Arc::new(MockHost::new(dir.path().to_path_buf(), names));
+        host.table.lock().unwrap().insert("k1".into(), "A".into());
+        host.sids.lock().unwrap().insert("k1".into(), "k1".into());
+        let slots = Arc::clone(&host);
+        let exec = Arc::new(ScriptedExecutor::new(move |_k, src, dst| {
+            assert_eq!((slots.inflight_of(src), slots.inflight_of(dst)), (1, 1));
+            if dst == "B" {
+                mem_refusal_res()
+            } else {
+                ok_res()
+            }
+        }));
+        let mover = Mover::new(
+            MoverConfig {
+                enabled: true,
+                interval_s: 0.5,
+                max_concurrent: 1,
+            },
+            Arc::clone(&host) as Arc<dyn MoverHost>,
+            Arc::clone(&exec) as Arc<dyn MoveTransferExecutor>,
+        );
+        (dir, host, exec, mover)
+    }
+
+    #[tokio::test]
+    async fn an_evacuation_retry_skips_a_box_that_takes_no_transfer() {
+        let (_dir, host, exec, mover) = evacuation_rig(&["A", "B", "C", "D"]);
+        host.closed.lock().unwrap().insert("C".to_string());
+
+        assert!(mover.enqueue("k1", "A", None, MoveKind::Evacuate, false));
+        assert!(mover.process_next().await);
+
+        assert_eq!(*exec.attempts.lock().unwrap(), vec!["B", "D"]);
+        assert_eq!(host.table_home("k1").as_deref(), Some("D"));
+        for n in ["A", "B", "C", "D"] {
+            assert_eq!(host.inflight_of(n), 0, "{n}");
+        }
+        let st = mover.stats();
+        assert_eq!(st["moved"], 1);
+        assert_eq!(st["failed"]["import_no_room"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_destination_reserved_after_its_slot_is_taken_gets_no_transfer() {
+        // C looks open when it is chosen and is reserved by the time its slot is held.
+        let (_dir, host, exec, mover) = evacuation_rig(&["A", "C", "D"]);
+        host.closes_once_held.lock().unwrap().insert("C".to_string());
+        assert!(mover.enqueue("k1", "A", None, MoveKind::Evacuate, false));
+        assert!(mover.process_next().await);
+        assert_eq!(*exec.attempts.lock().unwrap(), vec!["D"], "C was rechecked under its slot");
+        assert_eq!(host.table_home("k1").as_deref(), Some("D"));
+        for n in ["A", "C", "D"] {
+            assert_eq!(host.inflight_of(n), 0, "{n}");
+        }
+
+        // The same on a retry: B refuses for memory, C is reserved as its slot is taken.
+        let (_dir, host, exec, mover) = evacuation_rig(&["A", "B", "C", "D"]);
+        host.closes_once_held.lock().unwrap().insert("C".to_string());
+        assert!(mover.enqueue("k1", "A", None, MoveKind::Evacuate, false));
+        assert!(mover.process_next().await);
+        assert_eq!(*exec.attempts.lock().unwrap(), vec!["B", "D"]);
+        assert_eq!(host.table_home("k1").as_deref(), Some("D"));
+
+        // With nowhere else to go the move is dropped and every slot is given back.
+        let (_dir, host, exec, mover) = evacuation_rig(&["A", "C"]);
+        host.closes_once_held.lock().unwrap().insert("C".to_string());
+        assert!(mover.enqueue("k1", "A", None, MoveKind::Evacuate, false));
+        assert!(mover.process_next().await);
+        assert!(exec.attempts.lock().unwrap().is_empty());
+        assert_eq!(host.table_home("k1").as_deref(), Some("A"));
+        assert_eq!((host.inflight_of("A"), host.inflight_of("C")), (0, 0));
+        assert_eq!(mover.stats()["dropped"], 1);
+    }
+
     #[tokio::test]
     async fn mover_flips_on_409_duplicate_and_parks_active_request() {
         let dir = TempDir::new().unwrap();
@@ -1747,6 +1884,46 @@ mod tests {
         assert_eq!(rep.moved, 1);
         assert_eq!(rep.cold, 1);
         assert_eq!(host.table_home("k1").as_deref(), Some("B"));
+
+        let _ = tx_stop.send(true);
+        let _ = loop_task.await;
+    }
+
+    #[tokio::test]
+    async fn preimport_from_moves_only_sessions_homed_on_the_named_sources() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("fetch.on"), "").unwrap();
+        let host = Arc::new(MockHost::new(dir.path().to_path_buf(), &["A", "B", "C"]));
+        for (key, home) in [("pair", "A"), ("other", "C")] {
+            host.table.lock().unwrap().insert(key.into(), home.into());
+            host.sids.lock().unwrap().insert(key.into(), key.into());
+            host.active_keys.lock().unwrap().insert(key.into(), (100.0, home.into()));
+        }
+        let exec = Arc::new(ScriptedExecutor::new(|_k, _src, _dst| ok_res()));
+        let mover = Arc::new(Mover::new(
+            MoverConfig {
+                enabled: true,
+                interval_s: 0.1,
+                max_concurrent: 1,
+            },
+            Arc::clone(&host) as Arc<dyn MoverHost>,
+            Arc::clone(&exec) as Arc<dyn MoveTransferExecutor>,
+        ));
+        let (tx_stop, rx_stop) = watch::channel(false);
+        let loop_task = tokio::spawn(Arc::clone(&mover).run(rx_stop));
+
+        let sources = ["A".to_string()];
+        let rep = mover.preimport_from("B", Some(&sources), Duration::from_secs(2)).await;
+        assert_eq!((rep.candidates, rep.moved), (1, 1));
+        assert_eq!(host.table_home("pair").as_deref(), Some("B"));
+        assert_eq!(host.table_home("other").as_deref(), Some("C"), "a box outside the group keeps its session");
+
+        // A box held for a transition, or serving in a formed group, gives up no cache.
+        host.closed.lock().unwrap().insert("C".to_string());
+        let held = ["C".to_string()];
+        let rep = mover.preimport_from("B", Some(&held), Duration::from_millis(300)).await;
+        assert_eq!((rep.candidates, rep.moved), (1, 0));
+        assert_eq!(host.table_home("other").as_deref(), Some("C"));
 
         let _ = tx_stop.send(true);
         let _ = loop_task.await;

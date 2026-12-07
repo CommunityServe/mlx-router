@@ -1,6 +1,6 @@
 //! Configuration loading, strict validation, secret resolution, and CLI args (owned by V2-U1).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::net::IpAddr;
@@ -12,7 +12,7 @@ use crate::display::ha_dim::{build_template, parse_ws_url, DEFAULT_STALE_S};
 use crate::types::{
     AppConfig, BackendConfig, BackendSpec, ClusterConfig, DisplayConfig, FeedConfig, HaDimConfig,
     MirrorConfig, MoverConfig, PeerFetchConfig, RdmaLinkConfig, RequestLogConfig, SamplerConfig,
-    StickyConfig, SwitcherConfig, TransportMode, WatchdogConfig,
+    StickyConfig, SwitchGroupConfig, SwitcherConfig, TransportMode, WatchdogConfig,
 };
 use crate::util::{expand_tilde, parse_listen, read_secret_file};
 
@@ -106,7 +106,15 @@ const SWITCHER_KEYS: &[&str] = &[
     "recover_hold_s",
     "recover_hold_max",
     "tp4_floor_mib",
+    "hold_s",
+    "tp2_floor_mib",
+    "groups",
 ];
+const SWITCH_GROUP_KEYS: &[&str] = &["members", "coordinator"];
+const SWITCH_GROUP_SIZES: &[usize] = &[2, 4];
+/// The group names and widths the model server's `/v1/internal/form` accepts; any other
+/// combination is answered 400.
+const WIRE_SWITCH_GROUPS: &[(&str, usize)] = &[("P12", 2), ("P34", 2), ("T4", 4)];
 const WATCHDOG_KEYS: &[&str] = &["enabled", "poll_s", "stall_s", "prefill_stall_s"];
 
 /// Configuration loading or validation failure.
@@ -336,6 +344,9 @@ pub fn default_config() -> AppConfig {
                 recover_hold_s: 120.0,
                 recover_hold_max: 32,
                 tp4_floor_mib: 16384,
+                hold_s: 30.0,
+                tp2_floor_mib: 16384,
+                groups: None,
             },
             watchdog: WatchdogConfig {
                 enabled: true,
@@ -1168,6 +1179,17 @@ fn validate_cluster(
                 cluster.switcher.tp4_floor_mib =
                     require_u64(tfm, "cluster.switcher.tp4_floor_mib")?;
             }
+            if let Some(hs) = sw.get("hold_s") {
+                cluster.switcher.hold_s =
+                    require_non_negative_f64(hs, "cluster.switcher.hold_s")?;
+            }
+            if let Some(tfm) = sw.get("tp2_floor_mib") {
+                cluster.switcher.tp2_floor_mib =
+                    require_u64(tfm, "cluster.switcher.tp2_floor_mib")?;
+            }
+            if let Some(gv) = sw.get("groups") {
+                cluster.switcher.groups = validate_switch_groups(gv, backends)?;
+            }
         }
         if let Some(v) = obj.get("watchdog") {
             let wd = require_object(v, "cluster.watchdog")?;
@@ -1215,6 +1237,126 @@ fn validate_cluster(
     }
 
     Ok(())
+}
+
+fn validate_switch_coordinator(val: &Value, path: &str) -> Result<String, ConfigError> {
+    let raw = require_nonempty_str(val, path)?;
+    let valid = raw
+        .rsplit_once(':')
+        .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok_and(|p| p > 0));
+    if !valid {
+        return Err(ConfigError(format!("{path} must be host:port, got {raw:?}")));
+    }
+    Ok(raw)
+}
+
+fn validate_switch_group(
+    name: &str,
+    val: &Value,
+    backend_names: &HashSet<&str>,
+) -> Result<SwitchGroupConfig, ConfigError> {
+    let path = format!("cluster.switcher.groups.{name}");
+    if name.trim().is_empty() {
+        return Err(ConfigError(
+            "cluster.switcher.groups keys must be non-empty strings".to_string(),
+        ));
+    }
+    if backend_names.contains(name) {
+        return Err(ConfigError(format!(
+            "{path} collides with a backend name; physical pins address backends"
+        )));
+    }
+    let obj = require_object(val, &path)?;
+    reject_unknown_keys(obj, SWITCH_GROUP_KEYS, &path)?;
+
+    let members_path = format!("{path}.members");
+    let arr = obj
+        .get("members")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ConfigError(format!("{members_path} must be a list of backend names")))?;
+    let mut members: Vec<String> = Vec::with_capacity(arr.len());
+    for (idx, m) in arr.iter().enumerate() {
+        let member = require_nonempty_str(m, &format!("{members_path}[{idx}]"))?;
+        if !backend_names.contains(member.as_str()) {
+            return Err(ConfigError(format!(
+                "{members_path}[{idx}] {member:?} does not match any configured backend"
+            )));
+        }
+        if members.contains(&member) {
+            return Err(ConfigError(format!(
+                "{members_path} lists {member:?} more than once"
+            )));
+        }
+        members.push(member);
+    }
+    if !SWITCH_GROUP_SIZES.contains(&members.len()) {
+        return Err(ConfigError(format!(
+            "{members_path} must have 2 or 4 members, got {}",
+            members.len()
+        )));
+    }
+
+    let coordinator = validate_switch_coordinator(
+        obj.get("coordinator")
+            .ok_or_else(|| ConfigError(format!("{path}.coordinator is required")))?,
+        &format!("{path}.coordinator"),
+    )?;
+    Ok(SwitchGroupConfig {
+        members,
+        coordinator,
+    })
+}
+
+/// Fixed TP groups: each member a configured backend, sizes 2 or 4, pairs disjoint, one size-4 group at most.
+fn validate_switch_groups(
+    val: &Value,
+    backends: &[BackendConfig],
+) -> Result<Option<BTreeMap<String, SwitchGroupConfig>>, ConfigError> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    let obj = require_object(val, "cluster.switcher.groups")?;
+    if obj.is_empty() {
+        return Err(ConfigError(
+            "cluster.switcher.groups must define at least one group (omit it for 2-state switching)"
+                .to_string(),
+        ));
+    }
+    let backend_names: HashSet<&str> = backends.iter().map(|b| b.name.as_str()).collect();
+    let mut groups = BTreeMap::new();
+    for (name, gv) in obj {
+        groups.insert(name.clone(), validate_switch_group(name, gv, &backend_names)?);
+    }
+
+    let mut paired: HashMap<&str, &str> = HashMap::new();
+    let mut wide: Option<&str> = None;
+    for (name, g) in &groups {
+        if g.members.len() == 4 {
+            if let Some(other) = wide.replace(name) {
+                return Err(ConfigError(format!(
+                    "cluster.switcher.groups allows one 4-member group, got {other:?} and {name:?}"
+                )));
+            }
+            continue;
+        }
+        for m in &g.members {
+            if let Some(other) = paired.insert(m, name) {
+                return Err(ConfigError(format!(
+                    "cluster.switcher.groups pairs {other:?} and {name:?} both contain {m:?}"
+                )));
+            }
+        }
+    }
+    for (name, g) in &groups {
+        if !WIRE_SWITCH_GROUPS.contains(&(name.as_str(), g.members.len())) {
+            return Err(ConfigError(format!(
+                "cluster.switcher.groups.{name} with {} members is not a group the model server \
+                 forms: it accepts P12 and P34 with 2 members and T4 with 4",
+                g.members.len()
+            )));
+        }
+    }
+    Ok(Some(groups))
 }
 
 /// Load and strictly validate a JSON config file from `path` (expanding leading `~`).
@@ -1358,6 +1500,9 @@ mod tests {
         assert_eq!(cfg.cluster.switcher.recover_hold_s, 120.0);
         assert_eq!(cfg.cluster.switcher.recover_hold_max, 32);
         assert_eq!(cfg.cluster.switcher.tp4_floor_mib, 16384);
+        assert_eq!(cfg.cluster.switcher.hold_s, 30.0);
+        assert_eq!(cfg.cluster.switcher.tp2_floor_mib, 16384);
+        assert_eq!(cfg.cluster.switcher.groups, None);
         assert!(cfg.cluster.watchdog.enabled);
         assert_eq!(cfg.cluster.watchdog.poll_s, 5.0);
         assert_eq!(cfg.cluster.watchdog.stall_s, 120.0);
@@ -1641,6 +1786,115 @@ mod tests {
             "cluster": {"switcher": {"leader": null}}
         }))
         .is_ok());
+    }
+
+    fn four_backends() -> Value {
+        json!([
+            {"name": "S1", "url": "http://127.0.0.1:11311"},
+            {"name": "S2", "url": "http://127.0.0.1:11312"},
+            {"name": "S3", "url": "http://127.0.0.1:11313"},
+            {"name": "S4", "url": "http://127.0.0.1:11314"},
+        ])
+    }
+
+    fn groups_cfg(groups: Value) -> Value {
+        json!({"backends": four_backends(), "cluster": {"switcher": {"groups": groups}}})
+    }
+
+    #[test]
+    fn test_switch_groups_parse_in_rank_order_with_defaults() {
+        let cfg = validate_config_value(&json!({
+            "backends": four_backends(),
+            "cluster": {"switcher": {
+                "hold_s": 12.5,
+                "tp2_floor_mib": 8192,
+                "groups": {
+                    "T4":  {"members": ["S1", "S2", "S3", "S4"], "coordinator": "0.0.0.0:11440"},
+                    "P12": {"members": ["S1", "S2"], "coordinator": "10.254.12.1:11442"},
+                    "P34": {"members": ["S3", "S4"], "coordinator": "10.254.34.3:11444"},
+                },
+            }},
+        }))
+        .unwrap();
+        let sw = &cfg.cluster.switcher;
+        assert_eq!(sw.hold_s, 12.5);
+        assert_eq!(sw.tp2_floor_mib, 8192);
+        let groups = sw.groups.as_ref().unwrap();
+        assert_eq!(
+            groups.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["P12", "P34", "T4"]
+        );
+        assert_eq!(groups["P34"].members, vec!["S3", "S4"]);
+        assert_eq!(groups["P34"].coordinator, "10.254.34.3:11444");
+        assert_eq!(groups["T4"].members, vec!["S1", "S2", "S3", "S4"]);
+
+        // A config written before groups existed still deserializes: the new fields default.
+        let mut raw = serde_json::to_value(&default_config().cluster.switcher).unwrap();
+        for k in ["hold_s", "tp2_floor_mib", "groups"] {
+            raw.as_object_mut().unwrap().remove(k);
+        }
+        let old: SwitcherConfig = serde_json::from_value(raw).unwrap();
+        assert_eq!(old, default_config().cluster.switcher);
+
+        let explicit_null = validate_config_value(&groups_cfg(Value::Null)).unwrap();
+        assert_eq!(explicit_null.cluster.switcher.groups, None);
+    }
+
+    #[test]
+    fn test_switch_groups_reject_invalid_definitions() {
+        let pair = |members: Value| json!({"P": {"members": members, "coordinator": "10.0.0.1:11442"}});
+        for (bad, needle) in [
+            (pair(json!(["S1", "S9"])), "does not match any configured backend"),
+            (pair(json!(["S1", "S1"])), "more than once"),
+            (pair(json!(["S1"])), "must have 2 or 4 members"),
+            (pair(json!(["S1", "S2", "S3"])), "must have 2 or 4 members"),
+            (pair(json!("S1,S2")), "must be a list of backend names"),
+            (json!({"P": {"members": ["S1", "S2"]}}), "coordinator is required"),
+            (json!({"P": {"members": ["S1", "S2"], "coordinator": ""}}), "non-empty string"),
+            (json!({"P": {"members": ["S1", "S2"], "coordinator": "10.0.0.1"}}), "must be host:port"),
+            (json!({"P": {"members": ["S1", "S2"], "coordinator": "10.0.0.1:0"}}), "must be host:port"),
+            (
+                json!({"P": {"members": ["S1", "S2"], "coordinator": "10.0.0.1:1", "rank": 0}}),
+                "unknown config key: cluster.switcher.groups.P.rank",
+            ),
+            (
+                json!({"S1": {"members": ["S1", "S2"], "coordinator": "10.0.0.1:1"}}),
+                "collides with a backend name",
+            ),
+            (
+                json!({
+                    "A": {"members": ["S1", "S2"], "coordinator": "10.0.0.1:1"},
+                    "B": {"members": ["S2", "S3"], "coordinator": "10.0.0.2:1"},
+                }),
+                "both contain \"S2\"",
+            ),
+            (
+                json!({
+                    "A": {"members": ["S1", "S2", "S3", "S4"], "coordinator": "10.0.0.1:1"},
+                    "B": {"members": ["S4", "S3", "S2", "S1"], "coordinator": "10.0.0.2:1"},
+                }),
+                "allows one 4-member group",
+            ),
+            (pair(json!(["S1", "S2"])), "is not a group the model server forms"),
+            (
+                json!({"P12": {"members": ["S1", "S2", "S3", "S4"], "coordinator": "10.0.0.1:1"}}),
+                "cluster.switcher.groups.P12 with 4 members is not a group the model server forms",
+            ),
+            (
+                json!({"T4": {"members": ["S1", "S2"], "coordinator": "10.0.0.1:1"}}),
+                "cluster.switcher.groups.T4 with 2 members is not a group the model server forms",
+            ),
+            (json!({}), "must define at least one group"),
+            (json!(["P12"]), "must be a JSON object"),
+        ] {
+            let err = validate_config_value(&groups_cfg(bad.clone())).unwrap_err();
+            assert!(err.0.contains(needle), "{bad}: expected {needle:?} in {:?}", err.0);
+        }
+        assert!(validate_config_value(&json!({
+            "backends": four_backends(),
+            "cluster": {"switcher": {"hold_s": -1}},
+        }))
+        .is_err());
     }
 
     #[test]

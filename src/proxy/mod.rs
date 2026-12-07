@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use crate::router::{
-    chat_cache_variant, fetch_metrics, is_memory_refusal, parse_request, tp1_only_reason,
+    chat_cache_variant, fetch_metrics, is_memory_refusal, parse_request,
     GenerationGuard, InflightGuard, Router, CONNECT_S, GENERATION_PATHS,
 };
 use crate::types::{unix_now_s, BackendSpec, ClusterApi, DisplayApi, NoopCluster, SamplerApi};
@@ -1152,41 +1152,45 @@ async fn handle_request_with_stream(
     } else {
         Default::default()
     };
-    let tp1_only = tp1_only_reason(&variant);
 
-    let session_id = match (is_chat, key.as_deref(), messages.as_deref()) {
-        (true, Some(k), Some(msgs)) => Some(state.router.assign_session(k, msgs, Some(&variant))),
-        (_, Some(k), _) => Some(k.to_string()),
-        _ => None,
+    let home = pin_group
+        .clone()
+        .or_else(|| key.as_deref().and_then(|k| state.router.sticky_home(k)));
+    // Judged live on every pick (before admission AND under the held route slot):
+    // re-peeks the current committed branch so concurrent advances cannot authorize stale credit.
+    let uncached_now = || match (is_generation && is_chat, key.as_deref(), messages.as_deref()) {
+        (true, Some(k), Some(msgs)) => match state.router.peek_session(k, msgs, Some(&variant)) {
+            Some(live_sid) => state.router.uncached_for_home(
+                state.cluster.as_ref(),
+                home.as_deref(),
+                k,
+                &live_sid,
+                prompt_tokens,
+            ),
+            None => prompt_tokens,
+        },
+        (true, Some(k), None) => state.router.uncached_for_home(
+            state.cluster.as_ref(),
+            home.as_deref(),
+            k,
+            k,
+            prompt_tokens,
+        ),
+        _ => prompt_tokens,
     };
+    let uncached_est = uncached_now();
 
     // Wait for cluster admission if switching is active.
     let mut held_ms = if is_generation {
-        let uncached_est = match (
-            is_chat,
-            key.as_deref(),
-            session_id.as_deref(),
-            state.cluster.leader_name(),
-        ) {
-            (true, Some(k), Some(sid), Some(leader)) => state
-                .router
-                .backend_by_name(&leader)
-                .map(|lb| {
-                    state
-                        .router
-                        .uncached_prompt_tokens(k, sid, &lb.box_name, prompt_tokens)
-                })
-                .unwrap_or(prompt_tokens),
-            _ => prompt_tokens,
-        };
         let t_wait = state.router.now();
         let (cancel_rx, _cancel_guard) = spawn_client_gone_monitor(peek_stream.as_ref());
         match state
             .cluster
-            .wait_admission(
+            .wait_admission_for(
+                home.as_deref(),
                 prompt_tokens,
                 uncached_est,
-                tp1_only,
+                None,
                 cancel_rx,
                 Duration::from_secs(120),
             )
@@ -1265,6 +1269,7 @@ async fn handle_request_with_stream(
     let t0 = state.router.now();
     let mut skip: HashSet<String> = HashSet::new();
     let mut sticky_prev: Option<BackendSpec> = None;
+    let mut route_claim = RouteClaimGuard::new(Arc::clone(&state.router), key.clone());
     let mut first_route = true;
     let mut last_refusal: Option<(BackendSpec, HeaderMap, Bytes)> = None;
     let mut can_fetch = is_chat;
@@ -1294,13 +1299,27 @@ async fn handle_request_with_stream(
             gen_guard = Some(state.router.generation_guard());
         }
         let strict_live = last_refusal.is_some();
-        let (chosen, prev) = state.router.pick_route_with_cluster(
+        // Cap and credit are read together, before the pick, under the slot, and again once
+        // the branch SID is claimed so a concurrent ancestor claim cannot authorize stale credit.
+        let barred = || {
+            if !is_generation {
+                return Vec::new();
+            }
+            let uncached_live = uncached_now();
+            state
+                .cluster
+                .barred_backends(home.as_deref(), prompt_tokens, uncached_live, None)
+        };
+        let (chosen, prev, next_claim, before_gen) = state.router.pick_route_for_request(
             key.as_deref(),
             &skip,
             strict_live,
             pin_group.as_deref(),
             state.cluster.as_ref(),
+            &barred,
+            is_chat,
         );
+        route_claim.chain(next_claim, before_gen);
         if first_route {
             sticky_prev = prev.clone();
             first_route = false;
@@ -1315,9 +1334,7 @@ async fn handle_request_with_stream(
 
         let Some(backend) = chosen else {
             if let Some((rb, rhdrs, rbody)) = last_refusal {
-                state
-                    .router
-                    .restore_after_all_refused(key.as_deref(), sticky_prev.as_ref().map(|b| b.name.as_str()));
+                route_claim.revert_now();
                 state.router.proxied(&rb.name);
                 state.router.status(&rb.name, 400);
                 let ttfb_ms = (state.router.now() - t0) * 1000.0;
@@ -1490,6 +1507,51 @@ async fn handle_request_with_stream(
             Arc::clone(&state.router),
             backend.name.clone(),
         );
+        // After admission and route pick, resolve/allocate the branch ID and hold an RAII
+        // in-flight branch guard that releases automatically on retry, refusal, error, or EOF.
+        let (session_id, mut branch_guard): (Option<String>, Option<crate::router::InflightBranchGuard>) = match (
+            is_chat,
+            key.as_deref(),
+            messages.as_deref(),
+        ) {
+            (true, Some(k), Some(msgs)) => {
+                let (sid, g) =
+                    state
+                        .router
+                        .claim_branch_for_backend(k, msgs, Some(&variant), &backend.name);
+                (Some(sid), Some(g))
+            }
+            (true, Some(k), None) => {
+                let g = state.router.acquire_inflight_branch(k, k, &backend.name);
+                (Some(k.to_string()), Some(g))
+            }
+            (_, Some(k), _) => (Some(k.to_string()), None),
+            _ => (None, None),
+        };
+        // Re-check prompt cap against the actual claimed SID under both the held route slot and
+        // branch guard so a concurrent branch claiming the ancestor cannot authorize stale credit.
+        if is_generation && is_chat {
+            if let (Some(k), Some(sid)) = (key.as_deref(), session_id.as_deref()) {
+                let uncached_claimed = state.router.uncached_for_home(
+                    state.cluster.as_ref(),
+                    home.as_deref(),
+                    k,
+                    sid,
+                    prompt_tokens,
+                );
+                if state
+                    .cluster
+                    .barred_backends(home.as_deref(), prompt_tokens, uncached_claimed, None)
+                    .contains(&backend.name)
+                {
+                    drop(branch_guard);
+                    drop(inflight_guard);
+                    route_claim.revert_now();
+                    skip.insert(backend.name.clone());
+                    continue;
+                }
+            }
+        }
 
         // Peer KV-cache fetch when moving sticky key off a previous backend.
         if can_fetch {
@@ -1722,11 +1784,7 @@ async fn handle_request_with_stream(
             }
         };
 
-        if let (Some(k), true) = (key.as_deref(), is_chat) {
-            state
-                .router
-                .tag_sent(k, session_id.as_deref().unwrap_or(k));
-        }
+        // Upstream request sent; durable checkpoint + demand commit happens in on_finish on 2xx.
 
         // Wait for upstream response headers with read_timeout, cancelling immediately if client disconnects.
         // Guard records `client_gone: true` both if `peek_client_gone` fires first AND if Hyper drops
@@ -2124,6 +2182,8 @@ async fn handle_request_with_stream(
         let key_c = key.clone();
         let key_hash_c = key_hash.clone();
         let sid_c = session_id.clone();
+        let messages_c = messages.clone();
+        let variant_c = variant.clone();
         let rid_c = rid.clone();
         let method_str = method.as_str().to_string();
         let path_c = path.clone();
@@ -2135,8 +2195,10 @@ async fn handle_request_with_stream(
         let bytes_in_len = body_bytes.len() as u64;
         let is_post = method == Method::POST;
         let status_u16 = status.as_u16();
-        // Transfer ownership of feed_guard, inflight_guard, gen_guard, and key_guard into the streaming finalizer!
+        // Transfer ownership of feed_guard, branch_guard, route_claim, inflight_guard, gen_guard, and key_guard into the streaming finalizer!
         feed_guard.active = false;
+        let held_branch = branch_guard.take();
+        let mut held_route_claim = route_claim;
         let held_inflight = inflight_guard.take();
         let held_gen = gen_guard.take();
         let held_key = key_guard.take();
@@ -2144,24 +2206,46 @@ async fn handle_request_with_stream(
         let on_finish = Box::new(move |outcome: RelayOutcome| {
             let usage = outcome.tail.usage();
             let stream_refused =
-                status_u16 == 200 && outcome.tail.is_stream && outcome.tail.refused();
+                (200..300).contains(&status_u16) && outcome.tail.is_stream && outcome.tail.has_refusal();
             if stream_refused {
                 router_c.refused(&backend_c.name);
                 let drained = router_c.collect_drained_from(cluster_c.as_ref());
-                router_c.rehome_after_refusal(key_c.as_deref(), &backend_c.name, &drained);
-            } else {
-                if let Some(ref k) = key_c {
-                    router_c.record_key_usage(k, &backend_c.name, usage.as_ref());
+                if router_c
+                    .rehome_after_refusal(key_c.as_deref(), &backend_c.name, &drained)
+                    .is_some()
+                {
+                    held_route_claim.disarm();
                 }
+            } else {
+                let mut committed_sid = sid_c.clone();
                 if (200..300).contains(&status_u16) && !outcome.was_cut {
                     if let Some(ref k) = key_c {
                         router_c.clear_refusals(Some(k));
                         if is_chat {
-                            if let Some(ref sid) = sid_c {
+                            if let Some(ref msgs) = messages_c {
+                                let cand = sid_c.as_deref().unwrap_or(k.as_str());
+                                let canonical = router_c.commit_session_branch(
+                                    k,
+                                    cand,
+                                    msgs,
+                                    Some(&variant_c),
+                                    &backend_c.name,
+                                );
+                                committed_sid = Some(canonical);
+                            } else if let Some(ref sid) = sid_c {
+                                router_c.commit_non_msg_chat_tag(k, sid, &backend_c.name);
+                            }
+                            if let Some(ref sid) = committed_sid {
                                 router_c.remember_prompt(k, sid, &backend_c.box_name, prompt_tokens);
                             }
+                        } else {
+                            router_c.confirm_route_claim(Some(k), &backend_c.name);
                         }
                     }
+                    held_route_claim.disarm();
+                }
+                if let Some(ref k) = key_c {
+                    router_c.record_key_usage(k, &backend_c.name, usage.as_ref());
                 }
             }
 
@@ -2215,6 +2299,8 @@ async fn handle_request_with_stream(
             if is_post {
                 feed_c.write_log(&entry);
             }
+            drop(held_branch);
+            drop(held_route_claim);
             drop(held_inflight);
             drop(held_gen);
             drop(held_key);
@@ -2233,6 +2319,41 @@ async fn handle_request_with_stream(
             on_finish,
         );
         return Ok(response);
+    }
+}
+
+struct RouteClaimGuard {
+    router: Arc<Router>,
+    key: Option<String>,
+    claim: Option<crate::router::RouteClaim>,
+}
+
+impl RouteClaimGuard {
+    fn new(router: Arc<Router>, key: Option<String>) -> Self {
+        Self {
+            router,
+            key,
+            claim: None,
+        }
+    }
+
+    fn chain(&mut self, next: Option<crate::router::RouteClaim>, before_gen: Option<u64>) {
+        self.claim = crate::router::RouteClaim::chain(self.claim.take(), next, before_gen);
+    }
+
+    fn revert_now(&mut self) {
+        self.router
+            .revert_route_claim(self.key.as_deref(), self.claim.take());
+    }
+
+    fn disarm(&mut self) {
+        self.claim = None;
+    }
+}
+
+impl Drop for RouteClaimGuard {
+    fn drop(&mut self) {
+        self.revert_now();
     }
 }
 
@@ -3264,7 +3385,7 @@ mod tests {
         let state = Arc::new(ProxyState::new(Arc::clone(&router)).with_cluster(cluster.clone()));
         let (addr, tx, handle) = spawn_test_server(state).await;
 
-        // 1. Ablation request passes Some("ablation") and triggers begin/finish key hooks.
+        // 1. Ablation request stays eligible for TP2/TP4 (tp1_only = None) and triggers begin/finish key hooks.
         let body_ablation = br#"{"ablation":true,"messages":[{"role":"user","content":"ablate-only"}]}"#;
         let (st, hdrs, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(body_ablation))
             .await
@@ -3274,7 +3395,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
         {
             let wc = cluster.wait_calls.lock().unwrap();
-            assert_eq!(wc[0].2.as_deref(), Some("ablation"));
+            assert_eq!(wc[0].2.as_deref(), None);
             assert_eq!(wc[0].0, wc[0].1);
             assert_eq!(cluster.begin_calls.lock().unwrap().len(), 1);
             assert!(cluster.begin_calls.lock().unwrap()[0].1);
@@ -3370,5 +3491,287 @@ mod tests {
         let _ = handle.await;
         sa.stop();
         sb.stop();
+    }
+
+    #[tokio::test]
+    async fn f13_a_group_formed_between_the_barred_set_and_the_pick_is_refused() {
+        use std::sync::atomic::AtomicBool;
+        let backend = StubBackend::start("A", None).await;
+        let router = Router::builder(vec![make_spec("A", backend.addr.port(), "studio1")])
+            .prober(StaticProber::new(&[("A", true)]))
+            .build();
+
+        /// A becomes a group leader this prompt is barred from while the router is picking:
+        /// after the barred set was read, before the route slot is held.
+        #[derive(Default)]
+        struct FormsDuringThePick(AtomicBool);
+        #[async_trait]
+        impl ClusterApi for FormsDuringThePick {
+            fn switcher_active(&self) -> bool {
+                true
+            }
+            fn is_drained(&self, _backend_name: &str) -> bool {
+                self.0.store(true, Ordering::SeqCst);
+                false
+            }
+            fn barred_backends(
+                &self,
+                _home: Option<&str>,
+                _prompt_tokens: usize,
+                _uncached_tokens: usize,
+                _tp1_only: Option<&str>,
+            ) -> Vec<String> {
+                if self.0.load(Ordering::SeqCst) {
+                    vec!["A".to_string()]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+
+        let cluster = Arc::new(FormsDuringThePick::default());
+        let state = Arc::new(ProxyState::new(Arc::clone(&router)).with_cluster(cluster.clone()));
+        let (addr, tx, handle) = spawn_test_server(state).await;
+        let body = br#"{"messages":[{"role":"user","content":"cold prompt"}]}"#;
+        let (status, _, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(body))
+            .await
+            .unwrap();
+        let _ = tx.send(true);
+        let _ = handle.await;
+        backend.stop();
+
+        assert!(cluster.0.load(Ordering::SeqCst));
+        assert_eq!(status, 503, "the leader that formed during the pick is barred");
+        assert_eq!(router.total_inflight(), 0, "the refused pick holds no slot");
+    }
+
+    #[tokio::test]
+    async fn f13_a_retry_never_lands_on_a_leader_the_prompt_is_barred_from() {
+        let sa = StubBackend::start("A", None).await;
+        let sb = StubBackend::start("B", None).await;
+        let specs = vec![
+            make_spec("A", sa.addr.port(), "studio1"),
+            make_spec("B", sb.addr.port(), "studio2"),
+        ];
+        let router = Router::builder(specs)
+            .prober(StaticProber::new(&[("A", true), ("B", true)]))
+            .build();
+
+        struct BarringCluster {
+            barred: Mutex<Vec<String>>,
+            homes: Mutex<Vec<Option<String>>>,
+        }
+        #[async_trait]
+        impl ClusterApi for BarringCluster {
+            fn barred_backends(
+                &self,
+                home: Option<&str>,
+                _prompt_tokens: usize,
+                _uncached_tokens: usize,
+                _tp1_only: Option<&str>,
+            ) -> Vec<String> {
+                self.homes.lock().unwrap().push(home.map(String::from));
+                self.barred.lock().unwrap().clone()
+            }
+        }
+        let cluster = Arc::new(BarringCluster {
+            barred: Mutex::new(Vec::new()),
+            homes: Mutex::new(Vec::new()),
+        });
+        let state = Arc::new(ProxyState::new(Arc::clone(&router)).with_cluster(cluster.clone()));
+        let (addr, tx, handle) = spawn_test_server(state).await;
+        let body = br#"{"messages":[{"role":"user","content":"oversized"}]}"#;
+        let served_by = |hdrs: &HeaderMap| hdrs["x-ds41-group"].to_str().unwrap().to_string();
+
+        let pin = [(PIN_GROUP_HEADER, "A")];
+        let (st, hdrs, _) = http_send(addr, "POST", "/v1/chat/completions", &pin, Some(body))
+            .await
+            .unwrap();
+        assert_eq!((st, served_by(&hdrs)), (200, "A".to_string()));
+        assert_eq!(cluster.homes.lock().unwrap().last(), Some(&Some("A".to_string())), "a pin is the home");
+
+        // The home dies. The other leader is barred for this prompt, so the retry is refused.
+        sa.stop();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        *cluster.barred.lock().unwrap() = vec!["B".to_string()];
+        let (st, _, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(body))
+            .await
+            .unwrap();
+        assert_eq!(st, 503);
+        assert_eq!(cluster.homes.lock().unwrap().last(), Some(&Some("A".to_string())));
+
+        // Without the bar the same retry reaches B.
+        cluster.barred.lock().unwrap().clear();
+        let (st, hdrs, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(body))
+            .await
+            .unwrap();
+        assert_eq!((st, served_by(&hdrs)), (200, "B".to_string()));
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+        sb.stop();
+    }
+
+    #[tokio::test]
+    async fn f13_credit_is_judged_again_for_the_leader_that_serves_after_the_wait() {
+        let sa = StubBackend::start("A", None).await;
+        let sb = StubBackend::start("B", None).await;
+        let specs = vec![
+            make_spec("A", sa.addr.port(), "studio1"),
+            make_spec("B", sb.addr.port(), "studio2"),
+        ];
+        let router = Router::builder(specs)
+            .prober(StaticProber::new(&[("A", true), ("B", true)]))
+            .build();
+
+        /// The layout changes while the request waits: its leader is A before, B after.
+        struct RelayoutCluster {
+            leader: Mutex<&'static str>,
+            relayout_on_wait: Mutex<bool>,
+            waited: Mutex<Vec<(usize, usize)>>,
+            judged: Mutex<Vec<(usize, usize)>>,
+        }
+        #[async_trait]
+        impl ClusterApi for RelayoutCluster {
+            fn leader_name(&self) -> Option<String> {
+                Some(self.leader.lock().unwrap().to_string())
+            }
+            fn switcher_active(&self) -> bool {
+                true
+            }
+            async fn wait_admission(
+                &self,
+                prompt_tokens: usize,
+                uncached_tokens: usize,
+                _tp1_only: Option<&str>,
+                _cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+                _max_wait: Duration,
+            ) -> Result<u64, String> {
+                self.waited.lock().unwrap().push((prompt_tokens, uncached_tokens));
+                if *self.relayout_on_wait.lock().unwrap() {
+                    *self.leader.lock().unwrap() = "B";
+                }
+                Ok(0)
+            }
+            fn barred_backends(
+                &self,
+                _home: Option<&str>,
+                prompt_tokens: usize,
+                uncached_tokens: usize,
+                _tp1_only: Option<&str>,
+            ) -> Vec<String> {
+                self.judged.lock().unwrap().push((prompt_tokens, uncached_tokens));
+                Vec::new()
+            }
+        }
+        let cluster = Arc::new(RelayoutCluster {
+            leader: Mutex::new("A"),
+            relayout_on_wait: Mutex::new(false),
+            waited: Mutex::new(Vec::new()),
+            judged: Mutex::new(Vec::new()),
+        });
+        let state = Arc::new(ProxyState::new(Arc::clone(&router)).with_cluster(cluster.clone()));
+        let (addr, tx, handle) = spawn_test_server(state).await;
+
+        let turn1 = br#"{"messages":[{"role":"user","content":"relayout-turn-1"}]}"#;
+        let pin = [(PIN_GROUP_HEADER, "A")];
+        let (st, _, _) = http_send(addr, "POST", "/v1/chat/completions", &pin, Some(turn1))
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        *cluster.relayout_on_wait.lock().unwrap() = true;
+        let turn2 = br#"{"messages":[{"role":"user","content":"relayout-turn-1"},{"role":"assistant","content":"ok"},{"role":"user","content":"turn-2"}]}"#;
+        let (st, _, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(turn2))
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        let (prompt, before_wait) = *cluster.waited.lock().unwrap().last().unwrap();
+        assert!(before_wait < prompt, "A's credit counts while A is the leader");
+        assert_eq!(
+            cluster.judged.lock().unwrap().last(),
+            Some(&(prompt, prompt)),
+            "A's credit cannot authorize the prompt once B leads"
+        );
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+        sa.stop();
+        sb.stop();
+    }
+
+    #[tokio::test]
+    async fn admission_rejected_branch_does_not_raise_active_session_demand() {
+        use std::sync::atomic::AtomicBool;
+        let sa = StubBackend::start("A", None).await;
+        let router = Router::builder(vec![make_spec("A", sa.addr.port(), "studio1")])
+            .prober(StaticProber::new(&[("A", true)]))
+            .build();
+
+        struct RejectSecondCluster(AtomicBool);
+        #[async_trait]
+        impl ClusterApi for RejectSecondCluster {
+            fn switcher_active(&self) -> bool {
+                true
+            }
+            async fn wait_admission(
+                &self,
+                _prompt_tokens: usize,
+                _uncached_tokens: usize,
+                _tp1_only: Option<&str>,
+                _cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+                _max_wait: Duration,
+            ) -> Result<u64, String> {
+                if self.0.load(Ordering::SeqCst) {
+                    Err("hold_timeout".to_string())
+                } else {
+                    Ok(0)
+                }
+            }
+        }
+
+        let cluster = Arc::new(RejectSecondCluster(AtomicBool::new(false)));
+        let state = Arc::new(ProxyState::new(Arc::clone(&router)).with_cluster(cluster.clone()));
+        let (addr, tx, handle) = spawn_test_server(state).await;
+
+        let branch1 = br#"{"messages":[{"role":"user","content":"root"},{"role":"assistant","content":"ok"},{"role":"user","content":"branch-1"}]}"#;
+        let (st, _, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(branch1))
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(router.active_session_total(), 1);
+
+        // Divergent branch rejected during admission must NOT count toward active session demand.
+        cluster.0.store(true, Ordering::SeqCst);
+        let branch2 = br#"{"messages":[{"role":"user","content":"root"},{"role":"assistant","content":"ok"},{"role":"user","content":"branch-2"}]}"#;
+        let (st, _, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(branch2))
+            .await
+            .unwrap();
+        assert_eq!(st, 503);
+        assert_eq!(router.active_session_total(), 1);
+
+        // Once admitted and sent, branch 2 counts as a second active session.
+        cluster.0.store(false, Ordering::SeqCst);
+        let (st, _, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(branch2))
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(router.active_session_total(), 2);
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+        sa.stop();
+    }
+
+    #[test]
+    fn sse_usage_tail_retains_refusal_past_tail_window() {
+        let mut tail = UsageTail::new(true);
+        tail.feed(b"data: {\"error\":{\"message\":\"oom\",\"reason\":\"memory_refused\"}}\n\n");
+        let padding = format!(": {}\n", "x".repeat(200));
+        for _ in 0..60 {
+            tail.feed(padding.as_bytes());
+        }
+        assert!(tail.has_refusal(), "sticky SSE refusal must survive >8KB trailing comments");
     }
 }

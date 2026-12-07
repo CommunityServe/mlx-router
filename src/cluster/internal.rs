@@ -310,7 +310,7 @@ pub fn valid_mode_report(v: &Value) -> Option<ModeReport> {
     let obj = v.as_object()?;
 
     let mode = obj.get("mode")?.as_str()?;
-    if mode != "tp1" && mode != "tp4" {
+    if !matches!(mode, "tp1" | "tp2" | "tp4") {
         return None;
     }
 
@@ -373,6 +373,15 @@ pub fn valid_mode_report(v: &Value) -> Option<ModeReport> {
         .and_then(|c| c.as_bool())
         .unwrap_or(false);
 
+    let group = match obj.get("group") {
+        None | Some(Value::Null) => None,
+        Some(g) => Some(g.as_str()?.to_string()),
+    };
+    let size = match obj.get("size") {
+        None | Some(Value::Null) => None,
+        Some(s) => Some(u32::try_from(s.as_u64()?).ok().filter(|v| matches!(v, 1 | 2 | 4))?),
+    };
+
     Some(ModeReport {
         mode: mode.to_string(),
         n,
@@ -391,6 +400,8 @@ pub fn valid_mode_report(v: &Value) -> Option<ModeReport> {
         room_mib,
         build_id,
         cache_rdma,
+        group,
+        size,
     })
 }
 
@@ -453,7 +464,10 @@ mod tests {
 
         // bad mode/state/role
         for (k, v) in [
-            ("mode", json!("tp2")),
+            ("mode", json!("tp3")),
+            ("group", json!(12)),
+            ("size", json!(3)),
+            ("size", json!("2")),
             ("state", json!("unknown")),
             ("role", json!("master")),
             ("n", json!(-1)),
@@ -478,6 +492,20 @@ mod tests {
         let mut no_prog = base_report();
         no_prog.as_object_mut().unwrap().remove("progress");
         assert!(valid_mode_report(&no_prog).is_none());
+
+        // 2-state servers omit group/size; 3-state servers report them per box
+        assert_eq!((parsed.group.clone(), parsed.size), (None, None));
+        let mut pair = base_report();
+        pair["mode"] = json!("tp2");
+        pair["group"] = json!("P34");
+        pair["size"] = json!(2);
+        let p = valid_mode_report(&pair).unwrap();
+        assert_eq!((p.mode.as_str(), p.group.as_deref(), p.size), ("tp2", Some("P34"), Some(2)));
+        let mut solo = base_report();
+        solo["group"] = json!(null);
+        solo["size"] = json!(1);
+        let p = valid_mode_report(&solo).unwrap();
+        assert_eq!((p.group, p.size), (None, Some(1)));
 
         // non-null integer progress & failure_rank accepted
         let mut with_vals = base_report();

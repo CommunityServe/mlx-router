@@ -134,6 +134,18 @@ impl FeedApi for WiredFeed {
     }
 }
 
+/// Take `src`'s slot, then judge the transfer. A layout transition reserves a box and then
+/// reads its slots, so with the slot taken first either `judge` sees the reservation or the
+/// transition sees the slot. The request already holds the destination's slot.
+fn source_slot_then<T>(
+    router: &Arc<Router>,
+    src: &str,
+    judge: impl FnOnce() -> T,
+) -> (Option<crate::router::InflightGuard>, T) {
+    let slot = router.inflight_guard(src);
+    (slot, judge())
+}
+
 struct RouterInflightTracker {
     router: Arc<Router>,
 }
@@ -154,6 +166,22 @@ struct ClusterSwitchHost {
     mover: OnceLock<Weak<Mover>>,
 }
 
+impl ClusterSwitchHost {
+    async fn preimport_scoped(&self, leader: &BackendSpec, sources: Option<&[String]>, budget_s: f64) -> Value {
+        let Some(mover) = self.mover.get().and_then(Weak::upgrade) else {
+            return json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0});
+        };
+        let budget = crate::util::safe_duration_secs(
+            budget_s,
+            0.1,
+            crate::util::MAX_SAFE_DURATION_SECS,
+        );
+        let rep = mover.preimport_from(&leader.name, sources, budget).await;
+        serde_json::to_value(rep)
+            .unwrap_or_else(|_| json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0}))
+    }
+}
+
 #[async_trait]
 impl SwitchHost for ClusterSwitchHost {
     fn total_inflight(&self) -> u64 {
@@ -162,6 +190,14 @@ impl SwitchHost for ClusterSwitchHost {
 
     fn take_generation_peak(&self) -> u64 {
         self.router.take_generation_peak() as u64
+    }
+
+    fn active_sessions(&self) -> u64 {
+        self.router.active_session_total()
+    }
+
+    fn inflight_of(&self, backend_names: &[String]) -> u64 {
+        self.router.inflight_of(backend_names)
     }
 
     fn is_borrowed_or_drained(&self, backend_name: &str) -> bool {
@@ -192,18 +228,11 @@ impl SwitchHost for ClusterSwitchHost {
     }
 
     async fn preimport(&self, leader: &BackendSpec, budget_s: f64) -> Value {
-        let Some(mover) = self.mover.get().and_then(Weak::upgrade) else {
-            return json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0});
-        };
-        let leader_name = leader.name.clone();
-        let budget = crate::util::safe_duration_secs(
-            budget_s,
-            0.1,
-            crate::util::MAX_SAFE_DURATION_SECS,
-        );
-        let rep = mover.preimport(&leader_name, budget).await;
-        serde_json::to_value(rep)
-            .unwrap_or_else(|_| json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0}))
+        self.preimport_scoped(leader, None, budget_s).await
+    }
+
+    async fn preimport_from(&self, leader: &BackendSpec, sources: &[String], budget_s: f64) -> Value {
+        self.preimport_scoped(leader, Some(sources), budget_s).await
     }
 
     fn log_event(&self, event: Value) {
@@ -226,12 +255,13 @@ impl MoverHost for ClusterMoverHost {
     }
 
     fn fetch_enabled(&self) -> bool {
-        let mode_tp1 = if self.switcher_enabled {
-            self.switcher.layout_mode_n().0 == "tp1"
-        } else {
-            true
-        };
+        let per_box = !self.switcher_enabled || self.switcher.grouped();
+        let mode_tp1 = per_box || self.switcher.layout_mode_n().0 == "tp1";
         self.peer_fetch_enabled && fetch_on(&self.layout_dir) && mode_tp1
+    }
+
+    fn transfer_open(&self, backend_name: &str) -> bool {
+        !self.switcher_enabled || self.switcher.transfer_open(backend_name)
     }
 
     fn backends(&self) -> Vec<BackendMoverSnapshot> {
@@ -574,7 +604,8 @@ impl WiredCluster {
                 Arc::clone(&admission),
                 Arc::clone(&switch_host) as Arc<dyn SwitchHost>,
             )
-            .with_cache_transfer_key(cache_transfer_key),
+            .with_cache_transfer_key(cache_transfer_key)
+            .with_rdma_links(cluster_cfg.rdma_links.clone()),
         );
         switcher.load_switch_n();
 
@@ -766,8 +797,27 @@ impl ClusterApi for WiredCluster {
         }
     }
 
+    fn candidate_leader(&self, home: Option<&str>) -> Option<String> {
+        self.switcher_enabled
+            .then(|| self.switcher.candidate_leader(home))
+    }
+
     fn admits(&self, backend_name: &str) -> bool {
         !self.switcher_enabled || self.switcher.admits(backend_name)
+    }
+
+    fn barred_backends(
+        &self,
+        home: Option<&str>,
+        prompt_tokens: usize,
+        uncached_tokens: usize,
+        tp1_only: Option<&str>,
+    ) -> Vec<String> {
+        if !self.switcher_enabled {
+            return Vec::new();
+        }
+        self.switcher
+            .barred_leaders(home, prompt_tokens, uncached_tokens, tp1_only.is_some())
     }
 
     fn switcher_active(&self) -> bool {
@@ -784,6 +834,19 @@ impl ClusterApi for WiredCluster {
 
     async fn wait_admission(
         &self,
+        prompt_tokens: usize,
+        uncached_tokens: usize,
+        tp1_only: Option<&str>,
+        cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+        max_wait: Duration,
+    ) -> Result<u64, String> {
+        self.wait_admission_for(None, prompt_tokens, uncached_tokens, tp1_only, cancel_rx, max_wait)
+            .await
+    }
+
+    async fn wait_admission_for(
+        &self,
+        home: Option<&str>,
         _prompt_tokens: usize,
         uncached_tokens: usize,
         tp1_only: Option<&str>,
@@ -795,11 +858,8 @@ impl ClusterApi for WiredCluster {
         }
         let prompt_reason = tp1_only
             .map(String::from)
-            .or_else(|| {
-                self.switcher
-                    .tp1_only_reason(uncached_tokens, self.switcher.prompt_limit())
-            });
-        let wait_fut = self.switcher.wait_admission(prompt_reason, cancel_rx);
+            .or_else(|| self.switcher.prompt_reason_for(home, uncached_tokens));
+        let wait_fut = self.switcher.wait_admission_for(home, prompt_reason, cancel_rx);
         match tokio::time::timeout(max_wait, wait_fut).await {
             Ok(res) => res,
             Err(_) => Err("hold_timeout".to_string()),
@@ -833,9 +893,10 @@ impl ClusterApi for WiredCluster {
     }
 
     fn fetch_enabled(&self) -> bool {
+        let per_box = self.switcher_enabled && self.switcher.grouped();
         self.peer_fetch_enabled
             && fetch_on(&self.layout_dir)
-            && self.layout_mode_n().0 == "tp1"
+            && (per_box || self.layout_mode_n().0 == "tp1")
     }
 
     async fn peer_fetch(
@@ -849,12 +910,23 @@ impl ClusterApi for WiredCluster {
         if !self.fetch_enabled() {
             return None;
         }
-        let skip_reason = if self.switcher_enabled && self.switcher.is_follower(&src.name) {
-            Some("follower")
-        } else if self.router.is_down(&src.name) {
-            Some("down")
+        let closed = |name: &str| self.switcher_enabled && !self.switcher.transfer_open(name);
+        let judge = || {
+            if self.switcher_enabled && self.switcher.is_follower(&src.name) {
+                Some("follower")
+            } else if closed(&src.name) || closed(&dst.name) {
+                Some("closed")
+            } else if self.router.is_down(&src.name) {
+                Some("down")
+            } else {
+                None
+            }
+        };
+        let grouped = self.switcher_enabled && self.switcher.grouped();
+        let (_source_slot, skip_reason) = if grouped {
+            source_slot_then(&self.router, &src.name, judge)
         } else {
-            None
+            (None, judge())
         };
         if let Some(reason) = skip_reason {
             return Some(PeerFetchResult {
@@ -1188,6 +1260,9 @@ mod tests {
                     recover_hold_s: 10.0,
                     recover_hold_max: 8,
                     tp4_floor_mib: 16384,
+                    hold_s: 30.0,
+                    tp2_floor_mib: 16384,
+                    groups: None,
                 },
                 watchdog: WatchdogConfig {
                     enabled: true,
@@ -1238,6 +1313,14 @@ mod tests {
             .expect("peer_fetch should return skipped result");
         assert!(!pf.ok);
         assert_eq!(pf.outcome, "skipped:down");
+
+        // A transfer is judged only once its source slot is held, and the slot outlives the verdict.
+        let (slot, held_while_judged) =
+            source_slot_then(&router, "S2", || router.inflight_of(&["S2".to_string()]));
+        assert_eq!(held_while_judged, 1);
+        assert_eq!(router.inflight_of(&["S2".to_string()]), 1);
+        drop(slot);
+        assert_eq!(router.inflight_of(&["S2".to_string()]), 0);
 
         // Switcher not yet polled -> admits false and is_drained true
         assert!(!wired.admits("S1"));
