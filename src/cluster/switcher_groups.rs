@@ -383,6 +383,22 @@ impl SwitchController {
         uncached_tokens: usize,
         tp1_only: bool,
     ) -> Vec<String> {
+        if !self.grouped() {
+            if self.layout_mode_n().0 != "tp4" {
+                return Vec::new();
+            }
+            let cold = if home.is_some_and(|h| self.spec(h).is_some()) {
+                uncached_tokens
+            } else {
+                prompt_tokens
+            };
+            let barred = tp1_only || self.prompt_limit().is_some_and(|cap| cold > cap);
+            return if barred {
+                vec![self.leader_name.clone()]
+            } else {
+                Vec::new()
+            };
+        }
         let over_cap = |g: &SwitchGroup| {
             let cold = if home.is_some_and(|h| g.contains(h)) {
                 uncached_tokens
@@ -391,7 +407,8 @@ impl SwitchController {
             };
             tp1_only || self.width_cap(g.size()).is_none_or(|cap| cold > cap)
         };
-        self.formed_snapshot()
+        let formed = self.formed_snapshot();
+        formed
             .iter()
             .filter(|(g, _)| over_cap(g))
             .map(|(g, _)| g.leader().to_string())
@@ -1003,7 +1020,12 @@ impl SwitchController {
     /// A hold that starts now. A formation that follows a release of the same members in one
     /// tick works to the release's budget, so the two legs share one request hold.
     fn hold_budget(&self) -> HoldBudget {
-        let hold = Duration::try_from_secs_f64(self.config.hold_max_s).unwrap_or(Duration::ZERO);
+        const MAX_HOLD_BUDGET_S: f64 = 86_400.0 * 365.0;
+        let hold = if self.config.hold_max_s.is_finite() && self.config.hold_max_s > 0.0 {
+            Duration::from_secs_f64(self.config.hold_max_s.min(MAX_HOLD_BUDGET_S))
+        } else {
+            Duration::ZERO
+        };
         HoldBudget::starting_now(hold, self.cleanup_reserve())
     }
 

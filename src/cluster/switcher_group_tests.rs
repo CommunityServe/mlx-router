@@ -2207,3 +2207,74 @@ async fn f17_width_changes_discard_follower_credit_and_keep_the_leader() {
     assert!(rig.ctl.fall_group_owned("P34", 5, "fault").await);
     assert_eq!(dropped(&rig), ["S3", "S4"]);
 }
+
+#[tokio::test]
+async fn barred_leaders_enforces_cap_in_two_state_tp4_mode() {
+    let mut cfg = group_cfg();
+    cfg.groups = None;
+    let rig = Rig::build(cfg, [1; 4], |dir, _| {
+        std::fs::write(dir.join("tp4.max_prompt_tokens"), "2000\n").unwrap();
+    });
+    assert!(!rig.ctl.grouped());
+
+    // In TP1 mode, nothing is barred even when over the TP4 cap.
+    assert_eq!(rig.ctl.barred_leaders(Some("S1"), 6000, 6000, false), Vec::<String>::new());
+
+    // While legacy TP4 is serving, leader S1 is barred whenever the cold estimate exceeds cap,
+    // including after cached credit is invalidated before the pick.
+    {
+        let mut inner = rig.ctl.inner.lock().unwrap();
+        inner.mode = "tp4".to_string();
+    }
+    assert_eq!(rig.ctl.barred_leaders(Some("S1"), 6000, 1500, false), Vec::<String>::new());
+    assert_eq!(rig.ctl.barred_leaders(Some("S1"), 6000, 6000, false), ["S1"]);
+    assert_eq!(rig.ctl.barred_leaders(None, 6000, 100, false), ["S1"]);
+    assert_eq!(rig.ctl.barred_leaders(Some("S1"), 100, 100, true), ["S1"]);
+}
+
+#[tokio::test]
+async fn large_finite_hold_max_s_does_not_disable_formations() {
+    let mut cfg = group_cfg();
+    cfg.hold_max_s = 1e20;
+    cfg.recover_hold_s = 0.0;
+    let rig = Rig::build(cfg, [1; 4], |_, _| {});
+    rig.settle(1).await;
+    assert_eq!(rig.formed(), only("T4", 1));
+}
+
+#[tokio::test]
+async fn timed_out_poll_never_certifies_stale_formed_report() {
+    let rig = Rig::new();
+    rig.ctl.poll_all().await;
+    let p12 = rig
+        .ctl
+        .groups
+        .iter()
+        .find(|g| g.name == "P12")
+        .unwrap()
+        .clone();
+
+    // Seed S1 as formed on attempt 1 (stale prior poll ok) and S2 as formed too, then hold S1's
+    // next /mode poll past the deadline so poll_targets_before times out with S1 unverified.
+    {
+        let mut boxes = rig.fake.boxes.lock().unwrap();
+        boxes.insert("S1".to_string(), FakeBox::formed("P12", 2, 1, "leader"));
+        boxes.insert("S2".to_string(), FakeBox::formed("P12", 2, 1, "follower"));
+    }
+    rig.ctl.poll_all().await;
+    assert!(rig.ctl.inner.lock().unwrap().last_poll_ok["S1"]);
+
+    let gate = rig.fake.gate("S1", "mode");
+    let deadline = Instant::now() + Duration::from_millis(60);
+    let polled_all = rig.ctl.poll_targets_before(Some(&p12), Some(deadline)).await;
+    assert!(!polled_all, "cancelled poll must report incomplete");
+    assert!(
+        !rig.ctl.inner.lock().unwrap().last_poll_ok["S1"],
+        "timed-out member must not keep a stale last_poll_ok=true"
+    );
+    assert!(
+        rig.ctl.inner.lock().unwrap().last_poll_ok["S2"],
+        "member that completed before timeout keeps its fresh poll"
+    );
+    gate.open();
+}

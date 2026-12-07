@@ -192,6 +192,7 @@ pub struct SwitchInner {
     pub misses: HashMap<String, u64>,
     pub supported: HashMap<String, Option<bool>>,
     pub last_poll_ok: HashMap<String, bool>,
+    pub poll_seq: HashMap<String, u64>,
     pub poll_status: HashMap<String, u16>,
     pub offsets_ms: HashMap<String, Option<f64>>,
     pub recovery_needed: HashSet<String>,
@@ -243,10 +244,12 @@ impl SwitchInner {
         let mut misses = HashMap::new();
         let mut supported = HashMap::new();
         let mut last_poll_ok = HashMap::new();
+        let mut poll_seq = HashMap::new();
         for b in backends {
             misses.insert(b.name.clone(), 0);
             supported.insert(b.name.clone(), None);
             last_poll_ok.insert(b.name.clone(), false);
+            poll_seq.insert(b.name.clone(), 0);
         }
         Self {
             mode: "tp1".to_string(),
@@ -263,6 +266,7 @@ impl SwitchInner {
             misses,
             supported,
             last_poll_ok,
+            poll_seq,
             poll_status: HashMap::new(),
             offsets_ms: HashMap::new(),
             recovery_needed: HashSet::new(),
@@ -577,21 +581,25 @@ impl SwitchController {
         }
     }
 
-    /// True if backend is currently open according to its mode report (or legacy fallback).
-    pub fn mode_open(&self, backend_name: &str) -> bool {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+    fn mode_open_locked(&self, inner: &SwitchInner, backend_name: &str) -> bool {
         let Some(b) = self.backends.iter().find(|b| b.name == backend_name) else {
             return false;
         };
         match inner.supported.get(backend_name).copied().flatten() {
-            Some(true) => self.box_open(&inner, b),
+            Some(true) => self.box_open(inner, b),
             Some(false) => {
-                self.serves_tp1(&inner, backend_name)
-                    && (!self.switch_on_with_inner(&inner)
+                self.serves_tp1(inner, backend_name)
+                    && (!self.switch_on_with_inner(inner)
                         || inner.poll_status.get(backend_name).copied() == Some(404))
             }
             None => false,
         }
+    }
+
+    /// True if backend is currently open according to its mode report (or legacy fallback).
+    pub fn mode_open(&self, backend_name: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        self.mode_open_locked(&inner, backend_name)
     }
 
     fn box_open(&self, inner: &SwitchInner, b: &BackendSpec) -> bool {
@@ -612,22 +620,22 @@ impl SwitchController {
 
     /// True if router admission allows forwarding to `backend_name`.
     pub fn admits(&self, backend_name: &str) -> bool {
-        !self.admission.hold_active() && !self.is_reserved(backend_name) && self.mode_open(backend_name)
-    }
-
-    fn is_reserved(&self, backend_name: &str) -> bool {
+        if self.admission.hold_active() {
+            return false;
+        }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.reserved.contains_key(backend_name)
+        !inner.reserved.contains_key(backend_name) && self.mode_open_locked(&inner, backend_name)
     }
 
     /// True if `backend_name` is open for recovery traffic.
     pub fn recovery_open(&self, backend_name: &str, check_cooldown: bool) -> bool {
-        let mode_open = self.mode_open(backend_name);
-        let polled = {
+        let (mode_open, polled) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.last_poll_ok.get(backend_name).copied().unwrap_or(false)
+            let mode_open = self.mode_open_locked(&inner, backend_name);
+            let polled = inner.last_poll_ok.get(backend_name).copied().unwrap_or(false)
                 || (inner.supported.get(backend_name).copied().flatten() == Some(false)
-                    && inner.poll_status.get(backend_name).copied() == Some(404))
+                    && inner.poll_status.get(backend_name).copied() == Some(404));
+            (mode_open, polled)
         };
         polled && mode_open && (!check_cooldown || !self.host.is_backend_down(backend_name))
     }
@@ -876,6 +884,8 @@ impl SwitchController {
             auth_error = matches!(status, 401 | 403) && prev_poll_status != Some(status);
             inner.poll_status.insert(b.name.clone(), status);
             inner.last_poll_ok.insert(b.name.clone(), parsed.is_some());
+            let seq = inner.poll_seq.entry(b.name.clone()).or_insert(0);
+            *seq = seq.saturating_add(1);
 
             if let Some(norm) = parsed {
                 if let Some((pn, phw)) = prev_hw_n {
@@ -1007,13 +1017,36 @@ impl SwitchController {
         Duration::from_millis(self.tuning.formation_deadline_ms) + Duration::from_secs_f64(FORMATION_POLL_GRACE_S)
     }
 
-    /// Poll the targets, giving up at `limit` when the caller works to an absolute deadline.
-    async fn poll_targets_until(&self, group: Option<&SwitchGroup>, limit: Option<Instant>) {
+    /// Poll the targets before `limit`. Returns `true` only when every target completed polling
+    /// before the deadline; on timeout, clears `last_poll_ok` for every target whose poll was
+    /// cancelled so stale reports can never certify formation or release.
+    async fn poll_targets_before(&self, group: Option<&SwitchGroup>, limit: Option<Instant>) -> bool {
         let Some(limit) = limit else {
-            return self.poll_targets(group).await;
+            self.poll_targets(group).await;
+            return true;
         };
-        let left = limit.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
-        let _ = tokio::time::timeout(left, self.poll_targets(group)).await;
+        let targets = self.targets(group);
+        let before_seq: Vec<(String, u64)> = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            targets
+                .iter()
+                .map(|b| (b.name.clone(), inner.poll_seq.get(&b.name).copied().unwrap_or(0)))
+                .collect()
+        };
+        let left = limit.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        if tokio::time::timeout(left, self.poll_targets(group)).await.is_ok() {
+            return true;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for (name, seq) in before_seq {
+            if inner.poll_seq.get(&name).copied().unwrap_or(0) == seq {
+                inner.last_poll_ok.insert(name, false);
+            }
+        }
+        false
     }
 
     async fn quiesce_rdma(&self, targets: &[BackendSpec], timeout: Duration) {
@@ -1866,24 +1899,26 @@ impl SwitchController {
 
         // Await formed across all backends (verifying roles, non-quarantined, and fresh polls).
         loop {
-            self.poll_targets_until(group, budget.map(|_| poll_deadline)).await;
-            let formed = {
-                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let fault = match group {
-                    Some(g) => self.fresh_group_fault(&inner, g, n),
-                    None => Self::tp4_fault_inner(
-                        &inner,
-                        &self.backends,
-                        &self.leader_name,
-                        self.tuning.miss_limit,
-                        n,
-                        |b| self.box_of(b),
-                    ),
+            let polled_all = self.poll_targets_before(group, budget.map(|_| poll_deadline)).await;
+            if polled_all {
+                let formed = {
+                    let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let fault = match group {
+                        Some(g) => self.fresh_group_fault(&inner, g, n),
+                        None => Self::tp4_fault_inner(
+                            &inner,
+                            &self.backends,
+                            &self.leader_name,
+                            self.tuning.miss_limit,
+                            n,
+                            |b| self.box_of(b),
+                        ),
+                    };
+                    fault.is_none()
                 };
-                fault.is_none()
-            };
-            if formed {
-                return (true, "ok".to_string(), Some(t1), Value::Object(per_box));
+                if formed {
+                    return (true, "ok".to_string(), Some(t1), Value::Object(per_box));
+                }
             }
             if Instant::now() >= poll_deadline {
                 return (
@@ -2085,14 +2120,19 @@ impl SwitchController {
         let targets = self.targets(group);
         let own_deadline = Instant::now() + Duration::from_secs_f64(self.tuning.down_s.max(0.1));
         let deadline = budget.map_or(own_deadline, |b| own_deadline.min(b.work_until()));
+        let mut any_poll_finished = false;
         loop {
-            self.poll_targets_until(group, budget.map(|_| deadline)).await;
+            let polled_all = self.poll_targets_before(group, budget.map(|_| deadline)).await;
+            if polled_all {
+                any_poll_finished = true;
+            }
             let missing: Vec<String> = {
                 let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 targets
                     .iter()
                     .filter(|b| {
-                        let current = group.is_none() || inner.last_poll_ok.get(&b.name).copied().unwrap_or(false);
+                        let current = (group.is_none() && polled_all)
+                            || inner.last_poll_ok.get(&b.name).copied().unwrap_or(false);
                         !inner.reports.get(&b.name).is_some_and(|r| {
                             let plain_tp1 = group.is_none() || (r.group.is_none() && r.role == "none");
                             current
@@ -2106,7 +2146,10 @@ impl SwitchController {
                     .map(|b| b.name.clone())
                     .collect()
             };
-            if missing.is_empty() || Instant::now() >= deadline {
+            if (polled_all && missing.is_empty()) || Instant::now() >= deadline {
+                if (!any_poll_finished) || (!polled_all && missing.is_empty()) {
+                    return targets.iter().map(|b| b.name.clone()).collect();
+                }
                 return missing;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

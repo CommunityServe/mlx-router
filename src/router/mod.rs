@@ -162,6 +162,7 @@ pub struct SessionEntry {
     pub count: usize,
     pub tip: String,
     pub parent_tip: String,
+    pub last_seen: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -265,17 +266,39 @@ impl RouterCore {
         }
     }
 
+    fn active_key_sessions_locked(&self, key: &str, now: f64) -> usize {
+        let branches = self
+            .convs
+            .get(key)
+            .map(|conv| {
+                conv.sids
+                    .values()
+                    .filter(|entry| now - entry.last_seen <= ACTIVE_S)
+                    .count()
+            })
+            .unwrap_or(0);
+        branches.max(1)
+    }
+
     pub fn active_sessions_locked(&self, now: f64) -> HashMap<String, usize> {
         let mut counts: HashMap<String, usize> =
             self.backends.iter().map(|b| (b.spec.name.clone(), 0)).collect();
-        for (ts, name) in self.sessions.values() {
+        for (k, (ts, name)) in &self.sessions {
             if now - *ts <= ACTIVE_S {
                 if let Some(c) = counts.get_mut(name) {
-                    *c += 1;
+                    *c += self.active_key_sessions_locked(k, now);
                 }
             }
         }
         counts
+    }
+
+    pub fn active_session_total_locked(&self, now: f64) -> u64 {
+        self.sessions
+            .iter()
+            .filter(|(_, (ts, name))| now - *ts <= ACTIVE_S && self.backend(name).is_some())
+            .map(|(k, _)| self.active_key_sessions_locked(k, now) as u64)
+            .sum()
     }
 
     pub fn lightest_locked(
@@ -701,11 +724,11 @@ impl Router {
             .sum()
     }
 
-    /// Active sticky sessions across the cluster, each counted once.
+    /// Active sticky sessions across the cluster, counting distinct active conversation branches.
     pub fn active_session_total(&self) -> u64 {
         let now = self.now();
         let core = self.core.lock().expect("router core poisoned");
-        core.active_sessions_locked(now).values().sum::<usize>() as u64
+        core.active_session_total_locked(now)
     }
 
     /// Backend the sticky table currently maps `key` to.
@@ -1002,6 +1025,7 @@ impl Router {
     ) -> String {
         let chain = message_chain(messages, variant);
         let count = chain.len() - 1;
+        let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
         let entry = core.touch_conv_locked(key);
 
@@ -1017,6 +1041,7 @@ impl Router {
             count,
             tip: chain[count].clone(),
             parent_tip: chain[count.saturating_sub(1)].clone(),
+            last_seen: now,
         };
         entry.sids.shift_remove(&sid);
         entry.sids.insert(sid.clone(), session_entry);
@@ -2926,5 +2951,56 @@ mod tests {
 
         // Without a switcher there is no leader to credit against.
         assert_eq!(r.uncached_for_home(&NoopCluster, home, key, &sid, 6000), 6000);
+    }
+
+    #[test]
+    fn demand_counts_distinct_active_branches_under_one_sticky_key() {
+        let now = Arc::new(Mutex::new(1000.0f64));
+        let now_ref = now.clone();
+        let specs: Vec<BackendSpec> = ["S1", "S2", "S3", "S4"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| make_spec(name, 11301 + i as u16, &format!("studio{}", i + 1)))
+            .collect();
+        let r = Router::builder(specs)
+            .prober(StaticProber::new(&[("S1", true), ("S2", true), ("S3", true), ("S4", true)]))
+            .clock(Arc::new(move || *now_ref.lock().unwrap()))
+            .build();
+
+        let key = "shared-key";
+        let (chosen, _) = r.pick_route(Some(key), &Default::default(), false, None, &[]);
+        r.done(&chosen.unwrap().name);
+
+        let m1 = serde_json::json!({"role": "user", "content": "root"});
+        let a1 = serde_json::json!({"role": "assistant", "content": "reply"});
+        let b1 = serde_json::json!({"role": "user", "content": "branch-1"});
+        let b2 = serde_json::json!({"role": "user", "content": "branch-2"});
+        let b3 = serde_json::json!({"role": "user", "content": "branch-3"});
+
+        // Initial branch and linear continuation still count as 1 active session.
+        let sid1 = r.assign_session(key, std::slice::from_ref(&m1), None);
+        assert_eq!(r.active_session_total(), 1);
+        let sid1_cont = r.assign_session(key, &[m1.clone(), a1.clone(), b1.clone()], None);
+        assert_eq!(sid1_cont, sid1);
+        assert_eq!(r.active_session_total(), 1);
+
+        // Second and third distinct branches under the same sticky key increase demand to 2 and 3.
+        let sid2 = r.assign_session(key, &[m1.clone(), a1.clone(), b2], None);
+        assert_ne!(sid2, sid1);
+        assert_eq!(r.active_session_total(), 2);
+
+        let sid3 = r.assign_session(key, &[m1.clone(), a1.clone(), b3], None);
+        assert_ne!(sid3, sid1);
+        assert_ne!(sid3, sid2);
+        assert_eq!(r.active_session_total(), 3);
+
+        // Aging out branches 2 & 3 while branch 1 continues drops active demand back to 1.
+        *now.lock().unwrap() += ACTIVE_S + 10.0;
+        let (chosen, _) = r.pick_route(Some(key), &Default::default(), false, None, &[]);
+        r.done(&chosen.unwrap().name);
+        let b1_next = serde_json::json!({"role": "user", "content": "branch-1-next"});
+        let sid1_again = r.assign_session(key, &[m1, a1, b1, b1_next], None);
+        assert_eq!(sid1_again, sid1);
+        assert_eq!(r.active_session_total(), 1);
     }
 }
