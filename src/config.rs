@@ -68,6 +68,7 @@ const HA_DIM_KEYS: &[&str] = &[
     "level",
     "floor",
     "stale_s",
+    "allow_insecure_http",
 ];
 const MIRROR_KEYS: &[&str] = &["enabled", "url", "key_file"];
 const CLUSTER_KEYS: &[&str] = &[
@@ -829,7 +830,12 @@ fn validate_display(val: &Value, display: &mut DisplayConfig) -> Result<(), Conf
                     ));
                 }
             };
-            parse_ws_url(&url).map_err(|e| ConfigError(format!("display.ha_dim.url: {e}")))?;
+            let allow_insecure_http = match h_obj.get("allow_insecure_http") {
+                Some(v) => require_bool(v, "display.ha_dim.allow_insecure_http")?,
+                None => false,
+            };
+            parse_ws_url(&url, allow_insecure_http)
+                .map_err(|e| ConfigError(format!("display.ha_dim.url: {e}")))?;
 
             let token_file = match h_obj.get("token_file") {
                 Some(tf) => require_nonempty_str(tf, "display.ha_dim.token_file")?,
@@ -902,6 +908,7 @@ fn validate_display(val: &Value, display: &mut DisplayConfig) -> Result<(), Conf
                 level,
                 floor,
                 stale_s,
+                allow_insecure_http,
             });
         }
     }
@@ -1792,8 +1799,32 @@ mod tests {
 
     #[test]
     fn test_display_ha_dim_validation() {
-        // Valid with fallback display.dim (inherits level/floor)
+        // Valid with TLS https:// and fallback display.dim (inherits level/floor)
         let cfg = validate_config_value(&json!({
+            "display": {
+                "enabled": true,
+                "nodes": ["studio1"],
+                "dim": "20:00-07:30@0.25",
+                "tz": "America/New_York",
+                "ha_dim": {
+                    "url": "https://ha.local:8123",
+                    "token_file": "/Users/test/.pxt_ha_token",
+                    "lights": "area:office"
+                }
+            }
+        }))
+        .unwrap();
+        let ha = cfg.display.ha_dim.unwrap();
+        assert_eq!(ha.url, "https://ha.local:8123");
+        assert_eq!(ha.lights, "area:office");
+        assert_eq!(ha.sun_entity, None);
+        assert_eq!(ha.level, None);
+        assert_eq!(ha.floor, None);
+        assert_eq!(ha.stale_s, 60.0);
+        assert!(!ha.allow_insecure_http);
+
+        // Valid LAN http:// when allow_insecure_http is explicitly opted in
+        let cfg_lan = validate_config_value(&json!({
             "display": {
                 "enabled": true,
                 "nodes": ["studio1"],
@@ -1802,26 +1833,21 @@ mod tests {
                 "ha_dim": {
                     "url": "http://192.168.86.251:8123",
                     "token_file": "/Users/test/.pxt_ha_token",
-                    "lights": "area:office"
+                    "lights": "area:office",
+                    "allow_insecure_http": true
                 }
             }
         }))
         .unwrap();
-        let ha = cfg.display.ha_dim.unwrap();
-        assert_eq!(ha.url, "http://192.168.86.251:8123");
-        assert_eq!(ha.lights, "area:office");
-        assert_eq!(ha.sun_entity, None);
-        assert_eq!(ha.level, None);
-        assert_eq!(ha.floor, None);
-        assert_eq!(ha.stale_s, 60.0);
+        assert!(cfg_lan.display.ha_dim.unwrap().allow_insecure_http);
 
-        // Valid without display.dim when level is explicitly provided
+        // Valid without display.dim when level is explicitly provided (wss://)
         let cfg2 = validate_config_value(&json!({
             "display": {
                 "enabled": true,
                 "nodes": ["studio1"],
                 "ha_dim": {
-                    "url": "ws://192.168.86.251:8123",
+                    "url": "wss://ha.example.com:8123",
                     "token_file": "/tmp/tok",
                     "lights": "light.desk,light.overhead",
                     "sun_entity": "sun.sun",
@@ -1838,11 +1864,24 @@ mod tests {
         assert_eq!(ha2.stale_s, 90.0);
         assert_eq!(ha2.sun_entity.as_deref(), Some("sun.sun"));
 
+        // Loopback http:// allowed without allow_insecure_http
+        assert!(validate_config_value(&json!({
+            "display": {
+                "ha_dim": {
+                    "url": "http://127.0.0.1:8123",
+                    "token_file": "/tmp/tok",
+                    "lights": "area:office",
+                    "level": 0.25
+                }
+            }
+        }))
+        .is_ok());
+
         // Rejects missing level when display.dim is unset
         assert!(validate_config_value(&json!({
             "display": {
                 "ha_dim": {
-                    "url": "http://192.168.86.251:8123",
+                    "url": "https://ha.local:8123",
                     "token_file": "/tmp/tok",
                     "lights": "area:office"
                 }
@@ -1855,7 +1894,7 @@ mod tests {
             "display": {
                 "dim": "20:00-07:30@0.25",
                 "ha_dim": {
-                    "url": "http://192.168.86.251:8123",
+                    "url": "https://ha.local:8123",
                     "token_file": "/tmp/tok",
                     "lights": "area:office",
                     "bogus": true
@@ -1865,12 +1904,15 @@ mod tests {
         .unwrap_err();
         assert!(err.0.contains("display.ha_dim.bogus"), "got: {}", err.0);
 
-        // Rejects https/wss, invalid lights, invalid floor/level
+        // Rejects cleartext non-loopback without opt-in, cleartext public IP even with opt-in,
+        // multibyte UTF-8 malformed lights, invalid lights, invalid floor/level
         for bad in [
-            json!({"url": "https://ha.local:8123", "token_file": "/t", "lights": "area:office", "level": 0.25}),
-            json!({"url": "http://ha.local:8123", "token_file": "/t", "lights": "area:bad id", "level": 0.25}),
-            json!({"url": "http://ha.local:8123", "token_file": "/t", "lights": "area:office", "level": 1.5}),
-            json!({"url": "http://ha.local:8123", "token_file": "/t", "lights": "area:office", "level": 0.25, "floor": 256}),
+            json!({"url": "http://192.168.86.251:8123", "token_file": "/t", "lights": "area:office", "level": 0.25}),
+            json!({"url": "ws://8.8.8.8:8123", "token_file": "/t", "lights": "area:office", "level": 0.25, "allow_insecure_http": true}),
+            json!({"url": "https://ha.local:8123", "token_file": "/t", "lights": "abcdé", "level": 0.25}),
+            json!({"url": "https://ha.local:8123", "token_file": "/t", "lights": "area:bad id", "level": 0.25}),
+            json!({"url": "https://ha.local:8123", "token_file": "/t", "lights": "area:office", "level": 1.5}),
+            json!({"url": "https://ha.local:8123", "token_file": "/t", "lights": "area:office", "level": 0.25, "floor": 256}),
         ] {
             assert!(
                 validate_config_value(&json!({"display": {"ha_dim": bad}})).is_err(),

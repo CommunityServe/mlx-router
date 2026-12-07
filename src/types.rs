@@ -100,6 +100,8 @@ pub struct HaDimConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub floor: Option<u8>,
     pub stale_s: f64,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -131,6 +131,7 @@ impl DisplayService {
                     level,
                     floor,
                     ha_cfg.stale_s,
+                    ha_cfg.allow_insecure_http,
                     schedule_dimmer,
                     Arc::clone(&clock),
                 )?;
@@ -990,6 +991,7 @@ mod tests {
             level: None,
             floor: None,
             stale_s: 60.0,
+            allow_insecure_http: false,
         });
 
         let svc = DisplayService::with_clock(cfg, None, clk).unwrap();
