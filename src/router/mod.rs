@@ -188,9 +188,12 @@ pub struct RouteClaim {
 
 impl RouteClaim {
     /// Combine an earlier attempt's claim with a retry's claim while preserving any
-    /// intervening concurrent request's write.
+    /// intervening concurrent request's write, and keeping the earlier claim when the final
+    /// retry finds no candidate backend (`next == None`).
     pub fn chain(earlier: Option<Self>, next: Option<Self>, before_gen: Option<u64>) -> Option<Self> {
-        let next = next?;
+        let Some(next) = next else {
+            return earlier;
+        };
         match earlier {
             Some(old) if before_gen == Some(old.gen) => Some(Self {
                 prev_confirmed_session: old.prev_confirmed_session,
@@ -361,12 +364,6 @@ impl RouterCore {
             .is_some_and(|m| m.values().any(|e| e.count > 0))
     }
 
-    fn has_committed_branch_locked(&self, key: &str) -> bool {
-        self.convs
-            .get(key)
-            .is_some_and(|c| c.sids.values().any(|s| s.committed_at.is_some()))
-    }
-
     pub fn active_sessions_locked(&self, now: f64) -> HashMap<String, usize> {
         let mut counts: HashMap<String, usize> =
             self.backends.iter().map(|b| (b.spec.name.clone(), 0)).collect();
@@ -522,6 +519,13 @@ impl RouterCore {
         now: f64,
     ) -> (Option<BackendSpec>, Option<BackendSpec>) {
         let (chosen, prev, _, _) = self.pick_locked_with_claim(key, live_indices, now, true);
+        if chosen.is_some() {
+            if let Some(k) = key {
+                if let Some(rec) = self.sessions.get_mut(k) {
+                    rec.confirmed = true;
+                }
+            }
+        }
         (chosen, prev)
     }
 
@@ -583,7 +587,7 @@ impl RouterCore {
                 backend: chosen_name,
                 count_as_single: count_as_single
                     || prev_confirmed.as_ref().is_some_and(|r| r.count_as_single),
-                confirmed: count_as_single || prev_confirmed.is_some(),
+                confirmed: prev_confirmed.is_some(),
                 gen,
             };
             self.sessions.insert(k.to_string(), rec);
@@ -1117,6 +1121,9 @@ impl Router {
     ) -> (Option<BackendSpec>, Option<BackendSpec>) {
         let (chosen, prev, _, _) =
             self.pick_route_for_request(key, skip, strict_live, pin_group, cluster, barred, false);
+        if let Some(ref b) = chosen {
+            self.confirm_route_claim(key, &b.name);
+        }
         (chosen, prev)
     }
 
@@ -1231,7 +1238,7 @@ impl Router {
     /// Resolve or allocate a candidate session ID after admission and route pick, and hold an
     /// RAII in-flight branch guard on `backend_name`. Concurrent identical tips reuse one ID;
     /// divergent continuations from the same committed ancestor get distinct IDs.
-    pub fn claim_inflight_branch(
+    pub fn claim_branch_for_backend(
         self: &Arc<Self>,
         key: &str,
         messages: &[Value],
@@ -1357,7 +1364,6 @@ impl Router {
         let parent_tip = chain[count.saturating_sub(1)].clone();
         let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
-        let hard_cap = core.sticky_size.max(CONV_PER_KEY);
         let active_inflight: HashSet<String> = core
             .inflight_branches
             .get(key)
@@ -1371,46 +1377,69 @@ impl Router {
 
         let canonical_sid = {
             let entry = core.touch_conv_locked(key);
-            let canonical_sid = if let Some(existing_sid) = continued_session(&entry.sids, &chain) {
-                entry.sids.shift_remove(&existing_sid);
-                entry.sids.insert(
-                    existing_sid.clone(),
-                    SessionEntry {
-                        count,
-                        tip,
-                        parent_tip,
-                        tips: chain,
-                        committed_at: Some(now),
-                        backend: Some(backend_name.to_string()),
-                    },
-                );
-                existing_sid
-            } else if let Some(existing) = entry.sids.get(candidate_sid).cloned() {
-                // Only treat as a slow earlier turn of the same branch if our tip matches the
-                // exact hash at `count` in `existing.tips` (proving `chain` is a prefix of `existing`).
-                if existing.tips.get(count).is_some_and(|t| t == &tip) {
-                    entry.sids.shift_remove(candidate_sid);
-                    entry.sids.insert(
-                        candidate_sid.to_string(),
-                        SessionEntry {
-                            committed_at: Some(now),
-                            backend: Some(backend_name.to_string()),
-                            ..existing
-                        },
-                    );
-                    candidate_sid.to_string()
-                } else {
-                    // Divergent chain collided on candidate_sid: allocate a fresh branch ID
-                    // rather than overwriting or discarding either checkpoint.
-                    let prefix = &tip[..8.min(tip.len())];
-                    let det = format!("{key}.{prefix}");
-                    let sid = if !entry.sids.contains_key(&det) {
-                        det
+            // Commit under `candidate_sid` (the exact SID sent upstream) rather than rematching
+            // an ancestor that another concurrent branch may still be running under.
+            let canonical_sid = if !candidate_sid.is_empty() {
+                if let Some(existing) = entry.sids.get(candidate_sid).cloned() {
+                    let extends_existing = existing.count <= count
+                        && chain.get(existing.count).is_some_and(|h| h == &existing.tip);
+                    if extends_existing {
+                        entry.sids.shift_remove(candidate_sid);
+                        entry.sids.insert(
+                            candidate_sid.to_string(),
+                            SessionEntry {
+                                count,
+                                tip,
+                                parent_tip,
+                                tips: chain,
+                                committed_at: Some(now),
+                                backend: Some(backend_name.to_string()),
+                            },
+                        );
+                        candidate_sid.to_string()
+                    } else if existing.tips.get(count).is_some_and(|t| t == &tip) {
+                        // Slow earlier turn of the exact same branch: refresh without regressing.
+                        entry.sids.shift_remove(candidate_sid);
+                        entry.sids.insert(
+                            candidate_sid.to_string(),
+                            SessionEntry {
+                                committed_at: Some(now),
+                                backend: Some(backend_name.to_string()),
+                                ..existing
+                            },
+                        );
+                        candidate_sid.to_string()
                     } else {
-                        format!("{key}.{}", uuid_hex_8())
-                    };
+                        let prefix = &tip[..8.min(tip.len())];
+                        let det = format!("{key}.{prefix}");
+                        let sid = if !entry.sids.contains_key(&det) {
+                            det
+                        } else {
+                            format!("{key}.{}", uuid_hex_8())
+                        };
+                        entry.sids.insert(
+                            sid.clone(),
+                            SessionEntry {
+                                count,
+                                tip,
+                                parent_tip,
+                                tips: chain,
+                                committed_at: Some(now),
+                                backend: Some(backend_name.to_string()),
+                            },
+                        );
+                        sid
+                    }
+                } else if let Some(exact_sid) = entry
+                    .sids
+                    .iter()
+                    .find(|(s, se)| se.count == count && se.tip == tip && !active_inflight.contains(*s))
+                    .map(|(s, _)| s.clone())
+                {
+                    // Identical chain already committed under another SID: converge without duplicating.
+                    entry.sids.shift_remove(&exact_sid);
                     entry.sids.insert(
-                        sid.clone(),
+                        exact_sid.clone(),
                         SessionEntry {
                             count,
                             tip,
@@ -1420,13 +1449,31 @@ impl Router {
                             backend: Some(backend_name.to_string()),
                         },
                     );
-                    sid
+                    exact_sid
+                } else {
+                    entry.sids.insert(
+                        candidate_sid.to_string(),
+                        SessionEntry {
+                            count,
+                            tip,
+                            parent_tip,
+                            tips: chain,
+                            committed_at: Some(now),
+                            backend: Some(backend_name.to_string()),
+                        },
+                    );
+                    candidate_sid.to_string()
                 }
             } else {
-                let sid = if candidate_sid.is_empty() {
-                    if entry.sids.is_empty() {
-                        key.to_string()
-                    } else {
+                let matched = continued_session(&entry.sids, &chain)
+                    .filter(|s| !active_inflight.contains(s));
+                let sid = match matched {
+                    Some(s) => {
+                        entry.sids.shift_remove(&s);
+                        s
+                    }
+                    None if entry.sids.is_empty() => key.to_string(),
+                    None => {
                         let prefix = &tip[..8.min(tip.len())];
                         let det = format!("{key}.{prefix}");
                         if !entry.sids.contains_key(&det) {
@@ -1435,8 +1482,6 @@ impl Router {
                             format!("{key}.{}", uuid_hex_8())
                         }
                     }
-                } else {
-                    candidate_sid.to_string()
                 };
                 entry.sids.insert(
                     sid.clone(),
@@ -1453,7 +1498,7 @@ impl Router {
             };
 
             // Retain all currently active branches (within ACTIVE_S or in-flight); only evict
-            // expired checkpoints above CONV_PER_KEY, with a generous hard cap for safety.
+            // expired checkpoints once above CONV_PER_KEY.
             loop {
                 if entry.sids.len() <= CONV_PER_KEY {
                     break;
@@ -1462,16 +1507,13 @@ impl Router {
                     !active_inflight.contains(s)
                         && se.committed_at.is_none_or(|ts| now - ts > ACTIVE_S)
                 });
-                if let Some(idx) = inactive_idx {
-                    if let Some((evicted, _)) = entry.sids.shift_remove_index(idx) {
-                        entry.prompts.remove(&evicted);
+                match inactive_idx {
+                    Some(idx) => {
+                        if let Some((evicted, _)) = entry.sids.shift_remove_index(idx) {
+                            entry.prompts.remove(&evicted);
+                        }
                     }
-                } else if entry.sids.len() > hard_cap {
-                    if let Some((evicted, _)) = entry.sids.shift_remove_index(0) {
-                        entry.prompts.remove(&evicted);
-                    }
-                } else {
-                    break;
+                    None => break,
                 }
             }
 
@@ -1767,17 +1809,45 @@ impl Router {
         core.key_refusals.shift_remove(k);
     }
 
-    /// Revert a provisional route claim if and only if no concurrent request has claimed,
-    /// committed, or kept an in-flight branch on `key`.
+    /// Confirm a provisional sticky route claim after a successful 2xx non-chat response.
+    pub fn confirm_route_claim(&self, key: Option<&str>, backend_name: &str) {
+        let Some(k) = key else {
+            return;
+        };
+        let now = self.now();
+        let mut core = self.core.lock().expect("router core poisoned");
+        core.table.shift_remove(k);
+        core.table.insert(k.to_string(), backend_name.to_string());
+        while core.table.len() > core.sticky_size {
+            core.table.shift_remove_index(0);
+        }
+        let gen = core.next_session_gen();
+        let count_as_single = core
+            .sessions
+            .shift_remove(k)
+            .is_none_or(|r| r.count_as_single);
+        core.sessions.insert(
+            k.to_string(),
+            SessionRecord {
+                ts: now,
+                backend: backend_name.to_string(),
+                count_as_single,
+                confirmed: true,
+                gen,
+            },
+        );
+    }
+
+    /// Revert a provisional route claim if and only if no concurrent request has updated
+    /// `sessions[key].gen` (picked, rehomed, flipped, or committed). Restores the previous
+    /// confirmed session record when present, or removes the provisional record when none
+    /// existed and no branch is currently in flight.
     pub fn revert_route_claim(&self, key: Option<&str>, claim: Option<RouteClaim>) {
         let (Some(k), Some(claim)) = (key, claim) else {
             return;
         };
         let mut core = self.core.lock().expect("router core poisoned");
         if core.sessions.get(k).map(|r| r.gen) != Some(claim.gen) {
-            return;
-        }
-        if core.has_inflight_branch_locked(k) || core.has_committed_branch_locked(k) {
             return;
         }
         if let Some(prev) = claim.prev_confirmed_session {
@@ -1788,7 +1858,7 @@ impl Router {
             }
             core.sessions.shift_remove(k);
             core.sessions.insert(k.to_string(), prev);
-        } else {
+        } else if !core.has_inflight_branch_locked(k) {
             core.table.shift_remove(k);
             core.sessions.shift_remove(k);
         }
@@ -2928,17 +2998,17 @@ mod tests {
         let mut variant = IndexMap::new();
         variant.insert("model".to_string(), "\"m\"".to_string());
 
-        let (cand1, g1) = r.claim_inflight_branch(&key, &t1, Some(&variant), "A");
+        let (cand1, g1) = r.claim_branch_for_backend(&key, &t1, Some(&variant), "A");
         let sid1 = r.commit_session_branch(&key, &cand1, &t1, Some(&variant), "A");
         drop(g1);
         assert_eq!(r.peek_session(&key, &t2, Some(&variant)).as_deref(), Some(sid1.as_str()));
-        let (cand2, g2) = r.claim_inflight_branch(&key, &t2, Some(&variant), "A");
+        let (cand2, g2) = r.claim_branch_for_backend(&key, &t2, Some(&variant), "A");
         let sid2 = r.commit_session_branch(&key, &cand2, &t2, Some(&variant), "A");
         drop(g2);
         assert_eq!(sid1, sid2);
 
         assert_eq!(r.peek_session(&key, &branch, Some(&variant)), None);
-        let (cand_b, gb) = r.claim_inflight_branch(&key, &branch, Some(&variant), "A");
+        let (cand_b, gb) = r.claim_branch_for_backend(&key, &branch, Some(&variant), "A");
         let sid_b = r.commit_session_branch(&key, &cand_b, &branch, Some(&variant), "A");
         drop(gb);
         assert_ne!(sid_b, sid1);
@@ -2998,7 +3068,7 @@ mod tests {
 
         let t1 = vec![serde_json::json!({"role": "user", "content": "hi"})];
         let key = "conv-aba";
-        let (cand, _g) = r.claim_inflight_branch(key, &t1, None, "A");
+        let (cand, _g) = r.claim_branch_for_backend(key, &t1, None, "A");
         let sid = r.commit_session_branch(key, &cand, &t1, None, "A");
         r.remember_prompt(key, &sid, "studio1", 5000);
         let c1 = r.prompt_credit(key, &sid, "studio1").unwrap();
@@ -3209,7 +3279,7 @@ mod tests {
         let (key, msgs) = parse_conversation(req_bytes);
         let key = key.expect("conversation key");
         let msgs = msgs.expect("messages");
-        let (cand, _g) = r.claim_inflight_branch(&key, &msgs, None, "S1");
+        let (cand, _g) = r.claim_branch_for_backend(&key, &msgs, None, "S1");
         let sid = r.commit_session_branch(&key, &cand, &msgs, None, "S1");
         assert_eq!(r.export_sid(&key).as_deref(), Some(sid.as_str()));
 
@@ -3426,7 +3496,7 @@ mod tests {
         assert_eq!(r.sticky_home(key).as_deref(), Some("S4"));
         assert_eq!(r.sticky_home("unknown"), None);
         let msgs = [serde_json::json!({"role": "user", "content": "hi"})];
-        let (cand, _g) = r.claim_inflight_branch(key, &msgs, None, "S4");
+        let (cand, _g) = r.claim_branch_for_backend(key, &msgs, None, "S4");
         let sid = r.commit_session_branch(key, &cand, &msgs, None, "S4");
 
         // F13: credit on S1 does not count for a request that P34's leader S3 would serve.
@@ -3456,6 +3526,7 @@ mod tests {
             .map(|(i, name)| make_spec(name, 11301 + i as u16, &format!("studio{}", i + 1)))
             .collect();
         let r = Router::builder(specs)
+            .sticky_size(8)
             .prober(StaticProber::new(&[("S1", true), ("S2", true), ("S3", true), ("S4", true)]))
             .clock(Arc::new(move || *now_ref.lock().unwrap()))
             .build();
@@ -3472,20 +3543,21 @@ mod tests {
         let b_rej = serde_json::json!({"role": "user", "content": "branch-rejected"});
 
         // Initial branch and linear continuation count as 1 active session once committed.
-        let (c1, g1) = r.claim_inflight_branch(key, std::slice::from_ref(&m1), None, "S1");
+        let (c1, g1) = r.claim_branch_for_backend(key, std::slice::from_ref(&m1), None, "S1");
         let sid1 = r.commit_session_branch(key, &c1, std::slice::from_ref(&m1), None, "S1");
         drop(g1);
         assert_eq!(r.active_session_total(), 1);
         let turn1_cont = [m1.clone(), a1.clone(), b1.clone()];
         assert_eq!(r.peek_session(key, &turn1_cont, None).as_deref(), Some(sid1.as_str()));
-        let (c1b, g1b) = r.claim_inflight_branch(key, &turn1_cont, None, "S1");
+        let (c1b, g1b) = r.claim_branch_for_backend(key, &turn1_cont, None, "S1");
         let sid1_cont = r.commit_session_branch(key, &c1b, &turn1_cont, None, "S1");
         drop(g1b);
         assert_eq!(sid1_cont, sid1);
         assert_eq!(r.active_session_total(), 1);
 
-        // Concurrent divergent continuations from the same committed ancestor get distinct SIDs,
-        // count as 2 active branches while in-flight, and commit independently even if the longer one finishes first.
+        // Concurrent divergent continuations A and B from the same committed ancestor:
+        // A claims the ancestor SID, B receives a distinct SID. Even if B finishes FIRST,
+        // B commits under its OWN SID (not A's ancestor SID), keeping demand == 2 while A runs.
         let div_long = [
             m1.clone(),
             a1.clone(),
@@ -3499,20 +3571,25 @@ mod tests {
             b1.clone(),
             serde_json::json!({"role": "user", "content": "div-short"}),
         ];
-        let (c_long_div, g_long_div) = r.claim_inflight_branch(key, &div_long, None, "S1");
-        let (c_short_div, g_short_div) = r.claim_inflight_branch(key, &div_short, None, "S1");
+        let (c_long_div, g_long_div) = r.claim_branch_for_backend(key, &div_long, None, "S1");
+        let (c_short_div, g_short_div) = r.claim_branch_for_backend(key, &div_short, None, "S1");
+        assert_eq!(c_long_div, sid1);
         assert_ne!(c_long_div, c_short_div, "concurrent divergent continuations must get distinct SIDs");
         assert_eq!(r.active_session_total(), 2, "both divergent in-flight continuations count");
-        let sid_long_div = r.commit_session_branch(key, &c_long_div, &div_long, None, "S1");
-        drop(g_long_div);
+        // B finishes BEFORE A: B must commit under c_short_div (never hijacking A's sid1).
         let sid_short_div = r.commit_session_branch(key, &c_short_div, &div_short, None, "S1");
         drop(g_short_div);
-        assert_ne!(sid_long_div, sid_short_div, "shorter divergent continuation must not be discarded");
+        assert_eq!(sid_short_div, c_short_div, "B must commit under its own upstream SID, not A's");
+        assert_eq!(r.active_session_total(), 2, "A in-flight + B committed still count as 2");
+        let sid_long_div = r.commit_session_branch(key, &c_long_div, &div_long, None, "S1");
+        drop(g_long_div);
+        assert_eq!(sid_long_div, sid1);
+        assert_ne!(sid_long_div, sid_short_div);
         assert_eq!(r.active_session_total(), 2);
 
         // Advance clock past ACTIVE_S to reset baseline for the remaining scenarios.
         *now.lock().unwrap() += ACTIVE_S + 10.0;
-        let (c1_reset, g1_reset) = r.claim_inflight_branch(key, &turn1_cont, None, "S1");
+        let (c1_reset, g1_reset) = r.claim_branch_for_backend(key, &turn1_cont, None, "S1");
         let sid1_reset = r.commit_session_branch(key, &c1_reset, &turn1_cont, None, "S1");
         drop(g1_reset);
         assert_eq!(r.active_session_total(), 1);
@@ -3532,8 +3609,8 @@ mod tests {
         // Concurrent dual refusals on a new divergent branch share one tip-matched sid while in-flight
         // and drop cleanly back to 1 when both guards drop without committing.
         let rej_msgs = [m1.clone(), a1.clone(), b_rej];
-        let (cand_a, guard_a) = r.claim_inflight_branch(key, &rej_msgs, None, "S1");
-        let (cand_b, guard_b) = r.claim_inflight_branch(key, &rej_msgs, None, "S1");
+        let (cand_a, guard_a) = r.claim_branch_for_backend(key, &rej_msgs, None, "S1");
+        let (cand_b, guard_b) = r.claim_branch_for_backend(key, &rej_msgs, None, "S1");
         assert_eq!(cand_a, cand_b, "identical concurrent new branches must share one sid");
         assert_eq!(r.active_session_total(), 2, "counted once while both identical requests run");
         drop(guard_a);
@@ -3543,8 +3620,8 @@ mod tests {
 
         // Concurrent refusal + success on the same branch: B commits, A's drop never erases B.
         let b2_msgs = [m1.clone(), a1.clone(), b2];
-        let (cand_a2, guard_a2) = r.claim_inflight_branch(key, &b2_msgs, None, "S1");
-        let (cand_b2, guard_b2) = r.claim_inflight_branch(key, &b2_msgs, None, "S1");
+        let (cand_a2, guard_a2) = r.claim_branch_for_backend(key, &b2_msgs, None, "S1");
+        let (cand_b2, guard_b2) = r.claim_branch_for_backend(key, &b2_msgs, None, "S1");
         assert_eq!(cand_a2, cand_b2);
         let sid2 = r.commit_session_branch(key, &cand_b2, &b2_msgs, None, "S1");
         drop(guard_b2);
@@ -3554,25 +3631,25 @@ mod tests {
 
         // Third committed branch increases demand to 3.
         let b3_msgs = [m1.clone(), a1.clone(), b3];
-        let (c3, g3) = r.claim_inflight_branch(key, &b3_msgs, None, "S1");
+        let (c3, g3) = r.claim_branch_for_backend(key, &b3_msgs, None, "S1");
         let sid3 = r.commit_session_branch(key, &c3, &b3_msgs, None, "S1");
         drop(g3);
         assert_ne!(sid3, sid1_reset);
         assert_ne!(sid3, sid2);
         assert_eq!(r.active_session_total(), 3);
 
-        // Committing > CONV_PER_KEY (9 total) active branches within ACTIVE_S retains all 9 active checkpoints.
+        // Even with sticky.table_size == 8, committing 9 active branches within ACTIVE_S retains all 9.
         for idx in 4..=9 {
             let bi = [
                 m1.clone(),
                 a1.clone(),
                 serde_json::json!({"role": "user", "content": format!("active-branch-{idx}")}),
             ];
-            let (ci, gi) = r.claim_inflight_branch(key, &bi, None, "S1");
+            let (ci, gi) = r.claim_branch_for_backend(key, &bi, None, "S1");
             let _ = r.commit_session_branch(key, &ci, &bi, None, "S1");
             drop(gi);
         }
-        assert_eq!(r.active_session_total(), 9, "all 9 active branches remain counted");
+        assert_eq!(r.active_session_total(), 9, "all 9 active branches remain counted even at sticky_size=8");
         assert_eq!(
             r.peek_session(key, &turn1_cont, None).as_deref(),
             Some(sid1_reset.as_str()),
@@ -3582,7 +3659,7 @@ mod tests {
         // Long in-flight stream (> SESSION_S = 600s) survives session pruning and stays counted before and after commit.
         let b1_next = serde_json::json!({"role": "user", "content": "branch-1-next"});
         let long_msgs = [m1.clone(), a1.clone(), b1.clone(), b1_next.clone()];
-        let (c_long, g_long) = r.claim_inflight_branch(key, &long_msgs, None, "S1");
+        let (c_long, g_long) = r.claim_branch_for_backend(key, &long_msgs, None, "S1");
         *now.lock().unwrap() += SESSION_S + 30.0;
         let _ = r.report(&NoopCluster); // triggers prune_sessions_locked(now)
         assert_eq!(r.active_session_total(), 1, "in-flight stream >600s survives session pruning");
@@ -3590,6 +3667,49 @@ mod tests {
         drop(g_long);
         assert_eq!(sid1_again, sid1_reset);
         assert_eq!(r.active_session_total(), 1, "committed 600s+ stream stays counted for ACTIVE_S");
+
+        // RouteClaim::chain keeps the earlier claim when the final retry finds no candidate (next == None),
+        // so reverting a non-chat key refused on every backend removes its provisional demand.
+        let nc_key = "non-chat-all-refused";
+        let (nc1, _, nc_claim1, nc_gen1) = r.pick_route_for_request(
+            Some(nc_key),
+            &Default::default(),
+            false,
+            None,
+            &NoopCluster,
+            &Vec::new,
+            false,
+        );
+        let nc_b1 = nc1.unwrap().name;
+        r.done(&nc_b1);
+        let chained_after_none = RouteClaim::chain(RouteClaim::chain(None, nc_claim1, nc_gen1), None, None);
+        assert!(chained_after_none.is_some(), "final None pick must preserve earlier claim");
+        r.revert_route_claim(Some(nc_key), chained_after_none);
+        assert_eq!(r.sticky_home(nc_key), None);
+        assert_eq!(r.active_session_total(), 1, "reverted non-chat key leaves 0 demand");
+
+        // Post-slot rejected pick for a key with earlier committed checkpoints still restores its previous home.
+        assert_eq!(r.sticky_home(key).as_deref(), Some("S1"));
+        let mut skip_s1 = HashSet::new();
+        skip_s1.insert("S1".to_string());
+        let (c_s2, _, claim_s2, _) = r.pick_route_for_request(
+            Some(key),
+            &skip_s1,
+            false,
+            None,
+            &NoopCluster,
+            &Vec::new,
+            true,
+        );
+        let b_s2 = c_s2.unwrap().name;
+        assert_ne!(b_s2, "S1");
+        r.done(&b_s2);
+        r.revert_route_claim(Some(key), claim_s2);
+        assert_eq!(
+            r.sticky_home(key).as_deref(),
+            Some("S1"),
+            "rejected pick on key with committed checkpoints restores previous confirmed home"
+        );
 
         // Concurrent request A failing cannot erase concurrent request B's committed branch on a new key.
         let conc_key = "concurrent-new-key";
@@ -3614,7 +3734,7 @@ mod tests {
         );
         let b_b = c_b.unwrap().name;
         let topic_b_only = [serde_json::json!({"role": "user", "content": "winner B"})];
-        let (cb_only, gb_only) = r.claim_inflight_branch(conc_key, &topic_b_only, None, &b_b);
+        let (cb_only, gb_only) = r.claim_branch_for_backend(conc_key, &topic_b_only, None, &b_b);
         let _ = r.commit_session_branch(conc_key, &cb_only, &topic_b_only, None, &b_b);
         drop(gb_only);
         r.done(&b_b);
@@ -3634,7 +3754,7 @@ mod tests {
             true,
         );
         let b_sse = c_sse.unwrap().name;
-        let (_, g_sse) = r.claim_inflight_branch(sse_ref_key, &topic_b_only, None, &b_sse);
+        let (_, g_sse) = r.claim_branch_for_backend(sse_ref_key, &topic_b_only, None, &b_sse);
         assert_eq!(r.active_session_total(), 3, "counted while in-flight");
         drop(g_sse);
         r.done(&b_sse);
@@ -3655,8 +3775,8 @@ mod tests {
         r.done(&b_fresh);
         let topic_a = [serde_json::json!({"role": "user", "content": "topic A"})];
         let topic_b = [serde_json::json!({"role": "user", "content": "topic B"})];
-        let (ca, ga) = r.claim_inflight_branch(fresh_key, &topic_a, None, &b_fresh);
-        let (cb, gb) = r.claim_inflight_branch(fresh_key, &topic_b, None, &b_fresh);
+        let (ca, ga) = r.claim_branch_for_backend(fresh_key, &topic_a, None, &b_fresh);
+        let (cb, gb) = r.claim_branch_for_backend(fresh_key, &topic_b, None, &b_fresh);
         assert_ne!(ca, cb, "divergent concurrent first turns must get distinct sids");
         let sa = r.commit_session_branch(fresh_key, &ca, &topic_a, None, &b_fresh);
         let sb = r.commit_session_branch(fresh_key, &cb, &topic_b, None, &b_fresh);

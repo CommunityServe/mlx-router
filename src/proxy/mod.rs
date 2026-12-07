@@ -1269,7 +1269,7 @@ async fn handle_request_with_stream(
     let t0 = state.router.now();
     let mut skip: HashSet<String> = HashSet::new();
     let mut sticky_prev: Option<BackendSpec> = None;
-    let mut route_claim: Option<crate::router::RouteClaim> = None;
+    let mut route_claim = RouteClaimGuard::new(Arc::clone(&state.router), key.clone());
     let mut first_route = true;
     let mut last_refusal: Option<(BackendSpec, HeaderMap, Bytes)> = None;
     let mut can_fetch = is_chat;
@@ -1299,14 +1299,16 @@ async fn handle_request_with_stream(
             gen_guard = Some(state.router.generation_guard());
         }
         let strict_live = last_refusal.is_some();
-        // Cap and credit are read together, before the pick and again once the slot is held.
+        // Cap and credit are read together, before the pick, under the slot, and again once
+        // the branch SID is claimed so a concurrent ancestor claim cannot authorize stale credit.
         let barred = || {
             if !is_generation {
                 return Vec::new();
             }
+            let uncached_live = uncached_now();
             state
                 .cluster
-                .barred_backends(home.as_deref(), prompt_tokens, uncached_now(), None)
+                .barred_backends(home.as_deref(), prompt_tokens, uncached_live, None)
         };
         let (chosen, prev, next_claim, before_gen) = state.router.pick_route_for_request(
             key.as_deref(),
@@ -1317,7 +1319,7 @@ async fn handle_request_with_stream(
             &barred,
             is_chat,
         );
-        route_claim = crate::router::RouteClaim::chain(route_claim, next_claim, before_gen);
+        route_claim.chain(next_claim, before_gen);
         if first_route {
             sticky_prev = prev.clone();
             first_route = false;
@@ -1332,9 +1334,7 @@ async fn handle_request_with_stream(
 
         let Some(backend) = chosen else {
             if let Some((rb, rhdrs, rbody)) = last_refusal {
-                state
-                    .router
-                    .revert_route_claim(key.as_deref(), route_claim.take());
+                route_claim.revert_now();
                 state.router.proxied(&rb.name);
                 state.router.status(&rb.name, 400);
                 let ttfb_ms = (state.router.now() - t0) * 1000.0;
@@ -1518,7 +1518,7 @@ async fn handle_request_with_stream(
                 let (sid, g) =
                     state
                         .router
-                        .claim_inflight_branch(k, msgs, Some(&variant), &backend.name);
+                        .claim_branch_for_backend(k, msgs, Some(&variant), &backend.name);
                 (Some(sid), Some(g))
             }
             (true, Some(k), None) => {
@@ -1528,6 +1528,30 @@ async fn handle_request_with_stream(
             (_, Some(k), _) => (Some(k.to_string()), None),
             _ => (None, None),
         };
+        // Re-check prompt cap against the actual claimed SID under both the held route slot and
+        // branch guard so a concurrent branch claiming the ancestor cannot authorize stale credit.
+        if is_generation && is_chat {
+            if let (Some(k), Some(sid)) = (key.as_deref(), session_id.as_deref()) {
+                let uncached_claimed = state.router.uncached_for_home(
+                    state.cluster.as_ref(),
+                    home.as_deref(),
+                    k,
+                    sid,
+                    prompt_tokens,
+                );
+                if state
+                    .cluster
+                    .barred_backends(home.as_deref(), prompt_tokens, uncached_claimed, None)
+                    .contains(&backend.name)
+                {
+                    drop(branch_guard);
+                    drop(inflight_guard);
+                    route_claim.revert_now();
+                    skip.insert(backend.name.clone());
+                    continue;
+                }
+            }
+        }
 
         // Peer KV-cache fetch when moving sticky key off a previous backend.
         if can_fetch {
@@ -2171,9 +2195,10 @@ async fn handle_request_with_stream(
         let bytes_in_len = body_bytes.len() as u64;
         let is_post = method == Method::POST;
         let status_u16 = status.as_u16();
-        // Transfer ownership of feed_guard, branch_guard, inflight_guard, gen_guard, and key_guard into the streaming finalizer!
+        // Transfer ownership of feed_guard, branch_guard, route_claim, inflight_guard, gen_guard, and key_guard into the streaming finalizer!
         feed_guard.active = false;
         let held_branch = branch_guard.take();
+        let mut held_route_claim = route_claim;
         let held_inflight = inflight_guard.take();
         let held_gen = gen_guard.take();
         let held_key = key_guard.take();
@@ -2185,7 +2210,12 @@ async fn handle_request_with_stream(
             if stream_refused {
                 router_c.refused(&backend_c.name);
                 let drained = router_c.collect_drained_from(cluster_c.as_ref());
-                router_c.rehome_after_refusal(key_c.as_deref(), &backend_c.name, &drained);
+                if router_c
+                    .rehome_after_refusal(key_c.as_deref(), &backend_c.name, &drained)
+                    .is_some()
+                {
+                    held_route_claim.disarm();
+                }
             } else {
                 let mut committed_sid = sid_c.clone();
                 if (200..300).contains(&status_u16) && !outcome.was_cut {
@@ -2208,8 +2238,11 @@ async fn handle_request_with_stream(
                             if let Some(ref sid) = committed_sid {
                                 router_c.remember_prompt(k, sid, &backend_c.box_name, prompt_tokens);
                             }
+                        } else {
+                            router_c.confirm_route_claim(Some(k), &backend_c.name);
                         }
                     }
+                    held_route_claim.disarm();
                 }
                 if let Some(ref k) = key_c {
                     router_c.record_key_usage(k, &backend_c.name, usage.as_ref());
@@ -2267,6 +2300,7 @@ async fn handle_request_with_stream(
                 feed_c.write_log(&entry);
             }
             drop(held_branch);
+            drop(held_route_claim);
             drop(held_inflight);
             drop(held_gen);
             drop(held_key);
@@ -2285,6 +2319,41 @@ async fn handle_request_with_stream(
             on_finish,
         );
         return Ok(response);
+    }
+}
+
+struct RouteClaimGuard {
+    router: Arc<Router>,
+    key: Option<String>,
+    claim: Option<crate::router::RouteClaim>,
+}
+
+impl RouteClaimGuard {
+    fn new(router: Arc<Router>, key: Option<String>) -> Self {
+        Self {
+            router,
+            key,
+            claim: None,
+        }
+    }
+
+    fn chain(&mut self, next: Option<crate::router::RouteClaim>, before_gen: Option<u64>) {
+        self.claim = crate::router::RouteClaim::chain(self.claim.take(), next, before_gen);
+    }
+
+    fn revert_now(&mut self) {
+        self.router
+            .revert_route_claim(self.key.as_deref(), self.claim.take());
+    }
+
+    fn disarm(&mut self) {
+        self.claim = None;
+    }
+}
+
+impl Drop for RouteClaimGuard {
+    fn drop(&mut self) {
+        self.revert_now();
     }
 }
 
