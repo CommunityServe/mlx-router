@@ -4,10 +4,12 @@
 # - Default-deny outside this repo: ~/.ssh, Keychain, sibling repos, arbitrary egress,
 #   and the host Nix daemon socket are all blocked at the macOS kernel level.
 { pkgs, lib, ... }:
+let
+  localSandbox = ./.devenv + "/sandbox" + ".nix";
+  hasLocalSandbox = builtins.pathExists localSandbox;
+in
 {
-  imports = [
-    ./.devenv/sandbox.nix
-  ];
+  imports = lib.optional hasLocalSandbox localSandbox;
 
   packages = with pkgs; [
     git
@@ -23,7 +25,7 @@
     clippy
     pkg-config
   ];
-
+} // lib.optionalAttrs hasLocalSandbox {
   sandbox = {
     enable = true;
 

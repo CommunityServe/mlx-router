@@ -270,8 +270,33 @@ class FakeElement {
     }
   }
   appendChild(c) {
+    if (c.parentNode && c.parentNode.children) {
+      const idx = c.parentNode.children.indexOf(c);
+      if (idx !== -1) c.parentNode.children.splice(idx, 1);
+    }
     c.parentNode = this;
     this.children.push(c);
+    return c;
+  }
+  insertBefore(c, ref) {
+    if (c.parentNode && c.parentNode.children) {
+      const prevIdx = c.parentNode.children.indexOf(c);
+      if (prevIdx !== -1) c.parentNode.children.splice(prevIdx, 1);
+    }
+    c.parentNode = this;
+    if (!ref) {
+      this.children.push(c);
+      return c;
+    }
+    const idx = this.children.indexOf(ref);
+    if (idx === -1) this.children.push(c);
+    else this.children.splice(idx, 0, c);
+    return c;
+  }
+  removeChild(c) {
+    const idx = this.children.indexOf(c);
+    if (idx !== -1) this.children.splice(idx, 1);
+    c.parentNode = null;
     return c;
   }
   replaceChildren(...nodes) {
@@ -326,9 +351,13 @@ class FakeElement {
   }
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
   getContext() {
+    const el = this;
+    if (!el._drawStats) el._drawStats = { lineTo: 0, stroke: 0 };
     return {
-      setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {},
-      stroke() {}, fillRect() {}, fillText() {}, arc() {},
+      setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {},
+      lineTo() { el._drawStats.lineTo += 1; },
+      stroke() { el._drawStats.stroke += 1; },
+      fillRect() {}, fillText() {}, arc() {},
     };
   }
   focus() {}
@@ -362,6 +391,14 @@ buildStubTree();
 let reqCall = 0;
 let displayEnabled = false;
 let displayLayout = "auto";
+let displaySeenAt = 1000.0;
+let displayS2SeenAt = null;
+let displayExtraSeenAt = null;
+let backendsOk = true;
+let backendS2Enabled = false;
+let backendS2Ok = true;
+let backendS2FetchedAt = 999.5;
+let backendsHttpFail = false;
 let mirrorEnabled = false;
 let clusterPayload = null;
 let posted = [];
@@ -403,20 +440,29 @@ async function fakeFetch(url, opts) {
     };
   }
   if (url === "/backends.json") {
+    if (backendsHttpFail) return { ok: false, status: 503 };
     return {
       ok: true, status: 200,
       async json() {
         return {
           now: 1000.0, interval_s: 1,
-          backends: {
+          backends: Object.assign({
             S1: {
-              at: "127.0.0.1:11311", box: "studio1", ok: true, note: "", fetched_at: 999.5,
+              at: "127.0.0.1:11311", box: "studio1", ok: backendsOk, note: backendsOk ? "" : "http 401", fetched_at: 999.5,
               latest: { decode_tps: 44.2, prefill_tps: 310.5, running: 1, waiting: 0, prefilling: 0, memory_gb: 64.5, gpu_pct: 78.0 },
               series: { t: [998, 999, 1000], decode_tps: [40, 42, 44.2], prefill_tps: [300, 305, 310.5], running: [1, 1, 1], waiting: [0, 0, 0], memory_gb: [64, 64.2, 64.5], gpu_pct: [70, 75, 78] },
               window_5m: { ttft_p50_ms: 42.0, ttft_p90_ms: 88.0, cache_hit_rate: 0.75, requests: 12 },
               sessions: [{ phase: "decode", context_tokens: 2048, cached_tokens: 1500, generated_tokens: 120, client: "127.0.0.1" }],
             },
-          },
+          }, backendS2Enabled ? {
+            S2: {
+              at: "127.0.0.1:11312", box: "studio2", ok: backendS2Ok, note: backendS2Ok ? "" : "http 503", fetched_at: backendS2FetchedAt,
+              latest: { decode_tps: 20.0, prefill_tps: 100.0, running: 1, waiting: 0, prefilling: 0, memory_gb: 32.0, gpu_pct: 40.0 },
+              series: { t: [998, 999, 1000], decode_tps: [20, 20, 20], prefill_tps: [100, 100, 100], running: [1, 1, 1], waiting: [0, 0, 0], memory_gb: [32, 32, 32], gpu_pct: [40, 40, 40] },
+              window_5m: { ttft_p50_ms: 30.0, ttft_p90_ms: 60.0, cache_hit_rate: 0.5, requests: 6 },
+              sessions: [],
+            },
+          } : {}),
         };
       },
     };
@@ -451,7 +497,13 @@ async function fakeFetch(url, opts) {
         return {
           layouts: ["rows", "cols", "quad", "spark", "focus"],
           layout: displayLayout, current: displayLayout === "auto" ? "quad" : displayLayout, rotate_s: 15, tick_s: 1, dim_factor: 1.0,
-          nodes: [{ name: "studio1", state: "LIVE", source: "sampler", age: 0.4, gpu: 78, mem: 50, dec: 44.2, pre: 310.5, temp: null, watts: null, cpu: null, tp: null }],
+          nodes: [
+            { name: "studio1", state: "LIVE", source: "sampler", age: 0.4, seen_at: displaySeenAt, rates_seen_at: displaySeenAt, gpu: 78, mem: 50, dec: 44.2, pre: 310.5, temp: null, watts: null, cpu: null, tp: null },
+          ].concat(displayS2SeenAt != null ? [
+            { name: "studio2", state: "LIVE", source: "sampler", age: 0.4, seen_at: displayS2SeenAt, rates_seen_at: displayS2SeenAt, gpu: 42, mem: 30, dec: 22.0, pre: 110.0, temp: null, watts: null, cpu: null, tp: null },
+          ] : []).concat(displayExtraSeenAt != null ? [
+            { name: "studio99", state: "LIVE", source: "agent", age: 0.2, seen_at: displayExtraSeenAt, rates_seen_at: displayExtraSeenAt, gpu: 11, mem: 20, dec: 5.0, pre: 10.0, temp: 55, watts: 90, cpu: 12, tp: null },
+          ] : []),
           mirror: { enabled: mirrorEnabled, sent: mirrorEnabled ? 3 : 2, last_sent_at: 999, last_ok: true, url: "http://relay.local", last_error: null },
         };
       },
@@ -522,6 +574,12 @@ sandbox.window.document = sandbox.document;
 
   // 401 prompted API key without crashing despite SecurityError on sessionStorage
   assert.strictEqual(byId.get("req-key-prompt-btn").hidden, false);
+  const bannerKeyBtns = byId.get("banners").querySelectorAll("button.banner-action");
+  assert(bannerKeyBtns.length >= 1, "expected Add API key button in 401 banner");
+  const ovKeyBtns = byId.get("overview-req-stream").querySelectorAll("button.banner-action");
+  assert(ovKeyBtns.length >= 1, "expected Add API key button in overview 401 empty state");
+  await ovKeyBtns[0].trigger("click");
+  assert.strictEqual(byId.get("key-drawer").hidden, false, "clicking Add API key must open drawer");
 
   // Save API key via form -> triggers pollRequests
   byId.get("key-input").value = "secret-token";
@@ -529,14 +587,21 @@ sandbox.window.document = sandbox.document;
   await new Promise(r => setTimeout(r, 20));
   assert.strictEqual(byId.get("req-key-prompt-btn").hidden, true);
 
-  // Verify prompt_tail details open state is preserved across refreshes
+  // Verify prompt_tail details open state is preserved across refreshes (Requests + Overview)
   const tailDetails = byId.get("req-router-table").querySelectorAll("details[data-tail]");
   assert(tailDetails.length >= 2, "expected prompt_tail details");
   tailDetails[0].open = true;
+  const ovDetails = byId.get("overview-req-stream").querySelectorAll("details[data-tail]");
+  assert(ovDetails.length >= 1, "expected overview prompt_tail details");
+  ovDetails[0].open = true;
+  await ovDetails[0].trigger("toggle");
   await intervalCb();
   await new Promise(r => setTimeout(r, 20));
   const reopened = byId.get("req-router-table").querySelectorAll("details[data-tail]");
   assert.strictEqual(reopened[0].open, true, "open tail state must persist across refresh");
+  const ovReopened = byId.get("overview-req-stream").querySelectorAll("details[data-tail]");
+  assert.strictEqual(ovReopened[0], ovDetails[0], "overview prompt_tail DOM node must be reused across refresh");
+  assert.strictEqual(ovReopened[0].open, true, "open overview tail state must persist across refresh");
 
   // Verify Display disabled on 404
   assert.strictEqual(byId.get("display-disabled").hidden, false);
@@ -710,6 +775,100 @@ sandbox.window.document = sandbox.document;
   await intervalCb();
   await new Promise(r => setTimeout(r, 20));
   assert.strictEqual(clusterCard.hidden, true, "cluster card must hide again when stats.cluster omitted");
+
+  // Sampler failure (b.ok === false) on healthy router backend must show 'metrics off' without DOWN or anomaly pill
+  backendsOk = false;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(byId.get("header-anomaly").hidden, true, "sampler failure must not trigger header-anomaly");
+  const ovNodesText = byId.get("overview-nodes").textContent;
+  assert(ovNodesText.includes("metrics off"), "expected metrics off badge on sampler failure");
+  assert(!ovNodesText.includes("DOWN"), "healthy backend with sampler error must not show DOWN");
+
+  // Backend poll failure while display polls receive steady values with advancing seen_at must record new history points
+  // and render live display rates instead of stale backend rates, without duplicating at identical seen_at.
+  backendsHttpFail = true;
+  displaySeenAt = 1003.0;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkLines1 = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  displaySeenAt = 1006.0;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkLines2 = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  assert(sparkLines2[0] > sparkLines1[0], "advancing display seen_at must append history and add sparkline segments (" + sparkLines1[0] + " -> " + sparkLines2[0] + ")");
+  // Repeating the same seen_at must NOT grow the history
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkLines3 = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  assert.strictEqual(sparkLines3[0], sparkLines2[0], "identical display seen_at must not duplicate history points");
+
+  // Two-backend partial sampler failure:
+  // 1) S2 transitioning ok: true -> ok: false while S1 stays at the same fetched_at must NOT create a false history point.
+  // 2) While S1 remains ok: true and S2 is ok: false, advancing studio2 display seen_at MUST record new history points.
+  backendsHttpFail = false;
+  backendsOk = true;
+  backendS2Enabled = true;
+  backendS2Ok = true;
+  backendS2FetchedAt = 1010.0;
+  displayS2SeenAt = 1010.0;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkTwoOk = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+
+  // S2's sampler now fails while S1's fetched_at and display seen_at are unchanged -> MUST NOT append a false point
+  backendS2Ok = false;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkAfterS2Fail = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  assert.strictEqual(sparkAfterS2Fail[0], sparkTwoOk[0], "sampler failure on S2 must not create a false history observation");
+
+  // Fresh display observation for failed backend studio2 while S1 stays ok: true MUST NOT be suppressed
+  displayS2SeenAt = 1013.0;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkAfterS2Disp = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  assert(sparkAfterS2Disp[0] > sparkAfterS2Fail[0], "fresh display observation for failed backend S2 must advance history while S1 is ok (" + sparkAfterS2Fail[0] + " -> " + sparkAfterS2Disp[0] + ")");
+
+  // Repeating identical studio2 display seen_at must NOT duplicate history
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkAfterS2DispRepeat = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  assert.strictEqual(sparkAfterS2DispRepeat[0], sparkAfterS2Disp[0], "identical studio2 display seen_at must not duplicate history");
+
+  // Stale backend ok:true at 1020 must NOT suppress a fresher display sampler reading at 1021,
+  // and catching up backend fetched_at to 1021 must NOT duplicate it.
+  backendS2Ok = true;
+  backendS2FetchedAt = 1020.0;
+  displayS2SeenAt = 1020.0;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkAt1020 = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+
+  displayS2SeenAt = 1021.0; // display sees 1021 while backend S2 still holds ok:true @ 1020
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkAt1021Disp = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  assert(sparkAt1021Disp[0] > sparkAt1020[0], "fresher display sampler reading at 1021 must not be suppressed by cached backend @ 1020 (" + sparkAt1020[0] + " -> " + sparkAt1021Disp[0] + ")");
+
+  backendS2FetchedAt = 1021.0; // backend catches up to 1021 -> must not duplicate 1021
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkAt1021Backend = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  assert.strictEqual(sparkAt1021Backend[0], sparkAt1021Disp[0], "backend catching up to 1021 already recorded by display must not duplicate history");
+
+  // Unrelated display-only node (studio99, not in backend hosts) advancing seen_at must NOT add history points
+  displayExtraSeenAt = 2000.0;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkExtra1 = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  assert.strictEqual(sparkExtra1[0], sparkAt1021Backend[0], "unrelated display node studio99 must not add cluster history points");
+
+  displayExtraSeenAt = 2005.0;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const sparkExtra2 = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  assert.strictEqual(sparkExtra2[0], sparkExtra1[0], "advancing unrelated display node studio99 must not add cluster history points");
 })();
 """
         proc = subprocess.run(

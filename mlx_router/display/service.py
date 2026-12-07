@@ -218,7 +218,7 @@ class DisplayService:
         self._board.update_sampler(self.sampler)
         with self._lock:
             now = self.clock()
-            views, sources = self._board.nodes_with_sources()
+            views, sources, seen_at, rates_seen_at = self._board.nodes_snapshot()
             dim_factor = self._dimmer.factor(now) if self._dimmer else 1.0
             mirror_enabled = self._mirror_enabled
             sink = self._sink
@@ -248,6 +248,8 @@ class DisplayService:
                         "state": v.state,
                         "source": sources[v.name],
                         "age": v.age,
+                        "seen_at": seen_at[v.name],
+                        "rates_seen_at": rates_seen_at[v.name],
                         "gpu": v.gpu,
                         "mem": v.mem,
                         "dec": v.dec,

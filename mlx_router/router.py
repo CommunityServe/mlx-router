@@ -98,6 +98,9 @@ class Backend:
         url: str,
         box: str = "",
         mem_total_gb: Optional[float] = None,
+        chip: Optional[str] = None,
+        cpu_cores: Optional[int] = None,
+        gpu_cores: Optional[int] = None,
     ) -> None:
         u = urllib.parse.urlparse(url)
         self.name = name
@@ -107,6 +110,9 @@ class Backend:
         self.port = u.port or (443 if self.scheme == "https" else 80)
         self.box = box
         self.mem_total_gb = mem_total_gb
+        self.chip = chip
+        self.cpu_cores = cpu_cores
+        self.gpu_cores = gpu_cores
         self.inflight = 0
         self.routed = 0
         self.failed = 0

@@ -328,6 +328,9 @@ mod tests {
             port,
             box_name: format!("box-{name}"),
             mem_total_gb: None,
+            chip: None,
+            cpu_cores: None,
+            gpu_cores: None,
         }
     }
 

@@ -40,6 +40,12 @@ pub struct BackendConfig {
     pub url: String,
     pub box_name: String,
     pub mem_total_gb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_cores: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -94,6 +100,8 @@ pub struct ClusterConfig {
     pub internal_key_file: Option<String>,
     #[serde(default)]
     pub cache_transfer_key_file: Option<String>,
+    #[serde(default)]
+    pub backend_api_key_file: Option<String>,
     pub members: BTreeMap<String, Vec<String>>,
     pub node_addrs: BTreeMap<String, String>,
     pub rdma_links: Vec<RdmaLinkConfig>,
@@ -206,6 +214,9 @@ pub struct BackendSpec {
     pub port: u16,
     pub box_name: String,
     pub mem_total_gb: Option<f64>,
+    pub chip: Option<String>,
+    pub cpu_cores: Option<u32>,
+    pub gpu_cores: Option<u32>,
 }
 
 impl BackendSpec {
@@ -220,6 +231,9 @@ impl BackendSpec {
             port: parsed.port,
             box_name: cfg.box_name.clone(),
             mem_total_gb: cfg.mem_total_gb,
+            chip: cfg.chip.clone(),
+            cpu_cores: cfg.cpu_cores,
+            gpu_cores: cfg.gpu_cores,
         })
     }
 

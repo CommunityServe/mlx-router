@@ -111,7 +111,7 @@ class TestBackendSamplerSnapshot(unittest.TestCase):
         s1 = init_snap["backends"]["S1"]
         self.assertEqual(
             set(s1.keys()),
-            {"at", "box", "ok", "note", "fetched_at", "latest", "series", "window_5m", "sessions"},
+            {"at", "box", "ok", "note", "fetched_at", "mem_total_gb", "latest", "series", "window_5m", "sessions"},
         )
         self.assertEqual(s1["at"], "127.0.0.1:11311")
         self.assertEqual(s1["box"], "studio1")

@@ -310,6 +310,8 @@ impl DisplayApi for DisplayService {
             dim_factor,
             views,
             sources,
+            seen_map,
+            rates_seen_map,
             mirror_enabled,
         ) = {
             let mut inner = self.inner.lock().expect("display mutex poisoned");
@@ -317,15 +319,17 @@ impl DisplayApi for DisplayService {
                 inner.board.apply_sampler_updates(updates);
             }
             let now = (self.clock)();
-            let (views, sources) = inner.board.nodes_with_sources();
+            let snap = inner.board.nodes_snapshot();
             let dim_factor = self.dimmer.as_ref().map(|d| d.factor(now)).unwrap_or(1.0);
             (
                 inner.board.pinned.clone(),
                 inner.board.layout(Some(now)),
                 inner.board.rotate_s,
                 dim_factor,
-                views,
-                sources,
+                snap.views,
+                snap.sources,
+                snap.seen_at,
+                snap.rates_seen_at,
                 inner.mirror_enabled,
             )
         };
@@ -357,11 +361,15 @@ impl DisplayApi for DisplayService {
             .into_iter()
             .map(|v| {
                 let src = sources.get(&v.name).copied().unwrap_or("none");
+                let seen_at = seen_map.get(&v.name).copied().flatten();
+                let rates_seen_at = rates_seen_map.get(&v.name).copied().flatten();
                 json!({
                     "name": v.name,
                     "state": v.state.as_str(),
                     "source": src,
                     "age": v.age,
+                    "seen_at": seen_at,
+                    "rates_seen_at": rates_seen_at,
                     "gpu": v.gpu,
                     "mem": v.mem,
                     "dec": v.dec,
@@ -760,6 +768,39 @@ mod tests {
         assert_eq!(n2["source"], "agent");
         assert_eq!(n2["tp"], "studio1");
         assert_eq!(n2["dec"], 88.0);
+        assert_eq!(n2["seen_at"], json!(1000.0));
+        assert_eq!(n2["rates_seen_at"], json!(1000.0));
+
+        // Leader updates at 1002 while follower stays at 1000 -> follower's own seen_at stays 1000,
+        // while mirrored rates_seen_at advances to 1002.
+        clk_ctrl.advance(2.0);
+        svc.ingest(&json!({
+            "node": "studio1", "gpu": 95.0, "mem_gb": 192.0, "mem_total_gb": 256.0,
+            "dec": 99.0, "pre": 0.0, "running": 1, "temp": 73.0, "watts": 310.0, "cpu": 42.0,
+        }))
+        .unwrap();
+        svc.tick().await;
+        let st = svc.state(false);
+        let n1 = &st["nodes"][0];
+        let n2 = &st["nodes"][1];
+        assert_eq!(n1["seen_at"], json!(1002.0));
+        assert_eq!(n1["rates_seen_at"], json!(1002.0));
+        assert_eq!(n2["dec"], 99.0);
+        assert_eq!(n2["seen_at"], json!(1000.0));
+        assert_eq!(n2["rates_seen_at"], json!(1002.0));
+
+        // Follower updates at 1004 while leader stays at 1002 -> follower's own seen_at advances to 1004,
+        // while mirrored rates_seen_at stays at the leader's 1002 timestamp.
+        clk_ctrl.advance(2.0);
+        svc.ingest(&json!({"node": "studio2", "gpu": 52.0, "worker": true, "follows": "studio1"}))
+            .unwrap();
+        svc.tick().await;
+        let st = svc.state(false);
+        let n2 = &st["nodes"][1];
+        assert_eq!(n2["gpu"], 52.0);
+        assert_eq!(n2["dec"], 99.0);
+        assert_eq!(n2["seen_at"], json!(1004.0));
+        assert_eq!(n2["rates_seen_at"], json!(1002.0));
 
         // Agent goes silent, sampler keeps succeeding -> after ttl_s=10, studio1 falls back to sampler
         clk_ctrl.advance(11.0);
@@ -776,6 +817,8 @@ mod tests {
         let n2 = &st["nodes"][1];
         assert_eq!(n1["source"], "sampler");
         assert_eq!(n1["gpu"], 55.0);
+        assert_eq!(n1["seen_at"], json!(clk_ctrl.now()));
+        assert_eq!(n1["rates_seen_at"], json!(clk_ctrl.now()));
         assert_eq!(n1["temp"], Value::Null);
         assert_eq!(n2["state"], "stale");
 

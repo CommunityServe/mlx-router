@@ -1018,6 +1018,9 @@ impl SwitchController {
 
     async fn quiesce_rdma(&self, targets: &[BackendSpec], timeout: Duration) {
         let futs = targets.iter().map(|b| async move {
+            if b.scheme != "http" {
+                return (b.name.clone(), 0);
+            }
             let (status, _val, _err) = crate::cluster::internal::http_json_request(
                 &b.addr(),
                 &b.addr(),
@@ -2805,6 +2808,9 @@ mod tests {
                 port: 11300 + i as u16,
                 box_name: format!("studio{}", i + 1),
                 mem_total_gb: Some(512.0),
+                chip: None,
+                cpu_cores: None,
+                gpu_cores: None,
             })
             .collect()
     }
@@ -3240,6 +3246,9 @@ mod tests {
             port,
             box_name: "studio1".to_string(),
             mem_total_gb: None,
+            chip: None,
+            cpu_cores: None,
+            gpu_cores: None,
         };
         let internal = Arc::new(MockInternal::new(dir.path(), &["S1"]));
         let admission = Arc::new(AdmissionQueue::default());

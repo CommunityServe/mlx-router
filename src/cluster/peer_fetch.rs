@@ -80,16 +80,26 @@ pub struct PropsCapabilities {
     pub rdma: bool,
 }
 
+fn extract_props_version(val: &Value, reject_unknown: bool) -> Option<String> {
+    let usable = |v: &Value| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && (!reject_unknown || *s != "unknown"))
+            .map(ToString::to_string)
+    };
+    val.get("server_version")
+        .and_then(usable)
+        .or_else(|| {
+            val.get("settings")
+                .and_then(|s| s.get("version"))
+                .and_then(usable)
+        })
+}
+
 /// Parses `GET /props` JSON for `server_version` (or `settings.version`) and `cache_transfer.{enabled, http, rdma}`.
 pub fn parse_props_report(val: &Value) -> Option<PropsCapabilities> {
     let obj = val.as_object()?;
-    let server_version = obj
-        .get("server_version")
-        .or_else(|| obj.get("settings").and_then(|s| s.get("version")))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != "unknown")?
-        .to_string();
+    let server_version = extract_props_version(val, true)?;
 
     let ct = obj.get("cache_transfer")?.as_object()?;
     let enabled = ct.get("enabled")?.as_bool()?;
@@ -105,15 +115,8 @@ pub fn parse_props_report(val: &Value) -> Option<PropsCapabilities> {
 }
 
 fn raw_version_label(val: Option<&Value>) -> String {
-    val.and_then(|v| {
-        v.get("server_version")
-            .or_else(|| v.get("settings").and_then(|s| s.get("version")))
-    })
-    .and_then(|v| v.as_str())
-    .map(str::trim)
-    .filter(|s| !s.is_empty())
-    .unwrap_or("unknown")
-    .to_string()
+    val.and_then(|v| extract_props_version(v, false))
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 fn text_is_memory_refusal(text: &str) -> bool {
@@ -211,7 +214,11 @@ fn is_duplicate_409(status: u16, reason: Option<&str>, message: &str) -> bool {
 
 #[derive(Debug, Clone)]
 enum PropsCheckError {
-    Connect(String),
+    Connect {
+        src_reason: Option<String>,
+        dst_reason: Option<String>,
+    },
+    UnsupportedScheme(String),
     Timeout,
     Unsupported,
     MixedBuild { msg: String },
@@ -227,15 +234,49 @@ struct PropsGateOk {
     dst_rdma: bool,
 }
 
+fn connect_error_reason(err: Option<&str>) -> Option<String> {
+    err.filter(|e| e.starts_with("connect: "))
+        .map(str::to_string)
+}
+
+fn extract_props_auth_header(
+    auth_headers: &HeaderMap,
+    configured_backend_key: Option<&str>,
+) -> Option<(&'static str, String)> {
+    if let Some(k) = configured_backend_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(("Authorization", format!("Bearer {k}")));
+    }
+    for (hdr_name, canonical) in [
+        ("authorization", "Authorization"),
+        ("x-api-key", "X-Api-Key"),
+    ] {
+        let val = auth_headers
+            .get(hdr_name)
+            .and_then(|h| h.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(v) = val {
+            return Some((canonical, v.to_string()));
+        }
+    }
+    None
+}
+
 async fn probe_props(
     backend: &BackendSpec,
-    api_key: Option<&str>,
+    auth_header: Option<(&'static str, &str)>,
     timeout: Duration,
 ) -> (u16, Option<Value>, Option<String>) {
-    match post_json_http(backend, "GET", "/props", None, api_key, timeout).await {
+    match send_json_http_raw(backend, "GET", "/props", None, auth_header, timeout).await {
         Ok((status, bytes)) => {
             let val = serde_json::from_slice::<Value>(&bytes).ok();
             (status, val, None)
+        }
+        Err(HttpCallErr::UnsupportedScheme(e)) => {
+            (0, None, Some(format!("unsupported scheme: {e}")))
         }
         Err(HttpCallErr::Connect(e)) => (0, None, Some(format!("connect: {e}"))),
         Err(HttpCallErr::Timeout) => (0, None, Some("timeout".to_string())),
@@ -246,27 +287,47 @@ async fn probe_props(
 async fn check_fresh_props(
     src: &BackendSpec,
     dst: &BackendSpec,
-    api_key: Option<&str>,
+    auth_headers: &HeaderMap,
+    backend_api_key: Option<&str>,
     deadline: tokio::time::Instant,
     expected: Option<&str>,
 ) -> Result<PropsGateOk, PropsCheckError> {
+    if src.scheme != "http" {
+        return Err(PropsCheckError::UnsupportedScheme(format!(
+            "unsupported scheme: {}",
+            src.scheme
+        )));
+    }
+    if dst.scheme != "http" {
+        return Err(PropsCheckError::UnsupportedScheme(format!(
+            "unsupported scheme: {}",
+            dst.scheme
+        )));
+    }
     let now = tokio::time::Instant::now();
     if now >= deadline {
         return Err(PropsCheckError::Timeout);
     }
     let remaining = deadline.saturating_duration_since(now);
     let probe_timeout = BUILD_PROBE_TIMEOUT.min(remaining);
+    let auth_owned = extract_props_auth_header(auth_headers, backend_api_key);
+    let auth_ref = auth_owned.as_ref().map(|(k, v)| (*k, v.as_str()));
 
     let (src_res, dst_res) = tokio::join!(
-        probe_props(src, api_key, probe_timeout),
-        probe_props(dst, api_key, probe_timeout),
+        probe_props(src, auth_ref, probe_timeout),
+        probe_props(dst, auth_ref, probe_timeout),
     );
 
     let (src_status, src_val, src_err) = src_res;
     let (dst_status, dst_val, dst_err) = dst_res;
 
-    if let Some(reason) = src_err.as_deref().filter(|e| e.starts_with("connect: ")) {
-        return Err(PropsCheckError::Connect(reason.to_string()));
+    let src_conn = connect_error_reason(src_err.as_deref());
+    let dst_conn = connect_error_reason(dst_err.as_deref());
+    if src_conn.is_some() || dst_conn.is_some() {
+        return Err(PropsCheckError::Connect {
+            src_reason: src_conn,
+            dst_reason: dst_conn,
+        });
     }
     let after = tokio::time::Instant::now();
     if (src_err.as_deref() == Some("timeout") || dst_err.as_deref() == Some("timeout"))
@@ -439,6 +500,7 @@ async fn send_rdma_unpin(
 
 #[derive(Debug)]
 enum HttpCallErr {
+    UnsupportedScheme(String),
     Connect(String),
     Timeout,
     Io(String),
@@ -452,6 +514,22 @@ async fn post_json_http(
     bearer_key: Option<&str>,
     timeout: Duration,
 ) -> Result<(u16, Vec<u8>), HttpCallErr> {
+    let bearer_owned = bearer_key.map(|k| format!("Bearer {k}"));
+    let auth_hdr = bearer_owned.as_deref().map(|v| ("Authorization", v));
+    send_json_http_raw(backend, method, path, body, auth_hdr, timeout).await
+}
+
+async fn send_json_http_raw(
+    backend: &BackendSpec,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    auth_header: Option<(&'static str, &str)>,
+    timeout: Duration,
+) -> Result<(u16, Vec<u8>), HttpCallErr> {
+    if backend.scheme != "http" {
+        return Err(HttpCallErr::UnsupportedScheme(backend.scheme.clone()));
+    }
     let addr = backend.addr();
     let payload_bytes = match body {
         Some(v) => serde_json::to_vec(v).map_err(|e| HttpCallErr::Io(e.to_string()))?,
@@ -463,7 +541,7 @@ async fn post_json_http(
         let stream = match tokio::time::timeout(connect_dur, TcpStream::connect(&addr)).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => return Err(HttpCallErr::Connect(e.to_string())),
-            Err(_) => return Err(HttpCallErr::Timeout),
+            Err(_) => return Err(HttpCallErr::Connect("timed out".to_string())),
         };
         let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
             .await
@@ -482,8 +560,8 @@ async fn post_json_http(
                 .header("Content-Type", "application/json")
                 .header("Content-Length", payload_bytes.len());
         }
-        if let Some(key) = bearer_key {
-            builder = builder.header("Authorization", format!("Bearer {key}"));
+        if let Some((hdr_name, hdr_val)) = auth_header {
+            builder = builder.header(hdr_name, hdr_val);
         }
         let req = builder
             .body(Full::new(Bytes::from(payload_bytes)))
@@ -581,9 +659,13 @@ impl RdmaTransport {
         }
     }
 
-    pub fn with_api_key(mut self, key: Option<String>) -> Self {
+    pub fn with_backend_api_key(mut self, key: Option<String>) -> Self {
         self.api_key = key;
         self
+    }
+
+    pub fn with_api_key(self, key: Option<String>) -> Self {
+        self.with_backend_api_key(key)
     }
 
     pub fn with_cache_transfer_key(mut self, key: Option<String>) -> Self {
@@ -1166,6 +1248,21 @@ impl RdmaTransport {
                 false,
                 false,
             ),
+            HttpCallErr::UnsupportedScheme(s) => make_result(
+                false,
+                "rdma",
+                Some("accept"),
+                "accept_error",
+                format!("unsupported scheme: {s}"),
+                0,
+                Some(offer_ms),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            ),
             HttpCallErr::Io(e) => make_result(
                 false,
                 "rdma",
@@ -1196,7 +1293,7 @@ impl CacheTransport for RdmaTransport {
         src: &BackendSpec,
         dst: &BackendSpec,
         session_key: &str,
-        _auth_headers: &HeaderMap,
+        auth_headers: &HeaderMap,
         deadline: tokio::time::Instant,
     ) -> PeerFetchResult {
         let t0 = Instant::now();
@@ -1234,16 +1331,54 @@ impl CacheTransport for RdmaTransport {
         let bearer_key = self.transfer_bearer_key();
 
         // Fresh server_version + cache_transfer gate before Step 1 (Offer).
-        let gate = match check_fresh_props(src, dst, self.api_key.as_deref(), deadline, None).await
+        let gate = match check_fresh_props(
+            src,
+            dst,
+            auth_headers,
+            self.api_key.as_deref(),
+            deadline,
+            None,
+        )
+        .await
         {
             Ok(g) => g,
-            Err(PropsCheckError::Connect(reason)) => {
-                self.mark_failed(&src.name, &reason);
+            Err(PropsCheckError::UnsupportedScheme(msg)) => {
                 return make_result(
                     false,
                     "rdma",
-                    Some("export"),
-                    "export_connect_error",
+                    Some("offer"),
+                    "offer_error",
+                    msg,
+                    0,
+                    Some(elapsed_ms(t0)),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(PropsCheckError::Connect {
+                src_reason,
+                dst_reason,
+            }) => {
+                if let Some(ref reason) = src_reason {
+                    self.mark_failed(&src.name, reason);
+                }
+                if let Some(ref reason) = dst_reason {
+                    self.mark_failed(&dst.name, reason);
+                }
+                let (stage, outcome) = if src_reason.is_some() {
+                    ("export", "export_connect_error")
+                } else {
+                    ("pull", "pull_connect_error")
+                };
+                return make_result(
+                    false,
+                    "rdma",
+                    Some(stage),
+                    outcome,
                     String::new(),
                     0,
                     Some(elapsed_ms(t0)),
@@ -1464,6 +1599,23 @@ impl CacheTransport for RdmaTransport {
                     false,
                 );
             }
+            Err(HttpCallErr::UnsupportedScheme(s)) => {
+                return make_result(
+                    false,
+                    "rdma",
+                    Some("offer"),
+                    "offer_error",
+                    format!("unsupported scheme: {s}"),
+                    0,
+                    Some(offer_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
             Err(HttpCallErr::Io(e)) => {
                 return make_result(
                     false,
@@ -1632,6 +1784,7 @@ impl CacheTransport for RdmaTransport {
         if let Err(err) = check_fresh_props(
             src,
             dst,
+            auth_headers,
             self.api_key.as_deref(),
             deadline,
             Some(&gate.server_version),
@@ -1640,9 +1793,22 @@ impl CacheTransport for RdmaTransport {
         {
             pin_guard.unpin_clean().await;
             let (stage, outcome, msg) = match err {
-                PropsCheckError::Connect(reason) => {
-                    self.mark_failed(&src.name, &reason);
-                    ("export", "export_connect_error", String::new())
+                PropsCheckError::UnsupportedScheme(msg) => ("pull", "pull_error", msg),
+                PropsCheckError::Connect {
+                    src_reason,
+                    dst_reason,
+                } => {
+                    if let Some(ref reason) = src_reason {
+                        self.mark_failed(&src.name, reason);
+                    }
+                    if let Some(ref reason) = dst_reason {
+                        self.mark_failed(&dst.name, reason);
+                    }
+                    if src_reason.is_some() {
+                        ("export", "export_connect_error", String::new())
+                    } else {
+                        ("pull", "pull_connect_error", String::new())
+                    }
                 }
                 PropsCheckError::Timeout => (
                     "import",
@@ -1770,6 +1936,24 @@ impl CacheTransport for RdmaTransport {
                         Some("pull"),
                         "pull_error",
                         "pull connect error".to_string(),
+                        0,
+                        Some(offer_ms),
+                        None,
+                        None,
+                        elapsed_ms(t0),
+                        true,
+                        false,
+                        false,
+                    );
+                }
+                Err(HttpCallErr::UnsupportedScheme(s)) => {
+                    pin_guard.unpin_clean().await;
+                    return make_result(
+                        false,
+                        "rdma",
+                        Some("pull"),
+                        "pull_error",
+                        format!("unsupported scheme: {s}"),
                         0,
                         Some(offer_ms),
                         None,
@@ -2073,9 +2257,13 @@ impl RelayTransport {
         }
     }
 
-    pub fn with_api_key(mut self, key: Option<String>) -> Self {
+    pub fn with_backend_api_key(mut self, key: Option<String>) -> Self {
         self.api_key = key;
         self
+    }
+
+    pub fn with_api_key(self, key: Option<String>) -> Self {
+        self.with_backend_api_key(key)
     }
 
     pub fn with_cache_transfer_key(mut self, key: Option<String>) -> Self {
@@ -2163,22 +2351,79 @@ impl CacheTransport for RelayTransport {
         src: &BackendSpec,
         dst: &BackendSpec,
         session_key: &str,
-        _auth_headers: &HeaderMap,
+        auth_headers: &HeaderMap,
         mut deadline: tokio::time::Instant,
     ) -> PeerFetchResult {
         let t0 = Instant::now();
 
+        if src.scheme != "http" || dst.scheme != "http" {
+            let bad = if src.scheme != "http" { &src.scheme } else { &dst.scheme };
+            return make_result(
+                false,
+                "relay",
+                Some("export"),
+                "export_error",
+                format!("unsupported scheme: {bad}"),
+                0,
+                Some(elapsed_ms(t0)),
+                None,
+                None,
+                elapsed_ms(t0),
+                true,
+                false,
+                false,
+            );
+        }
+
         // 1. Fresh server_version + cache_transfer.http check before export.
-        let gate = match check_fresh_props(src, dst, self.api_key.as_deref(), deadline, None).await
+        let gate = match check_fresh_props(
+            src,
+            dst,
+            auth_headers,
+            self.api_key.as_deref(),
+            deadline,
+            None,
+        )
+        .await
         {
             Ok(g) => g,
-            Err(PropsCheckError::Connect(reason)) => {
-                self.mark_failed(&src.name, &reason);
+            Err(PropsCheckError::UnsupportedScheme(msg)) => {
                 return make_result(
                     false,
                     "relay",
                     Some("export"),
-                    "export_connect_error",
+                    "export_error",
+                    msg,
+                    0,
+                    Some(elapsed_ms(t0)),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(PropsCheckError::Connect {
+                src_reason,
+                dst_reason,
+            }) => {
+                if let Some(ref reason) = src_reason {
+                    self.mark_failed(&src.name, reason);
+                }
+                if let Some(ref reason) = dst_reason {
+                    self.mark_failed(&dst.name, reason);
+                }
+                let (stage, outcome) = if src_reason.is_some() {
+                    ("export", "export_connect_error")
+                } else {
+                    ("import", "import_connect_error")
+                };
+                return make_result(
+                    false,
+                    "relay",
+                    Some(stage),
+                    outcome,
                     String::new(),
                     0,
                     Some(elapsed_ms(t0)),
@@ -2517,6 +2762,7 @@ impl CacheTransport for RelayTransport {
         match check_fresh_props(
             src,
             dst,
+            auth_headers,
             self.api_key.as_deref(),
             deadline,
             Some(expected_version.as_str()),
@@ -2524,13 +2770,43 @@ impl CacheTransport for RelayTransport {
         .await
         {
             Ok(_) => {}
-            Err(PropsCheckError::Connect(reason)) => {
-                self.mark_failed(&src.name, &reason);
+            Err(PropsCheckError::UnsupportedScheme(msg)) => {
                 return make_result(
                     false,
                     "relay",
-                    Some("export"),
-                    "export_connect_error",
+                    Some("import"),
+                    "import_error",
+                    msg,
+                    0,
+                    Some(export_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(PropsCheckError::Connect {
+                src_reason,
+                dst_reason,
+            }) => {
+                if let Some(ref reason) = src_reason {
+                    self.mark_failed(&src.name, reason);
+                }
+                if let Some(ref reason) = dst_reason {
+                    self.mark_failed(&dst.name, reason);
+                }
+                let (stage, outcome) = if src_reason.is_some() {
+                    ("export", "export_connect_error")
+                } else {
+                    ("import", "import_connect_error")
+                };
+                return make_result(
+                    false,
+                    "relay",
+                    Some(stage),
+                    outcome,
                     String::new(),
                     0,
                     Some(export_ms),
@@ -3800,6 +4076,9 @@ mod tests {
             port,
             box_name: box_name.to_string(),
             mem_total_gb: None,
+            chip: None,
+            cpu_cores: None,
+            gpu_cores: None,
         }
     }
 
@@ -5934,6 +6213,285 @@ mod tests {
         assert!(res.terminal);
         assert_eq!(res.outcome, "rdma_distributed_active");
         assert_eq!(*auth_seen.lock().unwrap(), vec![None]);
+
+        src_task.abort();
+        dst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn https_backend_refused_without_plaintext_tcp_or_secrets() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_c = Arc::clone(&hits);
+        let (port, task) = spawn_mock_backend(move |req| {
+            let h = Arc::clone(&hits_c);
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                let _ = req.into_body().collect().await;
+                props_response("v1", true, true, true)
+            }
+        })
+        .await;
+
+        let mut https_src = backend_spec("S1", port, "studio1");
+        https_src.scheme = "https".to_string();
+        let http_dst = backend_spec("S2", port, "studio2");
+
+        let relay = RelayTransport::new(None, 50_000_000)
+            .with_backend_api_key(Some("serving-secret".to_string()))
+            .with_cache_transfer_key(Some("ct-secret".to_string()));
+        let r_relay = relay
+            .transfer(
+                &https_src,
+                &http_dst,
+                "sess-https",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!r_relay.ok);
+        assert_eq!(r_relay.outcome, "export_error");
+        assert!(r_relay.message.contains("unsupported scheme"));
+
+        let rdma = RdmaTransport::new(vec![link_s1_s2()], None, 5000)
+            .with_backend_api_key(Some("serving-secret".to_string()))
+            .with_cache_transfer_key(Some("ct-secret".to_string()));
+        let r_rdma = rdma
+            .transfer(
+                &https_src,
+                &http_dst,
+                "sess-https",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!r_rdma.ok);
+        assert_eq!(r_rdma.outcome, "offer_error");
+        assert!(r_rdma.message.contains("unsupported scheme"));
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "HTTPS backend must never receive a plaintext TCP connection or secret"
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn props_uses_client_auth_headers_and_falls_back_from_null_version() {
+        let (src_port, src_task) = spawn_mock_backend(|req| async move {
+            let path = req.uri().path().to_string();
+            let auth = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let _ = req.into_body().collect().await;
+            if path == "/props" {
+                if auth.as_deref() != Some("Bearer client-backend-key") {
+                    return Response::builder()
+                        .status(401)
+                        .body(Full::new(Bytes::from_static(b"{}")))
+                        .unwrap();
+                }
+                let body = json!({
+                    "server_version": Value::Null,
+                    "settings": { "version": "v-fallback" },
+                    "cache_transfer": { "enabled": true, "http": true, "rdma": false }
+                });
+                return Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                    .unwrap();
+            }
+            assert_eq!(path, "/v1/cache/export");
+            assert_eq!(auth.as_deref(), Some("Bearer ct-secret"));
+            Response::builder()
+                .status(200)
+                .header("Content-Length", "4")
+                .body(Full::new(Bytes::from_static(b"BLOB")))
+                .unwrap()
+        })
+        .await;
+
+        let (dst_port, dst_task) = spawn_mock_backend(|req| async move {
+            let path = req.uri().path().to_string();
+            let auth = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let _ = req.into_body().collect().await;
+            if path == "/props" {
+                if auth.as_deref() != Some("Bearer client-backend-key") {
+                    return Response::builder()
+                        .status(401)
+                        .body(Full::new(Bytes::from_static(b"{}")))
+                        .unwrap();
+                }
+                let body = json!({
+                    "server_version": "",
+                    "settings": { "version": "v-fallback" },
+                    "cache_transfer": { "enabled": true, "http": true, "rdma": false }
+                });
+                return Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                    .unwrap();
+            }
+            assert_eq!(path, "/v1/cache/import");
+            assert_eq!(auth.as_deref(), Some("Bearer ct-secret"));
+            Response::builder()
+                .status(200)
+                .body(Full::new(Bytes::from_static(b"{\"status\":\"imported\"}")))
+                .unwrap()
+        })
+        .await;
+
+        let mut client_hdrs = HeaderMap::new();
+        client_hdrs.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer client-backend-key"),
+        );
+        let relay = RelayTransport::new(None, 50_000_000)
+            .with_cache_transfer_key(Some("ct-secret".to_string()));
+        let res = relay
+            .transfer(
+                &backend_spec("S1", src_port, "studio1"),
+                &backend_spec("S2", dst_port, "studio2"),
+                "sess-client-props",
+                &client_hdrs,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(res.ok, "expected client auth + null/empty version fallback to succeed, got {res:?}");
+
+        src_task.abort();
+        dst_task.abort();
+    }
+
+    #[tokio::test]
+    async fn dst_props_connect_refused_marks_dst_failed() {
+        let (src_port, src_task) = spawn_mock_backend(|req| async move {
+            let _ = req.into_body().collect().await;
+            props_response("v1", true, true, true)
+        })
+        .await;
+        // Allocate and immediately drop a listener to guarantee a closed loopback port.
+        let closed_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_l.local_addr().unwrap().port();
+        drop(closed_l);
+
+        let failed = Arc::new(Mutex::new(Vec::<String>::new()));
+        let failed_c = Arc::clone(&failed);
+        let hook: BackendFailureHook = Arc::new(move |name, _reason| {
+            failed_c.lock().unwrap().push(name.to_string());
+        });
+
+        let relay = RelayTransport::new(None, 50_000_000).with_failure_hook(Arc::clone(&hook));
+        let res = relay
+            .transfer(
+                &backend_spec("S1", src_port, "studio1"),
+                &backend_spec("S2", closed_port, "studio2"),
+                "sess-dst-dead",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!res.ok);
+        assert_eq!(res.outcome, "import_connect_error");
+        assert_eq!(*failed.lock().unwrap(), vec!["S2".to_string()]);
+
+        // When BOTH src and dst refuse connection, BOTH backends must be marked failed.
+        failed.lock().unwrap().clear();
+        let closed_l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port2 = closed_l2.local_addr().unwrap().port();
+        drop(closed_l2);
+        let res_both = relay
+            .transfer(
+                &backend_spec("S1", closed_port2, "studio1"),
+                &backend_spec("S2", closed_port, "studio2"),
+                "sess-both-dead",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!res_both.ok);
+        assert_eq!(
+            *failed.lock().unwrap(),
+            vec!["S1".to_string(), "S2".to_string()]
+        );
+
+        src_task.abort();
+    }
+
+    #[tokio::test]
+    async fn configured_backend_api_key_overrides_router_auth_headers_on_props() {
+        let (src_port, src_task) = spawn_mock_backend(|req| async move {
+            let path = req.uri().path().to_string();
+            let auth = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let _ = req.into_body().collect().await;
+            if path == "/props" {
+                if auth.as_deref() != Some("Bearer backend-serving-key") {
+                    return Response::builder()
+                        .status(401)
+                        .body(Full::new(Bytes::from_static(b"{}")))
+                        .unwrap();
+                }
+                return props_response("v1", true, true, false);
+            }
+            Response::builder()
+                .status(200)
+                .header("Content-Length", "4")
+                .body(Full::new(Bytes::from_static(b"BLOB")))
+                .unwrap()
+        })
+        .await;
+
+        let (dst_port, dst_task) = spawn_mock_backend(|req| async move {
+            let path = req.uri().path().to_string();
+            let auth = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            let _ = req.into_body().collect().await;
+            if path == "/props" {
+                if auth.as_deref() != Some("Bearer backend-serving-key") {
+                    return Response::builder()
+                        .status(401)
+                        .body(Full::new(Bytes::from_static(b"{}")))
+                        .unwrap();
+                }
+                return props_response("v1", true, true, false);
+            }
+            Response::builder()
+                .status(200)
+                .body(Full::new(Bytes::from_static(b"{\"status\":\"imported\"}")))
+                .unwrap()
+        })
+        .await;
+
+        let mut wrong_hdrs = HeaderMap::new();
+        wrong_hdrs.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer router-feed-key"),
+        );
+        let relay = RelayTransport::new(None, 50_000_000)
+            .with_backend_api_key(Some("backend-serving-key".to_string()));
+        let res = relay
+            .transfer(
+                &backend_spec("S1", src_port, "studio1"),
+                &backend_spec("S2", dst_port, "studio2"),
+                "sess-bg-move",
+                &wrong_hdrs,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(res.ok, "configured backend_api_key must win over router auth header: {res:?}");
 
         src_task.abort();
         dst_task.abort();

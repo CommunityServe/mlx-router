@@ -387,6 +387,9 @@ fn backends_on(ports: [u16; 4]) -> Vec<BackendSpec> {
             port,
             box_name: format!("studio{}", i + 1),
             mem_total_gb: Some(512.0),
+            chip: None,
+            cpu_cores: None,
+            gpu_cores: None,
         })
         .collect()
 }
@@ -1191,6 +1194,9 @@ fn watchdog_on(
         port: 1,
         box_name: name.replace('S', "studio"),
         mem_total_gb: Some(512.0),
+        chip: None,
+        cpu_cores: None,
+        gpu_cores: None,
     };
     let clock_now = rig.now.clone();
     let effects = Arc::new(WatchdogEffects::default());

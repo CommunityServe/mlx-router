@@ -126,15 +126,21 @@ def create_server(cfg: dict[str, Any], *, api_key: Optional[str] = None) -> AppS
     from mlx_router.sampler import BackendSampler
     from mlx_router.sticky import StickyStore
 
-    backends = [
-        Backend(
-            b["name"],
-            b["url"],
-            box=b.get("box", ""),
-            mem_total_gb=b.get("mem_total_gb"),
+    backends = []
+    for b in cfg["backends"]:
+        extra = {}
+        for k in ("chip", "cpu_cores", "gpu_cores"):
+            if b.get(k) is not None:
+                extra[k] = b[k]
+        backends.append(
+            Backend(
+                b["name"],
+                b["url"],
+                box=b.get("box", ""),
+                mem_total_gb=b.get("mem_total_gb"),
+                **extra,
+            )
         )
-        for b in cfg["backends"]
-    ]
 
     feed = RequestFeed(size=cfg["feed"]["size"])
     req_log = None

@@ -601,6 +601,9 @@ struct BackendState {
     at: String,
     box_name: String,
     mem_total_gb: Option<f64>,
+    chip: Option<String>,
+    cpu_cores: Option<u32>,
+    gpu_cores: Option<u32>,
     rates: Rates,
     ok: bool,
     note: String,
@@ -626,6 +629,9 @@ impl BackendState {
             at: spec.addr(),
             box_name: spec.box_name.clone(),
             mem_total_gb: spec.mem_total_gb.filter(|v| v.is_finite()),
+            chip: spec.chip.clone(),
+            cpu_cores: spec.cpu_cores,
+            gpu_cores: spec.gpu_cores,
             rates: Rates::new(),
             ok: false,
             note: String::new(),
@@ -914,13 +920,27 @@ impl BackendState {
     }
 
     fn to_snapshot_json(&self) -> Value {
-        json!({
-            "at": self.at,
-            "box": self.box_name,
-            "ok": self.ok,
-            "note": self.note,
-            "fetched_at": self.fetched_at,
-            "latest": {
+        let mut obj = serde_json::Map::new();
+        obj.insert("at".into(), json!(self.at));
+        obj.insert("box".into(), json!(self.box_name));
+        obj.insert("ok".into(), json!(self.ok));
+        obj.insert("note".into(), json!(self.note));
+        obj.insert("fetched_at".into(), json!(self.fetched_at));
+        if let Some(mem_total) = self.mem_total_gb {
+            obj.insert("mem_total_gb".into(), json!(mem_total));
+        }
+        if let Some(ref chip) = self.chip {
+            obj.insert("chip".into(), json!(chip));
+        }
+        if let Some(c) = self.cpu_cores {
+            obj.insert("cpu_cores".into(), json!(c));
+        }
+        if let Some(g) = self.gpu_cores {
+            obj.insert("gpu_cores".into(), json!(g));
+        }
+        obj.insert(
+            "latest".into(),
+            json!({
                 "decode_tps": self.latest.decode_tps,
                 "prefill_tps": self.latest.prefill_tps,
                 "running": self.latest.running,
@@ -931,16 +951,20 @@ impl BackendState {
                 "ttft_p50_ms": self.latest.ttft_p50_ms,
                 "ttft_p90_ms": self.latest.ttft_p90_ms,
                 "cache_hit_rate": self.latest.cache_hit_rate,
-            },
-            "series": self.series.to_json(),
-            "window_5m": {
+            }),
+        );
+        obj.insert("series".into(), self.series.to_json());
+        obj.insert(
+            "window_5m".into(),
+            json!({
                 "ttft_p50_ms": self.window_5m.ttft_p50_ms,
                 "ttft_p90_ms": self.window_5m.ttft_p90_ms,
                 "cache_hit_rate": self.window_5m.cache_hit_rate,
                 "requests": self.window_5m.requests,
-            },
-            "sessions": self.sessions,
-        })
+            }),
+        );
+        obj.insert("sessions".into(), json!(self.sessions));
+        Value::Object(obj)
     }
 
     fn to_node_metrics(&self, now: f64) -> NodeMetrics {
@@ -1311,6 +1335,9 @@ mod tests {
             port,
             box_name: box_name.to_string(),
             mem_total_gb,
+            chip: None,
+            cpu_cores: None,
+            gpu_cores: None,
         }
     }
 
@@ -1519,8 +1546,8 @@ mod tests {
         assert_eq!(init_obj["now"], json!(100.0));
         assert_eq!(init_obj["interval_s"], json!(1.0));
         let s1 = init_obj["backends"]["S1"].as_object().unwrap();
-        assert_eq!(s1.len(), 9);
-        for key in ["at", "box", "ok", "note", "fetched_at", "latest", "series", "window_5m", "sessions"] {
+        assert_eq!(s1.len(), 10);
+        for key in ["at", "box", "ok", "note", "fetched_at", "mem_total_gb", "latest", "series", "window_5m", "sessions"] {
             assert!(s1.contains_key(key), "missing key {key}");
         }
         assert_eq!(s1["at"], json!("127.0.0.1:11311"));

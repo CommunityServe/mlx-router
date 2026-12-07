@@ -209,12 +209,16 @@ class TestDisplayService(unittest.TestCase):
         n1, n2 = st["nodes"]
         self.assertEqual(n1["source"], "sampler")
         self.assertEqual(n1["state"], "live")
+        self.assertEqual(n1["seen_at"], 1000.0)
+        self.assertEqual(n1["rates_seen_at"], 1000.0)
         self.assertEqual(n1["gpu"], 55.0)
         self.assertEqual(n1["mem"], 50.0)
         self.assertEqual(n1["dec"], 30.0)
         self.assertIsNone(n1["temp"])
         self.assertEqual(n2["source"], "none")
         self.assertEqual(n2["state"], "absent")
+        self.assertIsNone(n2["seen_at"])
+        self.assertIsNone(n2["rates_seen_at"])
 
         # Fresh agent report wins WHOLE over sampler for studio1
         svc.ingest({
@@ -226,12 +230,44 @@ class TestDisplayService(unittest.TestCase):
         st = svc.state(private=False)
         n1, n2 = st["nodes"]
         self.assertEqual(n1["source"], "agent")
+        self.assertEqual(n1["seen_at"], 1000.0)
+        self.assertEqual(n1["rates_seen_at"], 1000.0)
         self.assertEqual(n1["gpu"], 92.0)
         self.assertEqual(n1["temp"], 72.0)
         self.assertEqual(n1["dec"], 88.0)
         self.assertEqual(n2["source"], "agent")
+        self.assertEqual(n2["seen_at"], 1000.0)
+        self.assertEqual(n2["rates_seen_at"], 1000.0)
         self.assertEqual(n2["tp"], "studio1")
         self.assertEqual(n2["dec"], 88.0)
+
+        # Leader updates at 1002 while follower stays at 1000 -> follower's own seen_at stays 1000,
+        # while mirrored rates_seen_at advances to the leader's 1002 timestamp.
+        clk.advance(2.0)
+        svc.ingest({
+            "node": "studio1", "gpu": 95.0, "mem_gb": 192.0, "mem_total_gb": 256.0,
+            "dec": 99.0, "pre": 0.0, "running": 1, "temp": 73.0, "watts": 310.0, "cpu": 42.0,
+        })
+        svc.tick()
+        st = svc.state(private=False)
+        n1, n2 = st["nodes"]
+        self.assertEqual(n1["seen_at"], 1002.0)
+        self.assertEqual(n1["rates_seen_at"], 1002.0)
+        self.assertEqual(n2["dec"], 99.0)
+        self.assertEqual(n2["seen_at"], 1000.0)
+        self.assertEqual(n2["rates_seen_at"], 1002.0)
+
+        # Follower updates at 1004 while leader stays at 1002 -> follower's own seen_at advances to 1004,
+        # while mirrored rates_seen_at stays at the leader's 1002 timestamp.
+        clk.advance(2.0)
+        svc.ingest({"node": "studio2", "gpu": 52.0, "worker": True, "follows": "studio1"})
+        svc.tick()
+        st = svc.state(private=False)
+        n1, n2 = st["nodes"]
+        self.assertEqual(n2["gpu"], 52.0)
+        self.assertEqual(n2["dec"], 99.0)
+        self.assertEqual(n2["seen_at"], 1004.0)
+        self.assertEqual(n2["rates_seen_at"], 1002.0)
 
         # Agent goes silent, sampler keeps succeeding -> after ttl_s=10, studio1 falls back to fresh sampler!
         clk.advance(11.0)
@@ -240,6 +276,8 @@ class TestDisplayService(unittest.TestCase):
         st = svc.state(private=False)
         n1, n2 = st["nodes"]
         self.assertEqual(n1["source"], "sampler")
+        self.assertEqual(n1["seen_at"], 1015.0)
+        self.assertEqual(n1["rates_seen_at"], 1015.0)
         self.assertEqual(n1["gpu"], 55.0)
         self.assertIsNone(n1["temp"])
         self.assertEqual(n2["state"], "stale")

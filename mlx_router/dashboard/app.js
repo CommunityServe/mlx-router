@@ -17,16 +17,34 @@
   const THEME_SLOT = "mlx-router-theme";
   const DEFAULT_LAYOUTS = ["rows", "cols", "quad", "spark", "focus"];
 
+  const CHIP_PALETTE = [
+    "#00c8ff", "#00e178", "#ffbe28", "#c77dff",
+    "#ff6452", "#95adff", "#38bdf8", "#f472b6",
+    "#a3e635", "#fb923c", "#2dd4bf", "#e879f9",
+  ];
+
   let memKey = null;
   let memTheme = "auto";
   let activeTab = "overview";
   let lastStats = null;
   let lastBackends = null;
+  let lastRequests = null;
   let lastDisplay = null;
+  let backendsPollOk = false;
+  const obsWatermarks = new Map();
+  const lastDisplayAges = new Map();
   let frameTick = 0;
 
   const openTails = new Map();
   const sourceErrors = new Map();
+  const clusterHist = {
+    gpu: [],
+    cpu: [],
+    mem: [],
+    watts: [],
+    dec: [],
+    pre: [],
+  };
   const busy = {
     stats: false,
     backends: false,
@@ -36,17 +54,46 @@
 
   function safeGetStorage(slot) {
     try {
-      return window.sessionStorage.getItem(slot);
+      if (window.localStorage) {
+        const v = window.localStorage.getItem(slot);
+        if (v != null) return v;
+      }
+    } catch (e) {
+      /* localStorage unavailable; try sessionStorage */
+    }
+    try {
+      const sv = window.sessionStorage.getItem(slot);
+      if (sv != null) {
+        try {
+          if (window.localStorage) window.localStorage.setItem(slot, sv);
+        } catch (e2) {
+          /* ignore migration error */
+        }
+      }
+      return sv;
     } catch (e) {
       return null;
     }
   }
 
   function safeSetStorage(slot, value) {
+    let wroteLocal = false;
+    try {
+      if (window.localStorage) {
+        if (value == null || value === "") {
+          window.localStorage.removeItem(slot);
+        } else {
+          window.localStorage.setItem(slot, value);
+        }
+        wroteLocal = true;
+      }
+    } catch (e) {
+      /* localStorage unavailable; fall back to sessionStorage */
+    }
     try {
       if (value == null || value === "") {
         window.sessionStorage.removeItem(slot);
-      } else {
+      } else if (!wroteLocal) {
         window.sessionStorage.setItem(slot, value);
       }
     } catch (e) {
@@ -77,8 +124,10 @@
 
   function updateKeyButton() {
     const btn = document.getElementById("key-btn");
-    if (!btn) return;
-    btn.textContent = loadKey() ? "API Key (set)" : "API Key";
+    const dot = document.getElementById("key-dot");
+    const hasKey = Boolean(loadKey());
+    if (btn) btn.title = hasKey ? "Router API key (set)" : "Configure router API key";
+    if (dot) dot.hidden = !hasKey;
   }
 
   function applyTheme(mode) {
@@ -90,11 +139,11 @@
     } else {
       root.removeAttribute("data-theme");
     }
+    const label = mode === "light" ? "Light" : mode === "dark" ? "Dark" : "Auto";
     const btn = document.getElementById("theme-toggle");
-    if (btn) {
-      const label = mode === "light" ? "Light" : mode === "dark" ? "Dark" : "Auto";
-      btn.textContent = "Theme: " + label;
-    }
+    if (btn) btn.title = "Theme: " + label;
+    const sr = document.getElementById("theme-toggle-text");
+    if (sr) sr.textContent = "Theme: " + label;
     redrawVisibleCanvases();
   }
 
@@ -132,13 +181,23 @@
     return node;
   }
 
-  function setBanner(source, message, level) {
+  function setBanner(source, message, level, action) {
     if (!message) {
       sourceErrors.delete(source);
     } else {
-      sourceErrors.set(source, { message, level: level || "error" });
+      sourceErrors.set(source, { message, level: level || "error", action: action || null });
     }
     renderBanners();
+  }
+
+  function makeAddKeyButton(label) {
+    const btn = el("button", {
+      type: "button",
+      className: "btn btn-primary banner-action",
+      textContent: label || "Add API key",
+    });
+    btn.addEventListener("click", () => showKeyDrawer(true));
+    return btn;
   }
 
   function renderBanners() {
@@ -147,11 +206,11 @@
     const nodes = [];
     for (const [src, info] of sourceErrors.entries()) {
       const cls = info.level === "warn" ? "banner warn" : "banner";
-      nodes.push(
-        el("div", { className: cls }, [
-          el("span", { textContent: src + ": " + info.message }),
-        ])
-      );
+      const children = [el("span", { textContent: src + ": " + info.message })];
+      if (info.action === "key") {
+        children.push(makeAddKeyButton(loadKey() ? "Update API key" : "Add API key"));
+      }
+      nodes.push(el("div", { className: cls }, children));
     }
     wrap.replaceChildren(...nodes);
   }
@@ -191,14 +250,20 @@
     return v >= 1000 ? (v / 1000).toFixed(2) + "s" : Math.round(v) + "ms";
   }
 
-  function fmtPair(p) {
-    if (!p || (p.p50 == null && p.p90 == null)) return "—";
-    return fmtMs(p.p50) + " / " + fmtMs(p.p90);
+  function fmtRateCompact(v) {
+    if (v == null || !Number.isFinite(v)) return "—";
+    if (v >= 10000) return Math.round(v / 1000) + "K";
+    if (v >= 1000) return (v / 1000).toFixed(1) + "K";
+    if (v >= 100) return Math.round(v) + "";
+    if (v >= 10) return v.toFixed(0);
+    return v > 0 ? v.toFixed(1) : "0";
   }
 
-  function fmtErrRate(w) {
-    if (!w || !w.requests) return "0.0%";
-    return ((w.error_rate || 0) * 100).toFixed(1) + "%";
+  function fmtTokCompact(n) {
+    if (n == null || !Number.isFinite(n)) return "—";
+    if (n >= 1000000) return (n / 1000000).toFixed(1) + "M";
+    if (n >= 1000) return (n / 1000).toFixed(1) + "K";
+    return String(Math.round(n));
   }
 
   function fmtRate(v, unit) {
@@ -227,190 +292,6 @@
     const c = cached ? " (" + cached + " cached)" : "";
     const g = completion == null ? "?" : String(completion);
     return p + c + " → " + g;
-  }
-
-  function cssVar(name, fallback) {
-    const val = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-    return val || fallback;
-  }
-
-  function setupCanvas(canvas, cssHeight) {
-    if (!canvas) return null;
-    const width = canvas.clientWidth || 320;
-    const height = cssHeight || canvas.clientHeight || 96;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.max(1, Math.floor(width * dpr));
-    canvas.height = Math.max(1, Math.floor(height * dpr));
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return null;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    return { ctx, width, height };
-  }
-
-  function drawSeriesBars(canvas, series, heightPx) {
-    const view = setupCanvas(canvas, heightPx);
-    if (!view) return;
-    const { ctx, width, height } = view;
-    ctx.clearRect(0, 0, width, height);
-
-    const reqs = (series && Array.isArray(series.requests) && series.requests.length) ? series.requests : new Array(60).fill(0);
-    const errs = (series && Array.isArray(series.errors) && series.errors.length) ? series.errors : new Array(60).fill(0);
-    const count = Math.max(reqs.length, errs.length, 1);
-    const peak = Math.max(1, ...reqs.map((v) => v || 0), ...errs.map((v) => v || 0));
-
-    const padX = 6;
-    const padY = 8;
-    const plotW = Math.max(10, width - padX * 2);
-    const plotH = Math.max(10, height - padY * 2);
-    const slotW = plotW / count;
-    const barW = Math.max(1.5, slotW - 1.5);
-
-    ctx.strokeStyle = cssVar("--border", "#30363d");
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(padX, padY + plotH + 0.5);
-    ctx.lineTo(padX + plotW, padY + plotH + 0.5);
-    ctx.stroke();
-
-    const barColor = cssVar("--accent", "#2563eb");
-    const errColor = cssVar("--err", "#dc2626");
-
-    for (let i = 0; i < count; i += 1) {
-      const r = reqs[i] || 0;
-      const e = errs[i] || 0;
-      const x = padX + i * slotW + 0.5;
-      if (r > 0) {
-        const rh = Math.max(2, (r / peak) * plotH);
-        ctx.fillStyle = barColor;
-        ctx.fillRect(x, padY + plotH - rh, barW, rh);
-      }
-      if (e > 0) {
-        const eh = Math.max(2, (e / peak) * plotH);
-        ctx.fillStyle = errColor;
-        ctx.fillRect(x, padY + plotH - eh, barW, eh);
-      }
-    }
-  }
-
-  function drawLineChart(canvas, seriesList, options) {
-    const view = setupCanvas(canvas, (options && options.height) || 88);
-    if (!view) return;
-    const { ctx, width, height } = view;
-    ctx.clearRect(0, 0, width, height);
-
-    const padL = 34;
-    const padR = 8;
-    const padT = 8;
-    const padB = 12;
-    const plotW = Math.max(10, width - padL - padR);
-    const plotH = Math.max(10, height - padT - padB);
-
-    let minVal = options && options.min != null ? options.min : Infinity;
-    let maxVal = options && options.max != null ? options.max : -Infinity;
-    let maxLen = 0;
-
-    for (const s of seriesList) {
-      const arr = Array.isArray(s.data) ? s.data : [];
-      if (arr.length > maxLen) maxLen = arr.length;
-      for (const v of arr) {
-        if (v != null && Number.isFinite(v)) {
-          if (v < minVal) minVal = v;
-          if (v > maxVal) maxVal = v;
-        }
-      }
-    }
-
-    if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) {
-      minVal = 0;
-      maxVal = options && options.defaultMax != null ? options.defaultMax : 1;
-    }
-    if (options && options.min != null) minVal = Math.min(minVal, options.min);
-    if (maxVal <= minVal) {
-      maxVal = minVal + (options && options.defaultSpan != null ? options.defaultSpan : 1);
-    }
-
-    const border = cssVar("--border", "#30363d");
-    const muted = cssVar("--muted", "#8b949e");
-    ctx.strokeStyle = border;
-    ctx.lineWidth = 1;
-    ctx.fillStyle = muted;
-    ctx.font = "10px ui-monospace, monospace";
-    ctx.textBaseline = "middle";
-
-    for (let g = 0; g <= 2; g += 1) {
-      const frac = g / 2;
-      const y = Math.round(padT + plotH * (1 - frac)) + 0.5;
-      ctx.beginPath();
-      ctx.moveTo(padL, y);
-      ctx.lineTo(padL + plotW, y);
-      ctx.stroke();
-
-      const labelVal = minVal + (maxVal - minVal) * frac;
-      const txt = labelVal >= 100 ? String(Math.round(labelVal)) : labelVal.toFixed(1).replace(/\.0$/, "");
-      ctx.fillText(txt, 4, y);
-    }
-
-    if (maxLen === 0) return;
-
-    for (const s of seriesList) {
-      const arr = Array.isArray(s.data) ? s.data : [];
-      if (!arr.length) continue;
-      ctx.strokeStyle = s.color;
-      ctx.lineWidth = 1.75;
-      ctx.lineJoin = "round";
-      ctx.lineCap = "round";
-      ctx.beginPath();
-      let penDown = false;
-      const denom = Math.max(1, arr.length - 1);
-      for (let i = 0; i < arr.length; i += 1) {
-        const v = arr[i];
-        if (v == null || !Number.isFinite(v)) {
-          penDown = false;
-          continue;
-        }
-        const x = padL + (arr.length === 1 ? plotW / 2 : (i / denom) * plotW);
-        const y = padT + (1 - (v - minVal) / (maxVal - minVal)) * plotH;
-        if (!penDown) {
-          ctx.moveTo(x, y);
-          penDown = true;
-        } else {
-          ctx.lineTo(x, y);
-        }
-        if (arr.length === 1) {
-          ctx.arc(x, y, 2, 0, Math.PI * 2);
-        }
-      }
-      ctx.stroke();
-    }
-  }
-
-  function makeTile(label, value, sub) {
-    return el("div", { className: "tile" }, [
-      el("div", { className: "tile-label", textContent: label }),
-      el("div", { className: "tile-val", textContent: value }),
-      el("div", { className: "tile-sub", textContent: sub || "" }),
-    ]);
-  }
-
-  function makeCell(label, value, sub) {
-    return el("div", { className: "cell" }, [
-      el("div", { className: "tile-label", textContent: label }),
-      el("div", { className: "tile-val", textContent: value }),
-      el("div", { className: "tile-sub", textContent: sub || "" }),
-    ]);
-  }
-
-  function buildTable(tableEl, headers, rowNodes, emptyMsg, colCount) {
-    const thead = el("thead", null, el("tr", null, headers.map((h) => el("th", { textContent: h }))));
-    const tbody = el("tbody");
-    if (rowNodes.length) {
-      for (const r of rowNodes) tbody.appendChild(r);
-    } else {
-      tbody.appendChild(
-        el("tr", null, el("td", { className: "empty-cell", colspan: colCount || headers.length, textContent: emptyMsg }))
-      );
-    }
-    tableEl.replaceChildren(thead, tbody);
   }
 
   function numOr(v, fallback) {
@@ -449,11 +330,522 @@
     return "—";
   }
 
-  function kvRow(label, value) {
-    return el("div", { className: "cluster-kv" }, [
-      el("span", { className: "cluster-kv-k", textContent: label }),
-      el("span", { className: "cluster-kv-v", textContent: value }),
+  function cssVar(name, fallback) {
+    const val = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+    return val || fallback;
+  }
+
+  function pushHist(arr, val, limit) {
+    if (val == null || !Number.isFinite(val)) return;
+    arr.push(val);
+    if (arr.length > (limit || 24)) arr.shift();
+  }
+
+  function setupCanvas(canvas, cssWidth, cssHeight) {
+    if (!canvas) return null;
+    const width = cssWidth || canvas.clientWidth || 320;
+    const height = cssHeight || canvas.clientHeight || 96;
+    const dpr = Math.min((window && window.devicePixelRatio) || 1, 2);
+    canvas.width = Math.max(1, Math.floor(width * dpr));
+    canvas.height = Math.max(1, Math.floor(height * dpr));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { ctx, width, height };
+  }
+
+  function drawMiniSpark(canvas, vals, color) {
+    const view = setupCanvas(canvas, 46, 15);
+    if (!view || !vals || vals.length < 2) return;
+    const { ctx, width, height } = view;
+    ctx.clearRect(0, 0, width, height);
+    let min = Infinity;
+    let max = -Infinity;
+    for (const v of vals) {
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
+    const span = max - min || 1;
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    for (let i = 0; i < vals.length; i += 1) {
+      const x = (i / (vals.length - 1)) * width;
+      const y = height - 2 - ((vals[i] - min) / span) * (height - 4);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+
+  function drawPixelFace(canvas, mood) {
+    const view = setupCanvas(canvas, 38, 26);
+    if (!view) return;
+    const { ctx, width, height } = view;
+    ctx.clearRect(0, 0, width, height);
+    const sx = width / 19;
+    const sy = height / 13;
+    function px(x, y, w, h, color) {
+      ctx.fillStyle = color;
+      ctx.fillRect(Math.round(x * sx), Math.round(y * sy), Math.ceil(w * sx), Math.ceil(h * sy));
+    }
+    if (mood === "down") {
+      px(4, 3, 1, 1, "#ff6452"); px(6, 3, 1, 1, "#ff6452");
+      px(5, 4, 1, 1, "#ff6452");
+      px(4, 5, 1, 1, "#ff6452"); px(6, 5, 1, 1, "#ff6452");
+      px(12, 3, 1, 1, "#ff6452"); px(14, 3, 1, 1, "#ff6452");
+      px(13, 4, 1, 1, "#ff6452");
+      px(12, 5, 1, 1, "#ff6452"); px(14, 5, 1, 1, "#ff6452");
+      px(6, 9, 7, 1, "#ff6452");
+    } else if (mood === "burst") {
+      px(3, 2, 3, 1, "#ffbe28"); px(6, 3, 2, 1, "#ffbe28");
+      px(4, 4, 3, 2, "#00e178");
+      px(13, 2, 3, 1, "#ffbe28"); px(11, 3, 2, 1, "#ffbe28");
+      px(12, 4, 3, 2, "#00e178");
+      px(4, 9, 2, 1, "#00c8ff"); px(6, 10, 2, 1, "#00c8ff");
+      px(8, 9, 3, 1, "#00c8ff"); px(11, 10, 2, 1, "#00c8ff");
+      px(13, 9, 2, 1, "#00c8ff");
+    } else if (mood === "busy") {
+      px(4, 4, 3, 2, "#00e178");
+      px(12, 4, 3, 2, "#00e178");
+      px(6, 9, 7, 1, "#f3f6f4");
+      px(8, 10, 3, 1, "#00c8ff");
+    } else {
+      px(3, 6, 3, 1, "#9ea8a2");
+      px(10, 6, 3, 1, "#9ea8a2");
+      px(7, 9, 2, 1, "#9ea8a2");
+      px(14, 2, 3, 1, "#00c8ff");
+      px(15, 3, 1, 1, "#00c8ff");
+      px(14, 4, 3, 1, "#00c8ff");
+    }
+  }
+
+  function drawNodeSpark(canvas, decArr, gpuArr, preArr) {
+    const view = setupCanvas(canvas, 0, 40);
+    if (!view) return;
+    const { ctx, width, height } = view;
+    ctx.clearRect(0, 0, width, height);
+    const dec = Array.isArray(decArr) ? decArr.slice(-36) : [];
+    const gpu = Array.isArray(gpuArr) ? gpuArr.slice(-36) : [];
+    const pre = Array.isArray(preArr) ? preArr.slice(-36) : [];
+    const count = Math.max(dec.length, gpu.length, 1);
+    let maxDec = 60;
+    for (const v of dec) {
+      if (v != null && Number.isFinite(v) && v > maxDec) maxDec = v;
+    }
+    const slotW = width / count;
+    const barW = Math.max(2, slotW - 2);
+
+    for (let i = 0; i < dec.length; i += 1) {
+      const v = dec[i];
+      if (v != null && Number.isFinite(v) && v > 0) {
+        const bh = Math.max(1.5, (v / maxDec) * (height - 8));
+        ctx.fillStyle = "rgba(0, 225, 120, 0.30)";
+        ctx.fillRect(i * slotW + 1, height - bh, barW, bh);
+      }
+      const pv = pre[i];
+      if (pv != null && Number.isFinite(pv) && pv > 1) {
+        ctx.fillStyle = "#ffbe28";
+        ctx.fillRect(i * slotW + 1, height - 3, barW, 3);
+      }
+    }
+
+    if (gpu.length > 0) {
+      ctx.strokeStyle = "#00c8ff";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < gpu.length; i += 1) {
+        const g = gpu[i];
+        if (g == null || !Number.isFinite(g)) {
+          started = false;
+          continue;
+        }
+        const x = i * slotW + slotW / 2;
+        const y = height - 4 - (Math.min(100, Math.max(0, g)) / 100) * (height - 10);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+    }
+  }
+
+  function drawRing(canvas, frac, color) {
+    const view = setupCanvas(canvas, 14, 14);
+    if (!view) return;
+    const { ctx } = view;
+    ctx.clearRect(0, 0, 14, 14);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "#2b312e";
+    ctx.beginPath();
+    ctx.arc(7, 7, 5, 0, Math.PI * 2);
+    ctx.stroke();
+    if (frac != null && Number.isFinite(frac) && frac > 0) {
+      const clamped = Math.min(1, Math.max(0, frac));
+      ctx.strokeStyle = color || "#00e178";
+      ctx.beginPath();
+      ctx.arc(7, 7, 5, -Math.PI / 2, -Math.PI / 2 + clamped * Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  function drawLayoutGlyph(canvas, layout, color) {
+    const view = setupCanvas(canvas, 12, 10);
+    if (!view) return;
+    const { ctx } = view;
+    ctx.clearRect(0, 0, 12, 10);
+    const fill = color || "#9ba59f";
+    ctx.fillStyle = fill;
+    if (layout === "rows") {
+      ctx.fillRect(1, 1, 10, 1.5);
+      ctx.fillRect(1, 4, 8, 1.5);
+      ctx.fillRect(1, 7, 6, 1.5);
+    } else if (layout === "cols") {
+      ctx.fillRect(1, 2, 2, 7);
+      ctx.fillRect(4, 4, 2, 5);
+      ctx.fillRect(7, 1, 2, 8);
+      ctx.fillRect(10, 5, 1.5, 4);
+    } else if (layout === "quad") {
+      ctx.fillRect(1, 1, 4.5, 3.5);
+      ctx.fillRect(6.5, 1, 4.5, 3.5);
+      ctx.fillRect(1, 5.5, 4.5, 3.5);
+      ctx.fillRect(6.5, 5.5, 4.5, 3.5);
+    } else if (layout === "spark") {
+      ctx.strokeStyle = fill;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(1, 7);
+      ctx.lineTo(3.5, 4);
+      ctx.lineTo(6, 6);
+      ctx.lineTo(8.5, 2);
+      ctx.lineTo(11, 4.5);
+      ctx.stroke();
+    } else if (layout === "focus") {
+      ctx.fillRect(1, 1, 10, 4.5);
+      ctx.fillRect(1, 7, 2.8, 2);
+      ctx.fillRect(4.6, 7, 2.8, 2);
+      ctx.fillRect(8.2, 7, 2.8, 2);
+    }
+  }
+
+  function drawSeriesBars(canvas, series, heightPx) {
+    const view = setupCanvas(canvas, 0, heightPx || 140);
+    if (!view) return;
+    const { ctx, width, height } = view;
+    ctx.clearRect(0, 0, width, height);
+
+    const reqs = (series && Array.isArray(series.requests) && series.requests.length) ? series.requests : new Array(60).fill(0);
+    const errs = (series && Array.isArray(series.errors) && series.errors.length) ? series.errors : new Array(60).fill(0);
+    const count = Math.max(reqs.length, errs.length, 1);
+    const peak = Math.max(1, ...reqs.map((v) => v || 0), ...errs.map((v) => v || 0));
+
+    const padX = 4;
+    const padY = 10;
+    const plotW = Math.max(10, width - padX * 2);
+    const plotH = Math.max(10, height - padY * 2);
+    const slotW = plotW / count;
+    const barW = Math.max(2, slotW - 2);
+
+    ctx.strokeStyle = "#1d221f";
+    ctx.lineWidth = 1;
+    for (let g = 1; g <= 3; g += 1) {
+      const gy = Math.round(padY + (plotH / 4) * g) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(padX, gy);
+      ctx.lineTo(padX + plotW, gy);
+      ctx.stroke();
+    }
+
+    const pts = [];
+    for (let i = 0; i < count; i += 1) {
+      const r = reqs[i] || 0;
+      const e = errs[i] || 0;
+      const x = padX + i * slotW + 1;
+      if (r > 0) {
+        const rh = Math.max(2, (r / peak) * plotH);
+        ctx.fillStyle = e > 0 ? "#ff6452" : (r / peak > 0.78 ? "#7c8a83" : "#45504a");
+        ctx.fillRect(x, padY + plotH - rh, barW, rh);
+        pts.push([x + barW / 2, padY + plotH - rh]);
+      } else {
+        pts.push([x + barW / 2, padY + plotH]);
+      }
+      if (e > 0 && r === 0) {
+        const eh = Math.max(3, (e / peak) * plotH);
+        ctx.fillStyle = "#ff6452";
+        ctx.fillRect(x, padY + plotH - eh, barW, eh);
+      }
+    }
+
+    if (pts.length > 1) {
+      ctx.strokeStyle = "#00c8ff";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      for (let i = 0; i < pts.length; i += 1) {
+        if (i === 0) ctx.moveTo(pts[i][0], pts[i][1]);
+        else ctx.lineTo(pts[i][0], pts[i][1]);
+      }
+      ctx.stroke();
+    }
+  }
+
+  function drawLineChart(canvas, seriesList, options) {
+    const view = setupCanvas(canvas, 0, (options && options.height) || 88);
+    if (!view) return;
+    const { ctx, width, height } = view;
+    ctx.clearRect(0, 0, width, height);
+
+    const padL = 34;
+    const padR = 8;
+    const padT = 8;
+    const padB = 12;
+    const plotW = Math.max(10, width - padL - padR);
+    const plotH = Math.max(10, height - padT - padB);
+
+    let minVal = options && options.min != null ? options.min : Infinity;
+    let maxVal = options && options.max != null ? options.max : -Infinity;
+    let maxLen = 0;
+
+    for (const s of seriesList) {
+      const arr = Array.isArray(s.data) ? s.data : [];
+      if (arr.length > maxLen) maxLen = arr.length;
+      for (const v of arr) {
+        if (v != null && Number.isFinite(v)) {
+          if (v < minVal) minVal = v;
+          if (v > maxVal) maxVal = v;
+        }
+      }
+    }
+
+    if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) {
+      minVal = 0;
+      maxVal = options && options.defaultMax != null ? options.defaultMax : 1;
+    }
+    if (options && options.min != null) minVal = Math.min(minVal, options.min);
+    if (maxVal <= minVal) {
+      maxVal = minVal + (options && options.defaultSpan != null ? options.defaultSpan : 1);
+    }
+
+    ctx.strokeStyle = "#222724";
+    ctx.lineWidth = 1;
+    ctx.fillStyle = "#8b958f";
+    ctx.font = "10px ui-monospace, monospace";
+    ctx.textBaseline = "middle";
+
+    for (let g = 0; g <= 2; g += 1) {
+      const frac = g / 2;
+      const y = Math.round(padT + plotH * (1 - frac)) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(padL + plotW, y);
+      ctx.stroke();
+
+      const labelVal = minVal + (maxVal - minVal) * frac;
+      const txt = labelVal >= 100 ? String(Math.round(labelVal)) : labelVal.toFixed(1).replace(/\.0$/, "");
+      ctx.fillText(txt, 4, y);
+    }
+
+    if (maxLen === 0) return;
+
+    for (const s of seriesList) {
+      const arr = Array.isArray(s.data) ? s.data : [];
+      if (!arr.length) continue;
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = 1.75;
+      ctx.beginPath();
+      let penDown = false;
+      const denom = Math.max(1, arr.length - 1);
+      for (let i = 0; i < arr.length; i += 1) {
+        const v = arr[i];
+        if (v == null || !Number.isFinite(v)) {
+          penDown = false;
+          continue;
+        }
+        const x = padL + (arr.length === 1 ? plotW / 2 : (i / denom) * plotW);
+        const y = padT + (1 - (v - minVal) / (maxVal - minVal)) * plotH;
+        if (!penDown) {
+          ctx.moveTo(x, y);
+          penDown = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+        if (arr.length === 1) {
+          ctx.arc(x, y, 2, 0, Math.PI * 2);
+        }
+      }
+      ctx.stroke();
+    }
+  }
+
+  function drawMeshCanvas(canvas, nodeNames, leader, lastTx, borrowedSet, drainingSet, tp4Active, rdmaEdges, rdmaLinkCount) {
+    const view = setupCanvas(canvas, 0, 170);
+    if (!view) return;
+    const { ctx, width, height } = view;
+    ctx.clearRect(0, 0, width, height);
+
+    const names = Array.isArray(nodeNames) && nodeNames.length ? nodeNames.slice() : [];
+    if (!names.length) {
+      ctx.fillStyle = "#859089";
+      ctx.font = "11px ui-monospace, monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("no cluster nodes", width / 2, height / 2);
+      return;
+    }
+
+    const coords = [];
+    if (names.length === 1) {
+      coords.push([width * 0.50, height * 0.50]);
+    } else if (names.length === 2) {
+      coords.push([width * 0.24, height * 0.50], [width * 0.76, height * 0.50]);
+    } else if (names.length <= 4) {
+      const grid = [
+        [width * 0.20, height * 0.26],
+        [width * 0.80, height * 0.26],
+        [width * 0.20, height * 0.74],
+        [width * 0.80, height * 0.74],
+      ];
+      for (let i = 0; i < names.length; i += 1) coords.push(grid[i]);
+    } else {
+      const rx = width * 0.36;
+      const ry = height * 0.34;
+      for (let i = 0; i < names.length; i += 1) {
+        const ang = -Math.PI / 2 + (i * Math.PI * 2) / names.length;
+        coords.push([width * 0.50 + Math.cos(ang) * rx, height * 0.50 + Math.sin(ang) * ry]);
+      }
+    }
+
+    const pos = new Map();
+    for (let i = 0; i < names.length; i += 1) {
+      pos.set(names[i], coords[i]);
+    }
+
+    // Draw only explicitly configured RDMA mesh edges (never invent edges from node count)
+    const edgesToDraw = [];
+    const configuredEdgeSet = new Set();
+    if (Array.isArray(rdmaEdges) && rdmaEdges.length > 0) {
+      for (const pair of rdmaEdges) {
+        if (!pair) continue;
+        const aName = pair[0];
+        const bName = pair[1];
+        if (aName && bName && aName !== bName && pos.has(aName) && pos.has(bName)) {
+          edgesToDraw.push([pos.get(aName), pos.get(bName)]);
+          configuredEdgeSet.add([aName, bName].sort().join("<>"));
+        }
+      }
+    }
+
+    for (const [a, b] of edgesToDraw) {
+      ctx.strokeStyle = tp4Active ? "rgba(0, 225, 120, 0.45)" : "#2f3632";
+      ctx.lineWidth = tp4Active ? 2 : 1.4;
+      ctx.beginPath();
+      ctx.moveTo(a[0], a[1]);
+      ctx.lineTo(b[0], b[1]);
+      ctx.stroke();
+    }
+
+    // Highlight active/last transfer ONLY along a configured RDMA edge (never draw unconfigured relay links)
+    const txEdgeKey = lastTx && lastTx.src && lastTx.dst ? [lastTx.src, lastTx.dst].sort().join("<>") : null;
+    const isRdmaTx = lastTx && String(lastTx.transport || "rdma").toLowerCase() !== "relay";
+    if (txEdgeKey && isRdmaTx && configuredEdgeSet.has(txEdgeKey)) {
+      const a = pos.get(lastTx.src);
+      const b = pos.get(lastTx.dst);
+      ctx.strokeStyle = "#00c8ff";
+      ctx.lineWidth = 2.6;
+      if (ctx.setLineDash) ctx.setLineDash([6, 3]);
+      ctx.beginPath();
+      ctx.moveTo(a[0], a[1]);
+      ctx.lineTo(b[0], b[1]);
+      ctx.stroke();
+      if (ctx.setLineDash) ctx.setLineDash([]);
+
+      const mx = (a[0] + b[0]) / 2;
+      const my = (a[1] + b[1]) / 2;
+      const rate = fmtThroughput(lastTx.gb_per_s, lastTx.mb_per_s, lastTx.bytes_per_s);
+      const pillTxt = lastTx.src + "→" + lastTx.dst + (rate !== "—" ? " · " + rate : "");
+      const pw = Math.min(width - 20, Math.max(96, pillTxt.length * 6.8 + 16));
+      ctx.fillStyle = "#0e1a20";
+      ctx.fillRect(mx - pw / 2, my - 11, pw, 22);
+      ctx.strokeStyle = "#00c8ff";
+      ctx.lineWidth = 1;
+      ctx.strokeRect ? ctx.strokeRect(mx - pw / 2, my - 11, pw, 22) : null;
+      ctx.fillStyle = "#7be5ff";
+      ctx.font = "600 10px ui-monospace, monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(pillTxt, mx, my);
+    }
+
+    // Draw nodes
+    for (let i = 0; i < names.length; i += 1) {
+      const nm = names[i];
+      const [cx, cy] = coords[i];
+      const isLeader = leader && String(leader) === nm;
+      const isTx = lastTx && (lastTx.src === nm || lastTx.dst === nm);
+      const isWarn = borrowedSet.has(nm) || drainingSet.has(nm);
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, 22, 0, Math.PI * 2);
+      ctx.fillStyle = isLeader ? "#111b15" : isTx ? "#101a20" : "#151816";
+      if (ctx.fill) ctx.fill();
+      ctx.lineWidth = 1.8;
+      ctx.strokeStyle = isWarn ? "#ffbe28" : isLeader ? "#00e178" : isTx ? "#00c8ff" : "#444d47";
+      ctx.stroke();
+
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "600 11px ui-monospace, monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(nm, cx, cy - 3);
+
+      const sub = isLeader ? "LEADER" : isWarn ? "DRAIN" : (lastTx && lastTx.src === nm ? "TX" : lastTx && lastTx.dst === nm ? "RX" : (tp4Active ? "TP4" : "OK"));
+      ctx.fillStyle = isWarn ? "#ffbe28" : isLeader ? "#00e178" : isTx ? "#7be5ff" : "#8e9791";
+      ctx.font = "500 8px ui-monospace, monospace";
+      ctx.fillText(sub, cx, cy + 9);
+    }
+  }
+
+  function sessionChip(key) {
+    if (!key) return el("span", { className: "sess-chip", title: "No session key" });
+    const s = String(key);
+    let h1 = 5381;
+    let h2 = 33;
+    for (let i = 0; i < s.length; i += 1) {
+      h1 = ((h1 << 5) + h1 + s.charCodeAt(i)) >>> 0;
+      h2 = ((h2 << 3) + h2 + s.charCodeAt(i) * 7) >>> 0;
+    }
+    const c1 = CHIP_PALETTE[h1 % CHIP_PALETTE.length];
+    const c2 = CHIP_PALETTE[h2 % CHIP_PALETTE.length];
+    return el("span", { className: "sess-chip", title: "sticky " + s }, [
+      el("span", { style: "background:" + c1 }),
+      el("span", { style: "background:" + c2 }),
+      el("span", { style: "background:" + c2 }),
+      el("span", { style: "background:" + c1 }),
     ]);
+  }
+
+  function makeCell(label, value, sub) {
+    return el("div", { className: "cell" }, [
+      el("div", { className: "tile-label", textContent: label }),
+      el("div", { className: "tile-val", textContent: value }),
+      el("div", { className: "tile-sub", textContent: sub || "" }),
+    ]);
+  }
+
+  function buildTable(tableEl, headers, rowNodes, emptyMsg, colCount) {
+    const thead = el("thead", null, el("tr", null, headers.map((h) => el("th", { textContent: h }))));
+    const tbody = el("tbody");
+    if (rowNodes.length) {
+      for (const r of rowNodes) tbody.appendChild(r);
+    } else {
+      tbody.appendChild(
+        el("tr", null, el("td", { className: "empty-cell", colspan: colCount || headers.length, textContent: emptyMsg }))
+      );
+    }
+    tableEl.replaceChildren(thead, tbody);
   }
 
   function clusterBadgeCls(val) {
@@ -491,6 +883,611 @@
     };
   }
 
+  function findDisplayNode(name, boxName) {
+    if (!lastDisplay || !Array.isArray(lastDisplay.nodes)) return null;
+    for (const n of lastDisplay.nodes) {
+      if (boxName && n.name === boxName) return n;
+      if (n.name === name) return n;
+    }
+    return null;
+  }
+
+  function buildSegmentedMeter(pctVal, color, activeSegs, maxSegs) {
+    const total = Math.max(1, maxSegs || 8);
+    const active = Math.max(1, Math.min(total, activeSegs || total));
+    const pct = pctVal != null && Number.isFinite(pctVal) ? Math.min(100, Math.max(0, pctVal)) : 0;
+    const filledUnits = (pct / 100) * active;
+    const cells = [];
+    for (let i = 0; i < total; i += 1) {
+      if (i >= active) {
+        cells.push(el("span", { className: "seg-cell is-stop" }));
+      } else {
+        const fillFrac = Math.min(1, Math.max(0, filledUnits - i));
+        const inner = fillFrac > 0.02
+          ? el("span", { className: "seg-cell-fill", style: "width:" + (fillFrac * 100).toFixed(0) + "%;background:" + color })
+          : null;
+        cells.push(el("span", { className: "seg-cell" }, inner));
+      }
+    }
+    return el("div", { className: "seg-meter" }, cells);
+  }
+
+  function maxSeenSamplerTs(host, hostKey) {
+    let best = null;
+    const dispName = (host.dn && host.dn.name) || hostKey;
+    if (dispName) {
+      const ds = obsWatermarks.get("ds:" + dispName);
+      if (ds != null && (best == null || ds > best)) best = ds;
+    }
+    for (const bName of host.backends) {
+      const bs = obsWatermarks.get("b:" + bName);
+      if (bs != null && (best == null || bs > best)) best = bs;
+    }
+    return best;
+  }
+
+  function advanceDisplayNodeWatermark(dn, host, hostKey) {
+    if (!dn || !dn.name) return false;
+    const st = String(dn.state || "").toLowerCase();
+    if (st === "absent" || st === "stale") return false;
+
+    if (dn.seen_at != null && Number.isFinite(dn.seen_at)) {
+      if (dn.source === "agent") {
+        const key = "a:" + dn.name;
+        const prev = obsWatermarks.get(key);
+        if (prev == null || dn.seen_at > prev) {
+          obsWatermarks.set(key, dn.seen_at);
+          return true;
+        }
+        return false;
+      }
+      if (dn.source === "sampler") {
+        const prev = host ? maxSeenSamplerTs(host, hostKey) : obsWatermarks.get("ds:" + dn.name);
+        if (prev == null || dn.seen_at > prev) {
+          obsWatermarks.set("ds:" + dn.name, dn.seen_at);
+          return true;
+        }
+        return false;
+      }
+      const key = "d:" + (dn.source || "") + ":" + dn.name;
+      const prev = obsWatermarks.get(key);
+      if (prev == null || dn.seen_at > prev) {
+        obsWatermarks.set(key, dn.seen_at);
+        return true;
+      }
+      return false;
+    }
+
+    if (!("seen_at" in dn) && dn.source !== "none") {
+      // Legacy fallback when an older server omits seen_at altogether.
+      const prevAge = lastDisplayAges.get(dn.name);
+      const ageReset = dn.age != null && Number.isFinite(dn.age) && prevAge != null && dn.age < prevAge;
+      if (dn.age != null && Number.isFinite(dn.age)) {
+        lastDisplayAges.set(dn.name, dn.age);
+      }
+      const key = "legacy:" + dn.name;
+      const valKey = [dn.source, dn.state, dn.gpu, dn.cpu, dn.mem, dn.watts, dn.temp, dn.dec, dn.pre].join(",");
+      if (ageReset || obsWatermarks.get(key) !== valKey) {
+        obsWatermarks.set(key, valKey);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function recordClusterHistory(source, vals, hosts, dispNodes) {
+    const backends = (lastBackends && lastBackends.backends) || {};
+    let shouldPush = false;
+
+    if (source === "backends") {
+      if (backendsPollOk) {
+        // Track each backend's latest successful fetched_at monotonically and deduplicate
+        // against any fresher sampler timestamp already recorded via display for that host.
+        for (const [hostKey, h] of hosts.entries()) {
+          const dispName = (h.dn && h.dn.name) || hostKey;
+          const dispSamplerTs = dispName ? obsWatermarks.get("ds:" + dispName) : null;
+          for (const bName of h.backends) {
+            const b = backends[bName] || {};
+            if (b.ok === true && b.fetched_at != null && Number.isFinite(b.fetched_at)) {
+              const key = "b:" + bName;
+              const prev = obsWatermarks.get(key);
+              if (prev == null || b.fetched_at > prev) {
+                obsWatermarks.set(key, b.fetched_at);
+                if (dispSamplerTs == null || b.fetched_at > dispSamplerTs) {
+                  shouldPush = true;
+                }
+              }
+            }
+          }
+        }
+      }
+    } else if (source === "display") {
+      // Only consider display nodes that actually contribute to the aggregate.
+      if (hosts.size > 0) {
+        for (const [hostKey, h] of hosts.entries()) {
+          if (h.dn && advanceDisplayNodeWatermark(h.dn, h, hostKey)) {
+            shouldPush = true;
+          }
+        }
+      } else {
+        for (const dn of dispNodes) {
+          if (advanceDisplayNodeWatermark(dn, null, null)) {
+            shouldPush = true;
+          }
+        }
+      }
+    }
+
+    if (shouldPush) {
+      for (const [metric, v] of Object.entries(vals)) {
+        if (clusterHist[metric]) pushHist(clusterHist[metric], v);
+      }
+    }
+  }
+
+  function renderTelemetryStrip(source) {
+    const strip = document.getElementById("overview-telemetry-strip");
+    const kpisWrap = document.getElementById("overview-cluster-kpis");
+    if (!kpisWrap) return;
+
+    const hasDisplay = Boolean(lastDisplay && Array.isArray(lastDisplay.nodes));
+    if (strip) strip.classList.toggle("no-pixoticker", !hasDisplay);
+
+    const backends = (lastBackends && lastBackends.backends) || {};
+    const bNames = Object.keys(backends).sort();
+    const dispNodes = hasDisplay ? lastDisplay.nodes : [];
+
+    // Deduplicate host-level measurements/capacities by box so multiple backends on one host are never multiplied
+    const hosts = new Map();
+    let decSum = 0, decN = 0;
+    let preSum = 0, preN = 0;
+    let activeNodes = 0, prefillNodes = 0;
+    const countedDispDecHosts = new Set();
+
+    for (const name of bNames) {
+      const b = backends[name] || {};
+      const l = b.latest || {};
+      const liveSampler = Boolean(backendsPollOk && b.ok !== false);
+      const hostKey = b.box || name;
+      let h = hosts.get(hostKey);
+      if (!h) {
+        const dn = findDisplayNode(name, b.box);
+        h = {
+          dn,
+          backends: [],
+          gpu: dn && dn.gpu != null && Number.isFinite(dn.gpu) ? dn.gpu : null,
+          cpu: dn && dn.cpu != null && Number.isFinite(dn.cpu) ? dn.cpu : null,
+          watts: dn && dn.watts != null && Number.isFinite(dn.watts) ? dn.watts : null,
+          temp: dn && dn.temp != null && Number.isFinite(dn.temp) ? dn.temp : null,
+          dispMemPct: dn && dn.mem != null && Number.isFinite(dn.mem) ? dn.mem : null,
+          memUsed: 0,
+          hasMemUsed: false,
+          memCap: null,
+          cpuCores: null,
+          gpuCores: null,
+          chip: null,
+        };
+        hosts.set(hostKey, h);
+      }
+      h.backends.push(name);
+      if (liveSampler && h.gpu == null && l.gpu_pct != null && Number.isFinite(l.gpu_pct)) h.gpu = l.gpu_pct;
+      if (liveSampler && l.memory_gb != null && Number.isFinite(l.memory_gb)) {
+        h.memUsed += l.memory_gb;
+        h.hasMemUsed = true;
+      }
+      if (h.memCap == null && b.mem_total_gb != null && Number.isFinite(b.mem_total_gb) && b.mem_total_gb > 0) {
+        h.memCap = b.mem_total_gb;
+      }
+      if (h.cpuCores == null && b.cpu_cores) h.cpuCores = b.cpu_cores;
+      if (h.gpuCores == null && b.gpu_cores) h.gpuCores = b.gpu_cores;
+      if (h.chip == null && b.chip) h.chip = b.chip;
+
+      const dn = h.dn;
+      const isTpFollower = dn && dn.tp != null;
+      let decRate = liveSampler && l.decode_tps != null && Number.isFinite(l.decode_tps) ? l.decode_tps : null;
+      let preRate = liveSampler && l.prefill_tps != null && Number.isFinite(l.prefill_tps) ? l.prefill_tps : null;
+      if ((decRate == null || preRate == null) && dn && !countedDispDecHosts.has(hostKey)) {
+        countedDispDecHosts.add(hostKey);
+        if (decRate == null && dn.dec != null && Number.isFinite(dn.dec)) decRate = dn.dec;
+        if (preRate == null && dn.pre != null && Number.isFinite(dn.pre)) preRate = dn.pre;
+      }
+      if (!isTpFollower) {
+        if (decRate != null) { decSum += decRate; decN += 1; }
+        if (preRate != null) { preSum += preRate; preN += 1; }
+      }
+      const runningCount = liveSampler ? (l.running || 0) : 0;
+      const prefillCount = liveSampler ? (l.prefilling || 0) : 0;
+      if (runningCount > 0 || (decRate || 0) > 0.5) activeNodes += 1;
+      if (prefillCount > 0 || (preRate || 0) > 50) prefillNodes += 1;
+    }
+
+    let gpuSum = 0, gpuN = 0;
+    let cpuSum = 0, cpuN = 0;
+    let memMatchedUsed = 0, memMatchedCap = 0, memAnyUsed = 0;
+    let dispMemPctSum = 0, dispMemPctN = 0;
+    let wattsSum = 0, wattsN = 0, tempSum = 0, tempN = 0;
+    let cpuCoresTot = 0, gpuCoresTot = 0;
+    const chips = new Set();
+
+    if (hosts.size > 0) {
+      for (const h of hosts.values()) {
+        if (h.gpu != null) { gpuSum += h.gpu; gpuN += 1; }
+        if (h.cpu != null) { cpuSum += h.cpu; cpuN += 1; }
+        if (h.watts != null) { wattsSum += h.watts; wattsN += 1; }
+        if (h.temp != null) { tempSum += h.temp; tempN += 1; }
+        if (h.cpuCores) cpuCoresTot += h.cpuCores;
+        if (h.gpuCores) gpuCoresTot += h.gpuCores;
+        if (h.chip) chips.add(h.chip);
+        if (h.hasMemUsed) memAnyUsed += h.memUsed;
+        if (h.hasMemUsed && h.memCap != null) {
+          memMatchedUsed += h.memUsed;
+          memMatchedCap += h.memCap;
+        }
+      }
+    } else if (dispNodes.length) {
+      for (const dn of dispNodes) {
+        if (dn.gpu != null) { gpuSum += dn.gpu; gpuN += 1; }
+        if (dn.cpu != null) { cpuSum += dn.cpu; cpuN += 1; }
+        if (dn.mem != null) { dispMemPctSum += dn.mem; dispMemPctN += 1; }
+        if (dn.watts != null) { wattsSum += dn.watts; wattsN += 1; }
+        if (dn.temp != null) { tempSum += dn.temp; tempN += 1; }
+        if (!dn.tp && dn.dec != null && Number.isFinite(dn.dec)) { decSum += dn.dec; decN += 1; }
+        if (!dn.tp && dn.pre != null && Number.isFinite(dn.pre)) { preSum += dn.pre; preN += 1; }
+      }
+    }
+
+    const avgGpu = gpuN ? gpuSum / gpuN : null;
+    const avgCpu = cpuN ? cpuSum / cpuN : null;
+    // Match memory numerator & denominator strictly when backend hosts are present; only use display % in display-only mode
+    const avgMem = hosts.size > 0
+      ? (memMatchedCap > 0 ? Math.min(100, (100 * memMatchedUsed) / memMatchedCap) : null)
+      : (dispMemPctN > 0 ? dispMemPctSum / dispMemPctN : null);
+    const avgTemp = tempN ? tempSum / tempN : null;
+    const decTotal = decN > 0 ? decSum : null;
+    const preTotal = preN > 0 ? preSum : null;
+
+    if (source) {
+      recordClusterHistory(source, {
+        gpu: avgGpu,
+        cpu: avgCpu,
+        mem: avgMem,
+        watts: wattsN ? wattsSum : null,
+        dec: decTotal,
+        pre: preTotal,
+      }, hosts, dispNodes);
+    }
+
+    const hostCount = hosts.size || dispNodes.length;
+    const chipSub = chips.size === 1 ? hostCount + "× " + Array.from(chips)[0] : (hostCount ? hostCount + " nodes" : "—");
+    const coreSub = cpuCoresTot || gpuCoresTot ? (cpuCoresTot + "c / " + gpuCoresTot + "g") : (cpuN ? "host avg" : "agent off");
+    const memSub = memMatchedCap > 0
+      ? (Math.round(memMatchedUsed) + " / " + Math.round(memMatchedCap) + " GB")
+      : (memAnyUsed > 0 ? Math.round(memAnyUsed) + " GB" : "—");
+    const pwrSub = avgTemp != null ? ("avg " + avgTemp.toFixed(1) + "°C") : "agent off";
+
+    const specs = [
+      { label: "GPU", val: avgGpu != null ? Math.round(avgGpu) : "—", unit: avgGpu != null ? "%" : "", sub: chipSub, color: "#00c8ff", hist: clusterHist.gpu },
+      { label: "CPU", val: avgCpu != null ? Math.round(avgCpu) : "—", unit: avgCpu != null ? "%" : "", sub: coreSub, color: "#95adff", hist: clusterHist.cpu },
+      { label: "Memory", val: avgMem != null ? Math.round(avgMem) : "—", unit: avgMem != null ? "%" : "", sub: memSub, color: "#c77dff", hist: clusterHist.mem },
+      { label: "Power", val: wattsN ? Math.round(wattsSum) : "—", unit: wattsN ? "W" : "", sub: pwrSub, color: "#cfd6e0", hist: clusterHist.watts },
+      { label: "Decode", val: decTotal != null ? fmtRateCompact(decTotal) : "—", unit: decTotal != null ? "tok/s" : "", sub: decTotal != null ? activeNodes + " active" : "no sample", color: "#00e178", valColor: "#00e178", hist: clusterHist.dec },
+      { label: "Prefill", val: preTotal != null ? fmtRateCompact(preTotal) : "—", unit: preTotal != null ? "tok/s" : "", sub: preTotal != null ? (prefillNodes ? prefillNodes + " burst" : "quiet") : "no sample", color: "#ffbe28", valColor: "#ffbe28", hist: clusterHist.pre },
+    ];
+
+    const items = [];
+    const sparkDraws = [];
+    for (const s of specs) {
+      const c = el("canvas", { className: "ckpi-spark", width: "46", height: "15" });
+      sparkDraws.push([c, s.hist, s.color]);
+      items.push(
+        el("div", { className: "ckpi" }, [
+          el("span", { className: "ckpi-label" }, [
+            el("span", { className: "ckpi-dot", style: "background:" + s.color }),
+            s.label,
+          ]),
+          el("span", { className: "ckpi-val", style: s.valColor ? "color:" + s.valColor : null }, [
+            String(s.val),
+            s.unit ? el("span", { className: "unit", textContent: s.unit }) : null,
+          ]),
+          el("div", { className: "ckpi-spark-row" }, [
+            el("span", { className: "ckpi-sub", textContent: s.sub }),
+            c,
+          ]),
+        ])
+      );
+    }
+    kpisWrap.replaceChildren(...items);
+    if (activeTab === "overview") {
+      requestAnimationFrame(() => {
+        for (const [c, hist, color] of sparkDraws) drawMiniSpark(c, hist, color);
+      });
+    }
+
+    // Optional Pixoticker inline control strip (Carbon #6: pixel-art layout glyphs)
+    if (hasDisplay) {
+      const mirror = lastDisplay.mirror || {};
+      const mBtn = document.getElementById("overview-mirror-btn");
+      if (mBtn) {
+        const on = Boolean(mirror.enabled);
+        mBtn.classList.toggle("is-on", on);
+        mBtn.textContent = on ? "● Mirror" : "○ Off";
+        mBtn.dataset.enabled = on ? "1" : "0";
+      }
+      const layouts = Array.isArray(lastDisplay.layouts) && lastDisplay.layouts.length ? lastDisplay.layouts : DEFAULT_LAYOUTS;
+      const pinned = lastDisplay.layout || "auto";
+      const current = lastDisplay.current || layouts[0];
+      const modesWrap = document.getElementById("overview-pixo-modes");
+      if (modesWrap) {
+        const btns = [];
+        const autoB = el("button", {
+          type: "button",
+          className: "pixo-glyph-btn" + (pinned === "auto" ? " is-active" : ""),
+          title: "Auto rotate layouts",
+          dataset: { layout: "auto" },
+          textContent: "A",
+        });
+        btns.push(autoB);
+        const glyphDraws = [];
+        for (const lName of layouts) {
+          const isPinned = pinned === lName;
+          const isAutoCur = pinned === "auto" && current === lName;
+          const gc = el("canvas", { width: "12", height: "10" });
+          const glyphColor = isPinned ? "#070908" : isAutoCur ? "#00c8ff" : "#9ba59f";
+          glyphDraws.push([gc, lName, glyphColor]);
+          btns.push(
+            el("button", {
+              type: "button",
+              className: "pixo-glyph-btn" + (isPinned ? " is-active" : isAutoCur ? " is-current" : ""),
+              title: "Layout: " + lName + (isAutoCur ? " (auto active)" : ""),
+              dataset: { layout: lName },
+            }, gc)
+          );
+        }
+        modesWrap.replaceChildren(...btns);
+        requestAnimationFrame(() => {
+          for (const [gc, lName, glyphColor] of glyphDraws) drawLayoutGlyph(gc, lName, glyphColor);
+        });
+      }
+      const img = document.getElementById("overview-pixo-img");
+      if (img && activeTab === "overview") {
+        img.src = ROUTES.displayFrame + "?layout=" + encodeURIComponent(current) + "&t=" + frameTick;
+      }
+    }
+  }
+
+  function renderOverviewNodes() {
+    const wrap = document.getElementById("overview-nodes");
+    if (!wrap) return;
+
+    const groups = (lastStats && lastStats.groups) || {};
+    const backends = (lastBackends && lastBackends.backends) || {};
+    const names = Array.from(new Set([...Object.keys(groups), ...Object.keys(backends)])).sort();
+
+    // Exception-only header anomaly pill (Carbon #7: router health only, never sampler failures)
+    const anomalyEl = document.getElementById("header-anomaly");
+    if (anomalyEl) {
+      const downNames = names.filter((n) => {
+        const g = groups[n] || {};
+        return Boolean(g.down || g.state === "down");
+      });
+      if (downNames.length > 0) {
+        anomalyEl.textContent = (names.length - downNames.length) + "/" + names.length + " · " + downNames.join(", ") + " down";
+        anomalyEl.hidden = false;
+      } else {
+        anomalyEl.hidden = true;
+      }
+    }
+
+    if (!names.length) {
+      wrap.replaceChildren(el("div", { className: "panel empty-state", textContent: "No backends configured" }));
+      return;
+    }
+
+    // Compute max hardware capacities across nodes for segmented tier geometry (Carbon #3)
+    let maxGpuCores = 0;
+    let maxCpuCores = 0;
+    let maxMemGb = 0;
+    for (const n of names) {
+      const b = backends[n] || {};
+      if (b.gpu_cores && b.gpu_cores > maxGpuCores) maxGpuCores = b.gpu_cores;
+      if (b.cpu_cores && b.cpu_cores > maxCpuCores) maxCpuCores = b.cpu_cores;
+      if (b.mem_total_gb && b.mem_total_gb > maxMemGb) maxMemGb = b.mem_total_gb;
+    }
+
+    const cl = (lastStats && lastStats.cluster) || {};
+    const leader = cl.leader || (cl.switcher && cl.switcher.leader) || null;
+
+    const cards = [];
+    const draws = [];
+
+    for (const name of names) {
+      const g = groups[name] || {};
+      const b = backends[name] || {};
+      const l = b.latest || {};
+      const s = b.series || {};
+      const w5 = b.window_5m || {};
+      const boxName = b.box || g.box || name;
+      const dn = findDisplayNode(name, boxName);
+
+      const isDown = Boolean(g.down || g.state === "down");
+      const samplerDown = Boolean(!isDown && lastBackends && Object.prototype.hasOwnProperty.call(backends, name) && b.ok === false);
+      const liveSampler = Boolean(backendsPollOk && b.ok !== false);
+      const dec = dn && dn.dec != null ? dn.dec : (liveSampler ? l.decode_tps : null);
+      const pre = dn && dn.pre != null ? dn.pre : (liveSampler ? l.prefill_tps : null);
+      const running = liveSampler && l.running != null ? l.running : (g.inflight || 0);
+      const prefilling = liveSampler ? (l.prefilling || 0) : 0;
+      const isBurst = !isDown && (prefilling > 0 || (pre != null && pre > 100));
+      const isActive = !isDown && (running > 0 || isBurst || (dec != null && dec > 0.5));
+      const mood = isDown ? "down" : isBurst ? "burst" : isActive ? "busy" : "sleep";
+
+      const gpuPct = dn && dn.gpu != null ? dn.gpu : (liveSampler ? l.gpu_pct : null);
+      const cpuPct = dn && dn.cpu != null ? dn.cpu : null;
+      const memGb = liveSampler ? l.memory_gb : null;
+      const memTotal = b.mem_total_gb;
+      const memPct = dn && dn.mem != null ? dn.mem : (memGb != null && memTotal ? Math.min(100, (100 * memGb) / memTotal) : null);
+
+      const temp = dn && dn.temp != null ? dn.temp : null;
+      const watts = dn && dn.watts != null ? dn.watts : null;
+      const hitRate = w5.cache_hit_rate != null ? w5.cache_hit_rate : null;
+
+      // Compact silicon spec line (honoring user's explicit CPU/GPU core spec request!)
+      const specParts = [];
+      if (b.chip) specParts.push(b.chip);
+      if (b.cpu_cores || b.gpu_cores) {
+        specParts.push((b.cpu_cores ? b.cpu_cores + "c" : "?") + "/" + (b.gpu_cores ? b.gpu_cores + "g" : "?"));
+      }
+      if (memTotal) specParts.push(Math.round(memTotal) + "G");
+      const fullSpecTitle = [
+        b.chip || null,
+        b.cpu_cores ? b.cpu_cores + " CPU cores" : null,
+        b.gpu_cores ? b.gpu_cores + " GPU cores" : null,
+        memTotal ? Math.round(memTotal) + " GB unified" : null,
+        b.at || g.at || null,
+      ].filter(Boolean).join(" · ");
+
+      const segMax = 8;
+      const gpuSegs = maxGpuCores && b.gpu_cores ? Math.max(2, Math.round((b.gpu_cores / maxGpuCores) * segMax)) : segMax;
+      const cpuSegs = maxCpuCores && b.cpu_cores ? Math.max(2, Math.round((b.cpu_cores / maxCpuCores) * segMax)) : segMax;
+      const memSegs = maxMemGb && memTotal ? Math.max(2, Math.round((memTotal / maxMemGb) * segMax)) : segMax;
+
+      const faceCanvas = el("canvas", { className: "pixel-face-canvas", width: "38", height: "26" });
+      const sparkCanvas = el("canvas", { className: "node-spark-canvas", height: "40" });
+      const ringCanvas = el("canvas", { className: "ring-canvas", width: "14", height: "14" });
+      draws.push({ faceCanvas, mood, sparkCanvas, s, ringCanvas, hitRate });
+
+      // Client summary + state-encoded slot pips (Carbon #2)
+      const sessions = Array.isArray(b.sessions) ? b.sessions : [];
+      const stickyCount = g.sessions || sessions.length || 0;
+      const clientCounts = new Map();
+      for (const sess of sessions) {
+        const cn = sess.client || "";
+        if (cn) clientCounts.set(cn, (clientCounts.get(cn) || 0) + 1);
+      }
+      let clientLabel = "";
+      if (clientCounts.size > 0) {
+        clientLabel = Array.from(clientCounts.entries())
+          .map(([c, n]) => (n > 1 ? c + " ×" + n : c))
+          .slice(0, 2)
+          .join(", ");
+      } else if (isDown) {
+        clientLabel = g.last_error || b.note || "offline";
+      }
+
+      const pipCount = Math.max(4, Math.min(8, Math.max(running + prefilling, stickyCount)));
+      const pips = [];
+      let remPre = prefilling;
+      let remDec = Math.max(0, running - prefilling);
+      let remWarm = Math.max(0, stickyCount - running);
+      for (let p = 0; p < pipCount; p += 1) {
+        if (remPre > 0) { pips.push(el("span", { className: "pip pre", title: "Prefilling" })); remPre -= 1; }
+        else if (remDec > 0) { pips.push(el("span", { className: "pip dec", title: "Decoding" })); remDec -= 1; }
+        else if (remWarm > 0) { pips.push(el("span", { className: "pip warm", title: "Warm sticky prefix" })); remWarm -= 1; }
+        else { pips.push(el("span", { className: "pip", title: "Free slot" })); }
+      }
+
+      const tempCls = temp != null ? (temp >= 85 ? "temp-hot" : temp >= 70 ? "temp-warm" : "") : "";
+      const headBadges = [];
+      if (leader && String(leader) === name) {
+        headBadges.push(el("span", { className: "badge st-ok", textContent: "Leader" }));
+      }
+      if (isDown) {
+        headBadges.push(el("span", { className: "badge st-err", textContent: "DOWN" }));
+      } else if (samplerDown) {
+        headBadges.push(el("span", { className: "badge st-warn", title: b.note || "Metrics sampler unavailable", textContent: "metrics off" }));
+      }
+
+      const cardCls = "node-card" + (isDown ? " is-down" : !isActive ? " is-idle" : "");
+      cards.push(
+        el("article", { className: cardCls }, [
+          el("div", { className: "node-head", title: fullSpecTitle }, [
+            el("div", { className: "node-head-top" }, [
+              el("div", { className: "node-ident" }, [
+                el("span", { className: "node-tag", textContent: name }),
+                el("span", { className: "node-host", textContent: boxName }),
+              ]),
+              headBadges.length ? el("div", { className: "panel-pills" }, headBadges) : null,
+            ]),
+            specParts.length
+              ? el("div", { className: "node-spec", textContent: specParts.join(" · ") })
+              : el("div", { className: "node-spec", textContent: b.at || g.at || "—" }),
+          ]),
+
+          el("div", { className: "node-oled" }, [
+            el("div", { className: "oled-hero" }, [
+              el("div", { className: "oled-rates" }, [
+                el("div", { className: "rate-block" }, [
+                  el("span", { className: "rate-label dec", textContent: "Decode" }),
+                  el("span", { className: "rate-num" }, [
+                    isDown ? "OFF" : fmtRateCompact(dec),
+                    !isDown && dec != null ? el("span", { className: "rate-unit", textContent: "t/s" }) : null,
+                  ]),
+                ]),
+                el("div", { className: "rate-block" }, [
+                  el("span", { className: "rate-label pre", textContent: "Prefill" }),
+                  el("span", { className: "rate-num" }, [
+                    isDown ? "—" : fmtRateCompact(pre),
+                    !isDown && pre != null ? el("span", { className: "rate-unit", textContent: "t/s" }) : null,
+                  ]),
+                ]),
+              ]),
+              el("div", { className: "pixel-face-box " + mood, title: mood }, faceCanvas),
+            ]),
+
+            el("div", { className: "node-spark-wrap" }, sparkCanvas),
+
+            el("div", { className: "hw-bars" }, [
+              el("div", { className: "hw-row", title: "GPU utilization" }, [
+                el("span", { className: "hw-key gpu", textContent: "G" }),
+                buildSegmentedMeter(gpuPct, "#00c8ff", gpuSegs, segMax),
+                el("span", { className: "hw-val", textContent: gpuPct != null ? Math.round(gpuPct) + "%" : "—" }),
+              ]),
+              el("div", { className: "hw-row", title: "CPU utilization" }, [
+                el("span", { className: "hw-key cpu", textContent: "C" }),
+                buildSegmentedMeter(cpuPct, "#95adff", cpuSegs, segMax),
+                el("span", { className: "hw-val", textContent: cpuPct != null ? Math.round(cpuPct) + "%" : "—" }),
+              ]),
+              el("div", { className: "hw-row", title: "Unified memory" }, [
+                el("span", { className: "hw-key mem", textContent: "M" }),
+                buildSegmentedMeter(memPct, memPct != null && memPct > 90 ? "#ff6452" : "#c77dff", memSegs, segMax),
+                el("span", { className: "hw-val" }, [
+                  memPct != null ? Math.round(memPct) + "% " : "",
+                  el("span", { className: "dim", textContent: memGb != null ? Math.round(memGb) + "G" : "—" }),
+                ]),
+              ]),
+            ]),
+
+            el("div", { className: "oled-foot" }, [
+              el("div", { className: "oled-env" }, [
+                el("span", { className: tempCls, textContent: temp != null ? Math.round(temp) + "°C" : "—" }),
+                el("span", { textContent: watts != null ? Math.round(watts) + "W" : "—" }),
+              ]),
+              el("div", { className: "cache-ring-wrap", title: "5m prefix cache hit rate" }, [
+                ringCanvas,
+                el("span", { textContent: hitRate != null ? (hitRate * 100).toFixed(1) + "%" : "—" }),
+              ]),
+            ]),
+          ]),
+
+          el("div", { className: "node-chassis-foot" }, [
+            el("span", { className: "node-client" + (clientLabel ? "" : " is-empty"), textContent: clientLabel || "—" }),
+            el("div", { className: "slot-pips", title: running + " active · " + stickyCount + " sticky" }, pips),
+          ]),
+        ])
+      );
+    }
+
+    wrap.replaceChildren(...cards);
+    if (activeTab === "overview") {
+      requestAnimationFrame(() => {
+        for (const d of draws) {
+          drawPixelFace(d.faceCanvas, d.mood);
+          drawNodeSpark(d.sparkCanvas, d.s.decode_tps, d.s.gpu_pct, d.s.prefill_tps);
+          drawRing(d.ringCanvas, d.hitRate, "#00e178");
+        }
+      });
+    }
+  }
+
   function renderClusterStrip(d) {
     const card = document.getElementById("overview-cluster-card");
     if (!card) return;
@@ -510,6 +1507,7 @@
 
     const modeRaw = String(cl.mode || sw.mode || "tp1").toLowerCase();
     const modeLabel = modeRaw.toUpperCase();
+    const isTp4 = modeRaw === "tp4";
     const nVal = cl.N != null ? cl.N : (sw.N != null ? sw.N : (cl.n != null ? cl.n : sw.n));
     const swState = String(cl.state || sw.state || "idle");
     const leader = cl.leader != null ? cl.leader : sw.leader;
@@ -519,136 +1517,6 @@
     const aborts = numOr(sw.aborts != null ? sw.aborts : cl.aborts, 0);
     const transport = String(pf.transport || cl.transport || "auto");
 
-    const metaEl = document.getElementById("overview-cluster-meta");
-    if (metaEl) {
-      const parts = ["N=" + (nVal != null ? nVal : 0)];
-      if (leader) parts.push("leader " + String(leader));
-      if (sw.on != null) parts.push("switch " + (sw.on ? "on" : "off"));
-      metaEl.textContent = parts.join(" · ");
-    }
-
-    const badgesEl = document.getElementById("overview-cluster-badges");
-    if (badgesEl) {
-      badgesEl.replaceChildren(
-        el("span", { className: "badge " + clusterBadgeCls(modeRaw), textContent: modeLabel }),
-        el("span", { className: "badge " + clusterBadgeCls(swState), textContent: swState }),
-        el("span", { className: "badge " + clusterBadgeCls(transport), textContent: transport })
-      );
-    }
-
-    // Pane 1: TP Mode & Switcher
-    const admHolding = adm ? (adm.holding === true || adm.holding === "yes" || adm.holding === "true") : false;
-    const admText = adm
-      ? ("holding " + (admHolding ? (adm.down_draining ? "yes (draining)" : "yes") : "no") +
-        " · " + numOr(adm.waiters, 0) + " waiters · " + numOr(adm.recovery_waiters, 0) + " recovery")
-      : "—";
-    const swRows = [
-      kvRow("Mode / N", modeLabel + " (N=" + (nVal != null ? nVal : 0) + ")"),
-      kvRow("State", swState),
-      kvRow("Leader", leader ? String(leader) : "—"),
-      kvRow("Switches", "up " + switchesUp + " · down " + switchesDown + " · abort " + aborts),
-      kvRow("Admission Queue", admText),
-    ];
-    const swChildren = [
-      el("div", { className: "cluster-pane-head" }, [
-        el("span", { className: "cluster-pane-title", textContent: "TP Mode & Switcher" }),
-        el("span", { className: "badge " + clusterBadgeCls(modeRaw), textContent: modeLabel }),
-      ]),
-      el("div", { className: "cluster-kv-list" }, swRows),
-    ];
-    if (upBlocker) {
-      swChildren.push(el("div", { className: "cluster-blocker", textContent: "up_blocker: " + String(upBlocker) }));
-    }
-    const swPane = el("div", { className: "cluster-pane" }, swChildren);
-
-    // Pane 2: KV-Cache Transfers (TB5 RDMA / Relay)
-    const rdmaLinksRaw = pf.rdma_links != null ? pf.rdma_links : cl.rdma_links;
-    const rdmaLinks = Array.isArray(rdmaLinksRaw) ? rdmaLinksRaw.length : (rdmaLinksRaw != null ? numOr(rdmaLinksRaw, null) : null);
-    const rdmaCount = numOr(pf.rdma, 0);
-    const relayCount = numOr(pf.relay, 0);
-    const completedPf = numOr(pf.imported != null ? pf.imported : (pf.completed != null ? pf.completed : pf.total), rdmaCount + relayCount);
-    const fallbackPf = numOr(pf.fallback, 0);
-    const bytesPf = numOr(pf.bytes_total != null ? pf.bytes_total : pf.bytes, 0);
-    const activePf = numOr(pf.active != null ? pf.active : (pf.inflight != null ? pf.inflight : pf.in_flight), 0);
-    const failedPf = numOr(pf.failed != null ? pf.failed : pf.failures, 0);
-    const refusedPf = pf.refused != null ? numOr(pf.refused, 0) : (pf.refusals != null ? numOr(pf.refusals, 0) : null);
-
-    const lastTx = (pf.last && typeof pf.last === "object") ? pf.last
-      : (pf.last_transfer && typeof pf.last_transfer === "object") ? pf.last_transfer
-      : (Array.isArray(pf.recent) && pf.recent.length && typeof pf.recent[0] === "object" ? pf.recent[0] : null);
-
-    let lastRateStr = fmtThroughput(
-      pf.gb_per_s != null ? pf.gb_per_s : (lastTx && lastTx.gb_per_s),
-      pf.mb_per_s != null ? pf.mb_per_s : (lastTx && lastTx.mb_per_s),
-      pf.bytes_per_s != null ? pf.bytes_per_s : (pf.throughput_bps != null ? pf.throughput_bps : (lastTx && lastTx.bytes_per_s))
-    );
-    if (lastRateStr === "—" && lastTx && lastTx.bytes > 0) {
-      const ms = numOr(lastTx.total_ms != null ? lastTx.total_ms : (lastTx.stage_ms && lastTx.stage_ms.total), 0);
-      if (ms > 0) {
-        lastRateStr = fmtThroughput(null, null, (Number(lastTx.bytes) * 1000) / ms);
-      }
-    }
-
-    const pfChildren = [
-      el("div", { className: "cluster-pane-head" }, [
-        el("span", { className: "cluster-pane-title", textContent: "KV-Cache Transfers (TB5)" }),
-        el("span", { className: "badge " + clusterBadgeCls(transport), textContent: transport }),
-      ]),
-      el("div", { className: "cluster-kv-list" }, [
-        kvRow("Transport / Links", transport + (rdmaLinks != null ? " · " + rdmaLinks + " RDMA links" : "")),
-        kvRow("Completed", completedPf + " (rdma " + rdmaCount + " · relay " + relayCount + (fallbackPf ? " · fb " + fallbackPf : "") + ")"),
-        kvRow("Volume / Rate", fmtBytes(bytesPf) + " · " + lastRateStr),
-        kvRow("In-flight / Fail", activePf + " active · " + failedPf + " fail" + (refusedPf != null ? " · " + refusedPf + " refused" : "")),
-      ]),
-    ];
-    if (lastTx) {
-      const route = (lastTx.src || "?") + "→" + (lastTx.dst || "?");
-      const txParts = ["last: " + route];
-      if (lastTx.transport) txParts.push(String(lastTx.transport));
-      if (lastTx.bytes != null) txParts.push(fmtBytes(numOr(lastTx.bytes, 0)));
-      const txRate = fmtThroughput(lastTx.gb_per_s, lastTx.mb_per_s, lastTx.bytes_per_s);
-      if (txRate !== "—") txParts.push(txRate);
-      if (lastTx.stage_ms != null && typeof lastTx.stage_ms === "object") {
-        const totalMs = lastTx.stage_ms.total != null ? lastTx.stage_ms.total : lastTx.total_ms;
-        const stageBits = [];
-        if (lastTx.stage_ms.offer != null && Number.isFinite(Number(lastTx.stage_ms.offer))) {
-          stageBits.push("off " + fmtMs(Number(lastTx.stage_ms.offer)));
-        }
-        if (lastTx.stage_ms.transfer != null && Number.isFinite(Number(lastTx.stage_ms.transfer))) {
-          stageBits.push("xfer " + fmtMs(Number(lastTx.stage_ms.transfer)));
-        }
-        if (lastTx.stage_ms.attach != null && Number.isFinite(Number(lastTx.stage_ms.attach))) {
-          stageBits.push("att " + fmtMs(Number(lastTx.stage_ms.attach)));
-        }
-        if (totalMs != null && Number.isFinite(Number(totalMs))) {
-          txParts.push(fmtMs(Number(totalMs)) + (stageBits.length ? " (" + stageBits.join("/") + ")" : ""));
-        } else if (stageBits.length) {
-          txParts.push(stageBits.join("/"));
-        }
-      } else if (lastTx.stage_ms != null && Number.isFinite(Number(lastTx.stage_ms))) {
-        txParts.push(fmtMs(Number(lastTx.stage_ms)));
-      } else if (lastTx.total_ms != null && Number.isFinite(Number(lastTx.total_ms))) {
-        txParts.push(fmtMs(Number(lastTx.total_ms)));
-      }
-      if (lastTx.outcome) txParts.push(String(lastTx.outcome));
-      pfChildren.push(el("div", { className: "cluster-detail", textContent: txParts.join(" · ") }));
-    } else if (pf.failed_by_stage && typeof pf.failed_by_stage === "object") {
-      const stageEntries = Object.entries(pf.failed_by_stage).filter(([, v]) => numOr(v, 0) > 0);
-      if (stageEntries.length) {
-        pfChildren.push(el("div", {
-          className: "cluster-detail",
-          textContent: "failed stages: " + stageEntries.map(([k, v]) => k + "=" + v).join(", "),
-        }));
-      }
-    }
-    const pfPane = el("div", { className: "cluster-pane" }, pfChildren);
-
-    // Pane 3: Mover & Watchdog
-    const mvActive = numOr(mv.active != null ? mv.active : mv.queued, 0);
-    const mvCompleted = numOr(mv.moved != null ? mv.moved : mv.completed, 0);
-    const mvParked = numOr(mv.parked, 0);
-    const mvEvac = numOr(mv.evacuations, 0);
-    const mvFail = sumObjCounts(mv.failed) + numOr(mv.dropped, 0);
     const wdStalled = numOr(wd.stalled != null ? wd.stalled : (wd.stalls != null ? wd.stalls : wd.stall_count), 0);
     const wdRestarted = numOr(
       wd.restarted != null ? wd.restarted
@@ -656,27 +1524,178 @@
           : (wd.restarts_ordered != null ? wd.restarts_ordered : sw.restarts_ordered)),
       0
     );
-    const layBoxes = collectLayoutBoxes(lay);
-    const borrowedStr = layBoxes.borrowed.length ? layBoxes.borrowed.join(", ") : "none";
-    const drainingStr = layBoxes.draining.length ? layBoxes.draining.join(", ") : "none";
-    const wdStatus = wdStalled > 0 ? "stalled" : (mv.enabled === false && wd.enabled === false ? "disabled" : "ok");
 
-    const mvPane = el("div", { className: "cluster-pane" }, [
-      el("div", { className: "cluster-pane-head" }, [
-        el("span", { className: "cluster-pane-title", textContent: "Mover & Watchdog" }),
-        el("span", { className: "badge " + clusterBadgeCls(wdStatus), textContent: wdStatus }),
+    const wdDot = document.getElementById("overview-wd-dot");
+    if (wdDot) {
+      wdDot.className = "wd-dot" + (wdStalled > 0 ? " is-err" : (mv.enabled === false && wd.enabled === false ? " is-warn" : ""));
+      wdDot.title = "Watchdog: " + wdStalled + " stalled · " + wdRestarted + " restarted";
+    }
+
+    const metaEl = document.getElementById("overview-cluster-meta");
+    if (metaEl) {
+      const parts = ["N=" + (nVal != null ? nVal : 0)];
+      if (leader) parts.push("leader " + String(leader));
+      metaEl.textContent = parts.join(" · ");
+    }
+
+    const badgesEl = document.getElementById("overview-cluster-badges");
+    if (badgesEl) {
+      const bList = [
+        el("span", { className: "badge " + clusterBadgeCls(modeRaw), textContent: modeLabel }),
+      ];
+      if (swState !== "idle" && swState !== "ok") {
+        bList.push(el("span", { className: "badge " + clusterBadgeCls(swState), textContent: swState }));
+      }
+      if (wdStalled > 0) {
+        bList.push(el("span", { className: "badge st-err", textContent: wdStalled + " stalled" }));
+      }
+      badgesEl.replaceChildren(...bList);
+    }
+
+    const admHolding = adm ? (adm.holding === true || adm.holding === "yes" || adm.holding === "true") : false;
+    const admText = adm
+      ? ("Admission Queue: holding " + (admHolding ? (adm.down_draining ? "yes (draining)" : "yes") : "no") +
+        " · " + numOr(adm.waiters, 0) + " waiters · " + numOr(adm.recovery_waiters, 0) + " recovery")
+      : "Admission Queue: —";
+
+    const rdmaLinksRaw = pf.rdma_links != null ? pf.rdma_links : cl.rdma_links;
+    const rdmaLinks = Array.isArray(rdmaLinksRaw) ? rdmaLinksRaw.length : (rdmaLinksRaw != null ? numOr(rdmaLinksRaw, null) : null);
+    const rdmaCount = numOr(pf.rdma, 0);
+    const relayCount = numOr(pf.relay, 0);
+    const fallbackPf = numOr(pf.fallback, 0);
+    const bytesPf = numOr(pf.bytes_total != null ? pf.bytes_total : pf.bytes, 0);
+    const activePf = numOr(pf.active != null ? pf.active : (pf.inflight != null ? pf.inflight : pf.in_flight), 0);
+    const failedPf = numOr(pf.failed != null ? pf.failed : pf.failures, 0);
+    const lastTx = (pf.last && typeof pf.last === "object") ? pf.last
+      : (pf.last_transfer && typeof pf.last_transfer === "object") ? pf.last_transfer
+      : (Array.isArray(pf.recent) && pf.recent.length && typeof pf.recent[0] === "object" ? pf.recent[0] : null);
+
+    const avgRateStr = fmtThroughput(pf.gb_per_s, pf.mb_per_s, pf.bytes_per_s != null ? pf.bytes_per_s : pf.throughput_bps);
+
+    // Build proportional 3-segment phase bar for last KV transfer (Carbon #4)
+    let phaseNodes = [];
+    if (lastTx) {
+      const route = (lastTx.src || "?") + "→" + (lastTx.dst || "?");
+      const txRate = fmtThroughput(lastTx.gb_per_s, lastTx.mb_per_s, lastTx.bytes_per_s);
+      const txBytes = lastTx.bytes != null ? fmtBytes(numOr(lastTx.bytes, 0)) : "";
+      let offMs = null, xferMs = null, attMs = null, totalMs = null;
+      if (lastTx.stage_ms && typeof lastTx.stage_ms === "object") {
+        offMs = numOr(lastTx.stage_ms.offer, null);
+        xferMs = numOr(lastTx.stage_ms.transfer, null);
+        attMs = numOr(lastTx.stage_ms.attach, null);
+        totalMs = numOr(lastTx.stage_ms.total != null ? lastTx.stage_ms.total : lastTx.total_ms, null);
+      } else {
+        totalMs = numOr(lastTx.stage_ms != null ? lastTx.stage_ms : lastTx.total_ms, null);
+      }
+      const sumStages = (offMs || 0) + (xferMs || 0) + (attMs || 0);
+      const wOff = sumStages > 0 ? Math.max(4, ((offMs || 0) / sumStages) * 100) : 8;
+      const wAtt = sumStages > 0 ? Math.max(4, ((attMs || 0) / sumStages) * 100) : 8;
+      const wXfer = Math.max(10, 100 - wOff - wAtt);
+
+      const stageStr = (offMs != null || xferMs != null || attMs != null)
+        ? ("off " + fmtMs(offMs) + "/xfer " + fmtMs(xferMs) + "/att " + fmtMs(attMs))
+        : "";
+      const summaryLine = [route, txBytes, txRate !== "—" ? txRate : null, totalMs != null ? fmtMs(totalMs) : null, lastTx.outcome || null].filter(Boolean).join(" · ");
+
+      phaseNodes = [
+        el("div", { className: "phase-block", title: stageStr }, [
+          el("div", { className: "micro-head" }, [
+            el("span", { textContent: "Last KV" }),
+            el("strong", { textContent: summaryLine, title: summaryLine }),
+          ]),
+          el("div", { className: "seg-bar" }, [
+            el("div", { className: "seg-part", style: "width:" + wOff.toFixed(1) + "%;background:#ffbe28", title: "offer " + fmtMs(offMs) }),
+            el("div", { className: "seg-part", style: "width:" + wXfer.toFixed(1) + "%;background:#00c8ff", title: "transfer " + fmtMs(xferMs) }),
+            el("div", { className: "seg-part", style: "width:" + wAtt.toFixed(1) + "%;background:#00e178", title: "attach " + fmtMs(attMs) }),
+          ]),
+          stageStr ? el("div", { className: "cluster-inline-stats" }, [el("span", { textContent: stageStr })]) : null,
+        ]),
+      ];
+    }
+
+    const mvActive = numOr(mv.active != null ? mv.active : mv.queued, 0);
+    const mvCompleted = numOr(mv.moved != null ? mv.moved : mv.completed, 0);
+    const mvEvac = numOr(mv.evacuations, 0);
+    const layBoxes = collectLayoutBoxes(lay);
+    const borrowedSet = new Set(layBoxes.borrowed);
+    const drainingSet = new Set(layBoxes.draining);
+
+    const totalTx = rdmaCount + relayCount;
+    const rdmaPct = totalTx > 0 ? Math.round((rdmaCount / totalTx) * 100) : 100;
+
+    const meshCanvas = el("canvas", { className: "mesh-canvas", height: "170" });
+    const groupsObj = (d && d.groups) || {};
+    const nodeNames = Object.keys(groupsObj).sort();
+    const boxToNode = new Map();
+    for (const nm of nodeNames) {
+      boxToNode.set(nm, nm);
+      const bx = groupsObj[nm] && groupsObj[nm].box;
+      if (bx) boxToNode.set(String(bx), nm);
+    }
+    const rawPairs = Array.isArray(cl.rdma_pairs)
+      ? cl.rdma_pairs
+      : (Array.isArray(rdmaLinksRaw) ? rdmaLinksRaw : null);
+    let resolvedEdges = null;
+    if (rawPairs) {
+      resolvedEdges = [];
+      for (const item of rawPairs) {
+        let a = null, b = null;
+        if (Array.isArray(item) && item.length >= 2) {
+          a = boxToNode.get(String(item[0])) || String(item[0]);
+          b = boxToNode.get(String(item[1])) || String(item[1]);
+        } else if (item && typeof item === "object" && item.a && item.b) {
+          a = boxToNode.get(String(item.a)) || String(item.a);
+          b = boxToNode.get(String(item.b)) || String(item.b);
+        }
+        if (a && b) resolvedEdges.push([a, b]);
+      }
+    }
+
+    // Hardware TP1 <-> TP4 rocker + proportional phase bar + quiet inline summary (Carbon #4)
+    const controlsCol = el("div", { className: "mesh-controls" }, [
+      el("div", { className: "tp-rocker-wrap" }, [
+        el("div", { className: "tp-rocker" }, [
+          el("span", { className: "tp-side" + (!isTp4 ? " is-on" : ""), textContent: "TP1 ×" + (nodeNames.length || 4) }),
+          el("div", { className: "tp-track" }, el("div", { className: "tp-knob" + (isTp4 ? " is-tp4" : "") })),
+          el("span", { className: "tp-side" + (isTp4 ? " is-on" : ""), textContent: "TP4 ×1" }),
+        ]),
+        el("div", { className: "tp-meta-line" }, [
+          el("span", { textContent: "up " + switchesUp + " · down " + switchesDown + " · abort " + aborts }),
+          el("span", { textContent: admText }),
+        ]),
+        upBlocker ? el("div", { className: "cluster-blocker", textContent: String(upBlocker) }) : null,
       ]),
-      el("div", { className: "cluster-kv-list" }, [
-        kvRow("Mover (act / done)", mvActive + " active · " + mvCompleted + " moved" + (mvParked ? " · " + mvParked + " parked" : "")),
-        kvRow("Evac / Failures", mvEvac + " evac · " + mvFail + " fail"),
-        kvRow("Watchdog", wdStalled + " stalled · " + wdRestarted + " restarted"),
-        kvRow("Borrowed / Draining", borrowedStr + " / " + drainingStr),
+      ...phaseNodes,
+      el("div", { className: "cluster-inline-stats" }, [
+        el("span", {
+          textContent:
+            (rdmaLinks != null ? rdmaLinks + " RDMA links · " : "") +
+            rdmaPct + "% (" + "rdma " + rdmaCount + " · relay " + relayCount + (fallbackPf ? " · fb " + fallbackPf : "") + ")" +
+            (bytesPf > 0 ? " · " + fmtBytes(bytesPf) : "") +
+            (avgRateStr !== "—" ? " · " + avgRateStr : "") +
+            (activePf ? " · " + activePf + " active" : ""),
+        }),
+        el("span", {
+          textContent:
+            mvActive + " queued · " + mvCompleted + " moved" +
+            (mvEvac ? " · " + mvEvac + " evac" : "") +
+            " · " + wdStalled + " stalled · " + wdRestarted + " restarted" +
+            (failedPf ? " · " + failedPf + " fail" : ""),
+        }),
       ]),
     ]);
 
     const bodyEl = document.getElementById("overview-cluster-body");
     if (bodyEl) {
-      bodyEl.replaceChildren(swPane, pfPane, mvPane);
+      bodyEl.replaceChildren(
+        el("div", { className: "mesh-split" }, [
+          el("div", { className: "mesh-stage" }, meshCanvas),
+          controlsCol,
+        ])
+      );
+      if (activeTab === "overview") {
+        requestAnimationFrame(() => drawMeshCanvas(meshCanvas, nodeNames, leader, lastTx, borrowedSet, drainingSet, isTp4, resolvedEdges, rdmaLinks));
+      }
     }
 
     const footEl = document.getElementById("overview-cluster-foot");
@@ -686,14 +1705,14 @@
       if (boxEntries.length) {
         const boxSummaries = boxEntries.map(([name, info]) => {
           const b = info && typeof info === "object" ? info : {};
-          const m = b.mode || "?";
-          const s = b.state || (b.poll_ok === false ? "unreachable" : "?");
-          return name + ": " + m + "/" + s;
+          return name + ": " + (b.mode || "?") + "/" + (b.state || (b.poll_ok === false ? "unreachable" : "?"));
         });
-        footEl.replaceChildren(
-          el("span", { textContent: "Boxes: " + boxSummaries.join(" · ") }),
-          el("span", { textContent: "Borrowed: " + borrowedStr + " · Draining: " + drainingStr })
-        );
+        const extra = [];
+        if (layBoxes.borrowed.length) extra.push("Borrowed: " + layBoxes.borrowed.join(", "));
+        if (layBoxes.draining.length) extra.push("Draining: " + layBoxes.draining.join(", "));
+        const footNodes = [el("span", { textContent: boxSummaries.join(" · ") })];
+        if (extra.length) footNodes.push(el("span", { textContent: extra.join(" · ") }));
+        footEl.replaceChildren(...footNodes);
         footEl.hidden = false;
       } else {
         footEl.replaceChildren();
@@ -702,131 +1721,301 @@
     }
   }
 
+  function renderWhiskers(wins) {
+    const wrap = document.getElementById("overview-whiskers");
+    if (!wrap) return;
+
+    const labels = ["1m", "5m", "1h"];
+    let maxMs = 200;
+    for (const k of labels) {
+      const t = (wins[k] || {}).ttfb_ms || {};
+      for (const v of [t.p50, t.p90, t.p99]) {
+        if (v != null && Number.isFinite(v) && v > maxMs) maxMs = v;
+      }
+    }
+    const scaleMax = maxMs <= 200 ? 200 : maxMs <= 500 ? 500 : Math.ceil(maxMs / 250) * 250;
+    const ticks = scaleMax === 200 ? [50, 100, 200] : [Math.round(scaleMax * 0.25), Math.round(scaleMax * 0.5), scaleMax];
+
+    const nodes = [
+      el("div", { className: "whisker-axis-row" }, [
+        el("span", { textContent: "TTFB" }),
+        el("div", { className: "whisker-axis-ticks" }, ticks.map((t) => {
+          const pct = Math.min(98, (t / scaleMax) * 100);
+          return el("span", { className: "whisker-tick-label", style: "left:" + pct.toFixed(1) + "%", textContent: fmtMs(t) });
+        })),
+        el("span", { style: "text-align:right", textContent: "p90" }),
+      ]),
+    ];
+
+    for (const k of labels) {
+      const w = wins[k] || {};
+      const t = w.ttfb_ms || {};
+      const p50 = t.p50 != null && Number.isFinite(t.p50) ? t.p50 : null;
+      const p90 = t.p90 != null && Number.isFinite(t.p90) ? t.p90 : null;
+      const p99 = t.p99 != null && Number.isFinite(t.p99) ? t.p99 : null;
+      const tip = k + ": " + (w.requests || 0) + " req · p50 " + fmtMs(p50) + " · p90 " + fmtMs(p90) + " · p99 " + fmtMs(p99);
+
+      const trackChildren = ticks.map((tk) =>
+        el("span", { className: "w-grid-tick", style: "left:" + ((tk / scaleMax) * 100).toFixed(1) + "%" })
+      );
+      if (p50 != null && (p99 != null || p90 != null)) {
+        const leftPct = Math.min(98, (p50 / scaleMax) * 100);
+        const rightVal = p99 != null ? p99 : p90;
+        const widthPct = Math.max(1, Math.min(99 - leftPct, ((rightVal - p50) / scaleMax) * 100));
+        trackChildren.push(el("span", { className: "w-range", style: "left:" + leftPct.toFixed(1) + "%;width:" + widthPct.toFixed(1) + "%" }));
+      }
+      if (p50 != null) trackChildren.push(el("span", { className: "w-p50", style: "left:" + Math.min(97, (p50 / scaleMax) * 100).toFixed(1) + "%" }));
+      if (p90 != null) trackChildren.push(el("span", { className: "w-p90", style: "left:" + Math.min(97, (p90 / scaleMax) * 100).toFixed(1) + "%" }));
+      if (p99 != null) trackChildren.push(el("span", { className: "w-p99", style: "left:" + Math.min(98, (p99 / scaleMax) * 100).toFixed(1) + "%" }));
+
+      nodes.push(
+        el("div", { className: "whisker-row", title: tip }, [
+          el("span", { className: "w-win", textContent: k }),
+          el("div", { className: "w-track" }, trackChildren),
+          el("span", { className: "w-p90-val", textContent: fmtMs(p90) }),
+        ])
+      );
+    }
+
+    wrap.replaceChildren(...nodes);
+  }
+
   function renderOverview(d) {
     lastStats = d;
     const title = d.title || "mlx-router";
     document.title = title;
     const h1 = document.getElementById("router-title");
     if (h1) h1.textContent = title;
+    const sub = document.getElementById("router-sub");
+    if (sub) sub.hidden = title.toLowerCase() === "mlx-router";
     const meta = document.getElementById("header-meta");
     if (meta) {
-      meta.textContent = "Uptime " + fmtDur(d.uptime_s) + " · Updated " + new Date().toLocaleTimeString();
+      meta.textContent = "Up " + fmtDur(d.uptime_s);
     }
 
     const t = d.total || {};
     const wins = t.windows || {};
-    const w1 = wins["1m"] || {};
-    const w5 = wins["5m"] || {};
-    const w1h = wins["1h"] || {};
-
-    const kpis = document.getElementById("overview-kpis");
-    if (kpis) {
-      kpis.replaceChildren(
-        makeTile("Inflight", String(t.inflight != null ? t.inflight : 0), "routed " + (t.routed || 0)),
-        makeTile("Req (1m / 5m / 1h)", String(w1.requests || 0), "5m " + (w5.requests || 0) + " · 1h " + (w1h.requests || 0)),
-        makeTile("Error Rate (1m)", fmtErrRate(w1), (w1.errors || 0) + " err · 1h " + fmtErrRate(w1h)),
-        makeTile("TTFB p50 / p90 (1m)", fmtPair(w1.ttfb_ms), "5m " + fmtPair(w5.ttfb_ms)),
-        makeTile("Sessions / Keys", String(d.sessions || 0), (d.keys || 0) + " sticky keys"),
-        makeTile("Traffic Out / In", fmtBytes(t.bytes_out || 0), "in " + fmtBytes(t.bytes_in || 0))
-      );
-    }
-
-    renderClusterStrip(d);
-
-    const winTbl = document.getElementById("overview-windows-table");
-    if (winTbl) {
-      const winRows = ["1m", "5m", "1h"].map((label) => {
-        const w = wins[label] || {};
-        return el("tr", null, [
-          el("td", { textContent: label }),
-          el("td", { textContent: String(w.requests || 0) }),
-          el("td", { textContent: String(w.errors || 0) }),
-          el("td", { textContent: fmtErrRate(w) }),
-          el("td", { textContent: fmtMs(w.ttfb_ms && w.ttfb_ms.p50) }),
-          el("td", { textContent: fmtMs(w.ttfb_ms && w.ttfb_ms.p90) }),
-          el("td", { textContent: fmtMs(w.ttfb_ms && w.ttfb_ms.p99) }),
-          el("td", { textContent: fmtMs(w.duration_ms && w.duration_ms.p50) }),
-          el("td", { textContent: fmtMs(w.duration_ms && w.duration_ms.p90) }),
-          el("td", { textContent: fmtBytes(w.bytes_in || 0) }),
-          el("td", { textContent: fmtBytes(w.bytes_out || 0) }),
-        ]);
-      });
-      buildTable(
-        winTbl,
-        ["Window", "Requests", "Errors", "Error Rate", "TTFB p50", "TTFB p90", "TTFB p99", "Dur p50", "Dur p90", "Bytes In", "Bytes Out"],
-        winRows,
-        "No window metrics"
-      );
-    }
-
     const series = t.series_1h || {};
     const reqSum = (series.requests || []).reduce((a, b) => a + (b || 0), 0);
     const errSum = (series.errors || []).reduce((a, b) => a + (b || 0), 0);
     const peak = Math.max(0, ...(series.requests || [0]));
+    const errPct = reqSum > 0 ? ((errSum / reqSum) * 100).toFixed(1) + "%" : "0.0%";
+
+    // Carbon #5: Compact directional summary line
     const sMeta = document.getElementById("overview-series-meta");
     if (sMeta) {
-      sMeta.textContent = "1h total: " + reqSum + " req · " + errSum + " err · peak " + peak + " req per min";
+      sMeta.textContent =
+        reqSum + " req (↑" + peak + "/m) · " +
+        errSum + " err (" + errPct + ") · " +
+        "↑" + fmtBytes(t.bytes_out || 0) + " ↓" + fmtBytes(t.bytes_in || 0);
     }
+
     if (activeTab === "overview") {
-      drawSeriesBars(document.getElementById("overview-cluster-canvas"), series, 110);
+      drawSeriesBars(document.getElementById("overview-cluster-canvas"), series, 140);
     }
 
-    const groupsWrap = document.getElementById("overview-groups");
-    if (groupsWrap) {
-      const names = Object.keys(d.groups || {}).sort();
-      const cards = [];
-      for (const name of names) {
-        const g = d.groups[name] || {};
-        const gw = g.windows || {};
-        const gw1 = gw["1m"] || {};
-        const gw5 = gw["5m"] || {};
-        const gw60 = gw["1h"] || {};
-        const st = g.state || (g.down ? "down" : "serving");
-        const stCls = st === "serving" ? "st-serving" : st === "down" ? "st-down" : "st-warn";
+    renderWhiskers(wins);
+    renderClusterStrip(d);
+    renderOverviewNodes();
+    renderTelemetryStrip(null);
+  }
 
-        const canvas = el("canvas", { className: "spark-canvas", height: "64" });
-        canvas.dataset.groupSeries = name;
+  function renderOverviewRequests(d) {
+    const wrap = document.getElementById("overview-req-stream");
+    const pillsEl = document.getElementById("overview-req-pills");
+    const countEl = document.getElementById("overview-req-count");
+    if (!wrap) return;
 
-        const card = el("section", { className: "card" }, [
-          el("div", { className: "card-head" }, [
-            el("div", null, [
-              el("div", { className: "card-title", textContent: name + (g.box ? " · " + g.box : "") }),
-              el("div", { className: "card-sub mono", textContent: g.at || "—" }),
-              g.last_error ? el("div", { className: "card-sub mono st-err", textContent: g.last_error }) : null,
-            ]),
-            el("span", { className: "badge " + stCls, textContent: st }),
+    const inflight = d.inflight || [];
+    const recent = d.recent || [];
+    const direct = d.direct || {};
+
+    if (pillsEl) {
+      const pills = [];
+      if (inflight.length > 0) {
+        pills.push(el("span", { className: "badge st-ok", textContent: "● " + inflight.length + " streaming" }));
+      }
+      const routed = lastStats && lastStats.total ? lastStats.total.routed : null;
+      if (routed != null) {
+        pills.push(el("span", { className: "badge", textContent: routed + " routed" }));
+      }
+      pillsEl.replaceChildren(...pills);
+    }
+
+    const rows = [];
+
+    // Actively streaming rows keep 1-line prompt snippet (Carbon #1)
+    for (const r of inflight.slice(0, 4)) {
+      const pathStr = String(r.path || "");
+      const isAnth = pathStr.indexOf("messages") !== -1;
+      const client = [r.ua, r.client].filter(Boolean)[0] || "client";
+      const pct = Math.min(92, 18 + Math.round((r.age_s || 0) * 8));
+      rows.push(
+        el("div", { className: "trace-row is-live" }, [
+          el("div", { className: "trace-line" }, [
+            el("span", { className: "trace-node", textContent: r.group || "…" }),
+            el("span", { className: "trace-proto", title: (r.method || "POST") + " " + pathStr, textContent: isAnth ? "A" : "◎" }),
+            el("span", { className: "trace-client", title: client, textContent: client }),
+            sessionChip(r.key),
+            el("div", { className: "trace-bar" }, el("div", { className: "tb-live", style: "width:" + pct + "%" })),
+            el("span", { className: "trace-toks", style: "color:var(--led-decode)", textContent: "◐ " + fmtDur(r.age_s) }),
+            el("span", { className: "trace-lat", textContent: "" }),
           ]),
-          el("div", { className: "group-metrics" }, [
-            makeCell("Inflight / Routed", (g.inflight || 0) + " / " + (g.routed || 0), "sessions " + (g.sessions || 0)),
-            makeCell("Req (1m / 5m / 1h)", String(gw1.requests || 0), "5m " + (gw5.requests || 0) + " · 1h " + (gw60.requests || 0)),
-            makeCell("Errors (1m)", fmtErrRate(gw1), (gw1.errors || 0) + " err · 1h " + (gw60.errors || 0)),
-            makeCell("TTFB p50 / p90", fmtPair(gw1.ttfb_ms), "dur " + fmtPair(gw1.duration_ms)),
-          ]),
-          canvas,
-          el("div", { className: "card-foot" }, [
-            el("span", {
-              textContent:
-                "2xx " + (g.s2xx || 0) +
-                " · 4xx " + (g.s4xx || 0) +
-                " · 5xx " + (g.s5xx || 0) +
-                " · fail " + (g.failed || 0) +
-                " · cut " + (g.cut || 0) +
-                " · refused " + (g.refused || 0),
-            }),
-            el("span", {
-              textContent: "in " + fmtBytes(g.bytes_in || 0) + " · out " + fmtBytes(g.bytes_out || 0),
-            }),
-          ]),
+          r.prompt_tail ? el("div", { className: "trace-tail", textContent: String(r.prompt_tail).replace(/\s+/g, " ").trim() }) : null,
+        ])
+      );
+    }
+
+    // Index existing overview rows by stable key so unchanged completed rows keep their live DOM nodes and text selection
+    const existingByKey = new Map();
+    const curChildren = wrap.children || [];
+    for (let i = 0; i < curChildren.length; i += 1) {
+      const ch = curChildren[i];
+      if (ch && ch.dataset && ch.dataset.rowKey) {
+        existingByKey.set(ch.dataset.rowKey, ch);
+      }
+    }
+
+    // Completed rows collapsed into 1-line trace strips (Carbon #1 + #7 exception-only badging)
+    const maxRecent = Math.max(5, 10 - inflight.length);
+    const seenOvTails = new Set();
+    for (const r of recent.slice(0, maxRecent)) {
+      const pathStr = String(r.path || "");
+      const rowKey = "rec:" + String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"));
+      const rowSig = [
+        r.group || "",
+        r.status || "",
+        r.error ? 1 : 0,
+        r.prompt_tokens || 0,
+        r.cached_tokens || 0,
+        r.completion_tokens || 0,
+        r.ttfb_ms || "",
+        r.dur_ms || "",
+        r.moved_from || "",
+        r.prompt_tail || "",
+      ].join("|");
+      const tailKey = "ov:" + String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"));
+      if (r.prompt_tail) seenOvTails.add(tailKey);
+
+      const prevRow = existingByKey.get(rowKey);
+      if (prevRow && prevRow.dataset && prevRow.dataset.rowSig === rowSig) {
+        existingByKey.delete(rowKey);
+        rows.push(prevRow);
+        continue;
+      }
+
+      const isAnth = pathStr.indexOf("messages") !== -1;
+      const client = [r.ua, r.client].filter(Boolean)[0] || "client";
+      const prompt = r.prompt_tokens || 0;
+      const cached = r.cached_tokens || 0;
+      const comp = r.completion_tokens || 0;
+      const total = Math.max(1, prompt + comp);
+      const wHit = (Math.min(cached, prompt) / total) * 100;
+      const wPre = (Math.max(0, prompt - cached) / total) * 100;
+      const wDec = (comp / total) * 100;
+
+      const badges = [];
+      if (r.moved_from) {
+        badges.push(el("span", { className: "badge st-rdma", textContent: r.moved_from + "→" + (r.group || "?") }));
+      }
+      if (r.error || (r.status != null && r.status >= 400)) {
+        badges.push(el("span", { className: "badge st-err", textContent: r.status != null ? String(r.status) : "err" }));
+      }
+
+      const tokTxt = fmtTokCompact(prompt) + " → " + fmtTokCompact(comp);
+      const latTxt = r.ttfb_ms != null ? fmtMs(r.ttfb_ms) : fmtMs(r.dur_ms);
+
+      const line = el("div", { className: "trace-line" }, [
+        el("span", { className: "trace-node", textContent: r.group || "—" }),
+        el("span", { className: "trace-proto", title: (r.method || "POST") + " " + pathStr, textContent: isAnth ? "A" : "◎" }),
+        el("span", { className: "trace-client", title: client, textContent: client }),
+        sessionChip(r.key),
+        el("div", { className: "trace-bar", title: "cached " + cached + " · new " + Math.max(0, prompt - cached) + " · out " + comp }, [
+          wHit > 0.5 ? el("div", { className: "tb-hit", style: "width:" + wHit.toFixed(1) + "%" }) : null,
+          wPre > 0.5 ? el("div", { className: "tb-pre", style: "width:" + wPre.toFixed(1) + "%" }) : null,
+          wDec > 0.5 ? el("div", { className: "tb-dec", style: "width:" + wDec.toFixed(1) + "%" }) : null,
+        ]),
+        el("span", { className: "trace-toks", textContent: tokTxt }),
+        badges.length
+          ? el("span", { className: "trace-badges" }, badges)
+          : el("span", { className: "trace-lat", title: "Duration " + fmtMs(r.dur_ms), textContent: latTxt }),
+      ]);
+
+      if (r.prompt_tail) {
+        const det = el("details", { className: "trace-details", dataset: { tail: tailKey }, open: openTails.has(tailKey) }, [
+          el("summary", null, line),
+          el("pre", { textContent: String(r.prompt_tail) }),
         ]);
-        cards.push(card);
-        if (activeTab === "overview") {
-          requestAnimationFrame(() => drawSeriesBars(canvas, g.series_1h, 64));
-        }
+        det.addEventListener("toggle", () => {
+          if (det.open) openTails.set(tailKey, true);
+          else openTails.delete(tailKey);
+        });
+        rows.push(el("div", { className: "trace-row is-compact", dataset: { rowKey, rowSig } }, [det]));
+      } else {
+        rows.push(el("div", { className: "trace-row is-compact", dataset: { rowKey, rowSig } }, line));
       }
-      if (!cards.length) {
-        cards.push(el("section", { className: "card" }, el("div", { className: "empty-state meta", textContent: "No backend groups configured" })));
+    }
+    for (const k of Array.from(openTails.keys())) {
+      if (k.startsWith("ov:") && !seenOvTails.has(k)) openTails.delete(k);
+    }
+
+    // Surface up to 1 recent direct bypass anomaly row
+    let directCount = 0;
+    for (const [bName, g] of Object.entries(direct)) {
+      const dRows = (g && g.available && Array.isArray(g.rows)) ? g.rows : [];
+      directCount += dRows.length;
+      if (dRows.length > 0 && rows.length < 11) {
+        const dr = dRows[0];
+        const p = dr.prompt_tokens || 0;
+        const c = dr.cached_tokens || 0;
+        const hitW = p > 0 ? (Math.min(c, p) / p) * 100 : 0;
+        rows.push(
+          el("div", { className: "trace-row is-compact" }, [
+            el("div", { className: "trace-line" }, [
+              el("span", { className: "trace-node", style: "color:var(--led-prefill)", textContent: bName }),
+              el("span", { className: "trace-proto", title: dr.path || "direct", textContent: "!" }),
+              el("span", { className: "trace-client", textContent: dr.client || dr.peer || "direct" }),
+              el("span", { className: "sess-chip" }),
+              el("div", { className: "trace-bar" }, [
+                hitW > 0 ? el("div", { className: "tb-hit", style: "width:" + hitW.toFixed(1) + "%" }) : null,
+                el("div", { className: "tb-pre", style: "width:" + Math.max(0, 100 - hitW).toFixed(1) + "%" }),
+              ]),
+              el("span", { className: "trace-toks", textContent: fmtTokCompact(p) }),
+              el("span", { className: "badge st-warn", textContent: "Direct" }),
+            ]),
+          ])
+        );
       }
-      groupsWrap.replaceChildren(...cards);
+    }
+
+    if (!rows.length) {
+      rows.push(el("div", { className: "empty-state", textContent: "No requests yet" }));
+    }
+
+    reconcileListChildren(wrap, rows);
+    if (countEl) {
+      countEl.textContent = (inflight.length + recent.length) + " shown" + (directCount ? " · " + directCount + " direct" : "");
+    }
+  }
+
+  function reconcileListChildren(container, nextNodes) {
+    if (typeof container.insertBefore !== "function" || typeof container.removeChild !== "function") {
+      container.replaceChildren(...nextNodes);
+      return;
+    }
+    const desired = new Set(nextNodes);
+    for (let i = container.children.length - 1; i >= 0; i -= 1) {
+      const ch = container.children[i];
+      if (!desired.has(ch)) {
+        container.removeChild(ch);
+      }
+    }
+    for (let i = 0; i < nextNodes.length; i += 1) {
+      const want = nextNodes[i];
+      const cur = container.children[i] || null;
+      if (cur !== want) {
+        container.insertBefore(want, cur);
+      }
     }
   }
 
@@ -861,48 +2050,51 @@
       cMem.dataset.backendChart = name + ":mem";
 
       const ageText = b.fetched_at && d.now ? fmtAge(Math.max(0, d.now - b.fetched_at)) + " ago" : "never";
-      const card = el("section", { className: "card" }, [
-        el("div", { className: "card-head" }, [
+      const specBits = [b.chip, b.cpu_cores && b.gpu_cores ? b.cpu_cores + "c/" + b.gpu_cores + "g" : null, b.mem_total_gb ? Math.round(b.mem_total_gb) + "GB" : null].filter(Boolean);
+      const card = el("section", { className: "panel" }, [
+        el("div", { className: "panel-head" }, [
           el("div", null, [
-            el("div", { className: "card-title", textContent: name + (b.box ? " · " + b.box : "") }),
-            el("div", { className: "card-sub mono", textContent: (b.at || "—") + " · fetched " + ageText + (b.note ? " · " + b.note : "") }),
+            el("h2", { className: "panel-title", textContent: name + (b.box ? " · " + b.box : "") + (specBits.length ? " (" + specBits.join(" · ") + ")" : "") }),
+            el("div", { className: "panel-sub mono", textContent: (b.at || "—") + " · fetched " + ageText + (b.note ? " · " + b.note : "") }),
           ]),
           el("span", { className: "badge " + (ok ? "st-ok" : "st-err"), textContent: ok ? "OK" : "DOWN" }),
         ]),
-        el("div", { className: "group-metrics" }, [
-          makeCell("Decode / Prefill", fmtRate(latest.decode_tps) + " / " + fmtRate(latest.prefill_tps), "tok/s live"),
-          makeCell("Running / Waiting", (latest.running != null ? latest.running : 0) + " / " + (latest.waiting != null ? latest.waiting : 0), "prefilling " + (latest.prefilling != null ? latest.prefilling : 0)),
-          makeCell("TTFT p50 / p90 (5m)", fmtMs(w5.ttft_p50_ms) + " / " + fmtMs(w5.ttft_p90_ms), (w5.requests || 0) + " req in 5m"),
-          makeCell("Cache Hit Rate (5m)", fmtRatioPct(w5.cache_hit_rate), "GPU " + fmtPctVal(latest.gpu_pct) + " · Mem " + fmtRate(latest.memory_gb, "GB")),
-        ]),
-        el("div", { className: "charts-grid" }, [
-          el("div", { className: "chart-box" }, [
-            el("div", { className: "chart-head" }, [
-              el("span", { className: "chart-title", textContent: "Decode & Prefill (tok/s)" }),
-              el("span", { className: "chart-val", textContent: "dec " + fmtRate(latest.decode_tps) + " · pre " + fmtRate(latest.prefill_tps) }),
-            ]),
-            cSpeed,
+        el("div", { className: "panel-body" }, [
+          el("div", { className: "group-metrics" }, [
+            makeCell("Decode / Prefill", fmtRate(latest.decode_tps) + " / " + fmtRate(latest.prefill_tps), "tok/s live"),
+            makeCell("Running / Waiting", (latest.running != null ? latest.running : 0) + " / " + (latest.waiting != null ? latest.waiting : 0), "prefilling " + (latest.prefilling != null ? latest.prefilling : 0)),
+            makeCell("TTFT p50 / p90 (5m)", fmtMs(w5.ttft_p50_ms) + " / " + fmtMs(w5.ttft_p90_ms), (w5.requests || 0) + " req in 5m"),
+            makeCell("Cache Hit Rate (5m)", fmtRatioPct(w5.cache_hit_rate), "GPU " + fmtPctVal(latest.gpu_pct) + " · Mem " + fmtRate(latest.memory_gb, "GB")),
           ]),
-          el("div", { className: "chart-box" }, [
-            el("div", { className: "chart-head" }, [
-              el("span", { className: "chart-title", textContent: "Running & Waiting" }),
-              el("span", { className: "chart-val", textContent: (latest.running || 0) + " run · " + (latest.waiting || 0) + " wait" }),
+          el("div", { className: "charts-grid" }, [
+            el("div", { className: "chart-box" }, [
+              el("div", { className: "chart-head" }, [
+                el("span", { className: "chart-title", textContent: "Decode & Prefill (tok/s)" }),
+                el("span", { className: "chart-val", textContent: "dec " + fmtRate(latest.decode_tps) + " · pre " + fmtRate(latest.prefill_tps) }),
+              ]),
+              cSpeed,
             ]),
-            cQueue,
-          ]),
-          el("div", { className: "chart-box" }, [
-            el("div", { className: "chart-head" }, [
-              el("span", { className: "chart-title", textContent: "GPU Utilization (%)" }),
-              el("span", { className: "chart-val", textContent: fmtPctVal(latest.gpu_pct) }),
+            el("div", { className: "chart-box" }, [
+              el("div", { className: "chart-head" }, [
+                el("span", { className: "chart-title", textContent: "Running & Waiting" }),
+                el("span", { className: "chart-val", textContent: (latest.running || 0) + " run · " + (latest.waiting || 0) + " wait" }),
+              ]),
+              cQueue,
             ]),
-            cGpu,
-          ]),
-          el("div", { className: "chart-box" }, [
-            el("div", { className: "chart-head" }, [
-              el("span", { className: "chart-title", textContent: "Memory (GB)" }),
-              el("span", { className: "chart-val", textContent: fmtRate(latest.memory_gb, "GB") }),
+            el("div", { className: "chart-box" }, [
+              el("div", { className: "chart-head" }, [
+                el("span", { className: "chart-title", textContent: "GPU Utilization (%)" }),
+                el("span", { className: "chart-val", textContent: fmtPctVal(latest.gpu_pct) }),
+              ]),
+              cGpu,
             ]),
-            cMem,
+            el("div", { className: "chart-box" }, [
+              el("div", { className: "chart-head" }, [
+                el("span", { className: "chart-title", textContent: "Memory (GB)" }),
+                el("span", { className: "chart-val", textContent: fmtRate(latest.memory_gb, "GB") }),
+              ]),
+              cMem,
+            ]),
           ]),
         ]),
       ]);
@@ -928,7 +2120,7 @@
 
     if (cardsWrap) {
       if (!cards.length) {
-        cards.push(el("section", { className: "card" }, el("div", { className: "empty-state meta", textContent: "No backends reported" })));
+        cards.push(el("section", { className: "panel" }, el("div", { className: "empty-state meta", textContent: "No backends reported" })));
       }
       cardsWrap.replaceChildren(...cards);
     }
@@ -946,6 +2138,9 @@
         "No active sessions"
       );
     }
+
+    renderOverviewNodes();
+    renderTelemetryStrip("backends");
   }
 
   function drawBackendCharts(name, series, cSpeed, cQueue, cGpu, cMem) {
@@ -953,27 +2148,27 @@
     drawLineChart(
       cSpeed,
       [
-        { data: s.decode_tps || [], color: cssVar("--accent", "#2563eb") },
-        { data: s.prefill_tps || [], color: cssVar("--accent-3", "#d97706") },
+        { data: s.decode_tps || [], color: "#00e178" },
+        { data: s.prefill_tps || [], color: "#ffbe28" },
       ],
       { min: 0, defaultMax: 10, height: 88 }
     );
     drawLineChart(
       cQueue,
       [
-        { data: s.running || [], color: cssVar("--ok", "#15803d") },
-        { data: s.waiting || [], color: cssVar("--err", "#dc2626") },
+        { data: s.running || [], color: "#00e178" },
+        { data: s.waiting || [], color: "#ff6452" },
       ],
       { min: 0, defaultMax: 2, height: 88 }
     );
     drawLineChart(
       cGpu,
-      [{ data: s.gpu_pct || [], color: cssVar("--accent-4", "#7c3aed") }],
+      [{ data: s.gpu_pct || [], color: "#00c8ff" }],
       { min: 0, max: 100, height: 88 }
     );
     drawLineChart(
       cMem,
-      [{ data: s.memory_gb || [], color: cssVar("--accent-2", "#0891b2") }],
+      [{ data: s.memory_gb || [], color: "#c77dff" }],
       { min: 0, defaultMax: 16, height: 88 }
     );
   }
@@ -1036,6 +2231,7 @@
   }
 
   function renderRequests(d) {
+    lastRequests = d;
     captureOpenTails();
 
     const routerTbl = document.getElementById("req-router-table");
@@ -1143,6 +2339,7 @@
       directWrap.replaceChildren(...blocks);
     }
 
+    renderOverviewRequests(d);
     restoreOpenTails();
   }
 
@@ -1237,6 +2434,9 @@
         "No display nodes configured"
       );
     }
+
+    renderTelemetryStrip("display");
+    renderOverviewNodes();
   }
 
   function renderDisplayGallery(layouts, pinned, current) {
@@ -1305,6 +2505,7 @@
     const activeWrap = document.getElementById("display-active");
     if (disabledCard) disabledCard.hidden = false;
     if (activeWrap) activeWrap.hidden = true;
+    renderTelemetryStrip(null);
   }
 
   async function fetchJson(url, options) {
@@ -1312,8 +2513,7 @@
     const timer = setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS);
     try {
       const opts = Object.assign({ cache: "no-store", signal: ctl.signal }, options || {});
-      const res = await fetch(url, opts);
-      return res;
+      return await fetch(url, opts);
     } finally {
       clearTimeout(timer);
     }
@@ -1324,6 +2524,10 @@
     busy.stats = true;
     try {
       const res = await fetchJson(ROUTES.stats);
+      if (res.status === 401) {
+        setBanner("stats", "Router API key required for /stats.json (401)", "warn", "key");
+        return;
+      }
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
       setBanner("stats", null);
@@ -1340,11 +2544,18 @@
     busy.backends = true;
     try {
       const res = await fetchJson(ROUTES.backends);
+      if (res.status === 401) {
+        backendsPollOk = false;
+        setBanner("backends", "Router API key required for /backends.json (401)", "warn", "key");
+        return;
+      }
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
+      backendsPollOk = true;
       setBanner("backends", null);
       renderBackends(data);
     } catch (err) {
+      backendsPollOk = false;
       setBanner("backends", "Failed to poll /backends.json (" + err.message + ")");
     } finally {
       busy.backends = false;
@@ -1361,15 +2572,26 @@
       const usedKey = loadKey();
       const res = await fetchJson(ROUTES.requests, { headers: authHeaders() });
       if (res.status === 401) {
-        if (usedKey && loadKey() === usedKey) saveKey(null);
         const msg = usedKey ? "Invalid router API key (401)" : "Router API key required to view request feed (401)";
         if (notice) {
           notice.textContent = msg;
           notice.hidden = false;
         }
-        if (promptBtn) promptBtn.hidden = false;
+        if (promptBtn) {
+          promptBtn.textContent = usedKey ? "Update API key" : "Add API key";
+          promptBtn.hidden = false;
+        }
         if (meta) meta.textContent = msg;
-        setBanner("requests", msg, "warn");
+        const ovWrap = document.getElementById("overview-req-stream");
+        if (ovWrap) {
+          ovWrap.replaceChildren(
+            el("div", { className: "empty-state empty-state-auth" }, [
+              el("div", { textContent: msg }),
+              makeAddKeyButton(usedKey ? "Update API key" : "Add API key"),
+            ])
+          );
+        }
+        setBanner("requests", msg, "warn", "key");
         return;
       }
       if (!res.ok) throw new Error("HTTP " + res.status);
@@ -1396,6 +2618,10 @@
         renderDisplayDisabled();
         return;
       }
+      if (res.status === 401) {
+        setBanner("display", "API key required to view display status (401)", "warn", "key");
+        return;
+      }
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
       setBanner("display", null);
@@ -1415,7 +2641,7 @@
         body: JSON.stringify({ layout }),
       });
       if (res.status === 401) {
-        setBanner("display", "API key required to select display layout (401)", "warn");
+        setBanner("display", "API key required to select display layout (401)", "warn", "key");
         showKeyDrawer(true);
         return;
       }
@@ -1438,7 +2664,7 @@
         body: JSON.stringify({ enabled: !currentlyEnabled }),
       });
       if (res.status === 401) {
-        setBanner("display", "API key required to toggle mirror (401)", "warn");
+        setBanner("display", "API key required to toggle mirror (401)", "warn", "key");
         showKeyDrawer(true);
         return;
       }
@@ -1452,12 +2678,13 @@
   }
 
   function redrawVisibleCanvases() {
-    if (activeTab === "overview" && lastStats) {
-      drawSeriesBars(document.getElementById("overview-cluster-canvas"), (lastStats.total || {}).series_1h, 110);
-      for (const c of document.querySelectorAll("canvas[data-group-series]")) {
-        const g = (lastStats.groups || {})[c.dataset.groupSeries];
-        if (g) drawSeriesBars(c, g.series_1h, 64);
+    if (activeTab === "overview") {
+      if (lastStats) {
+        drawSeriesBars(document.getElementById("overview-cluster-canvas"), (lastStats.total || {}).series_1h, 140);
+        renderClusterStrip(lastStats);
       }
+      renderTelemetryStrip(null);
+      renderOverviewNodes();
     }
     if (activeTab === "backends" && lastBackends) {
       const backends = lastBackends.backends || {};
@@ -1514,6 +2741,9 @@
     const themeBtn = document.getElementById("theme-toggle");
     if (themeBtn) themeBtn.addEventListener("click", cycleTheme);
 
+    const refreshBtn = document.getElementById("refresh-btn");
+    if (refreshBtn) refreshBtn.addEventListener("click", pollAll);
+
     const keyBtn = document.getElementById("key-btn");
     if (keyBtn) {
       keyBtn.addEventListener("click", () => {
@@ -1557,6 +2787,17 @@
 
     const mirrorBtn = document.getElementById("display-mirror-btn");
     if (mirrorBtn) mirrorBtn.addEventListener("click", toggleMirror);
+
+    const ovMirrorBtn = document.getElementById("overview-mirror-btn");
+    if (ovMirrorBtn) ovMirrorBtn.addEventListener("click", toggleMirror);
+
+    const ovModes = document.getElementById("overview-pixo-modes");
+    if (ovModes) {
+      ovModes.addEventListener("click", (ev) => {
+        const btn = ev.target.closest(".pixo-glyph-btn[data-layout]");
+        if (btn && btn.dataset.layout) selectLayout(btn.dataset.layout);
+      });
+    }
 
     const gallery = document.getElementById("display-gallery");
     if (gallery) {

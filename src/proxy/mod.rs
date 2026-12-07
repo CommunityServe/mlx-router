@@ -769,8 +769,6 @@ async fn handle_node_metrics(
 
 fn build_fetch_auth_headers(
     req_headers: &HeaderMap,
-    client_ip: IpAddr,
-    api_key: Option<&str>,
     rid: &str,
 ) -> HeaderMap {
     let mut out = HeaderMap::new();
@@ -780,13 +778,6 @@ fn build_fetch_auth_headers(
     if let Some(xk) = req_headers.get("x-api-key") {
         if let Ok(name) = HeaderName::from_bytes(b"x-api-key") {
             out.insert(name, xk.clone());
-        }
-    }
-    if !out.contains_key(http::header::AUTHORIZATION) && !out.contains_key("x-api-key") {
-        if let (Some(key), true) = (api_key, is_loopback_ip(client_ip)) {
-            if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {key}")) {
-                out.insert(http::header::AUTHORIZATION, hv);
-            }
         }
     }
     if let Ok(hv) = HeaderValue::from_str(rid) {
@@ -1513,12 +1504,7 @@ async fn handle_request_with_stream(
                 if src.name != backend.name && state.cluster.fetch_enabled() {
                     let sid = state.router.fetch_sid(k, session_id.as_deref());
                     let credit = state.router.prompt_credit(k, &sid, &src.box_name);
-                    let auth_hdrs = build_fetch_auth_headers(
-                        &parts.headers,
-                        client_ip,
-                        state.router.api_key(),
-                        &rid,
-                    );
+                    let auth_hdrs = build_fetch_auth_headers(&parts.headers, &rid);
                     let (mut fetch_cancel_rx, _fetch_monitor_guard) =
                         spawn_client_gone_monitor(peek_stream.as_ref());
                     let fetch_res = tokio::select! {

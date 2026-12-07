@@ -47,7 +47,7 @@ DEFAULTS: dict[str, Any] = {
     },
 }
 
-_BACKEND_ALLOWED_KEYS = frozenset({"name", "url", "box", "mem_total_gb"})
+_BACKEND_ALLOWED_KEYS = frozenset({"name", "url", "box", "mem_total_gb", "chip", "cpu_cores", "gpu_cores"})
 
 
 class ConfigError(ValueError):
@@ -197,9 +197,28 @@ def validate_config(raw: dict[str, Any]) -> dict[str, Any]:
         mem_total_gb = item.get("mem_total_gb", None)
         if mem_total_gb is not None:
             _require_positive_number(mem_total_gb, f"{path}.mem_total_gb")
-        normalized_backends.append(
-            {"name": name, "url": url, "box": box, "mem_total_gb": mem_total_gb}
-        )
+        chip = item.get("chip", None)
+        if chip is not None:
+            _require_optional_nonempty_str(chip, f"{path}.chip")
+        cpu_cores = item.get("cpu_cores", None)
+        if cpu_cores is not None:
+            _require_positive_int(cpu_cores, f"{path}.cpu_cores")
+        gpu_cores = item.get("gpu_cores", None)
+        if gpu_cores is not None:
+            _require_positive_int(gpu_cores, f"{path}.gpu_cores")
+        entry: dict[str, Any] = {
+            "name": name,
+            "url": url,
+            "box": box,
+            "mem_total_gb": mem_total_gb,
+        }
+        if chip is not None:
+            entry["chip"] = chip
+        if cpu_cores is not None:
+            entry["cpu_cores"] = cpu_cores
+        if gpu_cores is not None:
+            entry["gpu_cores"] = gpu_cores
+        normalized_backends.append(entry)
     cfg["backends"] = normalized_backends
 
     sticky = cfg["sticky"]
