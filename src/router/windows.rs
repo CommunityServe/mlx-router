@@ -128,17 +128,20 @@ pub fn windows_for(recs: &[TrafficRecord], now: f64) -> IndexMap<String, WindowS
     out
 }
 
-/// 60 one-minute request/error buckets over the past hour (index 59 is newest).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// 60 one-minute request/error/p90-TTFB buckets over the past hour (index 59 is newest).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Series1h {
     pub requests: Vec<u64>,
     pub errors: Vec<u64>,
+    #[serde(default)]
+    pub ttfb_p90_ms: Vec<Option<f64>>,
 }
 
 /// Bucket traffic records into 60 one-minute bins over the last 3600 seconds.
 pub fn summarize_series(recs: &[TrafficRecord], now: f64) -> Series1h {
     let mut req_bins = vec![0u64; 60];
     let mut err_bins = vec![0u64; 60];
+    let mut ttfb_bins: Vec<Vec<f64>> = vec![Vec::new(); 60];
     for r in recs {
         let age = now - r.ts;
         if age > 3600.0 {
@@ -150,10 +153,21 @@ pub fn summarize_series(recs: &[TrafficRecord], now: f64) -> Series1h {
         if r.is_error {
             err_bins[idx] += 1;
         }
+        if let Some(t) = r.ttfb_ms.filter(|v| v.is_finite()) {
+            ttfb_bins[idx].push(t);
+        }
     }
+    let ttfb_p90_ms = ttfb_bins
+        .into_iter()
+        .map(|mut bin| {
+            bin.sort_by(f64::total_cmp);
+            percentile(&bin, 90.0)
+        })
+        .collect();
     Series1h {
         requests: req_bins,
         errors: err_bins,
+        ttfb_p90_ms,
     }
 }
 
@@ -270,10 +284,15 @@ mod tests {
         let s = summarize_series(&recs, now);
         assert_eq!(s.requests.len(), 60);
         assert_eq!(s.errors.len(), 60);
+        assert_eq!(s.ttfb_p90_ms.len(), 60);
         assert_eq!(s.requests.iter().sum::<u64>(), 6);
         assert_eq!(s.errors.iter().sum::<u64>(), 2);
         assert_eq!((s.requests[59], s.errors[59]), (2, 1));
         assert_eq!((s.requests[57], s.errors[57]), (2, 0));
         assert_eq!((s.requests[29], s.errors[29]), (2, 1));
+        assert_eq!(s.ttfb_p90_ms[59], Some(28.0));
+        assert_eq!(s.ttfb_p90_ms[57], Some(58.0));
+        assert_eq!(s.ttfb_p90_ms[29], Some(190.0));
+        assert_eq!(s.ttfb_p90_ms[0], None);
     }
 }

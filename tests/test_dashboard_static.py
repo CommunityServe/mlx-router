@@ -25,6 +25,7 @@ CANONICAL_ROUTES = {
     "/display/mirror",
     "/layout",
     "/ingest",
+    "/cluster/mode",
 }
 
 
@@ -352,13 +353,22 @@ class FakeElement {
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
   getContext() {
     const el = this;
-    if (!el._drawStats) el._drawStats = { lineTo: 0, stroke: 0, lastY: null };
-    return {
-      setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {},
+    if (!el._drawStats) el._drawStats = { lineTo: 0, stroke: 0, lastY: null, fillRects: [], fillTexts: [], strokes: [] };
+    const ctx = {
+      fillStyle: "",
+      strokeStyle: "",
+      setTransform() {},
+      clearRect() { el._drawStats.fillRects = []; el._drawStats.fillTexts = []; el._drawStats.strokes = []; },
+      beginPath() {},
+      moveTo() {},
       lineTo(x, y) { el._drawStats.lineTo += 1; el._drawStats.lastY = y; },
-      stroke() { el._drawStats.stroke += 1; },
-      fillRect() {}, fillText() {}, arc() {},
+      stroke() { el._drawStats.stroke += 1; el._drawStats.strokes.push(ctx.strokeStyle); },
+      fillRect(x, y, w, h) { el._drawStats.fillRects.push({ x, y, w, h, fillStyle: ctx.fillStyle }); },
+      fillText(text, x, y) { el._drawStats.fillTexts.push({ text: String(text), x, y, fillStyle: ctx.fillStyle }); },
+      arc() {},
+      fill() {},
     };
+    return ctx;
   }
   focus() {}
 }
@@ -401,6 +411,7 @@ let backendsDelayMs = 0;
 let backendsHttpFail = false;
 let mirrorEnabled = false;
 let clusterPayload = null;
+let seriesOverride = null;
 let posted = [];
 const fetchCalls = [];
 
@@ -420,7 +431,7 @@ async function fakeFetch(url, opts) {
               "5m": { requests: 20, errors: 1, error_rate: 0.05, ttfb_ms: { p50: 14, p90: 28, p99: 35 }, duration_ms: { p50: 110, p90: 210 }, bytes_in: 800, bytes_out: 2000 },
               "1h": { requests: 42, errors: 1, error_rate: 0.0238, ttfb_ms: { p50: 15, p90: 30, p99: 40 }, duration_ms: { p50: 120, p90: 240 }, bytes_in: 1024, bytes_out: 4096 },
             },
-            series_1h: { requests: new Array(60).fill(1), errors: new Array(60).fill(0) },
+            series_1h: seriesOverride || { requests: new Array(60).fill(1), errors: new Array(60).fill(0) },
           },
           groups: {
             S1: {
@@ -428,7 +439,7 @@ async function fakeFetch(url, opts) {
               failed: 0, cut: 0, refused: 0, s2xx: 41, s4xx: 1, s5xx: 0, sessions: 2,
               bytes_in: 1024, bytes_out: 4096,
               windows: { "1m": { requests: 5, errors: 0, error_rate: 0, ttfb_ms: { p50: 12, p90: 24 } }, "5m": { requests: 20 }, "1h": { requests: 42, errors: 1 } },
-              series_1h: { requests: new Array(60).fill(1), errors: new Array(60).fill(0) },
+              series_1h: seriesOverride || { requests: new Array(60).fill(1), errors: new Array(60).fill(0) },
             },
           },
         };
@@ -517,6 +528,19 @@ async function fakeFetch(url, opts) {
       ok: true, status: 200,
       async json() {
         return { ok: true, enabled: mirrorEnabled };
+      },
+    };
+  }
+  if (url === "/cluster/mode") {
+    const body = JSON.parse(opts.body);
+    posted.push({ url, body });
+    if (clusterPayload && clusterPayload.switcher) {
+      clusterPayload.switcher.manual_mode = body.mode;
+    }
+    return {
+      ok: true, status: 200,
+      async json() {
+        return { ok: true, manual_mode: body.mode, mode: (clusterPayload && clusterPayload.mode) || "tp1", available_modes: ["auto", "tp1", "tp2", "tp4"] };
       },
     };
   }
@@ -863,6 +887,63 @@ sandbox.window.document = sandbox.document;
   intervalCb(); // tick D sees no fresh data from tick C -> must NOT append stale cached point
   await new Promise(r => setTimeout(r, 20));
   assert.strictEqual(readSparkStats()[0].lineTo, afterRecordedSlow[0].lineTo, "subsequent failed tick must not append stale cached points");
+
+  // 6) Traffic chart: stacked error segment, Y-axis peak/mid labels, real p90 TTFB line, and whisker legend.
+  const reqArr = new Array(60).fill(0);
+  const errArr = new Array(60).fill(0);
+  const ttfbArr = new Array(60).fill(null);
+  reqArr[58] = 100; errArr[58] = 10; ttfbArr[58] = 45.0;
+  reqArr[59] = 50;  errArr[59] = 0;  ttfbArr[59] = 80.0;
+  seriesOverride = { requests: reqArr, errors: errArr, ttfb_p90_ms: ttfbArr };
+  clusterPayload = {
+    enabled: true,
+    mode: "tp4",
+    N: 4,
+    state: "idle",
+    leader: "S1",
+    switcher: {
+      enabled: true,
+      mode: "tp4",
+      manual_mode: "auto",
+      available_modes: ["auto", "tp1", "tp2", "tp4"],
+      formed: [{ group: "T4", members: ["S1", "S2", "S3", "S4"], leader: "S1", N: 4 }],
+    },
+  };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+
+  const seriesCanvas = byId.get("overview-cluster-canvas");
+  const sStats = seriesCanvas._drawStats;
+  const yTexts = sStats.fillTexts.map(t => t.text);
+  assert(yTexts.includes("100/m"), "expected peak Y-axis label 100/m, got: " + yTexts.join(", "));
+  assert(yTexts.includes("50/m"), "expected mid Y-axis label 50/m, got: " + yTexts.join(", "));
+  assert(sStats.strokes.includes("#00c8ff"), "expected cyan p90 TTFB stroke when ttfb_p90_ms is present");
+  const redBars = sStats.fillRects.filter(r => r.fillStyle === "#ff6452");
+  const grayBars = sStats.fillRects.filter(r => r.fillStyle !== "#ff6452");
+  assert.strictEqual(redBars.length, 1, "expected exactly 1 stacked red error segment");
+  const matchingGray = grayBars.find(g => Math.abs(g.x - redBars[0].x) < 0.01);
+  assert(matchingGray, "expected gray total bar behind stacked red error segment");
+  assert(redBars[0].h < matchingGray.h, "error segment must be shorter than total request bar when e < r");
+
+  // Whisker inline p50/p90/p99 legend rendered
+  const whiskerText = byId.get("overview-whiskers").querySelectorAll(".whisker-lg-item").map(n => n.textContent).join(" ");
+  assert(whiskerText.includes("p50") && whiskerText.includes("p90") && whiskerText.includes("p99"), "expected inline p50/p90/p99 whisker legend, got: " + whiskerText);
+
+  // When ttfb_p90_ms is absent, cyan line is omitted
+  seriesOverride = { requests: reqArr, errors: errArr };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  assert(!seriesCanvas._drawStats.strokes.includes("#00c8ff"), "cyan line must be omitted when ttfb_p90_ms is absent");
+
+  // 7) Interactive TP mode selector in TB5 mesh widget posts to /cluster/mode.
+  const tpBtns = byId.get("overview-cluster-body").querySelectorAll(".tp-seg-btn");
+  assert.strictEqual(tpBtns.length, 4, "expected 4 TP mode buttons (Auto, TP1, TP2x2, TP4), got " + tpBtns.length);
+  const tp2Btn = tpBtns.find(b => b.textContent.includes("TP2"));
+  assert(tp2Btn, "expected TP2 mode button");
+  await tp2Btn.trigger("click");
+  await new Promise(r => setTimeout(r, 25));
+  const modePost = posted.find(p => p.url === "/cluster/mode");
+  assert(modePost && modePost.body.mode === "tp2", "clicking TP2 button must POST {mode:'tp2'} to /cluster/mode");
 })();
 """
         proc = subprocess.run(

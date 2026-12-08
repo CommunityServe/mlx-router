@@ -2354,3 +2354,59 @@ async fn grouped_startup_waiter_recomputes_prompt_cap_after_tp4_adoption() {
         .unwrap()
         .expect("wait_admission_for_uncached must succeed");
 }
+
+#[tokio::test]
+async fn grouped_manual_mode_reallocates_tp1_tp2_tp4_immediately_and_respects_safety() {
+    let mut cfg = group_cfg();
+    cfg.hold_s = 60.0; // Large hold_s proves manual switches bypass demand hold immediately.
+    let rig = Rig::build(cfg, [1; 4], |_, _| {});
+
+    assert_eq!(rig.ctl.supported_modes(), vec!["auto", "tp1", "tp2", "tp4"]);
+    assert!(rig.ctl.set_manual_mode("tp8").is_err());
+
+    // Adopt and settle into T4 under auto (1 active session).
+    rig.host.active.store(1, Ordering::SeqCst);
+    rig.tick().await;
+    rig.advance(61.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("T4", 1));
+    assert_eq!(rig.ctl.layout_mode_n().0, "tp4");
+    assert_eq!(rig.ctl.stats()["manual_mode"], json!("auto"));
+    assert_eq!(rig.ctl.stats()["available_modes"], json!(["auto", "tp1", "tp2", "tp4"]));
+
+    // Pin TP2x2: releases T4 and forms P12 + P34 immediately without advancing clock by hold_s.
+    rig.ctl.set_manual_mode("tp2").expect("pin tp2");
+    rig.tick().await;
+    assert_eq!(rig.ctl.layout_mode_n().0, "tp2");
+    assert_eq!(rig.formed().into_iter().map(|(k, _)| k).collect::<Vec<_>>(), vec!["P12", "P34"]);
+    assert_eq!(rig.ctl.stats()["manual_mode"], json!("tp2"));
+
+    // Pin TP1: releases both pairs immediately -> 4x TP1.
+    rig.ctl.set_manual_mode("tp1").expect("pin tp1");
+    rig.tick().await;
+    assert_eq!(rig.ctl.layout_mode_n().0, "tp1");
+    assert!(rig.formed().is_empty());
+
+    // Even with 4 active sessions (auto would want TP1), pinning TP4 forms T4 immediately.
+    rig.host.active.store(4, Ordering::SeqCst);
+    rig.ctl.set_manual_mode("tp4").expect("pin tp4");
+    rig.tick().await;
+    assert_eq!(rig.ctl.layout_mode_n().0, "tp4");
+    assert_eq!(rig.formed().into_iter().map(|(k, _)| k).collect::<Vec<_>>(), vec!["T4"]);
+
+    // Returning to Auto immediately yields back to demand (4 sessions -> TP1).
+    rig.ctl.set_manual_mode("auto").expect("return to auto");
+    rig.tick().await;
+    assert_eq!(rig.ctl.layout_mode_n().0, "tp1");
+    assert!(rig.formed().is_empty());
+    assert_eq!(rig.ctl.stats()["manual_mode"], json!("auto"));
+
+    // Safety check: pinning TP4 still yields when switch.on is removed.
+    rig.ctl.set_manual_mode("tp4").expect("pin tp4 again");
+    rig.tick().await;
+    assert_eq!(rig.ctl.layout_mode_n().0, "tp4");
+    std::fs::remove_file(rig.dir.path().join("switch.on")).unwrap();
+    rig.tick().await;
+    assert_eq!(rig.ctl.layout_mode_n().0, "tp1");
+    assert!(rig.formed().is_empty());
+}

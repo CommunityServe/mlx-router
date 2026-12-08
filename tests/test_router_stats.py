@@ -240,10 +240,15 @@ class RouterStatsTests(unittest.TestCase):
 
         s1h = st["total"]["series_1h"]
         self.assertEqual((len(s1h["requests"]), len(s1h["errors"])), (60, 60))
+        self.assertEqual(len(s1h["ttfb_p90_ms"]), 60)
         self.assertEqual((sum(s1h["requests"]), sum(s1h["errors"])), (6, 2))
         self.assertEqual((s1h["requests"][59], s1h["errors"][59]), (2, 1))
         self.assertEqual((s1h["requests"][57], s1h["errors"][57]), (2, 0))
         self.assertEqual((s1h["requests"][29], s1h["errors"][29]), (2, 1))
+        self.assertEqual(s1h["ttfb_p90_ms"][59], 28.0)
+        self.assertEqual(s1h["ttfb_p90_ms"][57], 58.0)
+        self.assertEqual(s1h["ttfb_p90_ms"][29], 190.0)
+        self.assertIsNone(s1h["ttfb_p90_ms"][0])
 
         now[0] = 5001.0
         for _ in range(30):

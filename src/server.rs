@@ -707,6 +707,9 @@ impl WiredCluster {
         let mut sw_stats = self.switcher.stats();
         if let Some(obj) = sw_stats.as_object_mut() {
             obj.insert("enabled".to_string(), json!(self.switcher_enabled));
+            if !self.switcher_enabled {
+                obj.insert("available_modes".to_string(), json!([]));
+            }
         }
 
         let (mode, n) = if self.switcher_enabled {
@@ -984,6 +987,15 @@ impl ClusterApi for WiredCluster {
         if self.switcher_enabled {
             self.switcher.leader_stalled(reason);
         }
+    }
+
+    fn set_cluster_mode(&self, mode: &str) -> Result<Value, (u16, String)> {
+        if !self.switcher_enabled {
+            return Err((404, "cluster switcher not enabled".to_string()));
+        }
+        self.switcher
+            .set_manual_mode(mode)
+            .map_err(|err| (400, err))
     }
 }
 

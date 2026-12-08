@@ -931,7 +931,18 @@ impl SwitchController {
     /// latest reports. Those are judged while the current layout still serves, so a healthy
     /// layout is never released for a target that would then fail its preflight.
     fn demand_plan(&self, borrows: &HashSet<String>) -> (Vec<String>, Vec<Unfit>) {
-        let widest = widest_for(self.host.active_sessions());
+        let manual = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.manual_mode.clone()
+        };
+        let widest = match manual.as_deref() {
+            None => widest_for(self.host.active_sessions()),
+            Some("tp1") => 1,
+            Some(m) => m
+                .strip_prefix("tp")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or_else(|| widest_for(self.host.active_sessions())),
+        };
         let mut unfit: Vec<Unfit> = Vec::new();
         let mut eligible: Vec<&SwitchGroup> = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1016,21 +1027,30 @@ impl SwitchController {
         let (target, unfit) = self.demand_plan(&borrows);
         self.report_unfit(unfit);
         let now = (self.clock)();
-        let (due, counter_ok) = {
+        let (due, counter_ok, release_reason) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.desired != target {
+            if inner.manual_immediate {
+                inner.manual_immediate = false;
+                inner.desired = target.clone();
+                inner.desired_since = Some(now - self.config.hold_s.max(0.0) - 1.0);
+            } else if inner.desired != target {
                 inner.desired = target.clone();
                 inner.desired_since = Some(now);
             }
             let since = *inner.desired_since.get_or_insert(now);
-            (now - since >= self.config.hold_s, inner.switch_n.is_some())
+            let reason = if inner.manual_mode.is_some() {
+                "manual"
+            } else {
+                "demand"
+            };
+            (now - since >= self.config.hold_s, inner.switch_n.is_some(), reason)
         };
         let prompt = self.prompt_scope();
 
         let mut releases: Vec<(SwitchGroup, u64, &'static str)> = Vec::new();
         for (g, n) in self.formed_snapshot() {
             let forced = self.forced_release(&g, switch_on, prompt.holds(&g), &borrows);
-            let demand = (due && counter_ok && !target.contains(&g.name)).then_some("demand");
+            let demand = (due && counter_ok && !target.contains(&g.name)).then_some(release_reason);
             if let Some(reason) = forced.or(demand) {
                 releases.push((g, n, reason));
             }

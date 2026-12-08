@@ -486,7 +486,9 @@ fn route_allowed_methods(path: &str) -> Option<&'static [&'static str]> {
         "/" | "/health" | "/router.json" | "/stats.json" | "/requests.json" | "/backends.json"
         | "/metrics.json" | "/dashboard" | "/display/state.json" | "/display/frame.png"
         | "/display/frame.rgb" => Some(&["GET"]),
-        "/display/select" | "/display/mirror" | "/layout" | "/ingest" => Some(&["POST"]),
+        "/display/select" | "/display/mirror" | "/layout" | "/ingest" | "/cluster/mode" => {
+            Some(&["POST"])
+        }
         _ if path.starts_with("/dashboard/") => Some(&["GET"]),
         _ => None,
     }
@@ -949,6 +951,33 @@ async fn handle_request_with_stream(
             }
             _ => {}
         }
+    }
+
+    // Cluster mode control endpoint (POST /cluster/mode).
+    if method == Method::POST && path == "/cluster/mode" {
+        if !feed_allowed(client_ip, req.headers(), state.router.api_key()) {
+            return Ok(json_reply(
+                StatusCode::UNAUTHORIZED,
+                br#"{"error":"unauthorized"}"#,
+            ));
+        }
+        let payload = match read_json_control_body(req).await {
+            Ok(p) => p,
+            Err(resp) => return Ok(*resp),
+        };
+        let Some(mode) = payload.get("mode").and_then(|v| v.as_str()) else {
+            return Ok(json_reply(
+                StatusCode::BAD_REQUEST,
+                br#"{"error":"expected string mode"}"#,
+            ));
+        };
+        return Ok(match state.cluster.set_cluster_mode(mode) {
+            Ok(res) => json_value_reply(StatusCode::OK, &res),
+            Err((code, err)) => json_value_reply(
+                StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+                &serde_json::json!({"error": err}),
+            ),
+        });
     }
 
     if let Some(allowed) = route_allowed_methods(&path) {
@@ -3779,5 +3808,77 @@ mod tests {
             tail.feed(padding.as_bytes());
         }
         assert!(tail.has_refusal(), "sticky SSE refusal must survive >8KB trailing comments");
+    }
+
+    #[tokio::test]
+    async fn cluster_mode_endpoint_validates_method_body_and_delegates() {
+        struct ModeCluster(Mutex<String>);
+        #[async_trait]
+        impl ClusterApi for ModeCluster {
+            fn set_cluster_mode(&self, mode: &str) -> Result<Value, (u16, String)> {
+                if !matches!(mode, "auto" | "tp1" | "tp2" | "tp4") {
+                    return Err((400, format!("unsupported mode {mode}")));
+                }
+                *self.0.lock().unwrap() = mode.to_string();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "manual_mode": mode,
+                    "mode": "tp1",
+                    "available_modes": ["auto", "tp1", "tp2", "tp4"],
+                }))
+            }
+        }
+
+        let sa = StubBackend::start("A", None).await;
+        let router = Router::builder(vec![make_spec("A", sa.addr.port(), "studio1")])
+            .prober(StaticProber::new(&[("A", true)]))
+            .build();
+        let cluster = Arc::new(ModeCluster(Mutex::new("auto".into())));
+        let state = Arc::new(ProxyState::new(Arc::clone(&router)).with_cluster(cluster.clone()));
+        let (addr, tx, handle) = spawn_test_server(state).await;
+
+        // GET /cluster/mode -> 405 Method Not Allowed with Allow: POST
+        let (st, hdrs, _) = http_send(addr, "GET", "/cluster/mode", &[], None).await.unwrap();
+        assert_eq!(st, 405);
+        assert_eq!(hdrs["allow"].to_str().unwrap(), "POST");
+
+        // Missing string mode -> 400
+        let (st, _, _) = http_send(addr, "POST", "/cluster/mode", &[], Some(br#"{"mode":123}"#))
+            .await
+            .unwrap();
+        assert_eq!(st, 400);
+
+        // Unsupported mode -> 400
+        let (st, _, _) = http_send(addr, "POST", "/cluster/mode", &[], Some(br#"{"mode":"tp8"}"#))
+            .await
+            .unwrap();
+        assert_eq!(st, 400);
+
+        // Valid mode -> 200 and delegates to ClusterApi
+        let (st, _, body) = http_send(addr, "POST", "/cluster/mode", &[], Some(br#"{"mode":"tp2"}"#))
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        let parsed: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["manual_mode"], "tp2");
+        assert_eq!(*cluster.0.lock().unwrap(), "tp2");
+
+        // Backend never saw /cluster/mode
+        assert!(sa.seen_paths.lock().unwrap().is_empty());
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+
+        // With NoopCluster (switcher disabled) -> 404
+        let state_noop = Arc::new(ProxyState::new(Arc::clone(&router)));
+        let (addr2, tx2, handle2) = spawn_test_server(state_noop).await;
+        let (st, _, _) = http_send(addr2, "POST", "/cluster/mode", &[], Some(br#"{"mode":"tp1"}"#))
+            .await
+            .unwrap();
+        assert_eq!(st, 404);
+
+        let _ = tx2.send(true);
+        let _ = handle2.await;
+        sa.stop();
     }
 }

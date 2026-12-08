@@ -557,6 +557,11 @@ pub trait ClusterApi: Send + Sync {
 
     /// Notify switcher that the TP4 leader stalled (from `ProgressWatchdog`).
     fn leader_stalled(&self, _reason: &str) {}
+
+    /// Operator manual cluster TP mode override (`"auto"`, `"tp1"`, `"tp2"`, `"tp4"`, ...).
+    fn set_cluster_mode(&self, _mode: &str) -> Result<Value, (u16, String)> {
+        Err((404, "cluster switcher not enabled".to_string()))
+    }
 }
 
 /// No-op cluster controller used when `cluster.enabled == false` (pure v1 mode).

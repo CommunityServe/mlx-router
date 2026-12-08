@@ -237,6 +237,10 @@ pub struct SwitchInner {
     /// Counts the role changes of each box: reserved, formed, adopted, released or fallen.
     /// Something observed on a box holds only while this number stays the same.
     pub tenure: HashMap<String, u64>,
+    /// Operator-selected TP override (`None` = automatic demand-driven switching, else `"tp1"`, `"tp2"`, `"tp4"`, ...).
+    pub manual_mode: Option<String>,
+    /// True after a manual mode change so the next policy tick acts immediately without waiting `hold_s` / `up_stable_s`.
+    pub manual_immediate: bool,
 }
 
 impl SwitchInner {
@@ -303,6 +307,8 @@ impl SwitchInner {
             group_failures: HashMap::new(),
             unwritten_group_pins: HashSet::new(),
             tenure: HashMap::new(),
+            manual_mode: None,
+            manual_immediate: false,
         }
     }
 
@@ -354,6 +360,7 @@ pub struct SwitchController {
     inner: Mutex<SwitchInner>,
     tick_lock: AsyncMutex<()>,
     member_wake: Notify,
+    policy_wake: Notify,
 }
 
 impl SwitchController {
@@ -396,6 +403,7 @@ impl SwitchController {
             inner: Mutex::new(inner),
             tick_lock: AsyncMutex::new(()),
             member_wake: Notify::new(),
+            policy_wake: Notify::new(),
         }
     }
 
@@ -432,6 +440,87 @@ impl SwitchController {
     pub fn layout_mode_n(&self) -> (String, u64) {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (inner.mode.clone(), inner.n)
+    }
+
+    /// Supported operator mode targets for this cluster configuration (e.g. `["auto", "tp1", "tp2", "tp4"]`).
+    pub fn supported_modes(&self) -> Vec<String> {
+        let mut modes = vec!["auto".to_string(), "tp1".to_string()];
+        if self.grouped() {
+            let mut sizes: Vec<u32> = self
+                .groups
+                .iter()
+                .map(|g| g.size())
+                .filter(|&sz| sz > 1)
+                .collect();
+            sizes.sort_unstable();
+            sizes.dedup();
+            for sz in sizes {
+                modes.push(format!("tp{sz}"));
+            }
+        } else {
+            modes.push("tp4".to_string());
+        }
+        modes
+    }
+
+    /// Current manual mode override (`None` when automatic).
+    pub fn manual_mode(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .manual_mode
+            .clone()
+    }
+
+    /// Set or clear an operator manual TP mode pin (`"auto"`, `"tp1"`, `"tp2"`, `"tp4"`, ...).
+    /// Wakes the switcher loop immediately; safety gates (`switch.on`, `borrow`, `prompt_cap`, fault breakers) still apply.
+    pub fn set_manual_mode(&self, raw_mode: &str) -> Result<Value, String> {
+        let mode = raw_mode.trim().to_ascii_lowercase();
+        let supported = self.supported_modes();
+        if !supported.contains(&mode) {
+            return Err(format!(
+                "unsupported mode {:?} (available: {})",
+                raw_mode,
+                supported.join(", ")
+            ));
+        }
+
+        let (prev, current_mode) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = inner
+                .manual_mode
+                .clone()
+                .unwrap_or_else(|| "auto".to_string());
+            if mode == "auto" {
+                inner.manual_mode = None;
+            } else {
+                inner.manual_mode = Some(mode.clone());
+                if mode != "tp1" {
+                    // Explicit user step-up clears demand calm cooldown (fault backoffs stay intact).
+                    inner.calm_until = 0.0;
+                    inner.concurrent = false;
+                } else {
+                    inner.idle_since = None;
+                }
+            }
+            inner.manual_immediate = true;
+            (prev, inner.mode.clone())
+        };
+
+        self.host.log_event(json!({
+            "ts": unix_now_s(),
+            "event": "manual_mode_set",
+            "from": prev,
+            "to": mode,
+        }));
+        self.policy_wake.notify_one();
+
+        Ok(json!({
+            "ok": true,
+            "manual_mode": mode,
+            "mode": current_mode,
+            "available_modes": supported,
+        }))
     }
 
     /// Box name for a backend (first configured `members[name]`, else `b.box_name`).
@@ -701,6 +790,9 @@ impl SwitchController {
         }
         if inner.switch_n.is_none() || !switch_on {
             return Some("off");
+        }
+        if inner.manual_mode.as_deref() == Some("tp1") {
+            return Some("manual");
         }
         let now = (self.clock)();
         if now < inner.backoff_until {
@@ -2300,17 +2392,24 @@ impl SwitchController {
 
         if mode == "tp4" {
             let peak = self.host.take_generation_peak();
-            let concurrent = {
+            let (concurrent, manual_mode) = {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                inner.concurrent = inner.concurrent || peak >= 2;
-                inner.concurrent
+                if inner.manual_mode.is_none() {
+                    inner.concurrent = inner.concurrent || peak >= 2;
+                } else {
+                    inner.concurrent = false;
+                }
+                (inner.concurrent, inner.manual_mode.clone())
             };
-            let Some(reason) = self.down_reason(prompt_reason.as_deref(), switch_on, any_bd, concurrent) else {
+            let reason = self
+                .down_reason(prompt_reason.as_deref(), switch_on, any_bd, concurrent)
+                .or_else(|| (manual_mode.as_deref() == Some("tp1")).then(|| "manual".to_string()));
+            let Some(reason) = reason else {
                 self.release_drain("cleared", None, 0.0);
                 return;
             };
             let res = self.run_down(&reason).await;
-            if res == "ok" && concurrent {
+            if res == "ok" && reason == "concurrency" {
                 let calm_until = (self.clock)() + self.config.calm_s;
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 inner.calm_until = calm_until;
@@ -2338,12 +2437,18 @@ impl SwitchController {
         let now = (self.clock)();
         let ready = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let since = *inner.idle_since.get_or_insert(now);
-            if now - since < self.config.up_stable_s {
-                false
-            } else {
+            if inner.manual_immediate && inner.manual_mode.as_deref() != Some("tp1") {
+                inner.manual_immediate = false;
                 inner.idle_since = None;
                 true
+            } else {
+                let since = *inner.idle_since.get_or_insert(now);
+                if now - since < self.config.up_stable_s {
+                    false
+                } else {
+                    inner.idle_since = None;
+                    true
+                }
             }
         };
         if ready {
@@ -2525,6 +2630,8 @@ impl SwitchController {
 
         json!({
             "mode": inner.mode,
+            "manual_mode": inner.manual_mode.as_deref().unwrap_or("auto"),
+            "available_modes": self.supported_modes(),
             "N": inner.n,
             "state": inner.phase_state,
             "leader": self.leader_name,
@@ -2553,6 +2660,9 @@ impl SwitchController {
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {
+                    self.tick().await;
+                }
+                _ = self.policy_wake.notified() => {
                     self.tick().await;
                 }
                 _ = shutdown.changed() => {
@@ -3445,6 +3555,72 @@ mod tests {
             .expect("TP1 waiter must wake after adoption")
             .unwrap()
             .expect("TP1 wait_admission must succeed");
+    }
+
+    #[tokio::test]
+    async fn two_state_manual_mode_controls_tp1_tp4_and_keeps_safety_gates() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("switch.on"), "1\n").unwrap();
+        std::fs::write(dir.path().join("switch.n"), "10\n").unwrap();
+
+        let backends = make_backends();
+        let internal = Arc::new(MockInternal::new(dir.path(), &["S1", "S2", "S3", "S4"]));
+        let admission = Arc::new(AdmissionQueue::default());
+        let host = Arc::new(TestHost::new());
+        let now = Arc::new(Mutex::new(1000.0_f64));
+        let clock_now = Arc::clone(&now);
+        let clock: Clock = Arc::new(move || *clock_now.lock().unwrap());
+
+        let mut cfg = make_cfg();
+        cfg.up_stable_s = 30.0;
+        cfg.calm_s = 60.0;
+        let ctl = SwitchController::new(
+            backends,
+            dir.path(),
+            cfg,
+            BTreeMap::new(),
+            internal,
+            admission,
+            Arc::clone(&host) as Arc<dyn SwitchHost>,
+        )
+        .with_clock(clock);
+
+        assert_eq!(ctl.supported_modes(), vec!["auto", "tp1", "tp4"]);
+        assert!(ctl.set_manual_mode("tp2").is_err(), "2-state cluster rejects tp2");
+
+        // First tick adopts TP1; up_stable_s=30 keeps it in TP1 under auto.
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1");
+        assert_eq!(ctl.stats()["manual_mode"], json!("auto"));
+        assert_eq!(ctl.stats()["available_modes"], json!(["auto", "tp1", "tp4"]));
+
+        // Pinning TP4 bypasses up_stable_s immediately on the next tick.
+        let res = ctl.set_manual_mode("tp4").expect("pin tp4");
+        assert_eq!(res["manual_mode"], json!("tp4"));
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp4");
+
+        // Concurrency peak >= 2 does NOT drop a manual TP4 pin.
+        host.gen_peak.store(3, Ordering::SeqCst);
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp4", "manual tp4 suppresses concurrency step-down");
+
+        // Pinning TP1 steps down immediately without imposing calm_until.
+        ctl.set_manual_mode("tp1").expect("pin tp1");
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1");
+        assert_eq!(ctl.current_up_blocker(), Some("manual"));
+        assert_eq!(ctl.stats()["calm_until"], Value::Null);
+
+        // Re-pinning TP4 goes right back up; removing switch.on still forces TP1.
+        ctl.set_manual_mode("tp4").expect("re-pin tp4");
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp4");
+
+        std::fs::remove_file(dir.path().join("switch.on")).unwrap();
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1", "switch.on removal overrides manual tp4 pin");
+        assert_eq!(ctl.current_up_blocker(), Some("off"));
     }
 }
 

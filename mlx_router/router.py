@@ -202,9 +202,10 @@ def windows_for(recs: list[tuple], now: float) -> dict[str, dict[str, object]]:
     return {label: summarize_window([r for r in recs if now - r[0] <= span]) for label, span in WINDOWS}
 
 
-def summarize_series(recs: list[tuple], now: float) -> dict[str, list[int]]:
+def summarize_series(recs: list[tuple], now: float) -> dict[str, list]:
     req_bins = [0] * 60
     err_bins = [0] * 60
+    ttfb_bins: list[list[float]] = [[] for _ in range(60)]
     for r in recs:
         age = now - r[0]
         if age > 3600.0:
@@ -213,7 +214,10 @@ def summarize_series(recs: list[tuple], now: float) -> dict[str, list[int]]:
         req_bins[idx] += 1
         if r[2]:
             err_bins[idx] += 1
-    return {"requests": req_bins, "errors": err_bins}
+        if r[3] is not None:
+            ttfb_bins[idx].append(r[3])
+    ttfb_p90_ms = [percentile(sorted(b), 90) for b in ttfb_bins]
+    return {"requests": req_bins, "errors": err_bins, "ttfb_p90_ms": ttfb_p90_ms}
 
 
 def _text_is_memory_refusal(text: str) -> bool:
