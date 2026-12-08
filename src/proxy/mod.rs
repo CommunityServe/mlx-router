@@ -1557,7 +1557,12 @@ async fn handle_request_with_stream(
         if can_fetch {
             if let (Some(k), Some(ref src)) = (key.as_deref(), &prev) {
                 if src.name != backend.name && state.cluster.fetch_enabled() {
-                    let sid = state.router.fetch_sid(k, session_id.as_deref());
+                    let sid = state.router.fetch_sid_for_messages(
+                        k,
+                        session_id.as_deref(),
+                        messages.as_deref(),
+                        Some(&variant),
+                    );
                     let credit = state.router.prompt_credit(k, &sid, &src.box_name);
                     let auth_hdrs = build_fetch_auth_headers(&parts.headers, &rid);
                     let (mut fetch_cancel_rx, _fetch_monitor_guard) =

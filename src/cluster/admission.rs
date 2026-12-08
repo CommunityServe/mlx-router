@@ -341,8 +341,11 @@ impl AdmissionQueue {
         prompt_reason: Option<String>,
         mut cancel_rx: Option<oneshot::Receiver<()>>,
     ) -> Result<u64, String> {
-        self.wait_with_prompt_while(req_kind, prompt_reason, &mut cancel_rx, || true)
-            .await
+        let has_prompt = prompt_reason.is_some();
+        self.wait_with_prompt_while(req_kind, prompt_reason, &mut cancel_rx, || {
+            req_kind == ReqKind::Recovery || has_prompt || self.hold_active()
+        })
+        .await
     }
 
     /// Wait for admission while `should_wait()` remains `true`, checking `should_wait()` AFTER
@@ -366,13 +369,13 @@ impl AdmissionQueue {
             }
         }
 
+        if req_kind == ReqKind::Switch && prompt_reason.is_none() && !should_wait() {
+            return Ok(0);
+        }
+
         let arrival = Instant::now();
         let (id, signal) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-
-            if req_kind == ReqKind::Switch && !inner.hold && prompt_reason.is_none() {
-                return Ok(0);
-            }
 
             if req_kind == ReqKind::Recovery {
                 if self.recover_hold_s <= 0.0 {

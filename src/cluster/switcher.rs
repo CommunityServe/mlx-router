@@ -1110,51 +1110,89 @@ impl SwitchController {
         };
     }
 
+    pub fn is_adopted(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .adopted
+    }
+
+    /// Perform one bounded startup poll + layout adoption before accepting HTTP traffic so
+    /// restarting the router while backends are already formed in TP2/TP4 avoids a 503 window.
+    pub async fn prime_adopt(&self, timeout: Duration) {
+        let _guard = self.tick_lock.lock().await;
+        let _ = tokio::time::timeout(timeout, self.poll_all()).await;
+        if self.grouped() {
+            self.adopt_groups();
+        } else {
+            self.adopt();
+        }
+    }
+
     fn adopt(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.adopted {
-            return;
-        }
-        let has_tp4 = inner.reports.values().any(|r| r.mode == "tp4");
-        let ready = self.backends.iter().all(|b| {
-            inner.reports.contains_key(&b.name)
-                || inner.misses.get(&b.name).copied().unwrap_or(0) >= self.tuning.miss_limit
-                || (!has_tp4 && inner.supported.get(&b.name).copied().flatten() == Some(false))
-        });
-        if !ready {
-            return;
-        }
-        inner.adopted = true;
-        let reps: Vec<&ModeReport> = match self
-            .backends
-            .iter()
-            .map(|b| inner.reports.get(&b.name))
-            .collect::<Option<Vec<_>>>()
-        {
-            Some(v) => v,
-            None => return,
+        let (adopted_now, adopted_tp4) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.adopted {
+                return;
+            }
+            let has_tp4 = inner.reports.values().any(|r| r.mode == "tp4");
+            let ready = self.backends.iter().all(|b| {
+                inner.reports.contains_key(&b.name)
+                    || inner.misses.get(&b.name).copied().unwrap_or(0) >= self.tuning.miss_limit
+                    || (!has_tp4 && inner.supported.get(&b.name).copied().flatten() == Some(false))
+            });
+            if !ready {
+                return;
+            }
+            inner.adopted = true;
+            let mut tp4_n = None;
+            if let Some(reps) = self
+                .backends
+                .iter()
+                .map(|b| inner.reports.get(&b.name))
+                .collect::<Option<Vec<_>>>()
+            {
+                let ns: HashSet<u64> = reps.iter().map(|r| r.n).collect();
+                if ns.len() == 1 {
+                    let n = reps[0].n;
+                    let shaped = reps.iter().all(|r| r.mode == "tp4" && r.state == "formed");
+                    let roles_ok = self.backends.iter().zip(reps.iter()).all(|(b, r)| {
+                        let expected = if b.name == self.leader_name {
+                            "leader"
+                        } else {
+                            "follower"
+                        };
+                        r.role == expected
+                    });
+                    if shaped
+                        && roles_ok
+                        && Self::tp4_fault_inner(
+                            &inner,
+                            &self.backends,
+                            &self.leader_name,
+                            self.tuning.miss_limit,
+                            n,
+                            |b| self.box_of(b),
+                        )
+                        .is_none()
+                    {
+                        inner.mode = "tp4".to_string();
+                        inner.n = n;
+                        inner.since = unix_now_s();
+                        inner.generation = inner.generation.saturating_add(1);
+                        tp4_n = Some(n);
+                    }
+                }
+            }
+            (true, tp4_n)
         };
-        let ns: HashSet<u64> = reps.iter().map(|r| r.n).collect();
-        if ns.len() != 1 {
-            return;
-        }
-        let n = reps[0].n;
-        let shaped = reps.iter().all(|r| r.mode == "tp4" && r.state == "formed");
-        let roles_ok = self.backends.iter().zip(reps.iter()).all(|(b, r)| {
-            let expected = if b.name == self.leader_name {
-                "leader"
-            } else {
-                "follower"
-            };
-            r.role == expected
-        });
-        if shaped && roles_ok && Self::tp4_fault_inner(&inner, &self.backends, &self.leader_name, self.tuning.miss_limit, n, |b| self.box_of(b)).is_none() {
-            inner.mode = "tp4".to_string();
-            inner.n = n;
-            inner.since = unix_now_s();
-            inner.generation = inner.generation.saturating_add(1);
-            drop(inner);
+        if adopted_now {
+            if self.any_admitted_healthy() {
+                self.admission.release_recovery();
+            }
             self.admission.notify_all();
+        }
+        if let Some(n) = adopted_tp4 {
             self.host.log_event(json!({
                 "ts": unix_now_s(),
                 "event": "layout_adopted",
@@ -2396,6 +2434,7 @@ impl SwitchController {
                     &mut cancel_rx,
                     || {
                         self.admission.hold_active()
+                            || (!self.is_adopted() && !self.any_admitted_healthy())
                             || (waiting_for_tp1_prompt && self.layout_mode_n().0 == "tp4")
                     },
                 )
@@ -2508,6 +2547,9 @@ impl SwitchController {
     /// Background poll loop until `shutdown` resolves.
     pub async fn run_until(&self, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         let interval = Duration::from_secs_f64(self.tuning.poll_s.max(0.05));
+        if !self.is_adopted() && !*shutdown.borrow() {
+            self.tick().await;
+        }
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {
@@ -3328,6 +3370,81 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn startup_prime_adopt_and_wait_admission_hold_until_tp4_adopted() {
+        let dir = TempDir::new().unwrap();
+        let backends = make_backends();
+        let internal = Arc::new(MockInternal::new(dir.path(), &["S1", "S2", "S3", "S4"]));
+        // Backends are already formed in TP4 N=115 before router starts.
+        {
+            let mut st = internal.boxes.lock().unwrap();
+            for (name, role) in [("S1", "leader"), ("S2", "follower"), ("S3", "follower"), ("S4", "follower")] {
+                let b = st.get_mut(name).unwrap();
+                b.mode = "tp4".to_string();
+                b.state = "formed".to_string();
+                b.role = role.to_string();
+                b.n = 115;
+                b.hw = 115;
+                b.admitting = role == "leader";
+            }
+        }
+        let admission = Arc::new(AdmissionQueue::default());
+        let host = Arc::new(TestHost::new());
+        let ctl = Arc::new(SwitchController::new(
+            backends.clone(),
+            dir.path(),
+            make_cfg(),
+            BTreeMap::new(),
+            internal.clone(),
+            admission.clone(),
+            host.clone(),
+        ));
+
+        // Before adoption, wait_admission holds instead of letting requests hit 503 immediately.
+        assert!(!ctl.is_adopted());
+        assert!(!ctl.admits("S1"));
+        let ctl_wait = Arc::clone(&ctl);
+        let waiter = tokio::spawn(async move { ctl_wait.wait_admission(None, None).await });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!waiter.is_finished(), "wait_admission must hold while layout is not yet adopted");
+
+        // prime_adopt adopts TP4 immediately and wakes the waiting request.
+        ctl.prime_adopt(Duration::from_secs(2)).await;
+        assert!(ctl.is_adopted());
+        assert_eq!(ctl.layout_mode_n(), ("tp4".to_string(), 115));
+        assert!(ctl.admits("S1"));
+        let held_ms = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter must wake after adoption")
+            .unwrap()
+            .expect("wait_admission must succeed");
+        assert!(held_ms >= 10);
+
+        // Also verify adoption wakes waiters when backends resolve as plain TP1.
+        let internal_tp1 = Arc::new(MockInternal::new(dir.path(), &["S1", "S2", "S3", "S4"]));
+        let ctl_tp1 = Arc::new(SwitchController::new(
+            backends,
+            dir.path(),
+            make_cfg(),
+            BTreeMap::new(),
+            internal_tp1,
+            Arc::new(AdmissionQueue::default()),
+            Arc::new(TestHost::new()),
+        ));
+        let ctl_tp1_wait = Arc::clone(&ctl_tp1);
+        let tp1_waiter = tokio::spawn(async move { ctl_tp1_wait.wait_admission(None, None).await });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!tp1_waiter.is_finished(), "wait_admission must hold before TP1 adoption too");
+        ctl_tp1.prime_adopt(Duration::from_secs(2)).await;
+        assert!(ctl_tp1.is_adopted());
+        assert!(ctl_tp1.admits("S1"));
+        tokio::time::timeout(Duration::from_secs(1), tp1_waiter)
+            .await
+            .expect("TP1 waiter must wake after adoption")
+            .unwrap()
+            .expect("TP1 wait_admission must succeed");
     }
 }
 
