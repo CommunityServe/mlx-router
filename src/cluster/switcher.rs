@@ -1772,6 +1772,36 @@ impl SwitchController {
         offset_ms <= deadline_ms / 2.0 && offset_ms >= deadline_ms - WIRE_DEADLINE_HORIZON_MS
     }
 
+    /// Atomically validate generation + operator pin and commit TP4 layout under one `inner` lock.
+    fn commit_tp4_if_allowed(&self, n: u64, start_gen: u64) -> Result<(), &'static str> {
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.manual_width == Some(1) {
+                return Err("superseded:manual");
+            }
+            if inner.generation > start_gen.saturating_add(1) || inner.mode != "tp1" {
+                return Err("generation_changed");
+            }
+            inner.mode = "tp4".to_string();
+            inner.n = n;
+            inner.since = unix_now_s();
+            inner.generation = inner.generation.saturating_add(1);
+            inner.switches_up = inner.switches_up.saturating_add(1);
+        }
+        let followers: Vec<String> = self
+            .backends
+            .iter()
+            .filter(|b| b.name != self.leader_name)
+            .map(|b| b.name.clone())
+            .collect();
+        self.host.invalidate_prompt_credits(&followers);
+        if self.any_admitted_healthy() {
+            self.admission.release_recovery();
+        }
+        self.admission.notify_all();
+        Ok(())
+    }
+
     /// Execute one TP1 -> TP4 step-up attempt (retries once on `"stale"`).
     pub async fn run_up(&self, retry: bool) -> String {
         if self.layout_mode_n().0 != "tp1" {
@@ -1865,27 +1895,9 @@ impl SwitchController {
         };
 
         if ok {
-            // Re-verify generation/epoch and operator override before committing TP4 layout.
-            let commit_verdict = {
-                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if inner.manual_width == Some(1) {
-                    Err("superseded:manual")
-                } else if inner.generation <= start_gen.saturating_add(1) && inner.mode == "tp1" {
-                    Ok(())
-                } else {
-                    Err("generation_changed")
-                }
-            };
-            match commit_verdict {
-                Ok(()) => {
-                    self.set_layout("tp4", Some(n), true);
-                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    inner.switches_up = inner.switches_up.saturating_add(1);
-                }
-                Err(reason) => {
-                    ok = false;
-                    why = reason.to_string();
-                }
+            if let Err(reason) = self.commit_tp4_if_allowed(n, start_gen) {
+                ok = false;
+                why = reason.to_string();
             }
         }
 

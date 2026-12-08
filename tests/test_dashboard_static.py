@@ -1001,17 +1001,25 @@ sandbox.window.document = sandbox.document;
   assert(err400 && err400.textContent.includes("unsupported mode"), "400 mode response must display rejection detail");
   clusterModeStatus = 200;
 
-  // Partial TP2 (only 1 formed pair on 4 nodes, which matches desired=["P12"]) reports Live TP2 + TP1×2 without falsely saying TP2×2 or unavailable.
+  // Partial TP2 (2 configured pairs P12+P34, only P12 desired & formed) marks allocation partial instead of reached.
   clusterPayload.mode = "tp2";
   clusterPayload.switcher.mode = "tp2";
   clusterPayload.switcher.manual_mode = "tp2";
   clusterPayload.switcher.desired = ["P12"];
   clusterPayload.switcher.groups.P12.formed = true;
+  clusterPayload.switcher.groups.P34.formed = false;
   clusterPayload.switcher.formed = [{ group: "P12", members: ["S1", "S2"], leader: "S1", N: 5 }];
   intervalCb();
   await new Promise(r => setTimeout(r, 25));
-  const liveTxt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
-  assert.strictEqual(liveTxt, "Live TP2 + TP1×2", "expected exact live allocation label Live TP2 + TP1x2, got: " + liveTxt);
+  const partialTxt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
+  assert.strictEqual(partialTxt, "Live TP2 + TP1×2 (partial TP2)", "expected partial TP2 indicator when second configured pair is unformed, got: " + partialTxt);
+
+  // Single-configured-pair cluster (only P12 configured) with P12 formed reports reached without partial/unavailable.
+  delete clusterPayload.switcher.groups.P34;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const singlePairTxt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
+  assert.strictEqual(singlePairTxt, "Live TP2 + TP1×2", "single-configured-pair cluster must report reached, got: " + singlePairTxt);
 
   // Pinning TP4 when desired has no size-4 group shows unavailable instead of infinite switching.
   clusterPayload.switcher.manual_mode = "tp4";

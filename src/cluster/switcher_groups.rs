@@ -1052,19 +1052,14 @@ impl SwitchController {
         self.cancel_unwanted_drains(&releases);
         let mut held_legs: Vec<(&SwitchGroup, HoldBudget)> = Vec::new();
         for (g, n, reason) in &releases {
-            if (*reason == "demand" || *reason == "manual")
-                && self
-                    .inner
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .manual_epoch
-                    != plan_epoch
-            {
-                continue;
-            }
+            let expected_epoch = (*reason == "demand" || *reason == "manual").then_some(plan_epoch);
             let budget = self.hold_budget();
-            self.release_group(g, *n, reason, &budget).await;
-            held_legs.push((g, budget));
+            let outcome = self
+                .release_group_for(g, *n, reason, &budget, expected_epoch)
+                .await;
+            if outcome != "superseded:manual" {
+                held_legs.push((g, budget));
+            }
         }
         if !due {
             return;
@@ -1090,7 +1085,7 @@ impl SwitchController {
                 .filter(|(released, _)| released.overlaps(g))
                 .map(|(_, budget)| *budget)
                 .min_by_key(HoldBudget::work_until);
-            self.run_form(g, shared).await;
+            self.run_form_for(g, shared, Some(plan_epoch)).await;
         }
     }
 
@@ -1204,12 +1199,20 @@ impl SwitchController {
         }
     }
 
-    /// Take `g`'s members out of routing if none is reserved and none has work in flight.
-    fn reserve(&self, g: &SwitchGroup, n: u64) -> Option<HeldMembers<'_>> {
+    /// Take `g`'s members out of routing if none is reserved, `manual_epoch` matches (if given), and none has work in flight.
+    fn reserve_for(
+        &self,
+        g: &SwitchGroup,
+        n: u64,
+        expected_epoch: Option<u64>,
+    ) -> Result<Option<HeldMembers<'_>>, &'static str> {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if expected_epoch.is_some_and(|e| inner.manual_epoch != e) {
+                return Err("superseded:manual");
+            }
             if g.members.iter().any(|m| inner.reserved.contains_key(m)) {
-                return None;
+                return Ok(None);
             }
             Self::insert_reservation(&mut inner, g, n, None);
         }
@@ -1218,7 +1221,7 @@ impl SwitchController {
             group: g.name.clone(),
             n,
         };
-        (self.host.inflight_of(&g.members) == 0).then_some(held)
+        Ok((self.host.inflight_of(&g.members) == 0).then_some(held))
     }
 
     fn log_drain(&self, group: &str, phase: &str, outcome: Option<&str>, reason: Option<&str>, ms: Option<u64>) {
@@ -1234,10 +1237,19 @@ impl SwitchController {
     }
 
     /// Hold `g`'s members for a release once they are idle. `Err` says why the release waits.
-    fn hold_for_release(&self, g: &SwitchGroup, n: u64, reason: &str) -> Result<HeldMembers<'_>, &'static str> {
+    fn hold_for_release(
+        &self,
+        g: &SwitchGroup,
+        n: u64,
+        reason: &str,
+        expected_epoch: Option<u64>,
+    ) -> Result<HeldMembers<'_>, &'static str> {
         let now = (self.clock)();
         let draining_since = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if expected_epoch.is_some_and(|e| inner.manual_epoch != e) {
+                return Err("superseded:manual");
+            }
             inner
                 .reserved
                 .get(g.leader())
@@ -1245,11 +1257,14 @@ impl SwitchController {
                 .and_then(|r| r.draining_since)
         };
         let Some(since) = draining_since else {
-            return self.begin_release_hold(g, n, reason, now);
+            return self.begin_release_hold(g, n, reason, now, expected_epoch);
         };
         if self.host.inflight_of(&g.members) == 0 {
             {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if expected_epoch.is_some_and(|e| inner.manual_epoch != e) {
+                    return Err("superseded:manual");
+                }
                 for r in inner.reserved.values_mut().filter(|r| r.group == g.name) {
                     r.draining_since = None;
                 }
@@ -1275,12 +1290,16 @@ impl SwitchController {
         n: u64,
         reason: &str,
         now: f64,
+        expected_epoch: Option<u64>,
     ) -> Result<HeldMembers<'_>, &'static str> {
-        if let Some(held) = self.reserve(g, n) {
+        if let Some(held) = self.reserve_for(g, n, expected_epoch)? {
             return Ok(held);
         }
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if expected_epoch.is_some_and(|e| inner.manual_epoch != e) {
+                return Err("superseded:manual");
+            }
             let taken = g.members.iter().any(|m| inner.reserved.contains_key(m));
             let retry_at = inner.release_retry_at.get(&g.name).copied().unwrap_or(0.0);
             if taken || now < retry_at {
@@ -1342,9 +1361,16 @@ impl SwitchController {
         self.host.invalidate_prompt_credits(stale);
     }
 
-    /// Release `g` back to verified TP1 at its own attempt `n`.
-    async fn release_group(&self, g: &SwitchGroup, n: u64, reason: &str, budget: &HoldBudget) -> String {
-        let held = match self.hold_for_release(g, n, reason) {
+    /// Release `g` back to verified TP1 at its own attempt `n`, aborting if `expected_epoch` was superseded before holding.
+    async fn release_group_for(
+        &self,
+        g: &SwitchGroup,
+        n: u64,
+        reason: &str,
+        budget: &HoldBudget,
+        expected_epoch: Option<u64>,
+    ) -> String {
+        let held = match self.hold_for_release(g, n, reason, expected_epoch) {
             Ok(held) => held,
             Err(waiting) => return waiting.to_string(),
         };
@@ -1409,11 +1435,16 @@ impl SwitchController {
     }
 
     /// One formation of `g` from verified TP1, retried once when a member has seen a newer attempt.
-    async fn run_form(&self, g: &SwitchGroup, shared: Option<HoldBudget>) -> String {
+    async fn run_form_for(
+        &self,
+        g: &SwitchGroup,
+        shared: Option<HoldBudget>,
+        expected_epoch: Option<u64>,
+    ) -> String {
         let mut budget = shared;
-        let mut out = self.form_once(g, &mut budget).await;
+        let mut out = self.form_once(g, &mut budget, expected_epoch).await;
         if out == "stale" {
-            out = self.form_once(g, &mut budget).await;
+            out = self.form_once(g, &mut budget, expected_epoch).await;
         }
         if out == "stale" {
             "failed:stale".to_string()
@@ -1438,9 +1469,15 @@ impl SwitchController {
         }));
     }
 
-    fn commit_group(&self, g: &SwitchGroup, n: u64) {
+    /// Atomically verify operator epoch/width and commit `g` under a single `inner` lock.
+    fn try_commit_group(&self, g: &SwitchGroup, n: u64, expected_epoch: Option<u64>) -> bool {
         {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if expected_epoch.is_some_and(|e| inner.manual_epoch != e)
+                || inner.manual_width.is_some_and(|w| g.size() > w)
+            {
+                return false;
+            }
             inner.formed.insert(g.name.clone(), n);
             inner.new_tenure(&g.members);
             for member in &g.members {
@@ -1452,9 +1489,15 @@ impl SwitchController {
         }
         let followers: Vec<String> = g.members.iter().skip(1).cloned().collect();
         self.host.invalidate_prompt_credits(&followers);
+        true
     }
 
-    async fn form_once(&self, g: &SwitchGroup, shared: &mut Option<HoldBudget>) -> String {
+    async fn form_once(
+        &self,
+        g: &SwitchGroup,
+        shared: &mut Option<HoldBudget>,
+        expected_epoch: Option<u64>,
+    ) -> String {
         if let Err((reason, extra)) = self.preflight(Some(g)).await {
             self.skip_form(g, &reason, extra);
             return format!("skipped:{reason}");
@@ -1483,8 +1526,10 @@ impl SwitchController {
         let Some(n) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).next_wire_n() else {
             return "skipped:counter".to_string();
         };
-        let Some(held) = self.reserve(g, n) else {
-            return "busy".to_string();
+        let held = match self.reserve_for(g, n, expected_epoch) {
+            Ok(Some(held)) => held,
+            Ok(None) => return "busy".to_string(),
+            Err(reason) => return reason.to_string(),
         };
         self.set_phase("up");
         let t0 = unix_now_s();
@@ -1509,9 +1554,12 @@ impl SwitchController {
             ok = false;
             why = reason.clone();
         }
-        if ok {
-            self.commit_group(g, n);
-        } else {
+        if ok && !self.try_commit_group(g, n, expected_epoch) {
+            ok = false;
+            why = "superseded:manual".to_string();
+            stood_down = Some(why.clone());
+        }
+        if !ok {
             self.host.invalidate_prompt_credits(&g.members);
             self.abort_boxes(&targets, n, false).await;
             self.poll_targets(Some(g)).await;

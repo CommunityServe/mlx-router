@@ -1025,15 +1025,22 @@
     if (desiredAtWidth.length === 0) {
       return "degraded";
     }
-    const formedNames = new Set(
-      (Array.isArray(formedGroups) ? formedGroups : [])
-        .map((fg) => (fg && fg.group != null ? String(fg.group) : null))
-        .filter(Boolean)
-    );
-    const allFormed = desiredAtWidth.every(
-      (nm) => (swGroups[nm] && swGroups[nm].formed === true) || formedNames.has(nm)
-    );
-    return allFormed ? "reached" : "switching";
+    const desiredFormed = desiredAtWidth.filter((nm) => swGroups[nm].formed === true);
+    if (desiredFormed.length < desiredAtWidth.length) {
+      return "switching";
+    }
+    // Distinguish a fully formed single-pair cluster from a multi-pair cluster where a disjoint pair was blocked/omitted from desired.
+    const coveredMembers = new Set();
+    for (const nm of desiredFormed) {
+      for (const m of (swGroups[nm].members || [])) coveredMembers.add(String(m));
+    }
+    const hasBlockedDisjointPair = Object.keys(swGroups).some((nm) => {
+      const g = swGroups[nm];
+      if (!g || g.size !== width || g.formed === true) return false;
+      const members = Array.isArray(g.members) ? g.members : [];
+      return members.length > 0 && members.every((m) => !coveredMembers.has(String(m)));
+    });
+    return hasBlockedDisjointPair ? "partial" : "reached";
   }
 
   function collectLayoutBoxes(lay) {
@@ -1740,6 +1747,8 @@
         statusText = "Requesting " + formatTpModeLabel(pendingClusterMode) + "…";
       } else if (pinState === "switching") {
         statusText = "Live " + liveLabel + " → " + formatTpModeLabel(manualMode);
+      } else if (pinState === "partial") {
+        statusText = "Live " + liveLabel + " (partial " + formatTpModeLabel(manualMode) + ")";
       } else if (pinState === "degraded") {
         statusText = "Live " + liveLabel + " (" + formatTpModeLabel(manualMode) + " unavailable)";
       } else {
@@ -1748,7 +1757,7 @@
       modeControlNode = el("div", { className: "tp-mode-block" }, [
         el("div", { className: "tp-mode-head" }, [
           el("span", { className: "tp-mode-label", textContent: manualMode === "auto" ? "Allocation · Auto" : "Allocation · Manual" }),
-          el("span", { className: "tp-mode-live" + (isPendingVisual || pinState === "degraded" ? " is-pending" : ""), textContent: statusText }),
+          el("span", { className: "tp-mode-live" + (isPendingVisual || pinState === "degraded" || pinState === "partial" ? " is-pending" : ""), textContent: statusText }),
         ]),
         el("div", { className: "tp-seg-group", role: "group", "aria-label": "Cluster TP mode" }, availModes.map((m) => {
           const isSelected = selectedMode === m;
