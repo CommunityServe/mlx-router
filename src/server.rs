@@ -863,10 +863,9 @@ impl ClusterApi for WiredCluster {
         if !self.switcher_enabled {
             return Ok(0);
         }
-        let prompt_reason = tp1_only
-            .map(String::from)
-            .or_else(|| self.switcher.prompt_reason_for(home, uncached_tokens));
-        let wait_fut = self.switcher.wait_admission_for(home, prompt_reason, cancel_rx);
+        let wait_fut = self
+            .switcher
+            .wait_admission_for_uncached(home, uncached_tokens, tp1_only, cancel_rx);
         match tokio::time::timeout(max_wait, wait_fut).await {
             Ok(res) => res,
             Err(_) => Err("hold_timeout".to_string()),

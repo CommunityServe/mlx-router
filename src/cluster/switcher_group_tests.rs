@@ -2309,3 +2309,48 @@ async fn grouped_startup_holds_until_prime_adopt_places_tp2_pair() {
         .unwrap()
         .expect("grouped wait_admission_for must succeed");
 }
+
+#[tokio::test]
+async fn grouped_startup_waiter_recomputes_prompt_cap_after_tp4_adoption() {
+    let rig = Rig::seeded(|dir, boxes| {
+        std::fs::remove_file(dir.join("tp4.max_prompt_tokens")).unwrap();
+        boxes.insert("S1".to_string(), FakeBox::formed("T4", 4, 9, "leader"));
+        boxes.insert("S2".to_string(), FakeBox::formed("T4", 4, 9, "follower"));
+        boxes.insert("S3".to_string(), FakeBox::formed("T4", 4, 9, "follower"));
+        boxes.insert("S4".to_string(), FakeBox::formed("T4", 4, 9, "follower"));
+    });
+
+    // Before adoption no group is formed, so prompt_reason_for uses the TP2 cap and returns None.
+    assert!(!rig.ctl.is_adopted());
+    assert_eq!(rig.ctl.prompt_reason_for(None, 100), None);
+
+    let ctl = Arc::clone(&rig.ctl);
+    let waiter = tokio::spawn(async move {
+        ctl.wait_admission_for_uncached(None, 100, None, None).await
+    });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(!waiter.is_finished(), "waiter must hold before adoption");
+
+    // Adopting T4 exposes the missing TP4 prompt cap; waiter must stay held until T4 releases.
+    rig.ctl.prime_adopt(Duration::from_secs(2)).await;
+    assert!(rig.ctl.is_adopted());
+    assert_eq!(rig.formed(), only("T4", 9));
+    assert_eq!(
+        rig.ctl.prompt_reason_for(None, 100).as_deref(),
+        Some("prompt_cap_missing")
+    );
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(
+        !waiter.is_finished(),
+        "waiter must not wake into barred TP4 before release to TP1"
+    );
+
+    rig.tick().await;
+    assert!(rig.formed().is_empty(), "TP4 without cap must release to TP1");
+    assert_eq!(rig.admitted(), NAMES);
+    tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("waiter must wake once TP4 releases to TP1")
+        .unwrap()
+        .expect("wait_admission_for_uncached must succeed");
+}
