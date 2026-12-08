@@ -1560,40 +1560,75 @@ impl Router {
     }
 
     pub fn fetch_sid(&self, key: &str, sid: Option<&str>) -> String {
-        self.fetch_sid_for_messages(key, sid, None, None)
+        self.fetch_sid_for_messages(key, sid, None, None, None)
     }
 
     /// Choose the best cached source session ID to export when moving `key` to another backend.
-    /// Prefers an exact tagged match for `sid`; otherwise picks the tagged branch sharing the
-    /// longest prefix with `messages` (+ `variant`), breaking ties by tag recency.
+    /// Prefers an exact tagged match for `sid` resident on `src_backend`; otherwise picks the
+    /// tagged branch sharing the longest prefix with `messages` (+ `variant`, requiring at least
+    /// one shared message beyond the variant seed hash), preferring candidates tracked as resident
+    /// on `src_backend` and breaking ties by tag recency.
     pub fn fetch_sid_for_messages(
         &self,
         key: &str,
         sid: Option<&str>,
         messages: Option<&[Value]>,
         variant: Option<&IndexMap<String, String>>,
+        src_backend: Option<&str>,
     ) -> String {
         let req_chain = messages.map(|msgs| message_chain(msgs, variant));
+        let now = self.now();
         let core = self.core.lock().expect("router core poisoned");
+        let src_box = src_backend
+            .and_then(|name| core.backend(name))
+            .map(|b| b.spec.box_name.as_str());
         if let Some(entry) = core.convs.get(key) {
-            if let Some(s) = sid {
-                if entry.tagged.contains_key(s) {
+            let is_on_src = |candidate: &str, se: &SessionEntry| -> bool {
+                src_backend.is_some_and(|name| se.backend.as_deref() == Some(name))
+                    || src_box.is_some_and(|b| {
+                        entry
+                            .prompts
+                            .get(candidate)
+                            .and_then(|p| p.get(b))
+                            .is_some_and(|e| (0.0..PROMPT_CREDIT_S).contains(&(now - e.ts)))
+                    })
+            };
+            let exact_tagged = sid.filter(|s| entry.tagged.contains_key(*s));
+            if let Some(s) = exact_tagged {
+                if src_backend.is_none() || entry.sids.get(s).is_none_or(|se| is_on_src(s, se)) {
                     return s.to_string();
                 }
             }
             if let Some(ref chain) = req_chain {
-                let mut best: Option<(usize, &str)> = None;
+                let mut best_on_src: Option<(usize, &str)> = None;
+                let mut best_any: Option<(usize, &str)> = None;
                 for tagged_sid in entry.tagged.keys().rev() {
                     if let Some(se) = entry.sids.get(tagged_sid) {
+                        // Index 0 is the variant seed hash; require at least 1 shared message.
                         let shared = common_prefix_len(&se.tips, chain);
-                        if shared > 0 && best.is_none_or(|(b, _)| shared > b) {
-                            best = Some((shared, tagged_sid.as_str()));
+                        if shared > 1 {
+                            if is_on_src(tagged_sid, se)
+                                && best_on_src.is_none_or(|(b, _)| shared > b)
+                            {
+                                best_on_src = Some((shared, tagged_sid.as_str()));
+                            }
+                            if best_any.is_none_or(|(b, _)| shared > b) {
+                                best_any = Some((shared, tagged_sid.as_str()));
+                            }
                         }
                     }
                 }
-                if let Some((_, best_sid)) = best {
+                if let Some((_, best_sid)) = best_on_src {
                     return best_sid.to_string();
                 }
+                if let Some(s) = exact_tagged {
+                    return s.to_string();
+                }
+                if let Some((_, best_sid)) = best_any {
+                    return best_sid.to_string();
+                }
+            } else if let Some(s) = exact_tagged {
+                return s.to_string();
             }
         }
         core.export_sid_locked(key)
@@ -2804,11 +2839,11 @@ pub fn message_chain(
     chain
 }
 
-/// Find the most recent matching session id along `chain`.
 fn common_prefix_len(a: &[String], b: &[String]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
 }
 
+/// Find the most recent matching session id along `chain`.
 pub fn continued_session(
     sids: &IndexMap<String, SessionEntry>,
     chain: &[String],
@@ -3874,7 +3909,7 @@ mod tests {
         assert_ne!(ca_edit, sa);
         assert_ne!(ca_edit, sb);
         assert_eq!(
-            r.fetch_sid_for_messages(key, Some(&ca_edit), Some(&branch_a_edit), None),
+            r.fetch_sid_for_messages(key, Some(&ca_edit), Some(&branch_a_edit), None, None),
             sa,
             "new branch must export the tagged session with the longest shared prefix"
         );
@@ -3882,7 +3917,7 @@ mod tests {
         assert_eq!(r.fetch_sid(key, Some(&ca_edit)), sb);
         // Exact tagged SID still resolves directly.
         assert_eq!(
-            r.fetch_sid_for_messages(key, Some(&sa), Some(&branch_b), None),
+            r.fetch_sid_for_messages(key, Some(&sa), Some(&branch_b), None, None),
             sa
         );
         drop(ga_edit);
@@ -3891,7 +3926,7 @@ mod tests {
         let branch_c = vec![msg("system", "sys"), msg("user", "u1"), msg("assistant", "c1")];
         let (cc, gc) = r.claim_branch_for_backend(key, &branch_c, None, "S2");
         assert_eq!(
-            r.fetch_sid_for_messages(key, Some(&cc), Some(&branch_c), None),
+            r.fetch_sid_for_messages(key, Some(&cc), Some(&branch_c), None, None),
             sb,
             "tied prefix length must break ties by recency"
         );
@@ -3911,9 +3946,80 @@ mod tests {
         drop(gv2);
         assert_ne!(sv1, sv2);
         assert_eq!(
-            r.fetch_sid_for_messages(vkey, Some("untagged"), Some(&branch_a_edit), Some(&var_v1)),
+            r.fetch_sid_for_messages(vkey, Some("untagged"), Some(&branch_a_edit), Some(&var_v1), None),
             sv1,
             "variant mismatch must prefer matching-variant session over newer mismatched variant"
+        );
+
+        // Zero shared messages (only variant seed hash matches) must NOT match an older branch.
+        let unrelated = vec![msg("system", "completely-different"), msg("user", "hello")];
+        assert_eq!(
+            r.fetch_sid_for_messages(vkey, Some("untagged"), Some(&unrelated), Some(&var_v1), None),
+            sv2,
+            "seed-only match (0 shared messages) must fall back to newest tagged session"
+        );
+    }
+
+    #[test]
+    fn fetch_sid_for_messages_prefers_candidates_resident_on_source_backend() {
+        let r = Router::builder(vec![
+            make_spec("S1", 11311, "studio1"),
+            make_spec("S2", 11312, "studio2"),
+            make_spec("S3", 11313, "studio3"),
+        ])
+        .build();
+        let key = "src-key";
+        let msg = |role: &str, content: &str| serde_json::json!({"role": role, "content": content});
+        let branch_a = vec![
+            msg("system", "sys"),
+            msg("user", "u1"),
+            msg("assistant", "a1"),
+            msg("user", "u2"),
+            msg("assistant", "a2"),
+            msg("user", "u3"),
+        ];
+        let branch_b = vec![
+            msg("system", "sys"),
+            msg("user", "u1"),
+            msg("assistant", "b1"),
+        ];
+        let branch_a_edit = vec![
+            msg("system", "sys"),
+            msg("user", "u1"),
+            msg("assistant", "a1"),
+            msg("user", "u2"),
+            msg("assistant", "a2"),
+            msg("user", "u3x"),
+        ];
+
+        // Branch A cached on S1; shorter Branch B cached on S2.
+        let (ca, ga) = r.claim_branch_for_backend(key, &branch_a, None, "S1");
+        let sa = r.commit_session_branch(key, &ca, &branch_a, None, "S1");
+        drop(ga);
+        let (cb, gb) = r.claim_branch_for_backend(key, &branch_b, None, "S2");
+        let sb = r.commit_session_branch(key, &cb, &branch_b, None, "S2");
+        drop(gb);
+
+        // Moving edited A off S2 -> S3 must pick B (resident on S2), not A (only on S1).
+        assert_eq!(
+            r.fetch_sid_for_messages(key, Some("untagged"), Some(&branch_a_edit), None, Some("S2")),
+            sb
+        );
+        // Moving edited A off S1 -> S3 picks A (resident on S1).
+        assert_eq!(
+            r.fetch_sid_for_messages(key, Some("untagged"), Some(&branch_a_edit), None, Some("S1")),
+            sa
+        );
+        // Moving edited A off S3 (neither branch tracked there) falls back to longest prefix A.
+        assert_eq!(
+            r.fetch_sid_for_messages(key, Some("untagged"), Some(&branch_a_edit), None, Some("S3")),
+            sa
+        );
+        // Once A gains live prompt credit on S2's box (e.g. via prior peer fetch), S2 prefers A.
+        r.remember_prompt(key, &sa, "studio2", 5000);
+        assert_eq!(
+            r.fetch_sid_for_messages(key, Some("untagged"), Some(&branch_a_edit), None, Some("S2")),
+            sa
         );
     }
 }

@@ -1562,6 +1562,7 @@ async fn handle_request_with_stream(
                         session_id.as_deref(),
                         messages.as_deref(),
                         Some(&variant),
+                        Some(&src.name),
                     );
                     let credit = state.router.prompt_credit(k, &sid, &src.box_name);
                     let auth_hdrs = build_fetch_auth_headers(&parts.headers, &rid);

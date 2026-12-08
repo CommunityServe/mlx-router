@@ -422,10 +422,50 @@ impl SwitchController {
         prompt_reason: Option<String>,
         mut cancel_rx: Option<oneshot::Receiver<()>>,
     ) -> Result<u64, String> {
-        if !self.grouped() {
-            return self.wait_admission(prompt_reason, cancel_rx).await;
+        self.wait_admission_for_ref(home, prompt_reason, &mut cancel_rx)
+            .await
+    }
+
+    /// Wait for admission and recompute `prompt_reason_for` if startup adoption resolves while
+    /// waiting (e.g. a newly adopted group lacks a prompt cap and must release to TP1).
+    pub async fn wait_admission_for_uncached(
+        &self,
+        home: Option<&str>,
+        uncached_tokens: usize,
+        tp1_only: Option<&str>,
+        mut cancel_rx: Option<oneshot::Receiver<()>>,
+    ) -> Result<u64, String> {
+        let mut was_adopted = self.is_adopted();
+        let mut prompt_reason = tp1_only
+            .map(String::from)
+            .or_else(|| self.prompt_reason_for(home, uncached_tokens));
+        let mut total_ms: u64 = 0;
+        loop {
+            let waited = self
+                .wait_admission_for_ref(home, prompt_reason.clone(), &mut cancel_rx)
+                .await?;
+            total_ms = total_ms.saturating_add(waited);
+            if !self.grouped() || prompt_reason.is_some() || was_adopted {
+                return Ok(total_ms);
+            }
+            was_adopted = self.is_adopted();
+            match self.prompt_reason_for(home, uncached_tokens) {
+                Some(reason) => prompt_reason = Some(reason),
+                None => return Ok(total_ms),
+            }
         }
-        if client_gone(&mut cancel_rx) {
+    }
+
+    async fn wait_admission_for_ref(
+        &self,
+        home: Option<&str>,
+        prompt_reason: Option<String>,
+        cancel_rx: &mut Option<oneshot::Receiver<()>>,
+    ) -> Result<u64, String> {
+        if !self.grouped() {
+            return self.wait_admission(prompt_reason, cancel_rx.take()).await;
+        }
+        if client_gone(cancel_rx) {
             return Err("client_gone".to_string());
         }
         let prompt = prompt_reason.is_some();
@@ -453,7 +493,7 @@ impl SwitchController {
             tokio::select! {
                 _ = self.member_wake.notified() => {}
                 _ = tokio::time::sleep(Duration::from_secs_f64(left_s.min(MEMBER_WAIT_POLL_S))) => {}
-                _ = cancelled(&mut cancel_rx) => return Err("client_gone".to_string()),
+                _ = cancelled(cancel_rx) => return Err("client_gone".to_string()),
             }
         }
     }
