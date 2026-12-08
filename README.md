@@ -147,11 +147,11 @@ Open **`http://127.0.0.1:11234/dashboard`** to watch your cluster live.
 
 ## Live Cluster Dashboard
 
-`mlx-router` embeds a single-view cluster dashboard directly inside the binary at `/dashboard` (`GET /` redirects there) with light/dark theme support, strict safe-DOM rendering (`createElement`/`textContent` only, zero `innerHTML`), and isolated per-panel error banners.
+`mlx-router` embeds a four-tab dashboard (`Overview`, `Backends`, `Requests`, `Display`) directly inside the binary at `/dashboard` (`GET /` redirects there) with light/dark theme support, strict safe-DOM rendering (`createElement`/`textContent` only, zero `innerHTML`), and isolated per-panel error banners.
 
-- **Cluster overview and telemetry**: Live topology (`TP1` / `TP2` / `TP4`), `SwitchController` state and blockers, `AdmissionQueue` waiters, RDMA vs. relay transfer stats, `Mover` and `ProgressWatchdog` counters, `1m`/`5m`/`1h` latency windows, live sparklines, and per-node cards showing silicon metadata (`chip`, `cpu_cores`, `gpu_cores`, `mem_total_gb`), decode/prefill rates, GPU %, memory, TTFT `p50`/`p90`, and active sessions.
-- **Requests feed**: Inflight and recent requests across the cluster (cached vs. total prompt tokens, TTFT, duration, sticky session key, `moved from <group>` notes, expandable 500-char prompt tails, and direct-to-server rows). Authenticated via `Authorization: Bearer` / `X-Api-Key`; the key persists in `localStorage` and a `401` surfaces an inline **Add API key** button.
-- **Optional 128x64 display and Pixoticker controls**: Only shown when `"display": {"enabled": true}` is configured; hardware mirror controls appear only when `display.mirror` is configured.
+- **Overview and telemetry**: Live topology (`TP1` / `TP2` / `TP4`), `SwitchController` state and blockers, `AdmissionQueue` waiters, RDMA vs. relay transfer stats, `Mover` and `ProgressWatchdog` counters, `1m`/`5m`/`1h` latency windows, live sparklines, and per-node cards showing silicon metadata (`chip`, `cpu_cores`, `gpu_cores`, `mem_total_gb`), decode/prefill rates, GPU %, memory, TTFT `p50`/`p90`, and active sessions.
+- **Backends and Requests**: Per-backend live decode/prefill/queue/GPU/memory charts plus inflight and recent requests across the cluster (cached vs. total prompt tokens, TTFT, duration, sticky session key, `moved from <group>` notes, expandable 500-char prompt tails, and direct-to-server rows). Authenticated via `Authorization: Bearer` / `X-Api-Key`; the key persists in `localStorage` and a `401` surfaces an inline **Add API key** button.
+- **Optional 128x64 display and Pixoticker controls**: Inline Pixoticker controls on Overview appear only when `"display": {"enabled": true}` is configured.
 
 ## Optional: Built-in 128×64 Cluster Display & Hardware Mirroring
 
@@ -260,11 +260,11 @@ Full configuration schema with defaults (from [`src/config.rs`](src/config.rs)):
     },
     "mover": {
       "enabled": true,
-      "interval_s": 5,
+      "interval_s": 2,
       "max_concurrent": 1
     },
     "switcher": {
-      "enabled": true,
+      "enabled": false,
       "leader": "S1",
       "up_stable_s": 10,
       "calm_s": 120,
@@ -276,21 +276,19 @@ Full configuration schema with defaults (from [`src/config.rs`](src/config.rs)):
       "recover_hold_max": 32,
       "tp2_floor_mib": 16384,
       "tp4_floor_mib": 16384,
-      "groups": {
-        "P12": {"members": ["S1", "S2"], "coordinator": "10.254.12.1:11442"},
-        "P34": {"members": ["S3", "S4"], "coordinator": "10.254.34.3:11444"},
-        "T4": {"members": ["S1", "S2", "S3", "S4"], "coordinator": "192.168.86.111:11440"}
-      }
+      "groups": null
     },
     "watchdog": {
       "enabled": true,
-      "poll_s": 15,
+      "poll_s": 5,
       "stall_s": 120,
       "prefill_stall_s": 300
     }
   }
 }
 ```
+
+- **3-state adaptive TP2/TP4 groups**: When all four backends `S1`..`S4` are configured, set `cluster.switcher.groups` to map group names (`P12`, `P34`, `T4`) to `{"members": [...], "coordinator": "<ip>:<port>"}`.
 
 - **Router API key precedence**: Non-empty env var named by `api_key_env` → stripped contents of `api_key_file` → `None`. Secrets (`api_key`, `internal_key`, `ingest_key`, `mirror.key_file`) are never printed to logs, URLs, `/stats.json`, or unauthenticated `/display/state.json`.
 - **Atomic `0600` persistence**: `requests.jsonl` (rotates to `.1` above `max_mb`), `sticky.file`, `display.state_file`, and `layout_dir/switch.n` are written atomically with mode `0600`. `SIGTERM` / `SIGINT` cleanly drains and flushes `sticky.file` and `display.state_file`.

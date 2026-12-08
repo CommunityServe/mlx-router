@@ -17,16 +17,18 @@ python3 -m unittest tests/test_dashboard_static.py tests/test_display_service.py
 Never overwrite `/Users/samuelreed/opt/mlx-router/mlx-router` in place (macOS code-signing / vnode cache kills running or newly spawned binaries on in-place overwrite). Always validate against the live config before stopping `:11234`:
 
 ```bash
+set -euo pipefail
+
 # 1. Build release locally and scp to a SHA-suffixed path on studio1
 cargo build --release
 scp target/release/mlx-router studio1:~/opt/mlx-router/mlx-router.<SHA>
 
-# 2. On studio1: sign, validate live router.json, stop :11234, fresh-inode swap, restart
-ssh studio1 '
+# 2. On studio1: fail-fast sign, validate live router.json, stop :11234, fresh-inode swap, restart
+ssh studio1 'set -euo pipefail
   bash ~/bench/signbin.sh ~/opt/mlx-router/mlx-router.<SHA>
   ~/opt/mlx-router/mlx-router.<SHA> --config ~/.mlx-router/router.json --check
   OLD_PIDS=$(lsof -tiTCP:11234 -sTCP:LISTEN || true)
-  [ -n "$OLD_PIDS" ] && kill $OLD_PIDS
+  if [ -n "$OLD_PIDS" ]; then kill $OLD_PIDS; fi
   cp -p ~/opt/mlx-router/mlx-router.<SHA> ~/opt/mlx-router/mlx-router.new
   mv -f ~/opt/mlx-router/mlx-router.new ~/opt/mlx-router/mlx-router
   bash ~/bench/ds41-tp2x2.sh router
