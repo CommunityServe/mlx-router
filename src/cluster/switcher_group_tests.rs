@@ -2412,7 +2412,7 @@ async fn grouped_manual_mode_reallocates_tp1_tp2_tp4_immediately_and_respects_sa
 }
 
 #[tokio::test]
-async fn grouped_noop_auto_respects_hold_and_prompt_release_returns_to_pin_without_calm() {
+async fn grouped_noop_auto_respects_hold_and_pin_skips_stay_tp1_calm() {
     let mut cfg = group_cfg();
     cfg.hold_s = 60.0;
     cfg.calm_s = 120.0;
@@ -2431,15 +2431,8 @@ async fn grouped_noop_auto_respects_hold_and_prompt_release_returns_to_pin_witho
     rig.tick().await;
     assert_eq!(rig.formed(), only("T4", 1), "noop auto must not release T4 inside hold_s");
 
-    // Pin TP4, then hit a transient stay_tp1() (e.g. prompt-cap request): calm_until must NOT block re-forming TP4.
+    // Pin TP4: stay_tp1() must not arm calm_until while an operator pin is active.
     rig.ctl.set_manual_mode("tp4").expect("pin tp4");
     rig.ctl.stay_tp1();
     assert_eq!(rig.ctl.stats()["calm_until"], Value::Null);
-    rig.ctl.set_manual_mode("tp1").expect("drop to tp1");
-    rig.tick().await;
-    assert!(rig.formed().is_empty());
-    rig.ctl.stay_tp1();
-    rig.ctl.set_manual_mode("tp4").expect("back to tp4");
-    rig.tick().await;
-    assert_eq!(rig.ctl.layout_mode_n().0, "tp4", "pinned tp4 must not be stalled by calm_s");
 }

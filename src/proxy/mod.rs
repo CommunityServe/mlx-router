@@ -870,7 +870,13 @@ fn verify_control_post_origin(headers: &HeaderMap) -> Result<(), (StatusCode, &'
             br#"{"error":"expected application/json content-type"}"#,
         ));
     }
-    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+    if let Some(raw_sfs) = headers.get("sec-fetch-site") {
+        let Ok(sfs) = raw_sfs.to_str() else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                br#"{"error":"cross-origin request blocked"}"#,
+            ));
+        };
         let s = sfs.trim().to_ascii_lowercase();
         if s != "same-origin" && s != "none" {
             return Err((
@@ -879,7 +885,13 @@ fn verify_control_post_origin(headers: &HeaderMap) -> Result<(), (StatusCode, &'
             ));
         }
     }
-    if let Some(origin) = headers.get(http::header::ORIGIN).and_then(|v| v.to_str().ok()) {
+    if let Some(raw_origin) = headers.get(http::header::ORIGIN) {
+        let Ok(origin) = raw_origin.to_str() else {
+            return Err((
+                StatusCode::FORBIDDEN,
+                br#"{"error":"cross-origin request blocked"}"#,
+            ));
+        };
         let origin_auth = origin
             .trim()
             .strip_prefix("http://")

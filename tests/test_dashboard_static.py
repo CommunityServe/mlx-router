@@ -984,6 +984,7 @@ sandbox.window.document = sandbox.document;
   assert.strictEqual(modePosts.length, beforeModePosts + 1, "busy guard must drop overlapping mode clicks");
   const lastPost = modePosts[modePosts.length - 1];
   assert.strictEqual(lastPost.body.mode, "tp2");
+  assert.strictEqual(lastPost.headers["Content-Type"], "application/json", "mode POST must send application/json Content-Type");
   assert.strictEqual(lastPost.headers.Authorization, "Bearer secret-token", "mode POST must send router API key Authorization header");
 
   // 401 opens key drawer and shows inline error; 400 shows server error text.
@@ -1000,17 +1001,24 @@ sandbox.window.document = sandbox.document;
   assert(err400 && err400.textContent.includes("unsupported mode"), "400 mode response must display rejection detail");
   clusterModeStatus = 200;
 
-  // Partial TP2 (only 1 formed pair on 4 nodes) must NOT claim "Live TP2×2".
+  // Partial TP2 (only 1 formed pair on 4 nodes, which matches desired=["P12"]) reports Live TP2 + TP1×2 without falsely saying TP2×2 or unavailable.
   clusterPayload.mode = "tp2";
   clusterPayload.switcher.mode = "tp2";
   clusterPayload.switcher.manual_mode = "tp2";
   clusterPayload.switcher.desired = ["P12"];
+  clusterPayload.switcher.groups.P12.formed = true;
   clusterPayload.switcher.formed = [{ group: "P12", members: ["S1", "S2"], leader: "S1", N: 5 }];
   intervalCb();
   await new Promise(r => setTimeout(r, 25));
   const liveTxt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
-  assert(!liveTxt.includes("Live TP2×2"), "partial 1-pair TP2 must not report Live TP2x2, got: " + liveTxt);
-  assert(liveTxt.includes("TP2 + TP1×2"), "expected partial allocation label TP2 + TP1x2, got: " + liveTxt);
+  assert.strictEqual(liveTxt, "Live TP2 + TP1×2", "expected exact live allocation label Live TP2 + TP1x2, got: " + liveTxt);
+
+  // Pinning TP4 when desired has no size-4 group shows unavailable instead of infinite switching.
+  clusterPayload.switcher.manual_mode = "tp4";
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const degTxt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
+  assert(degTxt.includes("TP4 unavailable"), "expected TP4 unavailable when desired has no size-4 group, got: " + degTxt);
 
   // When switcher is disabled, fall back to read-only rocker with 0 interactive buttons.
   clusterPayload.switcher.enabled = false;

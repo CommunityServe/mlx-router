@@ -524,10 +524,9 @@ class Handler(BaseHTTPRequestHandler):
         if is_display_path(path):
             return self._handle_display_post(path)
         if path == "/cluster/mode":
-            if not self.feed_caller():
-                self._drain_small_body(True)
-                return self.reply(401, b'{"error":"unauthorized"}', "application/json")
             self._drain_small_body(True)
+            if not self.feed_caller():
+                return self.reply(401, b'{"error":"unauthorized"}', "application/json")
             return self.reply(404, b'{"error":"cluster switcher not enabled"}', "application/json")
         if path in ROUTES and "POST" not in ROUTES[path]:
             return self.reject_method_not_allowed(ROUTES[path], True)

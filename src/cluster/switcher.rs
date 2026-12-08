@@ -222,7 +222,7 @@ pub struct SwitchInner {
     /// Highest attempt sent to each member: its own fence floor.
     pub sent_n: HashMap<String, u64>,
     pub desired: Vec<String>,
-    pub desired_since: Option<f64>,
+    pub desired_due_at: Option<f64>,
     pub group_backoff: HashMap<String, f64>,
     pub release_retry_at: HashMap<String, f64>,
     pub member_waiters: usize,
@@ -300,7 +300,7 @@ impl SwitchInner {
             reserved: HashMap::new(),
             sent_n: HashMap::new(),
             desired: Vec::new(),
-            desired_since: None,
+            desired_due_at: None,
             group_backoff: HashMap::new(),
             release_retry_at: HashMap::new(),
             member_waiters: 0,
@@ -2465,19 +2465,15 @@ impl SwitchController {
         let ready = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             inner.concurrent = false;
-            if inner.manual_width == Some(1) {
-                inner.applied_manual_epoch = inner.manual_epoch;
-            }
+            let epoch_changed = inner.applied_manual_epoch != inner.manual_epoch;
+            inner.applied_manual_epoch = inner.manual_epoch;
             if self
                 .up_blocker(&inner, total_inflight, switch_on, any_bd)
                 .is_some()
             {
                 inner.idle_since = None;
                 false
-            } else if inner.manual_width == Some(4)
-                || inner.applied_manual_epoch != inner.manual_epoch
-            {
-                inner.applied_manual_epoch = inner.manual_epoch;
+            } else if inner.manual_width == Some(4) || epoch_changed {
                 inner.idle_since = None;
                 true
             } else {
@@ -3709,16 +3705,42 @@ mod tests {
         ctl.tick().await;
         assert_eq!(ctl.layout_mode_n().0, "tp4");
 
-        // No-op auto in TP4 + concurrent & borrow in same tick must still set calm_until and NOT bypass up_stable_s later.
-        ctl.set_manual_mode("auto").expect("noop auto in tp4");
+        // Pin tp4 then return to auto while in TP4 (real epoch bumps): must be consumed in TP4,
+        // and concurrent + borrow (drain.S2) in the same tick must still arm calm_until and NOT skip up_stable_s later.
+        ctl.set_manual_mode("tp4").expect("pin tp4 in tp4");
+        ctl.tick().await;
+        ctl.set_manual_mode("auto").expect("return to auto in tp4");
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp4");
+
         host.gen_peak.store(3, Ordering::SeqCst);
-        std::fs::write(dir.path().join("drain.studio2"), "1\n").unwrap();
+        std::fs::write(dir.path().join("drain.S2"), "1\n").unwrap();
         ctl.tick().await;
         assert_eq!(ctl.layout_mode_n().0, "tp1");
-        std::fs::remove_file(dir.path().join("drain.studio2")).unwrap();
+        std::fs::remove_file(dir.path().join("drain.S2")).unwrap();
         assert_eq!(ctl.current_up_blocker(), Some("calm"), "concurrent+borrow down keeps calm cooldown");
 
+        // After calm expires (+3600s), first idle tick in auto must obey up_stable_s (epoch was consumed in TP4).
+        *now.lock().unwrap() = 4635.0;
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1", "consumed TP4 epoch must not bypass up_stable_s later");
+
+        // Pin tp1, then return to auto while a request is in flight: busy tick consumes the epoch,
+        // so once idle an hour later auto still obeys up_stable_s.
+        ctl.set_manual_mode("tp1").expect("pin tp1");
+        ctl.tick().await;
+        host.inflight.store(1, Ordering::SeqCst);
+        ctl.set_manual_mode("auto").expect("auto while busy");
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1");
+        host.inflight.store(0, Ordering::SeqCst);
+        *now.lock().unwrap() = 8235.0;
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1", "busy-consumed auto return must obey up_stable_s later");
+
         // Pinning TP4 clears demand calm_until immediately.
+        ctl.stay_tp1();
+        assert_eq!(ctl.current_up_blocker(), Some("calm"));
         ctl.set_manual_mode("tp4").expect("pin tp4 clears calm");
         assert_eq!(ctl.current_up_blocker(), None);
 

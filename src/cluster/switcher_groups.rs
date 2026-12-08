@@ -1024,18 +1024,20 @@ impl SwitchController {
             if inner.applied_manual_epoch != plan_epoch {
                 inner.applied_manual_epoch = plan_epoch;
                 inner.desired = target.clone();
-                inner.desired_since = Some(now - self.config.hold_s.max(0.0) - 1.0);
+                inner.desired_due_at = Some(now);
             } else if inner.desired != target {
                 inner.desired = target.clone();
-                inner.desired_since = Some(now);
+                inner.desired_due_at = Some(now + self.config.hold_s);
             }
-            let since = *inner.desired_since.get_or_insert(now);
+            let due_at = *inner
+                .desired_due_at
+                .get_or_insert(now + self.config.hold_s);
             let reason = if inner.manual_width.is_some() {
                 "manual"
             } else {
                 "demand"
             };
-            (now - since >= self.config.hold_s, inner.switch_n.is_some(), reason)
+            (now >= due_at, inner.switch_n.is_some(), reason)
         };
         let prompt = self.prompt_scope();
 
@@ -1058,7 +1060,7 @@ impl SwitchController {
                     .manual_epoch
                     != plan_epoch
             {
-                return;
+                continue;
             }
             let budget = self.hold_budget();
             self.release_group(g, *n, reason, &budget).await;

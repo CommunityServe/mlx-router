@@ -975,12 +975,9 @@
     return "st-warn";
   }
 
-  function formatTpModeLabel(mode, nodeCount) {
+  function formatTpModeLabel(mode) {
     const m = String(mode || "").toLowerCase();
     if (m === "auto") return "Auto";
-    if (m === "tp1") return "TP1";
-    if (m === "tp2") return nodeCount >= 4 ? "TP2×2" : "TP2";
-    if (m === "tp4") return "TP4";
     return m.toUpperCase();
   }
 
@@ -1009,7 +1006,7 @@
     return modeRaw.toUpperCase();
   }
 
-  function evaluatePinState(manualMode, modeRaw, formedGroups, sw, nodeCount) {
+  function evaluatePinState(manualMode, modeRaw, formedGroups, sw) {
     if (!manualMode || manualMode === "auto") return "reached";
     if (manualMode === "tp1") {
       const hasFormed = Array.isArray(formedGroups) && formedGroups.some((fg) => fg && Array.isArray(fg.members) && fg.members.length > 1);
@@ -1020,22 +1017,23 @@
       return modeRaw === manualMode ? "reached" : "switching";
     }
     const swGroups = sw && sw.groups && typeof sw.groups === "object" ? sw.groups : null;
-    if (!swGroups) {
+    const desiredNames = sw && Array.isArray(sw.desired) ? sw.desired : null;
+    if (!swGroups || !desiredNames) {
       return modeRaw === manualMode ? "reached" : "switching";
     }
-    const formedAtWidth = (Array.isArray(formedGroups) ? formedGroups : []).filter(
-      (fg) => fg && Array.isArray(fg.members) && fg.members.length === width
-    ).length;
-    const expectedCount = Math.max(1, Math.floor(nodeCount / width));
-    if (formedAtWidth >= expectedCount) return "reached";
-    const desiredNames = Array.isArray(sw.desired) ? sw.desired : null;
-    if (desiredNames) {
-      const desiredAtWidth = desiredNames.filter((nm) => swGroups[nm] && swGroups[nm].size === width).length;
-      if (desiredAtWidth === 0 || (formedAtWidth > 0 && desiredAtWidth <= formedAtWidth)) {
-        return "degraded";
-      }
+    const desiredAtWidth = desiredNames.filter((nm) => swGroups[nm] && swGroups[nm].size === width);
+    if (desiredAtWidth.length === 0) {
+      return "degraded";
     }
-    return "switching";
+    const formedNames = new Set(
+      (Array.isArray(formedGroups) ? formedGroups : [])
+        .map((fg) => (fg && fg.group != null ? String(fg.group) : null))
+        .filter(Boolean)
+    );
+    const allFormed = desiredAtWidth.every(
+      (nm) => (swGroups[nm] && swGroups[nm].formed === true) || formedNames.has(nm)
+    );
+    return allFormed ? "reached" : "switching";
   }
 
   function collectLayoutBoxes(lay) {
@@ -1727,23 +1725,23 @@
       }
     }
 
-    // Interactive TP allocation selector (Auto | TP1 | TP2×2 | TP4) when switcher supports modes, else read-only rocker
+    // Interactive TP allocation selector (Auto | TP1 | TP2 | TP4) when switcher supports modes, else read-only rocker
     const selectedMode = pendingClusterMode || manualMode || "auto";
     const nodeCount = nodeNames.length || 4;
     const pinState = pendingClusterMode
       ? "requesting"
-      : evaluatePinState(manualMode, modeRaw, formedGroups, sw, nodeCount);
+      : evaluatePinState(manualMode, modeRaw, formedGroups, sw);
     const isPendingVisual = pinState === "requesting" || pinState === "switching";
     const liveLabel = formatLiveAllocation(modeRaw, formedGroups, nodeCount);
     let modeControlNode;
     if (canControlMode) {
       let statusText;
       if (pinState === "requesting") {
-        statusText = "Requesting " + formatTpModeLabel(pendingClusterMode, nodeCount) + "…";
+        statusText = "Requesting " + formatTpModeLabel(pendingClusterMode) + "…";
       } else if (pinState === "switching") {
-        statusText = "Live " + liveLabel + " → " + formatTpModeLabel(manualMode, nodeCount);
+        statusText = "Live " + liveLabel + " → " + formatTpModeLabel(manualMode);
       } else if (pinState === "degraded") {
-        statusText = "Live " + liveLabel + " (" + formatTpModeLabel(manualMode, nodeCount) + " unavailable)";
+        statusText = "Live " + liveLabel + " (" + formatTpModeLabel(manualMode) + " unavailable)";
       } else {
         statusText = "Live " + liveLabel;
       }
@@ -1761,7 +1759,7 @@
             (isPending ? " is-pending" : "");
           const btnTitle = m === "auto"
             ? "Return to automatic demand-driven TP switching"
-            : ("Reallocate cluster to " + formatTpModeLabel(m, nodeCount) + " (resets to Auto on router restart)");
+            : ("Reallocate cluster to " + formatTpModeLabel(m) + " (resets to Auto on router restart)");
           const btn = el("button", {
             type: "button",
             className: cls,
@@ -1769,7 +1767,7 @@
             title: btnTitle,
             "aria-pressed": isSelected ? "true" : "false",
           }, [
-            el("span", { textContent: formatTpModeLabel(m, nodeCount) }),
+            el("span", { textContent: formatTpModeLabel(m) }),
             isLive ? el("i", { className: "tp-live-dot", title: "Currently active on cluster" }) : null,
           ]);
           btn.addEventListener("click", () => setClusterMode(m));
