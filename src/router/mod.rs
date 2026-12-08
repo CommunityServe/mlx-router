@@ -1560,11 +1560,39 @@ impl Router {
     }
 
     pub fn fetch_sid(&self, key: &str, sid: Option<&str>) -> String {
+        self.fetch_sid_for_messages(key, sid, None, None)
+    }
+
+    /// Choose the best cached source session ID to export when moving `key` to another backend.
+    /// Prefers an exact tagged match for `sid`; otherwise picks the tagged branch sharing the
+    /// longest prefix with `messages` (+ `variant`), breaking ties by tag recency.
+    pub fn fetch_sid_for_messages(
+        &self,
+        key: &str,
+        sid: Option<&str>,
+        messages: Option<&[Value]>,
+        variant: Option<&IndexMap<String, String>>,
+    ) -> String {
+        let req_chain = messages.map(|msgs| message_chain(msgs, variant));
         let core = self.core.lock().expect("router core poisoned");
-        if let Some(s) = sid {
-            if let Some(entry) = core.convs.get(key) {
+        if let Some(entry) = core.convs.get(key) {
+            if let Some(s) = sid {
                 if entry.tagged.contains_key(s) {
                     return s.to_string();
+                }
+            }
+            if let Some(ref chain) = req_chain {
+                let mut best: Option<(usize, &str)> = None;
+                for tagged_sid in entry.tagged.keys().rev() {
+                    if let Some(se) = entry.sids.get(tagged_sid) {
+                        let shared = common_prefix_len(&se.tips, chain);
+                        if shared > 0 && best.is_none_or(|(b, _)| shared > b) {
+                            best = Some((shared, tagged_sid.as_str()));
+                        }
+                    }
+                }
+                if let Some((_, best_sid)) = best {
+                    return best_sid.to_string();
                 }
             }
         }
@@ -2777,6 +2805,10 @@ pub fn message_chain(
 }
 
 /// Find the most recent matching session id along `chain`.
+fn common_prefix_len(a: &[String], b: &[String]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
 pub fn continued_session(
     sids: &IndexMap<String, SessionEntry>,
     chain: &[String],
@@ -3793,5 +3825,95 @@ mod tests {
             "commit must stay under candidate SID Y and never rematch X"
         );
         assert_ne!(sy, sx);
+    }
+
+    #[test]
+    fn fetch_sid_for_messages_picks_longest_shared_prefix_then_recency() {
+        let r = Router::builder(vec![
+            make_spec("S1", 11311, "studio1"),
+            make_spec("S2", 11312, "studio2"),
+        ])
+        .build();
+        let key = "branch-key";
+
+        let msg = |role: &str, content: &str| serde_json::json!({"role": role, "content": content});
+        let branch_a = vec![
+            msg("system", "sys"),
+            msg("user", "u1"),
+            msg("assistant", "a1"),
+            msg("user", "u2"),
+            msg("assistant", "a2"),
+            msg("user", "u3"),
+        ];
+        let branch_b = vec![
+            msg("system", "sys"),
+            msg("user", "u1"),
+            msg("assistant", "b1"),
+            msg("user", "v2"),
+        ];
+        let branch_a_edit = vec![
+            msg("system", "sys"),
+            msg("user", "u1"),
+            msg("assistant", "a1"),
+            msg("user", "u2"),
+            msg("assistant", "a2"),
+            msg("user", "u3x"),
+        ];
+
+        // A is served first, B is served second (so B is the newest tagged session).
+        let (ca, ga) = r.claim_branch_for_backend(key, &branch_a, None, "S1");
+        let sa = r.commit_session_branch(key, &ca, &branch_a, None, "S1");
+        drop(ga);
+        let (cb, gb) = r.claim_branch_for_backend(key, &branch_b, None, "S1");
+        let sb = r.commit_session_branch(key, &cb, &branch_b, None, "S1");
+        drop(gb);
+        assert_ne!(sa, sb);
+
+        // Editing A's last turn produces a new untagged branch SID; fetch must export A (5 shared msgs), not B (2 shared msgs).
+        let (ca_edit, ga_edit) = r.claim_branch_for_backend(key, &branch_a_edit, None, "S2");
+        assert_ne!(ca_edit, sa);
+        assert_ne!(ca_edit, sb);
+        assert_eq!(
+            r.fetch_sid_for_messages(key, Some(&ca_edit), Some(&branch_a_edit), None),
+            sa,
+            "new branch must export the tagged session with the longest shared prefix"
+        );
+        // Without messages (legacy caller), fallback keeps newest tagged/sent session.
+        assert_eq!(r.fetch_sid(key, Some(&ca_edit)), sb);
+        // Exact tagged SID still resolves directly.
+        assert_eq!(
+            r.fetch_sid_for_messages(key, Some(&sa), Some(&branch_b), None),
+            sa
+        );
+        drop(ga_edit);
+
+        // Equal shared-prefix length breaks ties by recency (B is newer than A, both share [sys, u1]).
+        let branch_c = vec![msg("system", "sys"), msg("user", "u1"), msg("assistant", "c1")];
+        let (cc, gc) = r.claim_branch_for_backend(key, &branch_c, None, "S2");
+        assert_eq!(
+            r.fetch_sid_for_messages(key, Some(&cc), Some(&branch_c), None),
+            sb,
+            "tied prefix length must break ties by recency"
+        );
+        drop(gc);
+
+        // Variant mismatch disqualifies a newer branch with another tool/variant hash.
+        let mut var_v1 = IndexMap::new();
+        var_v1.insert("tools".to_string(), "v1".to_string());
+        let mut var_v2 = IndexMap::new();
+        var_v2.insert("tools".to_string(), "v2".to_string());
+        let vkey = "variant-key";
+        let (cv1, gv1) = r.claim_branch_for_backend(vkey, &branch_a, Some(&var_v1), "S1");
+        let sv1 = r.commit_session_branch(vkey, &cv1, &branch_a, Some(&var_v1), "S1");
+        drop(gv1);
+        let (cv2, gv2) = r.claim_branch_for_backend(vkey, &branch_a, Some(&var_v2), "S1");
+        let sv2 = r.commit_session_branch(vkey, &cv2, &branch_a, Some(&var_v2), "S1");
+        drop(gv2);
+        assert_ne!(sv1, sv2);
+        assert_eq!(
+            r.fetch_sid_for_messages(vkey, Some("untagged"), Some(&branch_a_edit), Some(&var_v1)),
+            sv1,
+            "variant mismatch must prefer matching-variant session over newer mismatched variant"
+        );
     }
 }

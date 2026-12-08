@@ -2278,3 +2278,34 @@ async fn timed_out_poll_never_certifies_stale_formed_report() {
     );
     gate.open();
 }
+
+#[tokio::test]
+async fn grouped_startup_holds_until_prime_adopt_places_tp2_pair() {
+    let rig = Rig::seeded(|_, boxes| {
+        boxes.insert("S1".to_string(), FakeBox::formed("P12", 2, 7, "leader"));
+        boxes.insert("S2".to_string(), FakeBox::formed("P12", 2, 7, "follower"));
+    });
+
+    assert!(!rig.ctl.is_adopted());
+    assert!(!rig.ctl.admits("S1"));
+    assert!(
+        rig.ctl.member_wait_budget(None, false).is_some(),
+        "grouped startup must hold requests until initial layout adoption runs"
+    );
+
+    let ctl = Arc::clone(&rig.ctl);
+    let waiter = tokio::spawn(async move { ctl.wait_admission_for(None, None, None).await });
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert!(!waiter.is_finished(), "grouped waiter must hold before adoption");
+
+    rig.ctl.prime_adopt(Duration::from_secs(2)).await;
+    assert!(rig.ctl.is_adopted());
+    assert_eq!(rig.formed(), only("P12", 7));
+    assert!(rig.ctl.admits("S1"));
+    assert!(rig.ctl.admits("S3"));
+    tokio::time::timeout(Duration::from_secs(1), waiter)
+        .await
+        .expect("grouped waiter must wake once prime_adopt finishes")
+        .unwrap()
+        .expect("grouped wait_admission_for must succeed");
+}

@@ -669,6 +669,13 @@ impl WiredCluster {
         }))
     }
 
+    /// Run one bounded startup poll + layout adoption before accepting HTTP traffic.
+    pub async fn prime_switcher(&self) {
+        if self.switcher_enabled {
+            self.switcher.prime_adopt(Duration::from_secs(2)).await;
+        }
+    }
+
     /// Spawn enabled background cluster tasks (`SwitchController`, `Mover`, `ProgressWatchdog`).
     pub fn start_loops(&self, shutdown: watch::Receiver<bool>) -> Vec<JoinHandle<()>> {
         let mut handles = Vec::new();
@@ -1087,6 +1094,7 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
         bg_handles.push(svc.start(shutdown_rx.clone()));
     }
     if let Some(ref wired) = wired_cluster {
+        wired.prime_switcher().await;
         bg_handles.extend(wired.start_loops(shutdown_rx.clone()));
     }
 

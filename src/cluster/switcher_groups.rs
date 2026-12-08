@@ -509,7 +509,7 @@ impl SwitchController {
     /// Seconds a request may keep waiting, or `None` when nothing holds it. Only a drain the
     /// request itself waits on earns the long drain budget.
     pub(super) fn member_wait_budget(&self, home: Option<&str>, prompt: bool) -> Option<f64> {
-        let (home_held, waits_on_drain, any_reserved) = {
+        let (home_held, waits_on_drain, any_reserved, adopting) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let draining = |name: &String| inner.reserved.get(name).is_some_and(|r| r.draining_since.is_some());
             let home_held = home
@@ -520,9 +520,15 @@ impl SwitchController {
                 Some((g, _)) => g.members.iter().any(draining),
                 None => inner.reserved.keys().any(draining),
             };
-            (home_held, waits_on_drain, !inner.reserved.is_empty())
+            let home_unresolved = home.is_some_and(|h| self.unresolved(&inner, h));
+            let none_open = !self
+                .backends
+                .iter()
+                .any(|b| self.mode_open_locked(&inner, &b.name));
+            let adopting = !inner.adopted && (home_unresolved || none_open);
+            (home_held, waits_on_drain, !inner.reserved.is_empty(), adopting)
         };
-        let held = home_held || (prompt && self.prompt_must_wait(home));
+        let held = home_held || adopting || (prompt && self.prompt_must_wait(home));
         let stranded = any_reserved && !self.backends.iter().any(|b| self.admits(&b.name));
         if !held && !stranded {
             return None;
@@ -794,12 +800,13 @@ impl SwitchController {
     /// Adopt each group as soon as all of its own members report it on a current poll, each
     /// at its own attempt. A box stays unresolved only while a group it could belong to is
     /// still waiting on another member, so an unreachable box delays nobody else.
-    fn adopt_groups(&self) {
-        let adopted: Vec<(String, u32, u64)> = {
+    pub(super) fn adopt_groups(&self) {
+        let (adopted, changed) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.adopted {
                 return;
             }
+            let prev_resolved = inner.resolved.len();
             let any_formed = inner.reports.values().any(|r| r.mode != "tp1");
             let mut found = Vec::new();
             let mut waiting: HashSet<&str> = HashSet::new();
@@ -826,12 +833,14 @@ impl SwitchController {
             if !found.is_empty() {
                 self.refresh_summary(&mut inner);
             }
-            found
+            let changed = !found.is_empty()
+                || inner.resolved.len() != prev_resolved
+                || inner.adopted;
+            (found, changed)
         };
-        if adopted.is_empty() {
-            return;
+        if changed {
+            self.wake();
         }
-        self.wake();
         for (group, size, n) in adopted {
             self.host.log_event(json!({
                 "ts": unix_now_s(),
