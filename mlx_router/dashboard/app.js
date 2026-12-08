@@ -31,8 +31,7 @@
   let lastRequests = null;
   let lastDisplay = null;
   let backendsPollOk = false;
-  const obsWatermarks = new Map();
-  const lastDisplayAges = new Map();
+  let telemetryDirty = false;
   let frameTick = 0;
 
   const openTails = new Map();
@@ -912,120 +911,7 @@
     return el("div", { className: "seg-meter" }, cells);
   }
 
-  function maxSeenSamplerTs(host, hostKey) {
-    let best = null;
-    const dispName = (host.dn && host.dn.name) || hostKey;
-    if (dispName) {
-      const ds = obsWatermarks.get("ds:" + dispName);
-      if (ds != null && (best == null || ds > best)) best = ds;
-    }
-    for (const bName of host.backends) {
-      const bs = obsWatermarks.get("b:" + bName);
-      if (bs != null && (best == null || bs > best)) best = bs;
-    }
-    return best;
-  }
-
-  function advanceDisplayNodeWatermark(dn, host, hostKey) {
-    if (!dn || !dn.name) return false;
-    const st = String(dn.state || "").toLowerCase();
-    if (st === "absent" || st === "stale") return false;
-
-    if (dn.seen_at != null && Number.isFinite(dn.seen_at)) {
-      if (dn.source === "agent") {
-        const key = "a:" + dn.name;
-        const prev = obsWatermarks.get(key);
-        if (prev == null || dn.seen_at > prev) {
-          obsWatermarks.set(key, dn.seen_at);
-          return true;
-        }
-        return false;
-      }
-      if (dn.source === "sampler") {
-        const prev = host ? maxSeenSamplerTs(host, hostKey) : obsWatermarks.get("ds:" + dn.name);
-        if (prev == null || dn.seen_at > prev) {
-          obsWatermarks.set("ds:" + dn.name, dn.seen_at);
-          return true;
-        }
-        return false;
-      }
-      const key = "d:" + (dn.source || "") + ":" + dn.name;
-      const prev = obsWatermarks.get(key);
-      if (prev == null || dn.seen_at > prev) {
-        obsWatermarks.set(key, dn.seen_at);
-        return true;
-      }
-      return false;
-    }
-
-    if (!("seen_at" in dn) && dn.source !== "none") {
-      // Legacy fallback when an older server omits seen_at altogether.
-      const prevAge = lastDisplayAges.get(dn.name);
-      const ageReset = dn.age != null && Number.isFinite(dn.age) && prevAge != null && dn.age < prevAge;
-      if (dn.age != null && Number.isFinite(dn.age)) {
-        lastDisplayAges.set(dn.name, dn.age);
-      }
-      const key = "legacy:" + dn.name;
-      const valKey = [dn.source, dn.state, dn.gpu, dn.cpu, dn.mem, dn.watts, dn.temp, dn.dec, dn.pre].join(",");
-      if (ageReset || obsWatermarks.get(key) !== valKey) {
-        obsWatermarks.set(key, valKey);
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function recordClusterHistory(source, vals, hosts, dispNodes) {
-    const backends = (lastBackends && lastBackends.backends) || {};
-    let shouldPush = false;
-
-    if (source === "backends") {
-      if (backendsPollOk) {
-        // Track each backend's latest successful fetched_at monotonically and deduplicate
-        // against any fresher sampler timestamp already recorded via display for that host.
-        for (const [hostKey, h] of hosts.entries()) {
-          const dispName = (h.dn && h.dn.name) || hostKey;
-          const dispSamplerTs = dispName ? obsWatermarks.get("ds:" + dispName) : null;
-          for (const bName of h.backends) {
-            const b = backends[bName] || {};
-            if (b.ok === true && b.fetched_at != null && Number.isFinite(b.fetched_at)) {
-              const key = "b:" + bName;
-              const prev = obsWatermarks.get(key);
-              if (prev == null || b.fetched_at > prev) {
-                obsWatermarks.set(key, b.fetched_at);
-                if (dispSamplerTs == null || b.fetched_at > dispSamplerTs) {
-                  shouldPush = true;
-                }
-              }
-            }
-          }
-        }
-      }
-    } else if (source === "display") {
-      // Only consider display nodes that actually contribute to the aggregate.
-      if (hosts.size > 0) {
-        for (const [hostKey, h] of hosts.entries()) {
-          if (h.dn && advanceDisplayNodeWatermark(h.dn, h, hostKey)) {
-            shouldPush = true;
-          }
-        }
-      } else {
-        for (const dn of dispNodes) {
-          if (advanceDisplayNodeWatermark(dn, null, null)) {
-            shouldPush = true;
-          }
-        }
-      }
-    }
-
-    if (shouldPush) {
-      for (const [metric, v] of Object.entries(vals)) {
-        if (clusterHist[metric]) pushHist(clusterHist[metric], v);
-      }
-    }
-  }
-
-  function renderTelemetryStrip(source) {
+  function renderTelemetryStrip(recordHistory) {
     const strip = document.getElementById("overview-telemetry-strip");
     const kpisWrap = document.getElementById("overview-cluster-kpis");
     if (!kpisWrap) return;
@@ -1146,15 +1032,13 @@
     const decTotal = decN > 0 ? decSum : null;
     const preTotal = preN > 0 ? preSum : null;
 
-    if (source) {
-      recordClusterHistory(source, {
-        gpu: avgGpu,
-        cpu: avgCpu,
-        mem: avgMem,
-        watts: wattsN ? wattsSum : null,
-        dec: decTotal,
-        pre: preTotal,
-      }, hosts, dispNodes);
+    if (recordHistory) {
+      pushHist(clusterHist.gpu, avgGpu);
+      pushHist(clusterHist.cpu, avgCpu);
+      pushHist(clusterHist.mem, avgMem);
+      pushHist(clusterHist.watts, wattsN ? wattsSum : null);
+      pushHist(clusterHist.dec, decTotal);
+      pushHist(clusterHist.pre, preTotal);
     }
 
     const hostCount = hosts.size || dispNodes.length;
@@ -1817,7 +1701,7 @@
     renderWhiskers(wins);
     renderClusterStrip(d);
     renderOverviewNodes();
-    renderTelemetryStrip(null);
+    renderTelemetryStrip(false);
   }
 
   function renderOverviewRequests(d) {
@@ -2140,7 +2024,7 @@
     }
 
     renderOverviewNodes();
-    renderTelemetryStrip("backends");
+    renderTelemetryStrip(false);
   }
 
   function drawBackendCharts(name, series, cSpeed, cQueue, cGpu, cMem) {
@@ -2435,7 +2319,7 @@
       );
     }
 
-    renderTelemetryStrip("display");
+    renderTelemetryStrip(false);
     renderOverviewNodes();
   }
 
@@ -2505,7 +2389,7 @@
     const activeWrap = document.getElementById("display-active");
     if (disabledCard) disabledCard.hidden = false;
     if (activeWrap) activeWrap.hidden = true;
-    renderTelemetryStrip(null);
+    renderTelemetryStrip(false);
   }
 
   async function fetchJson(url, options) {
@@ -2552,6 +2436,7 @@
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
       backendsPollOk = true;
+      telemetryDirty = true;
       setBanner("backends", null);
       renderBackends(data);
     } catch (err) {
@@ -2624,6 +2509,7 @@
       }
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
+      telemetryDirty = true;
       setBanner("display", null);
       renderDisplay(data);
     } catch (err) {
@@ -2683,7 +2569,7 @@
         drawSeriesBars(document.getElementById("overview-cluster-canvas"), (lastStats.total || {}).series_1h, 140);
         renderClusterStrip(lastStats);
       }
-      renderTelemetryStrip(null);
+      renderTelemetryStrip(false);
       renderOverviewNodes();
     }
     if (activeTab === "backends" && lastBackends) {
@@ -2819,6 +2705,14 @@
     pollDisplay();
   }
 
+  function onPollTick() {
+    if (telemetryDirty) {
+      telemetryDirty = false;
+      renderTelemetryStrip(true);
+    }
+    pollAll();
+  }
+
   applyTheme(memTheme);
   updateKeyButton();
   initEvents();
@@ -2831,5 +2725,5 @@
   }
 
   pollAll();
-  setInterval(pollAll, POLL_MS);
+  setInterval(onPollTick, POLL_MS);
 })();

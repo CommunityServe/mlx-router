@@ -352,10 +352,10 @@ class FakeElement {
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
   getContext() {
     const el = this;
-    if (!el._drawStats) el._drawStats = { lineTo: 0, stroke: 0 };
+    if (!el._drawStats) el._drawStats = { lineTo: 0, stroke: 0, lastY: null };
     return {
       setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {},
-      lineTo() { el._drawStats.lineTo += 1; },
+      lineTo(x, y) { el._drawStats.lineTo += 1; el._drawStats.lastY = y; },
       stroke() { el._drawStats.stroke += 1; },
       fillRect() {}, fillText() {}, arc() {},
     };
@@ -392,12 +392,12 @@ let reqCall = 0;
 let displayEnabled = false;
 let displayLayout = "auto";
 let displaySeenAt = 1000.0;
-let displayS2SeenAt = null;
-let displayExtraSeenAt = null;
 let backendsOk = true;
-let backendS2Enabled = false;
-let backendS2Ok = true;
-let backendS2FetchedAt = 999.5;
+let backendS1FetchedAt = 999.5;
+let backendS1MemGb = 64.5;
+let backendS1Dec = 44.2;
+let backendS1Pre = 310.5;
+let backendsDelayMs = 0;
 let backendsHttpFail = false;
 let mirrorEnabled = false;
 let clusterPayload = null;
@@ -440,29 +440,24 @@ async function fakeFetch(url, opts) {
     };
   }
   if (url === "/backends.json") {
+    if (backendsDelayMs > 0) {
+      await new Promise(r => setTimeout(r, backendsDelayMs));
+    }
     if (backendsHttpFail) return { ok: false, status: 503 };
     return {
       ok: true, status: 200,
       async json() {
         return {
           now: 1000.0, interval_s: 1,
-          backends: Object.assign({
+          backends: {
             S1: {
-              at: "127.0.0.1:11311", box: "studio1", ok: backendsOk, note: backendsOk ? "" : "http 401", fetched_at: 999.5,
-              latest: { decode_tps: 44.2, prefill_tps: 310.5, running: 1, waiting: 0, prefilling: 0, memory_gb: 64.5, gpu_pct: 78.0 },
-              series: { t: [998, 999, 1000], decode_tps: [40, 42, 44.2], prefill_tps: [300, 305, 310.5], running: [1, 1, 1], waiting: [0, 0, 0], memory_gb: [64, 64.2, 64.5], gpu_pct: [70, 75, 78] },
+              at: "127.0.0.1:11311", box: "studio1", mem_total_gb: 128, ok: backendsOk, note: backendsOk ? "" : "http 401", fetched_at: backendS1FetchedAt,
+              latest: { decode_tps: backendS1Dec, prefill_tps: backendS1Pre, running: 1, waiting: 0, prefilling: 0, memory_gb: backendS1MemGb, gpu_pct: 78.0 },
+              series: { t: [998, 999, 1000], decode_tps: [40, 42, backendS1Dec], prefill_tps: [300, 305, backendS1Pre], running: [1, 1, 1], waiting: [0, 0, 0], memory_gb: [64, 64.2, backendS1MemGb], gpu_pct: [70, 75, 78] },
               window_5m: { ttft_p50_ms: 42.0, ttft_p90_ms: 88.0, cache_hit_rate: 0.75, requests: 12 },
               sessions: [{ phase: "decode", context_tokens: 2048, cached_tokens: 1500, generated_tokens: 120, client: "127.0.0.1" }],
             },
-          }, backendS2Enabled ? {
-            S2: {
-              at: "127.0.0.1:11312", box: "studio2", ok: backendS2Ok, note: backendS2Ok ? "" : "http 503", fetched_at: backendS2FetchedAt,
-              latest: { decode_tps: 20.0, prefill_tps: 100.0, running: 1, waiting: 0, prefilling: 0, memory_gb: 32.0, gpu_pct: 40.0 },
-              series: { t: [998, 999, 1000], decode_tps: [20, 20, 20], prefill_tps: [100, 100, 100], running: [1, 1, 1], waiting: [0, 0, 0], memory_gb: [32, 32, 32], gpu_pct: [40, 40, 40] },
-              window_5m: { ttft_p50_ms: 30.0, ttft_p90_ms: 60.0, cache_hit_rate: 0.5, requests: 6 },
-              sessions: [],
-            },
-          } : {}),
+          },
         };
       },
     };
@@ -499,11 +494,7 @@ async function fakeFetch(url, opts) {
           layout: displayLayout, current: displayLayout === "auto" ? "quad" : displayLayout, rotate_s: 15, tick_s: 1, dim_factor: 1.0,
           nodes: [
             { name: "studio1", state: "LIVE", source: "sampler", age: 0.4, seen_at: displaySeenAt, rates_seen_at: displaySeenAt, gpu: 78, mem: 50, dec: 44.2, pre: 310.5, temp: null, watts: null, cpu: null, tp: null },
-          ].concat(displayS2SeenAt != null ? [
-            { name: "studio2", state: "LIVE", source: "sampler", age: 0.4, seen_at: displayS2SeenAt, rates_seen_at: displayS2SeenAt, gpu: 42, mem: 30, dec: 22.0, pre: 110.0, temp: null, watts: null, cpu: null, tp: null },
-          ] : []).concat(displayExtraSeenAt != null ? [
-            { name: "studio99", state: "LIVE", source: "agent", age: 0.2, seen_at: displayExtraSeenAt, rates_seen_at: displayExtraSeenAt, gpu: 11, mem: 20, dec: 5.0, pre: 10.0, temp: 55, watts: 90, cpu: 12, tp: null },
-          ] : []),
+          ],
           mirror: { enabled: mirrorEnabled, sent: mirrorEnabled ? 3 : 2, last_sent_at: 999, last_ok: true, url: "http://relay.local", last_error: null },
         };
       },
@@ -785,90 +776,93 @@ sandbox.window.document = sandbox.document;
   assert(ovNodesText.includes("metrics off"), "expected metrics off badge on sampler failure");
   assert(!ovNodesText.includes("DOWN"), "healthy backend with sampler error must not show DOWN");
 
-  // Backend poll failure while display polls receive steady values with advancing seen_at must record new history points
-  // and render live display rates instead of stale backend rates, without duplicating at identical seen_at.
-  backendsHttpFail = true;
-  displaySeenAt = 1003.0;
-  await intervalCb();
-  await new Promise(r => setTimeout(r, 20));
-  const sparkLines1 = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
-  displaySeenAt = 1006.0;
-  await intervalCb();
-  await new Promise(r => setTimeout(r, 20));
-  const sparkLines2 = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
-  assert(sparkLines2[0] > sparkLines1[0], "advancing display seen_at must append history and add sparkline segments (" + sparkLines1[0] + " -> " + sparkLines2[0] + ")");
-  // Repeating the same seen_at must NOT grow the history
-  await intervalCb();
-  await new Promise(r => setTimeout(r, 20));
-  const sparkLines3 = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
-  assert.strictEqual(sparkLines3[0], sparkLines2[0], "identical display seen_at must not duplicate history points");
-
-  // Two-backend partial sampler failure:
-  // 1) S2 transitioning ok: true -> ok: false while S1 stays at the same fetched_at must NOT create a false history point.
-  // 2) While S1 remains ok: true and S2 is ok: false, advancing studio2 display seen_at MUST record new history points.
-  backendsHttpFail = false;
+  // Fixed-cadence sparkline history behavior:
+  // 1) One sample per tick when both /backends.json and /display/state.json succeed,
+  //    even when display resolves first with the same timestamp (issue #11).
+  function readSparkStats() {
+    return byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats || { lineTo: 0, lastY: null }));
+  }
   backendsOk = true;
-  backendS2Enabled = true;
-  backendS2Ok = true;
-  backendS2FetchedAt = 1010.0;
-  displayS2SeenAt = 1010.0;
-  await intervalCb();
+  backendsHttpFail = false;
+  displayEnabled = true;
+  backendsDelayMs = 15; // display resolves before backends
+  displaySeenAt = 1020.0;
+  backendS1FetchedAt = 1020.0;
+  backendS1MemGb = 120.0; // new peak -> top of sparkline (lastY === 2)
+  backendS1Dec = 99.0;
+  backendS1Pre = 900.0;
+  intervalCb(); // records prior tick and kicks off display-first + delayed backend fetch
+  await new Promise(r => setTimeout(r, 35));
+  backendsDelayMs = 0;
+  const beforeBoth = readSparkStats();
+  intervalCb(); // records the 120.0 / 99.0 / 900.0 values on the tick boundary
   await new Promise(r => setTimeout(r, 20));
-  const sparkTwoOk = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  const afterBoth = readSparkStats();
+  assert.strictEqual(afterBoth[0].lineTo, beforeBoth[0].lineTo + 1, "one tick must append exactly one GPU point");
+  assert.strictEqual(afterBoth[2].lineTo, beforeBoth[2].lineTo + 1, "display-first arrival must not drop backend Memory sparkline sample");
+  assert.strictEqual(afterBoth[2].lastY, 2, "fresh backend Memory peak must be plotted in sparkline");
+  assert.strictEqual(afterBoth[4].lineTo, beforeBoth[4].lineTo + 1, "display-first arrival must not drop backend Decode sparkline sample");
+  assert.strictEqual(afterBoth[4].lastY, 2, "fresh backend Decode peak must be plotted in sparkline");
+  assert.strictEqual(afterBoth[5].lineTo, beforeBoth[5].lineTo + 1, "display-first arrival must not drop backend Prefill sparkline sample");
+  assert.strictEqual(afterBoth[5].lastY, 2, "fresh backend Prefill peak must be plotted in sparkline");
 
-  // S2's sampler now fails while S1's fetched_at and display seen_at are unchanged -> MUST NOT append a false point
-  backendS2Ok = false;
-  await intervalCb();
+  // 2) Backward wall-clock step on server timestamps must not freeze sparkline history (issue #12).
+  displaySeenAt = 500.0;
+  backendS1FetchedAt = 500.0;
+  intervalCb();
   await new Promise(r => setTimeout(r, 20));
-  const sparkAfterS2Fail = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
-  assert.strictEqual(sparkAfterS2Fail[0], sparkTwoOk[0], "sampler failure on S2 must not create a false history observation");
+  const afterBackFetch = readSparkStats();
+  intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const afterBackStep = readSparkStats();
+  assert.strictEqual(afterBackStep[0].lineTo, afterBackFetch[0].lineTo + 1, "backward wall-clock step must not freeze GPU sparkline");
+  assert.strictEqual(afterBackStep[2].lineTo, afterBackFetch[2].lineTo + 1, "backward wall-clock step must not freeze Memory sparkline");
 
-  // Fresh display observation for failed backend studio2 while S1 stays ok: true MUST NOT be suppressed
-  displayS2SeenAt = 1013.0;
-  await intervalCb();
+  // 3) Backend HTTP failure while display succeeds continues recording from live display fallback.
+  backendsHttpFail = true;
+  intervalCb();
   await new Promise(r => setTimeout(r, 20));
-  const sparkAfterS2Disp = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
-  assert(sparkAfterS2Disp[0] > sparkAfterS2Fail[0], "fresh display observation for failed backend S2 must advance history while S1 is ok (" + sparkAfterS2Fail[0] + " -> " + sparkAfterS2Disp[0] + ")");
+  const afterBackendFailFetch = readSparkStats();
+  intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const afterBackendFail = readSparkStats();
+  assert.strictEqual(afterBackendFail[0].lineTo, afterBackendFailFetch[0].lineTo + 1, "display fallback must advance GPU sparkline when backends fail");
 
-  // Repeating identical studio2 display seen_at must NOT duplicate history
-  await intervalCb();
-  await new Promise(r => setTimeout(r, 20));
-  const sparkAfterS2DispRepeat = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
-  assert.strictEqual(sparkAfterS2DispRepeat[0], sparkAfterS2Disp[0], "identical studio2 display seen_at must not duplicate history");
+  // 4) Non-poll actions (display layout select, theme toggle) must not append extra sparkline points.
+  await byId.get("display-auto-btn").trigger("click");
+  await new Promise(r => setTimeout(r, 15));
+  await byId.get("theme-toggle").trigger("click");
+  const afterUiActions = readSparkStats();
+  assert.strictEqual(afterUiActions[0].lineTo, afterBackendFail[0].lineTo, "non-poll UI actions must not append sparkline points");
 
-  // Stale backend ok:true at 1020 must NOT suppress a fresher display sampler reading at 1021,
-  // and catching up backend fetched_at to 1021 must NOT duplicate it.
-  backendS2Ok = true;
-  backendS2FetchedAt = 1020.0;
-  displayS2SeenAt = 1020.0;
-  await intervalCb();
+  // 5) Slow overlapping backend finishing after a failed tick still records once on the next tick,
+  //    even if subsequent polls fail, and late completion itself never appends off-tick.
+  displayEnabled = false;
+  backendsHttpFail = true;
+  intervalCb(); // drains any prior dirty state and runs failing pollAll
   await new Promise(r => setTimeout(r, 20));
-  const sparkAt1020 = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
+  const beforeSlowOnly = readSparkStats();
+  intervalCb(); // no fresh data arrived -> must NOT append stale cached point
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(readSparkStats()[0].lineTo, beforeSlowOnly[0].lineTo, "failed telemetry polls must not append stale cached points");
 
-  displayS2SeenAt = 1021.0; // display sees 1021 while backend S2 still holds ok:true @ 1020
-  await intervalCb();
+  backendsHttpFail = false;
+  backendsDelayMs = 45;
+  intervalCb(); // tick A starts slow backend (45ms) while display is 404
+  await new Promise(r => setTimeout(r, 15));
+  intervalCb(); // tick B runs while backend is still busy -> telemetryDirty is false, no record
+  assert.strictEqual(readSparkStats()[0].lineTo, beforeSlowOnly[0].lineTo, "busy backend with no fresh data must not record");
+  backendsDelayMs = 0;
+  await new Promise(r => setTimeout(r, 45)); // tick A's slow backend completes (200 OK) -> sets telemetryDirty, does NOT append off-tick
+  assert.strictEqual(readSparkStats()[0].lineTo, beforeSlowOnly[0].lineTo, "late async poll completion must not append off-tick");
+  backendsHttpFail = true; // tick C's new polls will fail completely
+  intervalCb(); // tick C records tick A's successful sample before running failing pollAll
   await new Promise(r => setTimeout(r, 20));
-  const sparkAt1021Disp = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
-  assert(sparkAt1021Disp[0] > sparkAt1020[0], "fresher display sampler reading at 1021 must not be suppressed by cached backend @ 1020 (" + sparkAt1020[0] + " -> " + sparkAt1021Disp[0] + ")");
-
-  backendS2FetchedAt = 1021.0; // backend catches up to 1021 -> must not duplicate 1021
-  await intervalCb();
+  const afterRecordedSlow = readSparkStats();
+  assert.strictEqual(afterRecordedSlow[0].lineTo, beforeSlowOnly[0].lineTo + 1, "next tick must record the slow backend sample even if that tick's new polls fail");
+  intervalCb(); // tick D sees no fresh data from tick C -> must NOT append stale cached point
   await new Promise(r => setTimeout(r, 20));
-  const sparkAt1021Backend = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
-  assert.strictEqual(sparkAt1021Backend[0], sparkAt1021Disp[0], "backend catching up to 1021 already recorded by display must not duplicate history");
-
-  // Unrelated display-only node (studio99, not in backend hosts) advancing seen_at must NOT add history points
-  displayExtraSeenAt = 2000.0;
-  await intervalCb();
-  await new Promise(r => setTimeout(r, 20));
-  const sparkExtra1 = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
-  assert.strictEqual(sparkExtra1[0], sparkAt1021Backend[0], "unrelated display node studio99 must not add cluster history points");
-
-  displayExtraSeenAt = 2005.0;
-  await intervalCb();
-  await new Promise(r => setTimeout(r, 20));
-  const sparkExtra2 = byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats ? c._drawStats.lineTo : 0));
-  assert.strictEqual(sparkExtra2[0], sparkExtra1[0], "advancing unrelated display node studio99 must not add cluster history points");
+  assert.strictEqual(readSparkStats()[0].lineTo, afterRecordedSlow[0].lineTo, "subsequent failed tick must not append stale cached points");
 })();
 """
         proc = subprocess.run(
