@@ -31,6 +31,8 @@
   let lastRequests = null;
   let lastDisplay = null;
   let backendsPollOk = false;
+  let telemetryDirty = false;
+  let telemetryGen = 0;
   let frameTick = 0;
 
   const openTails = new Map();
@@ -2700,14 +2702,22 @@
   }
 
   async function pollAll() {
+    const gen = ++telemetryGen;
     const pStats = pollStats();
     const pReqs = pollRequests();
     const [backendsFresh, displayFresh] = await Promise.all([
       pollBackends(),
       pollDisplay(),
     ]);
-    if (backendsFresh || displayFresh) {
-      renderTelemetryStrip(true);
+    if (backendsFresh || displayFresh) telemetryDirty = true;
+    const anyTelemetryLive = backendsFresh || displayFresh || busy.backends || busy.display;
+    if (gen === telemetryGen) {
+      if (telemetryDirty && anyTelemetryLive) {
+        telemetryDirty = false;
+        renderTelemetryStrip(true);
+      } else if (!anyTelemetryLive) {
+        telemetryDirty = false;
+      }
     }
     await Promise.all([pStats, pReqs]);
   }

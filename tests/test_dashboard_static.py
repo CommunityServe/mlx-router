@@ -824,12 +824,27 @@ sandbox.window.document = sandbox.document;
   const afterUiActions = readSparkStats();
   assert.strictEqual(afterUiActions[0].lineTo, afterBackendFail[0].lineTo, "non-poll UI actions must not append sparkline points");
 
-  // 5) When both telemetry endpoints fail/disable, pollAll must not append stale cached points.
+  // 5) Overlapping polls when /backends.json outlasts the poll interval must not record out of order.
+  displayEnabled = true;
+  backendsHttpFail = false;
+  backendsDelayMs = 45;
+  const beforeOverlap = readSparkStats();
+  const slowPoll = intervalCb();
+  await new Promise(r => setTimeout(r, 15)); // slowPoll's display finished, backend still in flight
+  await intervalCb(); // overlapping tick skips busy backend and records on display
+  const afterSecondTick = readSparkStats();
+  assert.strictEqual(afterSecondTick[0].lineTo, beforeOverlap[0].lineTo + 1, "overlapping tick must record once");
+  backendsDelayMs = 0;
+  await slowPoll; // slowPoll's late backend finishes after newer tick already recorded
+  const afterLateSlow = readSparkStats();
+  assert.strictEqual(afterLateSlow[0].lineTo, afterSecondTick[0].lineTo, "superseded overlapping poll must not append an out-of-order point");
+
+  // 6) When both telemetry endpoints fail/disable, pollAll must not append stale cached points.
   displayEnabled = false;
   backendsHttpFail = true;
   await intervalCb();
   const afterAllFail = readSparkStats();
-  assert.strictEqual(afterAllFail[0].lineTo, afterUiActions[0].lineTo, "failed telemetry polls must not append stale cached points");
+  assert.strictEqual(afterAllFail[0].lineTo, afterLateSlow[0].lineTo, "failed telemetry polls must not append stale cached points");
 })();
 """
         proc = subprocess.run(
