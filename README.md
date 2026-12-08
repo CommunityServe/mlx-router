@@ -2,7 +2,7 @@
 
 **Treat a cluster of Apple Silicon / [mlx-serve](https://github.com/ddalcu/mlx-serve) machines as one fast, self-healing LLM endpoint.**
 
-Point your coding agents, IDE plugins, and scripts at a single URL (`http://cluster:11234`). Behind that address, `mlx-router`—now a **single ~4.5 MB Rust binary** (~6 MB RSS, zero runtime dependencies)—spreads work across every healthy Mac in your cluster, keeps each conversation pinned to its warm KV prefix cache, migrates live KV caches peer-to-peer over **Thunderbolt 5 RDMA**, and orchestrates live **TP1 ↔ TP4** cluster switching without dropping clients.
+Point your coding agents, IDE plugins, and scripts at a single URL (`http://cluster:11234`). Behind that address, `mlx-router` - a single Rust binary (~6.5 MB, ~35 MB RSS, zero runtime dependencies) - spreads work across every healthy Mac in your cluster, keeps each conversation pinned to its warm KV prefix cache, migrates live KV caches peer-to-peer over **Thunderbolt 5 RDMA**, and orchestrates live **4x TP1 <-> 2x TP2 <-> TP4** cluster switching without dropping clients.
 
 ![mlx-router v2 Overview dashboard showing 4 Mac Studio backends, Cluster Control & TB5 RDMA transfer status, 1m/5m/1h latency windows, and 60-minute cluster traffic](docs/images/dashboard-overview.png)
 
@@ -20,7 +20,7 @@ Running multiple `mlx-serve` boxes today forces ugly trade-offs:
 - **One endpoint, OpenAI & Anthropic compatible** — Works out of the box with Claude Code (`/v1/messages`), OpenAI SDKs, Cursor, Aider, Codex, and `curl` (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`, `/v1/models`).
 - **Transparent KV-cache affinity & branching** — Pins each conversation to the backend holding its prefix cache by hashing the `system` prompt, first `user` message, and cache-affecting template parameters (`tools`, `reasoning_effort`, `response_format`, `enable_thinking`, etc.). Branching conversations get distinct `X-Session-Key` chains without clobbering sibling prefixes.
 - **Direct peer-to-peer Thunderbolt 5 RDMA KV-cache transfer** — When a session moves to another Studio (failover, memory refusal, drain/borrow evacuation, or rebalancing), `mlx-router` acts purely as the 1 KB HTTP control plane while `src` and `dst` `mlx-serve` instances transfer KV-cache pages directly over their cabled TB5 `rdma_en*` link—zero router hops, zero kernel socket copies—with automatic fallback to buffered HTTP `relay` for unmodified `mlx-serve` builds.
-- **Live TP1 ↔ TP4 switching & 3-tier admission holds** — Automatically forms a 4-way tensor-parallel group when the cluster is quiet (`SwitchController`), quiescing RDMA QPs before `jaccl` TP4 formation, and steps back down to 4× TP1 on concurrent bursts, large uncached prompts, ablation requests, or borrowed boxes while holding callers transparently in `AdmissionQueue`.
+- **Live 4x TP1 <-> 2x TP2 <-> TP4 switching and 3-tier admission holds** - Automatically steps between 4x TP1, paired 2x TP2 (`P12`/`P34`), and 4-way TP4 (`T4`) based on active branch demand (`SwitchController`), quiescing RDMA QPs before `jaccl` group formation and holding callers in `AdmissionQueue` across transitions, large prompts, ablation requests, or borrowed boxes.
 - **Proactive evacuation, rebalancing & stall recovery** — Background `Mover` drains stopped/borrowed boxes and rebalances hot nodes; `ProgressWatchdog` watches live token progress counters (decode + prefill) and orders atomic `restart.<box>` recovery if an instance hangs.
 - **Built-in live dashboard & 128×64 pixel display** — Embedded web UI at `/dashboard` (zero external assets, zero CDN) plus a pure-Rust 128×64 cluster status board that can mirror to a [pixoticker](https://github.com/STRML/pixoticker) / ESP32 LED matrix.
 
@@ -147,28 +147,19 @@ Open **`http://127.0.0.1:11234/dashboard`** to watch your cluster live.
 
 ## Live Cluster Dashboard
 
-`mlx-router` embeds a four-tab dashboard directly inside the binary at `/dashboard` (`GET /` redirects there) with light/dark theme support, strict safe-DOM rendering (`createElement`/`textContent` only—zero `innerHTML`), and isolated per-panel error banners.
+`mlx-router` embeds a single-view cluster dashboard directly inside the binary at `/dashboard` (`GET /` redirects there) with light/dark theme support, strict safe-DOM rendering (`createElement`/`textContent` only, zero `innerHTML`), and isolated per-panel error banners.
 
-- **Overview**: Cluster KPIs, **Cluster Control & TB5 RDMA** strip (live TP1/TP4 mode, `SwitchController` state & `up_blocker`, `AdmissionQueue` waiters, RDMA vs. relay transfer count, volume, GB/s, stage latency breakdown, `Mover` & `ProgressWatchdog` counters, borrowed/draining boxes), `1m`/`5m`/`1h` latency windows, 60-minute traffic chart, and per-backend cards.
-- **Backends**: Live decode & prefill throughput computed over an 8 s window from `mlx-serve`'s live token gauges (so rates stay accurate mid-stream), running/waiting queues, GPU %, memory footprint, 5-minute TTFT `p50`/`p90`, prefix-cache hit rate, and active sessions:
-
-![mlx-router Backends tab showing live decode/prefill charts, running/waiting queues, GPU and memory curves, TTFT p50/p90, and cache hit rate](docs/images/dashboard-backends.png)
-
-- **Requests**: Every inflight and finished request across the cluster—cached vs. total prompt tokens, TTFT, duration, sticky session key, `moved from <group>` re-homing events, expandable 500-char prompt tails kept open across refreshes, plus **Direct to mlx-serve** requests that bypassed the router:
-
-![mlx-router Requests tab showing live inflight requests, sticky cache hits, moved-from notes, expanded prompt tail, and direct-to-server requests](docs/images/dashboard-requests.png)
-
----
+- **Cluster overview and telemetry**: Live topology (`TP1` / `TP2` / `TP4`), `SwitchController` state and blockers, `AdmissionQueue` waiters, RDMA vs. relay transfer stats, `Mover` and `ProgressWatchdog` counters, `1m`/`5m`/`1h` latency windows, live sparklines, and per-node cards showing silicon metadata (`chip`, `cpu_cores`, `gpu_cores`, `mem_total_gb`), decode/prefill rates, GPU %, memory, TTFT `p50`/`p90`, and active sessions.
+- **Requests feed**: Inflight and recent requests across the cluster (cached vs. total prompt tokens, TTFT, duration, sticky session key, `moved from <group>` notes, expandable 500-char prompt tails, and direct-to-server rows). Authenticated via `Authorization: Bearer` / `X-Api-Key`; the key persists in `localStorage` and a `401` surfaces an inline **Add API key** button.
+- **Optional 128x64 display and Pixoticker controls**: Only shown when `"display": {"enabled": true}` is configured; hardware mirror controls appear only when `display.mirror` is configured.
 
 ## Optional: Built-in 128×64 Cluster Display & Hardware Mirroring
 
-When `"display": {"enabled": true}` is configured, `mlx-router` drives a pure-Rust 128×64 cluster status board in the **Display** tab (byte-for-byte identical across all 60 golden `.rgb` fixtures) and can mirror live frames to a [pixoticker](https://github.com/STRML/pixoticker) LED matrix relay or any ESP32 driver accepting raw RGB888 over HTTP (`POST <url>/frame?fmt=888`).
-
-![mlx-router Display tab showing all five 128x64 pixel layouts across 4 Studios, mirror controls, and live node telemetry](docs/images/dashboard-display.png)
+When `"display": {"enabled": true}` is configured, `mlx-router` drives a pure-Rust 128×64 cluster status board (byte-for-byte identical across all 60 golden `.rgb` fixtures) and can mirror live frames to a [pixoticker](https://github.com/STRML/pixoticker) LED matrix relay or any ESP32 driver accepting raw RGB888 over HTTP (`POST <url>/frame?fmt=888`).
 
 - **Five layouts**: `rows`, `cols`, `quad`, `spark`, and `focus` (click any tile to pin, or toggle **Auto** to rotate every `rotate_s` seconds).
-- **Sampler + agent telemetry**: Works out of the box from `/metrics.json` sampling, and upgrades seamlessly when [`pixostat` (`board/agent.py`)](docs/agent-setup.md#2-pixostat-node-telemetry-agents-boardagentpy) posts GPU temp, system watts, CPU %, and TP worker `follows` state to `POST /ingest`.
-- **Night dimming & learned peaks**: `display.dim` (`"HH:MM-HH:MM@LEVEL[:FLOOR]"`, evaluated via thread-safe `jiff` IANA timezones in `display.tz`) dims mirrored hardware frames at night while keeping dashboard previews full brightness. Learned rate peaks, pinned layout, and mirror state persist atomically (`0600`) in `display.state_file`.
+- **Sampler + agent telemetry**: Works out of the box from `/metrics.json` sampling, and upgrades when [`pixostat` (`board/agent.py`)](docs/agent-setup.md#2-pixostat-node-telemetry-agents-boardagentpy) posts GPU temp, system watts, CPU %, and TP worker `follows` state to `POST /ingest`.
+- **Night dimming and learned peaks**: Supports static schedules (`display.dim`, `"HH:MM-HH:MM@LEVEL[:FLOOR]"` with IANA timezone `display.tz`) and optional live Home Assistant WebSocket night-mode dimming (`display.ha_dim`, subscribing to room lights + `sun_entity` with automatic fallback to `display.dim` when stale). Learned rate peaks, pinned layout, and mirror state persist atomically (`0600`) in `display.state_file`.
 
 ---
 
@@ -199,7 +190,10 @@ Full configuration schema with defaults (from [`src/config.rs`](src/config.rs)):
       "name": "S1",
       "url": "http://127.0.0.1:11311",
       "box": "studio1",
-      "mem_total_gb": 256
+      "mem_total_gb": 256,
+      "chip": "M5 Ultra",
+      "cpu_cores": 30,
+      "gpu_cores": 64
     }
   ],
   "sticky": {
@@ -228,6 +222,7 @@ Full configuration schema with defaults (from [`src/config.rs`](src/config.rs)):
     "state_file": null,
     "dim": null,
     "tz": "UTC",
+    "ha_dim": null,
     "mirror": {
       "enabled": false,
       "url": null,
@@ -272,13 +267,20 @@ Full configuration schema with defaults (from [`src/config.rs`](src/config.rs)):
       "enabled": true,
       "leader": "S1",
       "up_stable_s": 10,
-      "calm_s": 30,
-      "backoff_s": 60,
+      "calm_s": 120,
+      "backoff_s": 120,
       "hold_max_s": 4.5,
+      "hold_s": 30,
       "down_drain_s": 60,
       "recover_hold_s": 120,
       "recover_hold_max": 32,
-      "tp4_floor_mib": 16384
+      "tp2_floor_mib": 16384,
+      "tp4_floor_mib": 16384,
+      "groups": {
+        "P12": {"members": ["S1", "S2"], "coordinator": "10.254.12.1:11442"},
+        "P34": {"members": ["S3", "S4"], "coordinator": "10.254.34.3:11444"},
+        "T4": {"members": ["S1", "S2", "S3", "S4"], "coordinator": "192.168.86.111:11440"}
+      }
     },
     "watchdog": {
       "enabled": true,
@@ -340,7 +342,7 @@ Protected inspection and control routes use **feed auth**:
 ## Development & Testing
 
 ```bash
-# Rust lint (including await_holding_lock) + full Rust test suite (142 tests: 125 unit incl. 60/60 golden display fixtures + 17 adversarial)
+# Rust lint (including await_holding_lock) + full Rust test suite (227 tests: 207 unit + 3 dial + 17 adversarial)
 cargo clippy --all-targets -- -D warnings -W clippy::await_holding_lock
 cargo test
 
