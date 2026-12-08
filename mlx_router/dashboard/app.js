@@ -34,7 +34,6 @@
   let backendsPollOk = false;
   let telemetryDirty = false;
   let frameTick = 0;
-  let clusterModeBusy = false;
   let pendingClusterMode = null;
   let clusterModeErr = null;
 
@@ -601,7 +600,8 @@
       ctx.fillText([rawPeak, "m"].join("/"), padL - 6, padT + 2);
       const midVal = Math.round(rawPeak / 2);
       if (midVal > 0 && midVal < rawPeak) {
-        ctx.fillText([midVal, "m"].join("/"), padL - 6, padT + plotH / 2);
+        const midY = padT + plotH - (midVal / peak) * plotH;
+        ctx.fillText([midVal, "m"].join("/"), padL - 6, midY);
       }
     }
     ctx.fillText("0", padL - 6, padT + plotH);
@@ -982,6 +982,60 @@
     if (m === "tp2") return nodeCount >= 4 ? "TP2×2" : "TP2";
     if (m === "tp4") return "TP4";
     return m.toUpperCase();
+  }
+
+  function formatLiveAllocation(modeRaw, formedGroups, nodeCount) {
+    const counts = new Map();
+    let covered = 0;
+    if (Array.isArray(formedGroups)) {
+      for (const fg of formedGroups) {
+        if (!fg || !Array.isArray(fg.members) || fg.members.length < 2) continue;
+        const sz = fg.members.length;
+        counts.set(sz, (counts.get(sz) || 0) + 1);
+        covered += sz;
+      }
+    }
+    if (counts.size > 0) {
+      const sizes = Array.from(counts.keys()).sort((a, b) => b - a);
+      const parts = sizes.map((sz) => {
+        const cnt = counts.get(sz);
+        return cnt > 1 ? ("TP" + sz + "×" + cnt) : ("TP" + sz);
+      });
+      const solo = Math.max(0, nodeCount - covered);
+      if (solo > 0) parts.push("TP1×" + solo);
+      return parts.join(" + ");
+    }
+    if (modeRaw === "tp1") return "TP1×" + nodeCount;
+    return modeRaw.toUpperCase();
+  }
+
+  function evaluatePinState(manualMode, modeRaw, formedGroups, sw, nodeCount) {
+    if (!manualMode || manualMode === "auto") return "reached";
+    if (manualMode === "tp1") {
+      const hasFormed = Array.isArray(formedGroups) && formedGroups.some((fg) => fg && Array.isArray(fg.members) && fg.members.length > 1);
+      return (modeRaw === "tp1" && !hasFormed) ? "reached" : "switching";
+    }
+    const width = parseInt(manualMode.slice(2), 10);
+    if (!Number.isFinite(width) || width < 2) {
+      return modeRaw === manualMode ? "reached" : "switching";
+    }
+    const swGroups = sw && sw.groups && typeof sw.groups === "object" ? sw.groups : null;
+    if (!swGroups) {
+      return modeRaw === manualMode ? "reached" : "switching";
+    }
+    const formedAtWidth = (Array.isArray(formedGroups) ? formedGroups : []).filter(
+      (fg) => fg && Array.isArray(fg.members) && fg.members.length === width
+    ).length;
+    const expectedCount = Math.max(1, Math.floor(nodeCount / width));
+    if (formedAtWidth >= expectedCount) return "reached";
+    const desiredNames = Array.isArray(sw.desired) ? sw.desired : null;
+    if (desiredNames) {
+      const desiredAtWidth = desiredNames.filter((nm) => swGroups[nm] && swGroups[nm].size === width).length;
+      if (desiredAtWidth === 0 || (formedAtWidth > 0 && desiredAtWidth <= formedAtWidth)) {
+        return "degraded";
+      }
+    }
+    return "switching";
   }
 
   function collectLayoutBoxes(lay) {
@@ -1675,29 +1729,35 @@
 
     // Interactive TP allocation selector (Auto | TP1 | TP2×2 | TP4) when switcher supports modes, else read-only rocker
     const selectedMode = pendingClusterMode || manualMode || "auto";
-    const isSwitchingTarget = Boolean(
-      pendingClusterMode || (manualMode !== "auto" && manualMode !== modeRaw)
-    );
     const nodeCount = nodeNames.length || 4;
+    const pinState = pendingClusterMode
+      ? "requesting"
+      : evaluatePinState(manualMode, modeRaw, formedGroups, sw, nodeCount);
+    const isPendingVisual = pinState === "requesting" || pinState === "switching";
+    const liveLabel = formatLiveAllocation(modeRaw, formedGroups, nodeCount);
     let modeControlNode;
     if (canControlMode) {
-      const statusText = pendingClusterMode
-        ? ("Requesting " + formatTpModeLabel(pendingClusterMode, nodeCount) + "…")
-        : (isSwitchingTarget
-          ? ("Live " + formatTpModeLabel(modeRaw, nodeCount) + " → " + formatTpModeLabel(manualMode, nodeCount))
-          : ("Live " + formatTpModeLabel(modeRaw, nodeCount)));
+      let statusText;
+      if (pinState === "requesting") {
+        statusText = "Requesting " + formatTpModeLabel(pendingClusterMode, nodeCount) + "…";
+      } else if (pinState === "switching") {
+        statusText = "Live " + liveLabel + " → " + formatTpModeLabel(manualMode, nodeCount);
+      } else if (pinState === "degraded") {
+        statusText = "Live " + liveLabel + " (" + formatTpModeLabel(manualMode, nodeCount) + " unavailable)";
+      } else {
+        statusText = "Live " + liveLabel;
+      }
       modeControlNode = el("div", { className: "tp-mode-block" }, [
         el("div", { className: "tp-mode-head" }, [
           el("span", { className: "tp-mode-label", textContent: manualMode === "auto" ? "Allocation · Auto" : "Allocation · Manual" }),
-          el("span", { className: "tp-mode-live" + (isSwitchingTarget ? " is-pending" : ""), textContent: statusText }),
+          el("span", { className: "tp-mode-live" + (isPendingVisual || pinState === "degraded" ? " is-pending" : ""), textContent: statusText }),
         ]),
         el("div", { className: "tp-seg-group", role: "group", "aria-label": "Cluster TP mode" }, availModes.map((m) => {
           const isSelected = selectedMode === m;
           const isLive = m !== "auto" && m === modeRaw;
-          const isPending = isSelected && isSwitchingTarget;
+          const isPending = isSelected && isPendingVisual;
           const cls = "tp-seg-btn" +
             (isSelected ? " is-selected" : "") +
-            (isLive ? " is-live" : "") +
             (isPending ? " is-pending" : "");
           const btnTitle = m === "auto"
             ? "Return to automatic demand-driven TP switching"
@@ -1705,7 +1765,7 @@
           const btn = el("button", {
             type: "button",
             className: cls,
-            disabled: clusterModeBusy,
+            disabled: pendingClusterMode !== null,
             title: btnTitle,
             "aria-pressed": isSelected ? "true" : "false",
           }, [
@@ -1757,7 +1817,6 @@
     const resolvedFormed = formedGroups.map((fg) => {
       if (!fg || !Array.isArray(fg.members)) return fg;
       return {
-        group: fg.group,
         members: fg.members.map((m) => boxToNode.get(String(m)) || String(m)),
         leader: fg.leader != null ? (boxToNode.get(String(fg.leader)) || String(fg.leader)) : null,
       };
@@ -2722,8 +2781,7 @@
   }
 
   async function setClusterMode(mode) {
-    if (clusterModeBusy) return;
-    clusterModeBusy = true;
+    if (pendingClusterMode !== null) return;
     pendingClusterMode = mode;
     clusterModeErr = null;
     if (lastStats) renderClusterStrip(lastStats);
@@ -2745,14 +2803,16 @@
         clusterModeErr = "Mode switch rejected (" + detail + ")";
         return;
       }
-      await res.json();
+      const data = await res.json();
+      if (data && data.manual_mode && lastStats && lastStats.cluster && lastStats.cluster.switcher) {
+        lastStats.cluster.switcher.manual_mode = data.manual_mode;
+      }
       clusterModeErr = null;
       await pollStats();
       setTimeout(() => { pollStats(); }, 900);
     } catch (err) {
       clusterModeErr = "Mode switch failed (" + err.message + ")";
     } finally {
-      clusterModeBusy = false;
       pendingClusterMode = null;
       if (lastStats) renderClusterStrip(lastStats);
     }

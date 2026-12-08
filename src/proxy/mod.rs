@@ -859,6 +859,49 @@ pub async fn handle_request(
     handle_request_with_stream(req, client_ip, state, None).await
 }
 
+fn verify_control_post_origin(headers: &HeaderMap) -> Result<(), (StatusCode, &'static [u8])> {
+    let media_type = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
+    if media_type.as_deref() != Some("application/json") {
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            br#"{"error":"expected application/json content-type"}"#,
+        ));
+    }
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        let s = sfs.trim().to_ascii_lowercase();
+        if s != "same-origin" && s != "none" {
+            return Err((
+                StatusCode::FORBIDDEN,
+                br#"{"error":"cross-origin request blocked"}"#,
+            ));
+        }
+    }
+    if let Some(origin) = headers.get(http::header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let origin_auth = origin
+            .trim()
+            .strip_prefix("http://")
+            .or_else(|| origin.trim().strip_prefix("https://"))
+            .map(|rest| rest.trim_end_matches('/'));
+        let host = headers
+            .get(http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim);
+        match (origin_auth, host) {
+            (Some(oa), Some(h)) if !h.is_empty() && oa.eq_ignore_ascii_case(h) => {}
+            _ => {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    br#"{"error":"cross-origin request blocked"}"#,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn handle_request_with_stream(
     req: Request<Incoming>,
     client_ip: IpAddr,
@@ -953,13 +996,15 @@ async fn handle_request_with_stream(
         }
     }
 
-    // Cluster mode control endpoint (POST /cluster/mode).
     if method == Method::POST && path == "/cluster/mode" {
         if !feed_allowed(client_ip, req.headers(), state.router.api_key()) {
             return Ok(json_reply(
                 StatusCode::UNAUTHORIZED,
                 br#"{"error":"unauthorized"}"#,
             ));
+        }
+        if let Err((status, body)) = verify_control_post_origin(req.headers()) {
+            return Ok(json_reply(status, body));
         }
         let payload = match read_json_control_body(req).await {
             Ok(p) => p,
@@ -3811,7 +3856,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cluster_mode_endpoint_validates_method_body_and_delegates() {
+    async fn cluster_mode_endpoint_validates_method_auth_csrf_and_delegates() {
         struct ModeCluster(Mutex<String>);
         #[async_trait]
         impl ClusterApi for ModeCluster {
@@ -3832,49 +3877,154 @@ mod tests {
         let sa = StubBackend::start("A", None).await;
         let router = Router::builder(vec![make_spec("A", sa.addr.port(), "studio1")])
             .prober(StaticProber::new(&[("A", true)]))
+            .api_key(Some("router-secret".into()))
             .build();
         let cluster = Arc::new(ModeCluster(Mutex::new("auto".into())));
         let state = Arc::new(ProxyState::new(Arc::clone(&router)).with_cluster(cluster.clone()));
-        let (addr, tx, handle) = spawn_test_server(state).await;
+        let (addr, tx, handle) = spawn_test_server(Arc::clone(&state)).await;
 
-        // GET /cluster/mode -> 405 Method Not Allowed with Allow: POST
         let (st, hdrs, _) = http_send(addr, "GET", "/cluster/mode", &[], None).await.unwrap();
         assert_eq!(st, 405);
         assert_eq!(hdrs["allow"].to_str().unwrap(), "POST");
 
-        // Missing string mode -> 400
-        let (st, _, _) = http_send(addr, "POST", "/cluster/mode", &[], Some(br#"{"mode":123}"#))
-            .await
-            .unwrap();
+        // Cross-origin / non-JSON CSRF guards on loopback
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/cluster/mode",
+            &[("Content-Type", "text/plain")],
+            Some(br#"{"mode":"tp1"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 415);
+
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/cluster/mode",
+            &[("Content-Type", "application/json"), ("Origin", "http://evil.example")],
+            Some(br#"{"mode":"tp1"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 403);
+
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/cluster/mode",
+            &[("Content-Type", "application/json"), ("Sec-Fetch-Site", "cross-site")],
+            Some(br#"{"mode":"tp1"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 403);
+
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/cluster/mode",
+            &[("Content-Type", "application/json")],
+            Some(br#"{"mode":123}"#),
+        )
+        .await
+        .unwrap();
         assert_eq!(st, 400);
 
-        // Unsupported mode -> 400
-        let (st, _, _) = http_send(addr, "POST", "/cluster/mode", &[], Some(br#"{"mode":"tp8"}"#))
-            .await
-            .unwrap();
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/cluster/mode",
+            &[("Content-Type", "application/json")],
+            Some(br#"{"mode":"tp8"}"#),
+        )
+        .await
+        .unwrap();
         assert_eq!(st, 400);
 
-        // Valid mode -> 200 and delegates to ClusterApi
-        let (st, _, body) = http_send(addr, "POST", "/cluster/mode", &[], Some(br#"{"mode":"tp2"}"#))
-            .await
-            .unwrap();
+        let same_origin = format!("http://{addr}");
+        let (st, _, body) = http_send(
+            addr,
+            "POST",
+            "/cluster/mode",
+            &[
+                ("Content-Type", "application/json; charset=utf-8"),
+                ("Origin", same_origin.as_str()),
+                ("Sec-Fetch-Site", "same-origin"),
+            ],
+            Some(br#"{"mode":"tp2"}"#),
+        )
+        .await
+        .unwrap();
         assert_eq!(st, 200);
         let parsed: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed["manual_mode"], "tp2");
         assert_eq!(*cluster.0.lock().unwrap(), "tp2");
 
-        // Backend never saw /cluster/mode
+        // Non-loopback client requires router API key
+        let remote_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote_addr = remote_listener.local_addr().unwrap();
+        let remote_state = Arc::clone(&state);
+        let remote_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (s, _) = remote_listener.accept().await.unwrap();
+                let st_clone = Arc::clone(&remote_state);
+                tokio::spawn(async move {
+                    let remote_ip = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5));
+                    let svc = hyper::service::service_fn(move |req| {
+                        handle_request(req, remote_ip, Arc::clone(&st_clone))
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(s), svc)
+                        .await;
+                });
+            }
+        });
+        let (st, _, _) = http_send(
+            remote_addr,
+            "POST",
+            "/cluster/mode",
+            &[("Content-Type", "application/json")],
+            Some(br#"{"mode":"tp4"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 401);
+        assert_eq!(*cluster.0.lock().unwrap(), "tp2");
+
+        let (st, _, _) = http_send(
+            remote_addr,
+            "POST",
+            "/cluster/mode",
+            &[
+                ("Content-Type", "application/json"),
+                ("Authorization", "Bearer router-secret"),
+            ],
+            Some(br#"{"mode":"tp4"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(*cluster.0.lock().unwrap(), "tp4");
+        let _ = remote_task.await;
+
         assert!(sa.seen_paths.lock().unwrap().is_empty());
 
         let _ = tx.send(true);
         let _ = handle.await;
 
-        // With NoopCluster (switcher disabled) -> 404
         let state_noop = Arc::new(ProxyState::new(Arc::clone(&router)));
         let (addr2, tx2, handle2) = spawn_test_server(state_noop).await;
-        let (st, _, _) = http_send(addr2, "POST", "/cluster/mode", &[], Some(br#"{"mode":"tp1"}"#))
-            .await
-            .unwrap();
+        let (st, _, _) = http_send(
+            addr2,
+            "POST",
+            "/cluster/mode",
+            &[("Content-Type", "application/json")],
+            Some(br#"{"mode":"tp1"}"#),
+        )
+        .await
+        .unwrap();
         assert_eq!(st, 404);
 
         let _ = tx2.send(true);

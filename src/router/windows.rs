@@ -294,5 +294,29 @@ mod tests {
         assert_eq!(s.ttfb_p90_ms[57], Some(58.0));
         assert_eq!(s.ttfb_p90_ms[29], Some(190.0));
         assert_eq!(s.ttfb_p90_ms[0], None);
+
+        let non_finite = vec![
+            TrafficRecord {
+                ts: 4990.0,
+                backend: Some("A".into()),
+                is_error: false,
+                ttfb_ms: Some(f64::NAN),
+                duration_ms: None,
+                bytes_in: 0,
+                bytes_out: 0,
+            },
+            TrafficRecord {
+                ts: 4990.0,
+                backend: Some("A".into()),
+                is_error: false,
+                ttfb_ms: Some(f64::INFINITY),
+                duration_ms: None,
+                bytes_in: 0,
+                bytes_out: 0,
+            },
+        ];
+        let sn = summarize_series(&non_finite, now);
+        assert_eq!(sn.requests[59], 2);
+        assert_eq!(sn.ttfb_p90_ms[59], None);
     }
 }

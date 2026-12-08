@@ -924,28 +924,20 @@ impl SwitchController {
 
     /// Groups the demand table wants now: the widest healthy, disjoint groups the sessions allow.
     fn demand_target(&self, borrows: &HashSet<String>) -> Vec<String> {
-        self.demand_plan(borrows).0
+        self.demand_plan_with_epoch(borrows).0
     }
 
-    /// The demand target, plus each group demand would pick that cannot form on its members'
-    /// latest reports. Those are judged while the current layout still serves, so a healthy
-    /// layout is never released for a target that would then fail its preflight.
-    fn demand_plan(&self, borrows: &HashSet<String>) -> (Vec<String>, Vec<Unfit>) {
-        let manual = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.manual_mode.clone()
-        };
-        let widest = match manual.as_deref() {
-            None => widest_for(self.host.active_sessions()),
-            Some("tp1") => 1,
-            Some(m) => m
-                .strip_prefix("tp")
-                .and_then(|s| s.parse::<u32>().ok())
-                .unwrap_or_else(|| widest_for(self.host.active_sessions())),
-        };
+    /// The demand target, each group demand would pick that cannot form on its members'
+    /// latest reports, and the `manual_epoch` observed atomically with `manual_width`.
+    fn demand_plan_with_epoch(&self, borrows: &HashSet<String>) -> (Vec<String>, Vec<Unfit>, u64) {
+        let active_sessions = self.host.active_sessions();
         let mut unfit: Vec<Unfit> = Vec::new();
-        let mut eligible: Vec<&SwitchGroup> = {
+        let (mut eligible, plan_epoch): (Vec<&SwitchGroup>, u64) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let widest = inner
+                .manual_width
+                .unwrap_or_else(|| widest_for(active_sessions));
+            let epoch = inner.manual_epoch;
             let healthy = self
                 .groups
                 .iter()
@@ -964,7 +956,7 @@ impl SwitchController {
                     Err((reason, extra)) => unfit.push((g.clone(), reason, extra)),
                 }
             }
-            fit
+            (fit, epoch)
         };
         eligible.retain(|g| {
             self.width_cap(g.size()).is_some()
@@ -979,7 +971,7 @@ impl SwitchController {
         }
         let mut names: Vec<String> = picked.iter().map(|g| g.name.clone()).collect();
         names.sort();
-        (names, unfit)
+        (names, unfit, plan_epoch)
     }
 
     /// Log each unfit group once per backoff window, as a skipped formation.
@@ -1024,13 +1016,13 @@ impl SwitchController {
         self.sync_group_pins();
         let switch_on = self.switch_on();
         let borrows = read_all_borrows(&self.layout_dir);
-        let (target, unfit) = self.demand_plan(&borrows);
+        let (target, unfit, plan_epoch) = self.demand_plan_with_epoch(&borrows);
         self.report_unfit(unfit);
         let now = (self.clock)();
         let (due, counter_ok, release_reason) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.manual_immediate {
-                inner.manual_immediate = false;
+            if inner.applied_manual_epoch != plan_epoch {
+                inner.applied_manual_epoch = plan_epoch;
                 inner.desired = target.clone();
                 inner.desired_since = Some(now - self.config.hold_s.max(0.0) - 1.0);
             } else if inner.desired != target {
@@ -1038,7 +1030,7 @@ impl SwitchController {
                 inner.desired_since = Some(now);
             }
             let since = *inner.desired_since.get_or_insert(now);
-            let reason = if inner.manual_mode.is_some() {
+            let reason = if inner.manual_width.is_some() {
                 "manual"
             } else {
                 "demand"
@@ -1058,6 +1050,16 @@ impl SwitchController {
         self.cancel_unwanted_drains(&releases);
         let mut held_legs: Vec<(&SwitchGroup, HoldBudget)> = Vec::new();
         for (g, n, reason) in &releases {
+            if (*reason == "demand" || *reason == "manual")
+                && self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .manual_epoch
+                    != plan_epoch
+            {
+                return;
+            }
             let budget = self.hold_budget();
             self.release_group(g, *n, reason, &budget).await;
             held_legs.push((g, budget));
@@ -1066,6 +1068,15 @@ impl SwitchController {
             return;
         }
         for name in &target {
+            if self
+                .inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .manual_epoch
+                != plan_epoch
+            {
+                return;
+            }
             let Some(g) = self.group(name) else {
                 continue;
             };
@@ -1152,7 +1163,7 @@ impl SwitchController {
         if now < inner.group_backoff.get(&g.name).copied().unwrap_or(0.0) {
             return Some("backoff");
         }
-        if now < inner.calm_until {
+        if inner.manual_width.is_none() && now < inner.calm_until {
             return Some("calm");
         }
         if !facts.cap_ok {
@@ -1456,6 +1467,10 @@ impl SwitchController {
             let followers: Vec<String> = g.members.iter().skip(1).cloned().collect();
             self.host.preimport_from(leader, &followers, self.tuning.preimport_s).await
         };
+
+        if let Some(reason) = self.stand_down_reason(g, true) {
+            return reason;
+        }
 
         let budget = *shared.get_or_insert_with(|| self.hold_budget());
         let need = self.formation_need();

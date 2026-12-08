@@ -2410,3 +2410,36 @@ async fn grouped_manual_mode_reallocates_tp1_tp2_tp4_immediately_and_respects_sa
     assert_eq!(rig.ctl.layout_mode_n().0, "tp1");
     assert!(rig.formed().is_empty());
 }
+
+#[tokio::test]
+async fn grouped_noop_auto_respects_hold_and_prompt_release_returns_to_pin_without_calm() {
+    let mut cfg = group_cfg();
+    cfg.hold_s = 60.0;
+    cfg.calm_s = 120.0;
+    let rig = Rig::build(cfg, [1; 4], |_, _| {});
+
+    // Settle into T4 under auto.
+    rig.host.active.store(1, Ordering::SeqCst);
+    rig.tick().await;
+    rig.advance(61.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("T4", 1));
+
+    // Sessions spike to 4, then no-op set_manual_mode("auto") must NOT cut hold_s short.
+    rig.host.active.store(4, Ordering::SeqCst);
+    rig.ctl.set_manual_mode("auto").expect("noop auto");
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("T4", 1), "noop auto must not release T4 inside hold_s");
+
+    // Pin TP4, then hit a transient stay_tp1() (e.g. prompt-cap request): calm_until must NOT block re-forming TP4.
+    rig.ctl.set_manual_mode("tp4").expect("pin tp4");
+    rig.ctl.stay_tp1();
+    assert_eq!(rig.ctl.stats()["calm_until"], Value::Null);
+    rig.ctl.set_manual_mode("tp1").expect("drop to tp1");
+    rig.tick().await;
+    assert!(rig.formed().is_empty());
+    rig.ctl.stay_tp1();
+    rig.ctl.set_manual_mode("tp4").expect("back to tp4");
+    rig.tick().await;
+    assert_eq!(rig.ctl.layout_mode_n().0, "tp4", "pinned tp4 must not be stalled by calm_s");
+}

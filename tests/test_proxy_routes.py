@@ -154,6 +154,7 @@ class ProxyRouteTests(unittest.TestCase):
             "/display/mirror": ("POST",),
             "/layout": ("POST",),
             "/ingest": ("POST",),
+            "/cluster/mode": ("POST",),
         }
         self.assertEqual(proxy.ROUTES, expected)
 
@@ -249,6 +250,35 @@ class ProxyRouteTests(unittest.TestCase):
                         headers={"X-Api-Key": "ingest-secret"},
                     )
                     self.assertEqual(st, 404, (method, path))
+
+                # /cluster/mode: 405 on GET, 401 for unauth remote POST, 404 on loopback without keep-alive desync
+                st, hdrs, _ = http_req(port, "GET", "/cluster/mode")
+                self.assertEqual(st, 405)
+                self.assertEqual(hdrs.get("allow"), "POST")
+
+                client_ip[0] = "10.0.0.5"
+                st, _, _ = http_req(port, "POST", "/cluster/mode", body={"mode": "tp1"})
+                self.assertEqual(st, 401)
+                client_ip[0] = "127.0.0.1"
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    payload = b'{"mode":"tp1"}'
+                    conn.request(
+                        "POST",
+                        "/cluster/mode",
+                        body=payload,
+                        headers={"Content-Type": "application/json", "Content-Length": str(len(payload))},
+                    )
+                    r1 = conn.getresponse()
+                    r1.read()
+                    self.assertEqual(r1.status, 404)
+                    conn.request("GET", "/stats.json")
+                    r2 = conn.getresponse()
+                    r2.read()
+                    self.assertEqual(r2.status, 200)
+                finally:
+                    conn.close()
 
                 self.assertEqual(ba_srv.seen, [])
                 self.assertEqual(bb_srv.seen, [])

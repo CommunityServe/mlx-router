@@ -1343,6 +1343,16 @@ mod tests {
 
         // Switcher not yet polled -> admits false and is_drained true
         assert!(!wired.admits("S1"));
+
+        // Switcher disabled -> set_cluster_mode returns 404 and stats expose empty available_modes
+        let mut cfg_off = test_cfg(dir.path());
+        cfg_off.cluster.switcher.enabled = false;
+        let wired_off = WiredCluster::new(&cfg_off, Arc::clone(&router), None, None).unwrap();
+        assert_eq!(wired_off.stats()["switcher"]["available_modes"], json!([]));
+        let err = wired_off
+            .set_cluster_mode("tp1")
+            .expect_err("disabled switcher must reject mode changes");
+        assert_eq!(err.0, 404);
         assert!(wired.is_drained("S1"));
     }
 }
