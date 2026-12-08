@@ -707,6 +707,9 @@ impl WiredCluster {
         let mut sw_stats = self.switcher.stats();
         if let Some(obj) = sw_stats.as_object_mut() {
             obj.insert("enabled".to_string(), json!(self.switcher_enabled));
+            if !self.switcher_enabled {
+                obj.insert("available_modes".to_string(), json!([]));
+            }
         }
 
         let (mode, n) = if self.switcher_enabled {
@@ -984,6 +987,15 @@ impl ClusterApi for WiredCluster {
         if self.switcher_enabled {
             self.switcher.leader_stalled(reason);
         }
+    }
+
+    fn set_cluster_mode(&self, mode: &str) -> Result<Value, (u16, String)> {
+        if !self.switcher_enabled {
+            return Err((404, "cluster switcher not enabled".to_string()));
+        }
+        self.switcher
+            .set_manual_mode(mode)
+            .map_err(|err| (400, err))
     }
 }
 
@@ -1331,6 +1343,16 @@ mod tests {
 
         // Switcher not yet polled -> admits false and is_drained true
         assert!(!wired.admits("S1"));
+
+        // Switcher disabled -> set_cluster_mode returns 404 and stats expose empty available_modes
+        let mut cfg_off = test_cfg(dir.path());
+        cfg_off.cluster.switcher.enabled = false;
+        let wired_off = WiredCluster::new(&cfg_off, Arc::clone(&router), None, None).unwrap();
+        assert_eq!(wired_off.stats()["switcher"]["available_modes"], json!([]));
+        let err = wired_off
+            .set_cluster_mode("tp1")
+            .expect_err("disabled switcher must reject mode changes");
+        assert_eq!(err.0, 404);
         assert!(wired.is_drained("S1"));
     }
 }

@@ -113,6 +113,11 @@
               </div>
               <div class="panel-body">
                 <div class="hist-box">
+                  <div class="hist-legend mono" id="overview-series-legend">
+                    <span class="hist-lg-item"><i class="lg-sq lg-req"></i>req/m</span>
+                    <span class="hist-lg-item"><i class="lg-sq lg-err"></i>err</span>
+                    <span class="hist-lg-item" id="overview-series-lg-ttfb" hidden><i class="lg-line lg-ttfb"></i>p90 TTFB</span>
+                  </div>
                   <canvas id="overview-cluster-canvas" class="spark-canvas" height="140"></canvas>
                   <div class="hist-axis mono" id="overview-series-axis">
                     <span>-60m</span><span>-45m</span><span>-30m</span><span>-15m</span><span>now</span>

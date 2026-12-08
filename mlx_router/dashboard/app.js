@@ -9,6 +9,7 @@
     displayFrame: "/display/frame.png",
     displaySelect: "/display/select",
     displayMirror: "/display/mirror",
+    clusterMode: "/cluster/mode",
   };
 
   const POLL_MS = 3000;
@@ -33,6 +34,8 @@
   let backendsPollOk = false;
   let telemetryDirty = false;
   let frameTick = 0;
+  let pendingClusterMode = null;
+  let clusterModeErr = null;
 
   const openTails = new Map();
   const sourceErrors = new Map();
@@ -539,55 +542,135 @@
 
     const reqs = (series && Array.isArray(series.requests) && series.requests.length) ? series.requests : new Array(60).fill(0);
     const errs = (series && Array.isArray(series.errors) && series.errors.length) ? series.errors : new Array(60).fill(0);
+    const ttfbs = (series && Array.isArray(series.ttfb_p90_ms)) ? series.ttfb_p90_ms : null;
     const count = Math.max(reqs.length, errs.length, 1);
-    const peak = Math.max(1, ...reqs.map((v) => v || 0), ...errs.map((v) => v || 0));
 
-    const padX = 4;
-    const padY = 10;
-    const plotW = Math.max(10, width - padX * 2);
-    const plotH = Math.max(10, height - padY * 2);
+    let rawPeak = 0;
+    for (let i = 0; i < count; i += 1) {
+      const tot = Math.max(reqs[i] || 0, errs[i] || 0);
+      if (tot > rawPeak) rawPeak = tot;
+    }
+    const peak = Math.max(1, rawPeak);
+
+    let maxTtfb = 0;
+    let hasTtfb = false;
+    if (ttfbs) {
+      for (let i = 0; i < Math.min(count, ttfbs.length); i += 1) {
+        const v = ttfbs[i];
+        if (v != null && Number.isFinite(v) && v >= 0) {
+          hasTtfb = true;
+          if (v > maxTtfb) maxTtfb = v;
+        }
+      }
+    }
+
+    const lgTtfb = document.getElementById("overview-series-lg-ttfb");
+    if (lgTtfb) lgTtfb.hidden = !hasTtfb;
+
+    const padL = 42;
+    const padR = hasTtfb ? 44 : 8;
+    const padT = 10;
+    const padB = 10;
+    const axisEl = document.getElementById("overview-series-axis");
+    if (axisEl && canvas && canvas.id === "overview-cluster-canvas") {
+      axisEl.setAttribute("style", "padding-left:" + padL + "px;padding-right:" + padR + "px");
+    }
+
+    const plotW = Math.max(10, width - padL - padR);
+    const plotH = Math.max(10, height - padT - padB);
     const slotW = plotW / count;
     const barW = Math.max(2, slotW - 2);
 
     ctx.strokeStyle = "#1d221f";
     ctx.lineWidth = 1;
-    for (let g = 1; g <= 3; g += 1) {
-      const gy = Math.round(padY + (plotH / 4) * g) + 0.5;
+    for (let g = 0; g <= 4; g += 1) {
+      const gy = Math.round(padT + (plotH / 4) * g) + 0.5;
       ctx.beginPath();
-      ctx.moveTo(padX, gy);
-      ctx.lineTo(padX + plotW, gy);
+      ctx.moveTo(padL, gy);
+      ctx.lineTo(padL + plotW, gy);
       ctx.stroke();
     }
 
-    const pts = [];
+    // Left Y-axis labels (requests/min: peak, mid, 0)
+    ctx.font = "9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#8b958f";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    if (rawPeak > 0) {
+      ctx.fillText([rawPeak, "m"].join("/"), padL - 6, padT + 2);
+      const midVal = Math.round(rawPeak / 2);
+      if (midVal > 0 && midVal < rawPeak) {
+        const midY = padT + plotH - (midVal / peak) * plotH;
+        ctx.fillText([midVal, "m"].join("/"), padL - 6, midY);
+      }
+    }
+    ctx.fillText("0", padL - 6, padT + plotH);
+
+    // Bars with stacked proportional red error segments at the base
     for (let i = 0; i < count; i += 1) {
       const r = reqs[i] || 0;
       const e = errs[i] || 0;
-      const x = padX + i * slotW + 1;
-      if (r > 0) {
-        const rh = Math.max(2, (r / peak) * plotH);
-        ctx.fillStyle = e > 0 ? "#ff6452" : (r / peak > 0.78 ? "#7c8a83" : "#45504a");
-        ctx.fillRect(x, padY + plotH - rh, barW, rh);
-        pts.push([x + barW / 2, padY + plotH - rh]);
-      } else {
-        pts.push([x + barW / 2, padY + plotH]);
-      }
-      if (e > 0 && r === 0) {
-        const eh = Math.max(3, (e / peak) * plotH);
-        ctx.fillStyle = "#ff6452";
-        ctx.fillRect(x, padY + plotH - eh, barW, eh);
+      const tot = Math.max(r, e);
+      const x = padL + i * slotW + 1;
+      if (tot > 0) {
+        const rh = Math.max(2, (tot / peak) * plotH);
+        const yTop = padT + plotH - rh;
+        if (e < tot) {
+          ctx.fillStyle = tot / peak > 0.78 ? "#7c8a83" : "#45504a";
+          ctx.fillRect(x, yTop, barW, rh);
+        }
+        if (e > 0) {
+          const eh = e >= tot ? rh : Math.max(2, Math.min(rh, (e / tot) * rh));
+          ctx.fillStyle = "#ff6452";
+          ctx.fillRect(x, padT + plotH - eh, barW, eh);
+        }
       }
     }
 
-    if (pts.length > 1) {
+    // Real per-minute p90 TTFB line (cyan) + right Y-axis when data is available
+    if (hasTtfb) {
+      const ttfbScale = maxTtfb <= 10 ? 10
+        : maxTtfb <= 50 ? 50
+        : maxTtfb <= 100 ? 100
+        : maxTtfb <= 200 ? 200
+        : Math.ceil(maxTtfb / 100) * 100;
+
+      ctx.fillStyle = "rgba(0, 200, 255, 0.78)";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(fmtMs(ttfbScale), padL + plotW + 6, padT + 2);
+      ctx.fillText(fmtMs(Math.round(ttfbScale / 2)), padL + plotW + 6, padT + plotH / 2);
+
       ctx.strokeStyle = "#00c8ff";
+      ctx.fillStyle = "#00c8ff";
       ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      for (let i = 0; i < pts.length; i += 1) {
-        if (i === 0) ctx.moveTo(pts[i][0], pts[i][1]);
-        else ctx.lineTo(pts[i][0], pts[i][1]);
+      let run = [];
+      const flushRun = () => {
+        if (run.length === 1) {
+          ctx.beginPath();
+          ctx.arc(run[0][0], run[0][1], 1.8, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (run.length > 1) {
+          ctx.beginPath();
+          for (let j = 0; j < run.length; j += 1) {
+            if (j === 0) ctx.moveTo(run[j][0], run[j][1]);
+            else ctx.lineTo(run[j][0], run[j][1]);
+          }
+          ctx.stroke();
+        }
+        run = [];
+      };
+      for (let i = 0; i < count; i += 1) {
+        const v = i < ttfbs.length ? ttfbs[i] : null;
+        if (v != null && Number.isFinite(v) && v >= 0) {
+          const x = padL + i * slotW + 1 + barW / 2;
+          const y = padT + plotH - Math.min(1, v / ttfbScale) * plotH;
+          run.push([x, y]);
+        } else {
+          flushRun();
+        }
       }
-      ctx.stroke();
+      flushRun();
     }
   }
 
@@ -679,7 +762,7 @@
     }
   }
 
-  function drawMeshCanvas(canvas, nodeNames, leader, lastTx, borrowedSet, drainingSet, tp4Active, rdmaEdges, rdmaLinkCount) {
+  function drawMeshCanvas(canvas, nodeNames, leader, lastTx, borrowedSet, drainingSet, tp4Active, rdmaEdges, rdmaLinkCount, formedGroups) {
     const view = setupCanvas(canvas, 0, 170);
     if (!view) return;
     const { ctx, width, height } = view;
@@ -722,6 +805,25 @@
       pos.set(names[i], coords[i]);
     }
 
+    // Track formed TP groups (TP2 pairs, TP4 ring, etc.) so active group links light up
+    const formedEdgeSet = new Set();
+    const formedNodeInfo = new Map();
+    if (Array.isArray(formedGroups)) {
+      for (const fg of formedGroups) {
+        if (!fg || !Array.isArray(fg.members) || fg.members.length < 2) continue;
+        const members = fg.members.map(String);
+        const gLeader = fg.leader != null ? String(fg.leader) : members[0];
+        for (const m of members) {
+          formedNodeInfo.set(m, { size: members.length, isLeader: m === gLeader });
+        }
+        for (let i = 0; i < members.length; i += 1) {
+          for (let j = i + 1; j < members.length; j += 1) {
+            formedEdgeSet.add([members[i], members[j]].sort().join("<>"));
+          }
+        }
+      }
+    }
+
     // Draw only explicitly configured RDMA mesh edges (never invent edges from node count)
     const edgesToDraw = [];
     const configuredEdgeSet = new Set();
@@ -731,15 +833,17 @@
         const aName = pair[0];
         const bName = pair[1];
         if (aName && bName && aName !== bName && pos.has(aName) && pos.has(bName)) {
-          edgesToDraw.push([pos.get(aName), pos.get(bName)]);
-          configuredEdgeSet.add([aName, bName].sort().join("<>"));
+          const edgeKey = [aName, bName].sort().join("<>");
+          edgesToDraw.push([pos.get(aName), pos.get(bName), edgeKey]);
+          configuredEdgeSet.add(edgeKey);
         }
       }
     }
 
-    for (const [a, b] of edgesToDraw) {
-      ctx.strokeStyle = tp4Active ? "rgba(0, 225, 120, 0.45)" : "#2f3632";
-      ctx.lineWidth = tp4Active ? 2 : 1.4;
+    for (const [a, b, edgeKey] of edgesToDraw) {
+      const activeEdge = tp4Active || formedEdgeSet.has(edgeKey);
+      ctx.strokeStyle = activeEdge ? "rgba(0, 225, 120, 0.52)" : "#2f3632";
+      ctx.lineWidth = activeEdge ? 2.1 : 1.4;
       ctx.beginPath();
       ctx.moveTo(a[0], a[1]);
       ctx.lineTo(b[0], b[1]);
@@ -782,7 +886,8 @@
     for (let i = 0; i < names.length; i += 1) {
       const nm = names[i];
       const [cx, cy] = coords[i];
-      const isLeader = leader && String(leader) === nm;
+      const fInfo = formedNodeInfo.get(nm) || null;
+      const isLeader = fInfo ? fInfo.isLeader : (leader && String(leader) === nm);
       const isTx = lastTx && (lastTx.src === nm || lastTx.dst === nm);
       const isWarn = borrowedSet.has(nm) || drainingSet.has(nm);
 
@@ -791,7 +896,7 @@
       ctx.fillStyle = isLeader ? "#111b15" : isTx ? "#101a20" : "#151816";
       if (ctx.fill) ctx.fill();
       ctx.lineWidth = 1.8;
-      ctx.strokeStyle = isWarn ? "#ffbe28" : isLeader ? "#00e178" : isTx ? "#00c8ff" : "#444d47";
+      ctx.strokeStyle = isWarn ? "#ffbe28" : isLeader ? "#00e178" : isTx ? "#00c8ff" : fInfo ? "rgba(0, 225, 120, 0.55)" : "#444d47";
       ctx.stroke();
 
       ctx.fillStyle = "#ffffff";
@@ -800,8 +905,23 @@
       ctx.textBaseline = "middle";
       ctx.fillText(nm, cx, cy - 3);
 
-      const sub = isLeader ? "LEADER" : isWarn ? "DRAIN" : (lastTx && lastTx.src === nm ? "TX" : lastTx && lastTx.dst === nm ? "RX" : (tp4Active ? "TP4" : "OK"));
-      ctx.fillStyle = isWarn ? "#ffbe28" : isLeader ? "#00e178" : isTx ? "#7be5ff" : "#8e9791";
+      let sub;
+      if (isWarn) {
+        sub = "DRAIN";
+      } else if (fInfo) {
+        sub = fInfo.size >= 4
+          ? (fInfo.isLeader ? "LEADER" : "TP" + fInfo.size)
+          : (fInfo.isLeader ? "TP" + fInfo.size + " LDR" : "TP" + fInfo.size);
+      } else if (isLeader) {
+        sub = "LEADER";
+      } else if (lastTx && lastTx.src === nm) {
+        sub = "TX";
+      } else if (lastTx && lastTx.dst === nm) {
+        sub = "RX";
+      } else {
+        sub = tp4Active ? "TP4" : "OK";
+      }
+      ctx.fillStyle = isWarn ? "#ffbe28" : isLeader ? "#00e178" : isTx ? "#7be5ff" : fInfo ? "#7fe8b0" : "#8e9791";
       ctx.font = "500 8px ui-monospace, monospace";
       ctx.fillText(sub, cx, cy + 9);
     }
@@ -849,10 +969,78 @@
 
   function clusterBadgeCls(val) {
     const s = String(val || "").toLowerCase();
-    if (s === "tp4") return "st-tp4";
+    if (s === "tp4" || s === "tp2") return "st-tp4";
     if (s === "rdma" || s === "serving" || s === "ok" || s === "active") return "st-ok";
     if (s === "failed" || s === "stalled" || s === "down" || s === "err" || s === "error") return "st-err";
     return "st-warn";
+  }
+
+  function formatTpModeLabel(mode) {
+    const m = String(mode || "").toLowerCase();
+    if (m === "auto") return "Auto";
+    return m.toUpperCase();
+  }
+
+  function formatLiveAllocation(modeRaw, formedGroups, nodeCount) {
+    const counts = new Map();
+    let covered = 0;
+    if (Array.isArray(formedGroups)) {
+      for (const fg of formedGroups) {
+        if (!fg || !Array.isArray(fg.members) || fg.members.length < 2) continue;
+        const sz = fg.members.length;
+        counts.set(sz, (counts.get(sz) || 0) + 1);
+        covered += sz;
+      }
+    }
+    if (counts.size > 0) {
+      const sizes = Array.from(counts.keys()).sort((a, b) => b - a);
+      const parts = sizes.map((sz) => {
+        const cnt = counts.get(sz);
+        return cnt > 1 ? ("TP" + sz + "×" + cnt) : ("TP" + sz);
+      });
+      const solo = Math.max(0, nodeCount - covered);
+      if (solo > 0) parts.push("TP1×" + solo);
+      return parts.join(" + ");
+    }
+    if (modeRaw === "tp1") return "TP1×" + nodeCount;
+    return modeRaw.toUpperCase();
+  }
+
+  function evaluatePinState(manualMode, modeRaw, formedGroups, sw) {
+    if (!manualMode || manualMode === "auto") return "reached";
+    if (manualMode === "tp1") {
+      const hasFormed = Array.isArray(formedGroups) && formedGroups.some((fg) => fg && Array.isArray(fg.members) && fg.members.length > 1);
+      return (modeRaw === "tp1" && !hasFormed) ? "reached" : "switching";
+    }
+    const width = parseInt(manualMode.slice(2), 10);
+    if (!Number.isFinite(width) || width < 2) {
+      return modeRaw === manualMode ? "reached" : "switching";
+    }
+    const swGroups = sw && sw.groups && typeof sw.groups === "object" ? sw.groups : null;
+    const desiredNames = sw && Array.isArray(sw.desired) ? sw.desired : null;
+    if (!swGroups || !desiredNames) {
+      return modeRaw === manualMode ? "reached" : "switching";
+    }
+    const desiredAtWidth = desiredNames.filter((nm) => swGroups[nm] && swGroups[nm].size === width);
+    if (desiredAtWidth.length === 0) {
+      return "degraded";
+    }
+    const desiredFormed = desiredAtWidth.filter((nm) => swGroups[nm].formed === true);
+    if (desiredFormed.length < desiredAtWidth.length) {
+      return "switching";
+    }
+    // Distinguish a fully formed single-pair cluster from a multi-pair cluster where a disjoint pair was blocked/omitted from desired.
+    const coveredMembers = new Set();
+    for (const nm of desiredFormed) {
+      for (const m of (swGroups[nm].members || [])) coveredMembers.add(String(m));
+    }
+    const hasBlockedDisjointPair = Object.keys(swGroups).some((nm) => {
+      const g = swGroups[nm];
+      if (!g || g.size !== width || g.formed === true) return false;
+      const members = Array.isArray(g.members) ? g.members : [];
+      return members.length > 0 && members.every((m) => !coveredMembers.has(String(m)));
+    });
+    return hasBlockedDisjointPair ? "partial" : "reached";
   }
 
   function collectLayoutBoxes(lay) {
@@ -1390,8 +1578,14 @@
     const lay = (cl.layout && typeof cl.layout === "object") ? cl.layout : ((d.layout && typeof d.layout === "object") ? d.layout : {});
 
     const modeRaw = String(cl.mode || sw.mode || "tp1").toLowerCase();
+    const manualMode = String(sw.manual_mode || "auto").toLowerCase();
+    const availModes = Array.isArray(sw.available_modes)
+      ? sw.available_modes.map((m) => String(m).toLowerCase()).filter(Boolean)
+      : [];
+    const formedGroups = Array.isArray(sw.formed) ? sw.formed : [];
     const modeLabel = modeRaw.toUpperCase();
     const isTp4 = modeRaw === "tp4";
+    const canControlMode = sw.enabled !== false && availModes.length > 1;
     const nVal = cl.N != null ? cl.N : (sw.N != null ? sw.N : (cl.n != null ? cl.n : sw.n));
     const swState = String(cl.state || sw.state || "idle");
     const leader = cl.leader != null ? cl.leader : sw.leader;
@@ -1427,6 +1621,9 @@
       const bList = [
         el("span", { className: "badge " + clusterBadgeCls(modeRaw), textContent: modeLabel }),
       ];
+      if (manualMode && manualMode !== "auto") {
+        bList.push(el("span", { className: "badge st-warn", textContent: "PIN " + manualMode.toUpperCase() }));
+      }
       if (swState !== "idle" && swState !== "ok") {
         bList.push(el("span", { className: "badge " + clusterBadgeCls(swState), textContent: swState }));
       }
@@ -1535,14 +1732,69 @@
       }
     }
 
-    // Hardware TP1 <-> TP4 rocker + proportional phase bar + quiet inline summary (Carbon #4)
+    // Interactive TP allocation selector (Auto | TP1 | TP2 | TP4) when switcher supports modes, else read-only rocker
+    const selectedMode = pendingClusterMode || manualMode || "auto";
+    const nodeCount = nodeNames.length || 4;
+    const pinState = pendingClusterMode
+      ? "requesting"
+      : evaluatePinState(manualMode, modeRaw, formedGroups, sw);
+    const isPendingVisual = pinState === "requesting" || pinState === "switching";
+    const liveLabel = formatLiveAllocation(modeRaw, formedGroups, nodeCount);
+    let modeControlNode;
+    if (canControlMode) {
+      let statusText;
+      if (pinState === "requesting") {
+        statusText = "Requesting " + formatTpModeLabel(pendingClusterMode) + "…";
+      } else if (pinState === "switching") {
+        statusText = "Live " + liveLabel + " → " + formatTpModeLabel(manualMode);
+      } else if (pinState === "partial") {
+        statusText = "Live " + liveLabel + " (partial " + formatTpModeLabel(manualMode) + ")";
+      } else if (pinState === "degraded") {
+        statusText = "Live " + liveLabel + " (" + formatTpModeLabel(manualMode) + " unavailable)";
+      } else {
+        statusText = "Live " + liveLabel;
+      }
+      modeControlNode = el("div", { className: "tp-mode-block" }, [
+        el("div", { className: "tp-mode-head" }, [
+          el("span", { className: "tp-mode-label", textContent: manualMode === "auto" ? "Allocation · Auto" : "Allocation · Manual" }),
+          el("span", { className: "tp-mode-live" + (isPendingVisual || pinState === "degraded" || pinState === "partial" ? " is-pending" : ""), textContent: statusText }),
+        ]),
+        el("div", { className: "tp-seg-group", role: "group", "aria-label": "Cluster TP mode" }, availModes.map((m) => {
+          const isSelected = selectedMode === m;
+          const isLive = m !== "auto" && m === modeRaw;
+          const isPending = isSelected && isPendingVisual;
+          const cls = "tp-seg-btn" +
+            (isSelected ? " is-selected" : "") +
+            (isPending ? " is-pending" : "");
+          const btnTitle = m === "auto"
+            ? "Return to automatic demand-driven TP switching"
+            : ("Reallocate cluster to " + formatTpModeLabel(m) + " (resets to Auto on router restart)");
+          const btn = el("button", {
+            type: "button",
+            className: cls,
+            disabled: pendingClusterMode !== null,
+            title: btnTitle,
+            "aria-pressed": isSelected ? "true" : "false",
+          }, [
+            el("span", { textContent: formatTpModeLabel(m) }),
+            isLive ? el("i", { className: "tp-live-dot", title: "Currently active on cluster" }) : null,
+          ]);
+          btn.addEventListener("click", () => setClusterMode(m));
+          return btn;
+        })),
+      ]);
+    } else {
+      modeControlNode = el("div", { className: "tp-rocker" }, [
+        el("span", { className: "tp-side" + (!isTp4 ? " is-on" : ""), textContent: "TP1 ×" + nodeCount }),
+        el("div", { className: "tp-track" }, el("div", { className: "tp-knob" + (isTp4 ? " is-tp4" : "") })),
+        el("span", { className: "tp-side" + (isTp4 ? " is-on" : ""), textContent: "TP4 ×1" }),
+      ]);
+    }
+
     const controlsCol = el("div", { className: "mesh-controls" }, [
       el("div", { className: "tp-rocker-wrap" }, [
-        el("div", { className: "tp-rocker" }, [
-          el("span", { className: "tp-side" + (!isTp4 ? " is-on" : ""), textContent: "TP1 ×" + (nodeNames.length || 4) }),
-          el("div", { className: "tp-track" }, el("div", { className: "tp-knob" + (isTp4 ? " is-tp4" : "") })),
-          el("span", { className: "tp-side" + (isTp4 ? " is-on" : ""), textContent: "TP4 ×1" }),
-        ]),
+        modeControlNode,
+        clusterModeErr ? el("div", { className: "cluster-mode-err", textContent: clusterModeErr }) : null,
         el("div", { className: "tp-meta-line" }, [
           el("span", { textContent: "up " + switchesUp + " · down " + switchesDown + " · abort " + aborts }),
           el("span", { textContent: admText }),
@@ -1569,6 +1821,14 @@
       ]),
     ]);
 
+    const resolvedFormed = formedGroups.map((fg) => {
+      if (!fg || !Array.isArray(fg.members)) return fg;
+      return {
+        members: fg.members.map((m) => boxToNode.get(String(m)) || String(m)),
+        leader: fg.leader != null ? (boxToNode.get(String(fg.leader)) || String(fg.leader)) : null,
+      };
+    });
+
     const bodyEl = document.getElementById("overview-cluster-body");
     if (bodyEl) {
       bodyEl.replaceChildren(
@@ -1578,7 +1838,7 @@
         ])
       );
       if (activeTab === "overview") {
-        requestAnimationFrame(() => drawMeshCanvas(meshCanvas, nodeNames, leader, lastTx, borrowedSet, drainingSet, isTp4, resolvedEdges, rdmaLinks));
+        requestAnimationFrame(() => drawMeshCanvas(meshCanvas, nodeNames, leader, lastTx, borrowedSet, drainingSet, isTp4, resolvedEdges, rdmaLinks, resolvedFormed));
       }
     }
 
@@ -1621,6 +1881,14 @@
     const ticks = scaleMax === 200 ? [50, 100, 200] : [Math.round(scaleMax * 0.25), Math.round(scaleMax * 0.5), scaleMax];
 
     const nodes = [
+      el("div", { className: "whisker-legend-row" }, [
+        el("span", { textContent: "TTFB percentiles" }),
+        el("span", { className: "whisker-legend-items" }, [
+          el("span", { className: "whisker-lg-item" }, [el("i", { className: "w-lg-dot w-lg-p50" }), "p50"]),
+          el("span", { className: "whisker-lg-item" }, [el("i", { className: "w-lg-dot w-lg-p90" }), "p90"]),
+          el("span", { className: "whisker-lg-item" }, [el("i", { className: "w-lg-dot w-lg-p99" }), "p99"]),
+        ]),
+      ]),
       el("div", { className: "whisker-axis-row" }, [
         el("span", { textContent: "TTFB" }),
         el("div", { className: "whisker-axis-ticks" }, ticks.map((t) => {
@@ -2516,6 +2784,44 @@
       setBanner("display", "Failed to poll /display/state.json (" + err.message + ")");
     } finally {
       busy.display = false;
+    }
+  }
+
+  async function setClusterMode(mode) {
+    if (pendingClusterMode !== null) return;
+    pendingClusterMode = mode;
+    clusterModeErr = null;
+    if (lastStats) renderClusterStrip(lastStats);
+    try {
+      const res = await fetchJson(ROUTES.clusterMode, {
+        method: "POST",
+        headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+        body: JSON.stringify({ mode }),
+      });
+      if (res.status === 401) {
+        clusterModeErr = "Router API key required to change cluster mode (401)";
+        showKeyDrawer(true);
+        return;
+      }
+      if (!res.ok) {
+        let detail = "HTTP " + res.status;
+        const body = typeof res.json === "function" ? await res.json().catch(() => null) : null;
+        if (body && body.error) detail = String(body.error);
+        clusterModeErr = "Mode switch rejected (" + detail + ")";
+        return;
+      }
+      const data = await res.json();
+      if (data && data.manual_mode && lastStats && lastStats.cluster && lastStats.cluster.switcher) {
+        lastStats.cluster.switcher.manual_mode = data.manual_mode;
+      }
+      clusterModeErr = null;
+      await pollStats();
+      setTimeout(() => { pollStats(); }, 900);
+    } catch (err) {
+      clusterModeErr = "Mode switch failed (" + err.message + ")";
+    } finally {
+      pendingClusterMode = null;
+      if (lastStats) renderClusterStrip(lastStats);
     }
   }
 

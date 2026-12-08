@@ -222,7 +222,7 @@ pub struct SwitchInner {
     /// Highest attempt sent to each member: its own fence floor.
     pub sent_n: HashMap<String, u64>,
     pub desired: Vec<String>,
-    pub desired_since: Option<f64>,
+    pub desired_due_at: Option<f64>,
     pub group_backoff: HashMap<String, f64>,
     pub release_retry_at: HashMap<String, f64>,
     pub member_waiters: usize,
@@ -237,6 +237,12 @@ pub struct SwitchInner {
     /// Counts the role changes of each box: reserved, formed, adopted, released or fallen.
     /// Something observed on a box holds only while this number stays the same.
     pub tenure: HashMap<String, u64>,
+    /// Operator-selected TP width override (`None` = automatic demand-driven switching, else `1`, `2`, `4`, ...).
+    pub manual_width: Option<u32>,
+    /// Monotonic counter incremented whenever `manual_width` actually changes.
+    pub manual_epoch: u64,
+    /// Latest `manual_epoch` already observed by the policy loop.
+    pub applied_manual_epoch: u64,
 }
 
 impl SwitchInner {
@@ -294,7 +300,7 @@ impl SwitchInner {
             reserved: HashMap::new(),
             sent_n: HashMap::new(),
             desired: Vec::new(),
-            desired_since: None,
+            desired_due_at: None,
             group_backoff: HashMap::new(),
             release_retry_at: HashMap::new(),
             member_waiters: 0,
@@ -303,6 +309,9 @@ impl SwitchInner {
             group_failures: HashMap::new(),
             unwritten_group_pins: HashSet::new(),
             tenure: HashMap::new(),
+            manual_width: None,
+            manual_epoch: 0,
+            applied_manual_epoch: 0,
         }
     }
 
@@ -354,6 +363,7 @@ pub struct SwitchController {
     inner: Mutex<SwitchInner>,
     tick_lock: AsyncMutex<()>,
     member_wake: Notify,
+    policy_wake: Notify,
 }
 
 impl SwitchController {
@@ -396,6 +406,7 @@ impl SwitchController {
             inner: Mutex::new(inner),
             tick_lock: AsyncMutex::new(()),
             member_wake: Notify::new(),
+            policy_wake: Notify::new(),
         }
     }
 
@@ -432,6 +443,93 @@ impl SwitchController {
     pub fn layout_mode_n(&self) -> (String, u64) {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         (inner.mode.clone(), inner.n)
+    }
+
+    /// Supported operator widths for this cluster configuration (`[1, 2, 4]`, `[1, 4]`, etc.).
+    fn supported_widths(&self) -> Vec<u32> {
+        let mut sizes = vec![1];
+        if self.grouped() {
+            let mut group_sizes: Vec<u32> = self
+                .groups
+                .iter()
+                .map(|g| g.size())
+                .filter(|&sz| sz > 1)
+                .collect();
+            group_sizes.sort_unstable();
+            group_sizes.dedup();
+            sizes.extend(group_sizes);
+        } else {
+            sizes.push(4);
+        }
+        sizes
+    }
+
+    fn manual_mode_label(width: Option<u32>) -> String {
+        width.map_or_else(|| "auto".to_string(), |w| format!("tp{w}"))
+    }
+
+    /// Supported operator mode targets for this cluster configuration (e.g. `["auto", "tp1", "tp2", "tp4"]`).
+    pub fn supported_modes(&self) -> Vec<String> {
+        let mut modes = vec!["auto".to_string()];
+        for sz in self.supported_widths() {
+            modes.push(format!("tp{sz}"));
+        }
+        modes
+    }
+
+    /// Set or clear an operator manual TP mode pin (`"auto"`, `"tp1"`, `"tp2"`, `"tp4"`, ...).
+    /// Wakes the switcher loop immediately when the pin changes; safety gates (`switch.on`, `borrow`, `prompt_cap`, fault breakers) still apply.
+    pub fn set_manual_mode(&self, raw_mode: &str) -> Result<Value, String> {
+        let mode = raw_mode.trim().to_ascii_lowercase();
+        let supported = self.supported_modes();
+        let next_width = if mode == "auto" {
+            None
+        } else if supported.contains(&mode) {
+            mode.strip_prefix("tp").and_then(|s| s.parse::<u32>().ok())
+        } else {
+            let avail = supported.join(", ");
+            let safe_echo = raw_mode.len() <= 32 && !raw_mode.chars().any(char::is_control);
+            return Err(if safe_echo {
+                format!("unsupported mode {raw_mode:?} (available: {avail})")
+            } else {
+                format!("unsupported mode (available: {avail})")
+            });
+        };
+
+        let (changed, prev_label, current_mode) = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_width = inner.manual_width;
+            let changed = prev_width != next_width;
+            if changed {
+                inner.manual_width = next_width;
+                inner.manual_epoch = inner.manual_epoch.saturating_add(1);
+                if next_width.is_some_and(|w| w > 1) {
+                    // Explicit user step-up clears demand calm cooldown (fault backoffs stay intact).
+                    inner.calm_until = 0.0;
+                    inner.concurrent = false;
+                } else if next_width == Some(1) {
+                    inner.idle_since = None;
+                }
+            }
+            (changed, Self::manual_mode_label(prev_width), inner.mode.clone())
+        };
+
+        if changed {
+            self.host.log_event(json!({
+                "ts": unix_now_s(),
+                "event": "manual_mode_set",
+                "from": prev_label,
+                "to": mode,
+            }));
+            self.policy_wake.notify_one();
+        }
+
+        Ok(json!({
+            "ok": true,
+            "manual_mode": mode,
+            "mode": current_mode,
+            "available_modes": supported,
+        }))
     }
 
     /// Box name for a backend (first configured `members[name]`, else `b.box_name`).
@@ -702,11 +800,14 @@ impl SwitchController {
         if inner.switch_n.is_none() || !switch_on {
             return Some("off");
         }
+        if inner.manual_width == Some(1) {
+            return Some("manual");
+        }
         let now = (self.clock)();
         if now < inner.backoff_until {
             return Some("backoff");
         }
-        if now < inner.calm_until {
+        if inner.manual_width.is_none() && now < inner.calm_until {
             return Some("calm");
         }
         if any_borrowed_or_drained {
@@ -824,6 +925,9 @@ impl SwitchController {
     pub fn stay_tp1(&self) {
         let target = (self.clock)() + self.config.calm_s;
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.manual_width.is_some() {
+            return;
+        }
         if target > inner.calm_until {
             inner.calm_until = target;
         }
@@ -1668,6 +1772,36 @@ impl SwitchController {
         offset_ms <= deadline_ms / 2.0 && offset_ms >= deadline_ms - WIRE_DEADLINE_HORIZON_MS
     }
 
+    /// Atomically validate generation + operator pin and commit TP4 layout under one `inner` lock.
+    fn commit_tp4_if_allowed(&self, n: u64, start_gen: u64) -> Result<(), &'static str> {
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.manual_width == Some(1) {
+                return Err("superseded:manual");
+            }
+            if inner.generation > start_gen.saturating_add(1) || inner.mode != "tp1" {
+                return Err("generation_changed");
+            }
+            inner.mode = "tp4".to_string();
+            inner.n = n;
+            inner.since = unix_now_s();
+            inner.generation = inner.generation.saturating_add(1);
+            inner.switches_up = inner.switches_up.saturating_add(1);
+        }
+        let followers: Vec<String> = self
+            .backends
+            .iter()
+            .filter(|b| b.name != self.leader_name)
+            .map(|b| b.name.clone())
+            .collect();
+        self.host.invalidate_prompt_credits(&followers);
+        if self.any_admitted_healthy() {
+            self.admission.release_recovery();
+        }
+        self.admission.notify_all();
+        Ok(())
+    }
+
     /// Execute one TP1 -> TP4 step-up attempt (retries once on `"stale"`).
     pub async fn run_up(&self, retry: bool) -> String {
         if self.layout_mode_n().0 != "tp1" {
@@ -1713,6 +1847,16 @@ impl SwitchController {
         };
         let pre = self.host.preimport(&leader, self.tuning.preimport_s).await;
 
+        if self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .manual_width
+            == Some(1)
+        {
+            return "superseded:manual".to_string();
+        }
+
         let total_inflight = self.host.total_inflight();
         if !self.admission.begin_hold_if_idle(total_inflight) {
             return "busy".to_string();
@@ -1738,22 +1882,22 @@ impl SwitchController {
         // Carbon finding #4: quiesce persistent RDMA QPs AFTER begin_hold_if_idle and BEFORE drain/form.
         self.quiesce_rdma_all().await;
 
-        let (mut ok, mut why, t1, per_box) = self.form_group(n, None, None).await;
+        let cancelled_before_form = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .manual_width
+            == Some(1);
+        let (mut ok, mut why, t1, per_box) = if cancelled_before_form {
+            (false, "superseded:manual".to_string(), None, json!({}))
+        } else {
+            self.form_group(n, None, None).await
+        };
 
         if ok {
-            // Re-verify generation/epoch before committing TP4 layout.
-            let gen_ok = {
-                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                // `write_switch_n` bumped generation by at most 1.
-                inner.generation <= start_gen.saturating_add(1) && inner.mode == "tp1"
-            };
-            if gen_ok {
-                self.set_layout("tp4", Some(n), true);
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                inner.switches_up = inner.switches_up.saturating_add(1);
-            } else {
+            if let Err(reason) = self.commit_tp4_if_allowed(n, start_gen) {
                 ok = false;
-                why = "generation_changed".to_string();
+                why = reason.to_string();
             }
         }
 
@@ -1771,8 +1915,8 @@ impl SwitchController {
 
         if ok {
             "ok".to_string()
-        } else if why == "stale" {
-            "stale".to_string()
+        } else if why == "stale" || why == "superseded:manual" {
+            why
         } else {
             self.record_failure(&why);
             format!("failed:{why}")
@@ -2300,12 +2444,20 @@ impl SwitchController {
 
         if mode == "tp4" {
             let peak = self.host.take_generation_peak();
-            let concurrent = {
+            let (concurrent, manual_width) = {
                 let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                inner.concurrent = inner.concurrent || peak >= 2;
-                inner.concurrent
+                inner.applied_manual_epoch = inner.manual_epoch;
+                if inner.manual_width.is_none() {
+                    inner.concurrent = inner.concurrent || peak >= 2;
+                } else {
+                    inner.concurrent = false;
+                }
+                (inner.concurrent, inner.manual_width)
             };
-            let Some(reason) = self.down_reason(prompt_reason.as_deref(), switch_on, any_bd, concurrent) else {
+            let reason = self
+                .down_reason(prompt_reason.as_deref(), switch_on, any_bd, concurrent)
+                .or_else(|| (manual_width == Some(1)).then(|| "manual".to_string()));
+            let Some(reason) = reason else {
                 self.release_drain("cleared", None, 0.0);
                 return;
             };
@@ -2319,31 +2471,31 @@ impl SwitchController {
         }
 
         self.release_drain("left_tp4", None, 0.0);
-        {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.concurrent = false;
-        }
 
         let total_inflight = self.host.total_inflight();
-        let blocked = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            self.up_blocker(&inner, total_inflight, switch_on, any_bd)
-        };
-        if blocked.is_some() {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.idle_since = None;
-            return;
-        }
-
         let now = (self.clock)();
         let ready = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let since = *inner.idle_since.get_or_insert(now);
-            if now - since < self.config.up_stable_s {
+            inner.concurrent = false;
+            let epoch_changed = inner.applied_manual_epoch != inner.manual_epoch;
+            inner.applied_manual_epoch = inner.manual_epoch;
+            if self
+                .up_blocker(&inner, total_inflight, switch_on, any_bd)
+                .is_some()
+            {
+                inner.idle_since = None;
                 false
-            } else {
+            } else if inner.manual_width == Some(4) || epoch_changed {
                 inner.idle_since = None;
                 true
+            } else {
+                let since = *inner.idle_since.get_or_insert(now);
+                if now - since < self.config.up_stable_s {
+                    false
+                } else {
+                    inner.idle_since = None;
+                    true
+                }
             }
         };
         if ready {
@@ -2525,6 +2677,8 @@ impl SwitchController {
 
         json!({
             "mode": inner.mode,
+            "manual_mode": Self::manual_mode_label(inner.manual_width),
+            "available_modes": self.supported_modes(),
             "N": inner.n,
             "state": inner.phase_state,
             "leader": self.leader_name,
@@ -2553,6 +2707,9 @@ impl SwitchController {
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(interval) => {
+                    self.tick().await;
+                }
+                _ = self.policy_wake.notified() => {
                     self.tick().await;
                 }
                 _ = shutdown.changed() => {
@@ -3445,6 +3602,179 @@ mod tests {
             .expect("TP1 waiter must wake after adoption")
             .unwrap()
             .expect("TP1 wait_admission must succeed");
+    }
+
+    #[tokio::test]
+    async fn two_state_manual_mode_controls_tp1_tp4_and_keeps_safety_gates() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("switch.on"), "1\n").unwrap();
+        std::fs::write(dir.path().join("switch.n"), "10\n").unwrap();
+
+        let backends = make_backends();
+        let internal = Arc::new(MockInternal::new(dir.path(), &["S1", "S2", "S3", "S4"]));
+        let admission = Arc::new(AdmissionQueue::default());
+        let host = Arc::new(TestHost::new());
+        let now = Arc::new(Mutex::new(1000.0_f64));
+        let clock_now = Arc::clone(&now);
+        let clock: Clock = Arc::new(move || *clock_now.lock().unwrap());
+
+        let mut cfg = make_cfg();
+        cfg.up_stable_s = 30.0;
+        cfg.calm_s = 60.0;
+        let ctl = SwitchController::new(
+            backends,
+            dir.path(),
+            cfg,
+            BTreeMap::new(),
+            internal,
+            admission,
+            Arc::clone(&host) as Arc<dyn SwitchHost>,
+        )
+        .with_clock(clock);
+
+        assert_eq!(ctl.supported_modes(), vec!["auto", "tp1", "tp4"]);
+        assert!(ctl.set_manual_mode("tp2").is_err(), "2-state cluster rejects tp2");
+
+        // First tick adopts TP1; up_stable_s=30 keeps it in TP1 under auto.
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1");
+        assert_eq!(ctl.stats()["manual_mode"], json!("auto"));
+        assert_eq!(ctl.stats()["available_modes"], json!(["auto", "tp1", "tp4"]));
+
+        // Pinning TP4 bypasses up_stable_s immediately on the next tick.
+        let res = ctl.set_manual_mode("tp4").expect("pin tp4");
+        assert_eq!(res["manual_mode"], json!("tp4"));
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp4");
+
+        // Concurrency peak >= 2 does NOT drop a manual TP4 pin.
+        host.gen_peak.store(3, Ordering::SeqCst);
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp4", "manual tp4 suppresses concurrency step-down");
+
+        // Pinning TP1 steps down immediately without imposing calm_until.
+        ctl.set_manual_mode("tp1").expect("pin tp1");
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1");
+        assert_eq!(ctl.current_up_blocker(), Some("manual"));
+        assert_eq!(ctl.stats()["calm_until"], Value::Null);
+
+        // Re-pinning TP4 goes right back up; removing switch.on still forces TP1.
+        ctl.set_manual_mode("tp4").expect("re-pin tp4");
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp4");
+
+        std::fs::remove_file(dir.path().join("switch.on")).unwrap();
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1", "switch.on removal overrides manual tp4 pin");
+        assert_eq!(ctl.current_up_blocker(), Some("off"));
+    }
+
+    #[tokio::test]
+    async fn two_state_manual_mode_edge_cases_noop_auto_calm_and_wake() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("switch.on"), "1\n").unwrap();
+        std::fs::write(dir.path().join("switch.n"), "10\n").unwrap();
+
+        let backends = make_backends();
+        let internal = Arc::new(MockInternal::new(dir.path(), &["S1", "S2", "S3", "S4"]));
+        let admission = Arc::new(AdmissionQueue::default());
+        let host = Arc::new(TestHost::new());
+        let now = Arc::new(Mutex::new(1000.0_f64));
+        let clock_now = Arc::clone(&now);
+        let clock: Clock = Arc::new(move || *clock_now.lock().unwrap());
+
+        let mut cfg = make_cfg();
+        cfg.up_stable_s = 30.0;
+        cfg.calm_s = 60.0;
+        let tuning = SwitchTuning {
+            poll_s: 60.0,
+            ..SwitchTuning::default()
+        };
+        let ctl = Arc::new(
+            SwitchController::new(
+                backends,
+                dir.path(),
+                cfg,
+                BTreeMap::new(),
+                internal,
+                admission,
+                Arc::clone(&host) as Arc<dyn SwitchHost>,
+            )
+            .with_clock(clock)
+            .with_tuning(tuning),
+        );
+
+        // No-op set_manual_mode("auto") while already auto must NOT bypass up_stable_s.
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1");
+        ctl.set_manual_mode("auto").expect("noop auto");
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1", "noop auto must obey up_stable_s");
+
+        // Advance past up_stable_s -> auto forms TP4.
+        *now.lock().unwrap() = 1035.0;
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp4");
+
+        // Pin tp4 then return to auto while in TP4 (real epoch bumps): must be consumed in TP4,
+        // and concurrent + borrow (drain.S2) in the same tick must still arm calm_until and NOT skip up_stable_s later.
+        ctl.set_manual_mode("tp4").expect("pin tp4 in tp4");
+        ctl.tick().await;
+        ctl.set_manual_mode("auto").expect("return to auto in tp4");
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp4");
+
+        host.gen_peak.store(3, Ordering::SeqCst);
+        std::fs::write(dir.path().join("drain.S2"), "1\n").unwrap();
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1");
+        std::fs::remove_file(dir.path().join("drain.S2")).unwrap();
+        assert_eq!(ctl.current_up_blocker(), Some("calm"), "concurrent+borrow down keeps calm cooldown");
+
+        // After calm expires (+3600s), first idle tick in auto must obey up_stable_s (epoch was consumed in TP4).
+        *now.lock().unwrap() = 4635.0;
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1", "consumed TP4 epoch must not bypass up_stable_s later");
+
+        // Pin tp1, then return to auto while a request is in flight: busy tick consumes the epoch,
+        // so once idle an hour later auto still obeys up_stable_s.
+        ctl.set_manual_mode("tp1").expect("pin tp1");
+        ctl.tick().await;
+        host.inflight.store(1, Ordering::SeqCst);
+        ctl.set_manual_mode("auto").expect("auto while busy");
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1");
+        host.inflight.store(0, Ordering::SeqCst);
+        *now.lock().unwrap() = 8235.0;
+        ctl.tick().await;
+        assert_eq!(ctl.layout_mode_n().0, "tp1", "busy-consumed auto return must obey up_stable_s later");
+
+        // Pinning TP4 clears demand calm_until immediately.
+        ctl.stay_tp1();
+        assert_eq!(ctl.current_up_blocker(), Some("calm"));
+        ctl.set_manual_mode("tp4").expect("pin tp4 clears calm");
+        assert_eq!(ctl.current_up_blocker(), None);
+
+        // Waking run_until immediately via policy_wake despite 60s poll_s.
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let ctl_loop = Arc::clone(&ctl);
+        let loop_handle = tokio::spawn(async move { ctl_loop.run_until(shut_rx).await });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        ctl.set_manual_mode("tp1").expect("wake loop to tp1");
+        ctl.set_manual_mode("tp4").expect("wake loop to tp4");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while ctl.layout_mode_n().0 != "tp4" && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(ctl.layout_mode_n().0, "tp4", "policy_wake must wake run_until before poll_s");
+        let _ = shut_tx.send(true);
+        let _ = loop_handle.await;
+
+        // Oversized error input does not echo raw payload.
+        let huge = "x".repeat(200);
+        let err = ctl.set_manual_mode(&huge).unwrap_err();
+        assert!(err.len() < 100, "error must not reflect unbounded mode input: {err}");
     }
 }
 

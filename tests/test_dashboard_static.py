@@ -25,6 +25,7 @@ CANONICAL_ROUTES = {
     "/display/mirror",
     "/layout",
     "/ingest",
+    "/cluster/mode",
 }
 
 
@@ -352,13 +353,22 @@ class FakeElement {
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
   getContext() {
     const el = this;
-    if (!el._drawStats) el._drawStats = { lineTo: 0, stroke: 0, lastY: null };
-    return {
-      setTransform() {}, clearRect() {}, beginPath() {}, moveTo() {},
+    if (!el._drawStats) el._drawStats = { lineTo: 0, stroke: 0, lastY: null, fillRects: [], fillTexts: [], strokes: [] };
+    const ctx = {
+      fillStyle: "",
+      strokeStyle: "",
+      setTransform() {},
+      clearRect() { el._drawStats.fillRects = []; el._drawStats.fillTexts = []; el._drawStats.strokes = []; },
+      beginPath() {},
+      moveTo() {},
       lineTo(x, y) { el._drawStats.lineTo += 1; el._drawStats.lastY = y; },
-      stroke() { el._drawStats.stroke += 1; },
-      fillRect() {}, fillText() {}, arc() {},
+      stroke() { el._drawStats.stroke += 1; el._drawStats.strokes.push(ctx.strokeStyle); },
+      fillRect(x, y, w, h) { el._drawStats.fillRects.push({ x, y, w, h, fillStyle: ctx.fillStyle }); },
+      fillText(text, x, y) { el._drawStats.fillTexts.push({ text: String(text), x, y, fillStyle: ctx.fillStyle }); },
+      arc() {},
+      fill() {},
     };
+    return ctx;
   }
   focus() {}
 }
@@ -401,6 +411,10 @@ let backendsDelayMs = 0;
 let backendsHttpFail = false;
 let mirrorEnabled = false;
 let clusterPayload = null;
+let groupsOverride = null;
+let seriesOverride = null;
+let clusterModeStatus = 200;
+let clusterModeDelayMs = 0;
 let posted = [];
 const fetchCalls = [];
 
@@ -420,15 +434,15 @@ async function fakeFetch(url, opts) {
               "5m": { requests: 20, errors: 1, error_rate: 0.05, ttfb_ms: { p50: 14, p90: 28, p99: 35 }, duration_ms: { p50: 110, p90: 210 }, bytes_in: 800, bytes_out: 2000 },
               "1h": { requests: 42, errors: 1, error_rate: 0.0238, ttfb_ms: { p50: 15, p90: 30, p99: 40 }, duration_ms: { p50: 120, p90: 240 }, bytes_in: 1024, bytes_out: 4096 },
             },
-            series_1h: { requests: new Array(60).fill(1), errors: new Array(60).fill(0) },
+            series_1h: seriesOverride || { requests: new Array(60).fill(1), errors: new Array(60).fill(0) },
           },
-          groups: {
+          groups: groupsOverride || {
             S1: {
               at: "127.0.0.1:11311", box: "studio1", state: "serving", inflight: 1, routed: 42,
               failed: 0, cut: 0, refused: 0, s2xx: 41, s4xx: 1, s5xx: 0, sessions: 2,
               bytes_in: 1024, bytes_out: 4096,
               windows: { "1m": { requests: 5, errors: 0, error_rate: 0, ttfb_ms: { p50: 12, p90: 24 } }, "5m": { requests: 20 }, "1h": { requests: 42, errors: 1 } },
-              series_1h: { requests: new Array(60).fill(1), errors: new Array(60).fill(0) },
+              series_1h: seriesOverride || { requests: new Array(60).fill(1), errors: new Array(60).fill(0) },
             },
           },
         };
@@ -517,6 +531,28 @@ async function fakeFetch(url, opts) {
       ok: true, status: 200,
       async json() {
         return { ok: true, enabled: mirrorEnabled };
+      },
+    };
+  }
+  if (url === "/cluster/mode") {
+    if (clusterModeDelayMs > 0) {
+      await new Promise(r => setTimeout(r, clusterModeDelayMs));
+    }
+    const body = JSON.parse(opts.body);
+    posted.push({ url, body, headers: opts.headers || {} });
+    if (clusterModeStatus === 401) {
+      return { ok: false, status: 401, async json() { return { error: "unauthorized" }; } };
+    }
+    if (clusterModeStatus >= 400) {
+      return { ok: false, status: clusterModeStatus, async json() { return { error: "unsupported mode" }; } };
+    }
+    if (clusterPayload && clusterPayload.switcher) {
+      clusterPayload.switcher.manual_mode = body.mode;
+    }
+    return {
+      ok: true, status: 200,
+      async json() {
+        return { ok: true, manual_mode: body.mode, mode: (clusterPayload && clusterPayload.mode) || "tp1", available_modes: ["auto", "tp1", "tp2", "tp4"] };
       },
     };
   }
@@ -863,6 +899,142 @@ sandbox.window.document = sandbox.document;
   intervalCb(); // tick D sees no fresh data from tick C -> must NOT append stale cached point
   await new Promise(r => setTimeout(r, 20));
   assert.strictEqual(readSparkStats()[0].lineTo, afterRecordedSlow[0].lineTo, "subsequent failed tick must not append stale cached points");
+
+  // 6) Traffic chart: stacked error segment, Y-axis peak/mid labels, exact p90 TTFB Y & null-gap split, whisker legend.
+  const reqArr = new Array(60).fill(0);
+  const errArr = new Array(60).fill(0);
+  const ttfbArr = new Array(60).fill(null);
+  reqArr[54] = 30;  errArr[54] = 0;  ttfbArr[54] = 20.0;
+  reqArr[55] = 40;  errArr[55] = 0;  ttfbArr[55] = 30.0;
+  // index 56 is null gap -> must split into 2 distinct cyan strokes
+  reqArr[58] = 100; errArr[58] = 10; ttfbArr[58] = 45.0;
+  reqArr[59] = 50;  errArr[59] = 0;  ttfbArr[59] = 80.0;
+  seriesOverride = { requests: reqArr, errors: errArr, ttfb_p90_ms: ttfbArr };
+  groupsOverride = {
+    S1: { at: "127.0.0.1:11311", box: "studio1", state: "serving", inflight: 0, routed: 10 },
+    S2: { at: "127.0.0.1:11312", box: "studio2", state: "serving", inflight: 0, routed: 10 },
+    S3: { at: "127.0.0.1:11313", box: "studio3", state: "serving", inflight: 0, routed: 10 },
+    S4: { at: "127.0.0.1:11314", box: "studio4", state: "serving", inflight: 0, routed: 10 },
+  };
+  clusterPayload = {
+    enabled: true,
+    mode: "tp4",
+    N: 4,
+    state: "idle",
+    leader: "S1",
+    switcher: {
+      enabled: true,
+      mode: "tp4",
+      manual_mode: "auto",
+      available_modes: ["auto", "tp1", "tp2", "tp4"],
+      groups: {
+        P12: { members: ["S1", "S2"], size: 2 },
+        P34: { members: ["S3", "S4"], size: 2 },
+        T4: { members: ["S1", "S2", "S3", "S4"], size: 4 },
+      },
+      desired: ["T4"],
+      formed: [{ group: "T4", members: ["S1", "S2", "S3", "S4"], leader: "S1", N: 4 }],
+    },
+  };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+
+  const seriesCanvas = byId.get("overview-cluster-canvas");
+  const sStats = seriesCanvas._drawStats;
+  const yTexts = sStats.fillTexts.map(t => t.text);
+  assert(yTexts.includes("100/m"), "expected peak Y-axis label 100/m, got: " + yTexts.join(", "));
+  assert(yTexts.includes("50/m"), "expected mid Y-axis label 50/m, got: " + yTexts.join(", "));
+  const cyanStrokes = sStats.strokes.filter(s => s === "#00c8ff");
+  assert.strictEqual(cyanStrokes.length, 2, "null gap must split cyan p90 TTFB line into 2 separate strokes, got " + cyanStrokes.length);
+  // 80ms on 100ms scale with height=140, padT=10, padB=10 -> plotH=120 -> y = 10 + 120 - 0.8 * 120 = 34
+  assert.strictEqual(Math.round(sStats.lastY), 34, "expected final p90 TTFB Y=34 for 80ms/100ms, got " + sStats.lastY);
+  const redBars = sStats.fillRects.filter(r => r.fillStyle === "#ff6452");
+  const grayBars = sStats.fillRects.filter(r => r.fillStyle !== "#ff6452");
+  assert.strictEqual(redBars.length, 1, "expected exactly 1 stacked red error segment");
+  const matchingGray = grayBars.find(g => Math.abs(g.x - redBars[0].x) < 0.01);
+  assert(matchingGray, "expected gray total bar behind stacked red error segment");
+  assert(redBars[0].h < matchingGray.h, "error segment must be shorter than total request bar when e < r");
+
+  // Whisker inline p50/p90/p99 legend rendered
+  const whiskerText = byId.get("overview-whiskers").querySelectorAll(".whisker-lg-item").map(n => n.textContent).join(" ");
+  assert(whiskerText.includes("p50") && whiskerText.includes("p90") && whiskerText.includes("p99"), "expected inline p50/p90/p99 whisker legend, got: " + whiskerText);
+
+  // When ttfb_p90_ms is absent, cyan line is omitted
+  seriesOverride = { requests: reqArr, errors: errArr };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  assert(!seriesCanvas._drawStats.strokes.includes("#00c8ff"), "cyan line must be omitted when ttfb_p90_ms is absent");
+
+  // 7) Interactive TP mode selector: auth header, busy guard, 401/400 errors, disabled fallback, partial TP2 live label.
+  const tpBtns = byId.get("overview-cluster-body").querySelectorAll(".tp-seg-btn");
+  assert.strictEqual(tpBtns.length, 4, "expected 4 TP mode buttons (Auto, TP1, TP2x2, TP4), got " + tpBtns.length);
+  const tp2Btn = tpBtns.find(b => b.textContent.includes("TP2"));
+  const tp1Btn = tpBtns.find(b => b.textContent.includes("TP1"));
+  assert(tp2Btn && tp1Btn, "expected TP2 and TP1 mode buttons");
+
+  // Busy guard: a second click while the first POST is still in flight must be ignored.
+  const beforeModePosts = posted.filter(p => p.url === "/cluster/mode").length;
+  clusterModeDelayMs = 40;
+  const pClick1 = tp2Btn.trigger("click");
+  await tp1Btn.trigger("click");
+  await pClick1;
+  clusterModeDelayMs = 0;
+  await new Promise(r => setTimeout(r, 25));
+  const modePosts = posted.filter(p => p.url === "/cluster/mode");
+  assert.strictEqual(modePosts.length, beforeModePosts + 1, "busy guard must drop overlapping mode clicks");
+  const lastPost = modePosts[modePosts.length - 1];
+  assert.strictEqual(lastPost.body.mode, "tp2");
+  assert.strictEqual(lastPost.headers["Content-Type"], "application/json", "mode POST must send application/json Content-Type");
+  assert.strictEqual(lastPost.headers.Authorization, "Bearer secret-token", "mode POST must send router API key Authorization header");
+
+  // 401 opens key drawer and shows inline error; 400 shows server error text.
+  clusterModeStatus = 401;
+  await byId.get("overview-cluster-body").querySelectorAll(".tp-seg-btn")[1].trigger("click");
+  await new Promise(r => setTimeout(r, 20));
+  const err401 = byId.get("overview-cluster-body").querySelector(".cluster-mode-err");
+  assert(err401 && err401.textContent.includes("401"), "401 mode response must display auth error");
+
+  clusterModeStatus = 400;
+  await byId.get("overview-cluster-body").querySelectorAll(".tp-seg-btn")[1].trigger("click");
+  await new Promise(r => setTimeout(r, 20));
+  const err400 = byId.get("overview-cluster-body").querySelector(".cluster-mode-err");
+  assert(err400 && err400.textContent.includes("unsupported mode"), "400 mode response must display rejection detail");
+  clusterModeStatus = 200;
+
+  // Partial TP2 (2 configured pairs P12+P34, only P12 desired & formed) marks allocation partial instead of reached.
+  clusterPayload.mode = "tp2";
+  clusterPayload.switcher.mode = "tp2";
+  clusterPayload.switcher.manual_mode = "tp2";
+  clusterPayload.switcher.desired = ["P12"];
+  clusterPayload.switcher.groups.P12.formed = true;
+  clusterPayload.switcher.groups.P34.formed = false;
+  clusterPayload.switcher.formed = [{ group: "P12", members: ["S1", "S2"], leader: "S1", N: 5 }];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const partialTxt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
+  assert.strictEqual(partialTxt, "Live TP2 + TP1×2 (partial TP2)", "expected partial TP2 indicator when second configured pair is unformed, got: " + partialTxt);
+
+  // Single-configured-pair cluster (only P12 configured) with P12 formed reports reached without partial/unavailable.
+  delete clusterPayload.switcher.groups.P34;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const singlePairTxt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
+  assert.strictEqual(singlePairTxt, "Live TP2 + TP1×2", "single-configured-pair cluster must report reached, got: " + singlePairTxt);
+
+  // Pinning TP4 when desired has no size-4 group shows unavailable instead of infinite switching.
+  clusterPayload.switcher.manual_mode = "tp4";
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const degTxt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
+  assert(degTxt.includes("TP4 unavailable"), "expected TP4 unavailable when desired has no size-4 group, got: " + degTxt);
+
+  // When switcher is disabled, fall back to read-only rocker with 0 interactive buttons.
+  clusterPayload.switcher.enabled = false;
+  clusterPayload.switcher.available_modes = [];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  assert.strictEqual(byId.get("overview-cluster-body").querySelectorAll(".tp-seg-btn").length, 0, "disabled switcher must not render interactive mode buttons");
+  assert(byId.get("overview-cluster-body").querySelector(".tp-rocker"), "disabled switcher must render read-only rocker fallback");
 })();
 """
         proc = subprocess.run(
