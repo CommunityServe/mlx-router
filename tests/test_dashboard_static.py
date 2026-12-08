@@ -776,8 +776,8 @@ sandbox.window.document = sandbox.document;
   assert(ovNodesText.includes("metrics off"), "expected metrics off badge on sampler failure");
   assert(!ovNodesText.includes("DOWN"), "healthy backend with sampler error must not show DOWN");
 
-  // Poll-tick sparkline history behavior:
-  // 1) One sample per poll cycle when both /backends.json and /display/state.json succeed,
+  // Fixed-cadence sparkline history behavior:
+  // 1) One sample per tick when both /backends.json and /display/state.json succeed,
   //    even when display resolves first with the same timestamp (issue #11).
   function readSparkStats() {
     return byId.get("overview-cluster-kpis").querySelectorAll("canvas.ckpi-spark").map(c => (c._drawStats || { lineTo: 0, lastY: null }));
@@ -785,17 +785,20 @@ sandbox.window.document = sandbox.document;
   backendsOk = true;
   backendsHttpFail = false;
   displayEnabled = true;
-  const beforeBoth = readSparkStats();
   backendsDelayMs = 15; // display resolves before backends
   displaySeenAt = 1020.0;
   backendS1FetchedAt = 1020.0;
   backendS1MemGb = 120.0; // new peak -> top of sparkline (lastY === 2)
   backendS1Dec = 99.0;
   backendS1Pre = 900.0;
-  await intervalCb();
+  intervalCb(); // records prior tick and kicks off display-first + delayed backend fetch
+  await new Promise(r => setTimeout(r, 35));
   backendsDelayMs = 0;
+  const beforeBoth = readSparkStats();
+  intervalCb(); // records the 120.0 / 99.0 / 900.0 values on the tick boundary
+  await new Promise(r => setTimeout(r, 20));
   const afterBoth = readSparkStats();
-  assert.strictEqual(afterBoth[0].lineTo, beforeBoth[0].lineTo + 1, "one poll cycle must append exactly one GPU point");
+  assert.strictEqual(afterBoth[0].lineTo, beforeBoth[0].lineTo + 1, "one tick must append exactly one GPU point");
   assert.strictEqual(afterBoth[2].lineTo, beforeBoth[2].lineTo + 1, "display-first arrival must not drop backend Memory sparkline sample");
   assert.strictEqual(afterBoth[2].lastY, 2, "fresh backend Memory peak must be plotted in sparkline");
   assert.strictEqual(afterBoth[4].lineTo, beforeBoth[4].lineTo + 1, "display-first arrival must not drop backend Decode sparkline sample");
@@ -806,16 +809,24 @@ sandbox.window.document = sandbox.document;
   // 2) Backward wall-clock step on server timestamps must not freeze sparkline history (issue #12).
   displaySeenAt = 500.0;
   backendS1FetchedAt = 500.0;
-  await intervalCb();
+  intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const afterBackFetch = readSparkStats();
+  intervalCb();
+  await new Promise(r => setTimeout(r, 20));
   const afterBackStep = readSparkStats();
-  assert.strictEqual(afterBackStep[0].lineTo, afterBoth[0].lineTo + 1, "backward wall-clock step must not freeze GPU sparkline");
-  assert.strictEqual(afterBackStep[2].lineTo, afterBoth[2].lineTo + 1, "backward wall-clock step must not freeze Memory sparkline");
+  assert.strictEqual(afterBackStep[0].lineTo, afterBackFetch[0].lineTo + 1, "backward wall-clock step must not freeze GPU sparkline");
+  assert.strictEqual(afterBackStep[2].lineTo, afterBackFetch[2].lineTo + 1, "backward wall-clock step must not freeze Memory sparkline");
 
   // 3) Backend HTTP failure while display succeeds continues recording from live display fallback.
   backendsHttpFail = true;
-  await intervalCb();
+  intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  const afterBackendFailFetch = readSparkStats();
+  intervalCb();
+  await new Promise(r => setTimeout(r, 20));
   const afterBackendFail = readSparkStats();
-  assert.strictEqual(afterBackendFail[0].lineTo, afterBackStep[0].lineTo + 1, "display fallback must advance GPU sparkline when backends fail");
+  assert.strictEqual(afterBackendFail[0].lineTo, afterBackendFailFetch[0].lineTo + 1, "display fallback must advance GPU sparkline when backends fail");
 
   // 4) Non-poll actions (display layout select, theme toggle) must not append extra sparkline points.
   await byId.get("display-auto-btn").trigger("click");
@@ -824,27 +835,34 @@ sandbox.window.document = sandbox.document;
   const afterUiActions = readSparkStats();
   assert.strictEqual(afterUiActions[0].lineTo, afterBackendFail[0].lineTo, "non-poll UI actions must not append sparkline points");
 
-  // 5) Overlapping polls when /backends.json outlasts the poll interval must not record out of order.
-  displayEnabled = true;
-  backendsHttpFail = false;
-  backendsDelayMs = 45;
-  const beforeOverlap = readSparkStats();
-  const slowPoll = intervalCb();
-  await new Promise(r => setTimeout(r, 15)); // slowPoll's display finished, backend still in flight
-  await intervalCb(); // overlapping tick skips busy backend and records on display
-  const afterSecondTick = readSparkStats();
-  assert.strictEqual(afterSecondTick[0].lineTo, beforeOverlap[0].lineTo + 1, "overlapping tick must record once");
-  backendsDelayMs = 0;
-  await slowPoll; // slowPoll's late backend finishes after newer tick already recorded
-  const afterLateSlow = readSparkStats();
-  assert.strictEqual(afterLateSlow[0].lineTo, afterSecondTick[0].lineTo, "superseded overlapping poll must not append an out-of-order point");
-
-  // 6) When both telemetry endpoints fail/disable, pollAll must not append stale cached points.
+  // 5) Slow overlapping backend finishing after a failed tick still records once on the next tick,
+  //    even if subsequent polls fail, and late completion itself never appends off-tick.
   displayEnabled = false;
   backendsHttpFail = true;
-  await intervalCb();
-  const afterAllFail = readSparkStats();
-  assert.strictEqual(afterAllFail[0].lineTo, afterLateSlow[0].lineTo, "failed telemetry polls must not append stale cached points");
+  intervalCb(); // drains any prior dirty state and runs failing pollAll
+  await new Promise(r => setTimeout(r, 20));
+  const beforeSlowOnly = readSparkStats();
+  intervalCb(); // no fresh data arrived -> must NOT append stale cached point
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(readSparkStats()[0].lineTo, beforeSlowOnly[0].lineTo, "failed telemetry polls must not append stale cached points");
+
+  backendsHttpFail = false;
+  backendsDelayMs = 45;
+  intervalCb(); // tick A starts slow backend (45ms) while display is 404
+  await new Promise(r => setTimeout(r, 15));
+  intervalCb(); // tick B runs while backend is still busy -> telemetryDirty is false, no record
+  assert.strictEqual(readSparkStats()[0].lineTo, beforeSlowOnly[0].lineTo, "busy backend with no fresh data must not record");
+  backendsDelayMs = 0;
+  await new Promise(r => setTimeout(r, 45)); // tick A's slow backend completes (200 OK) -> sets telemetryDirty, does NOT append off-tick
+  assert.strictEqual(readSparkStats()[0].lineTo, beforeSlowOnly[0].lineTo, "late async poll completion must not append off-tick");
+  backendsHttpFail = true; // tick C's new polls will fail completely
+  intervalCb(); // tick C records tick A's successful sample before running failing pollAll
+  await new Promise(r => setTimeout(r, 20));
+  const afterRecordedSlow = readSparkStats();
+  assert.strictEqual(afterRecordedSlow[0].lineTo, beforeSlowOnly[0].lineTo + 1, "next tick must record the slow backend sample even if that tick's new polls fail");
+  intervalCb(); // tick D sees no fresh data from tick C -> must NOT append stale cached point
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(readSparkStats()[0].lineTo, afterRecordedSlow[0].lineTo, "subsequent failed tick must not append stale cached points");
 })();
 """
         proc = subprocess.run(

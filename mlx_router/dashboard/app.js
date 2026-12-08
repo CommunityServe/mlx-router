@@ -32,7 +32,6 @@
   let lastDisplay = null;
   let backendsPollOk = false;
   let telemetryDirty = false;
-  let telemetryGen = 0;
   let frameTick = 0;
 
   const openTails = new Map();
@@ -2425,25 +2424,24 @@
   }
 
   async function pollBackends() {
-    if (busy.backends) return false;
+    if (busy.backends) return;
     busy.backends = true;
     try {
       const res = await fetchJson(ROUTES.backends);
       if (res.status === 401) {
         backendsPollOk = false;
         setBanner("backends", "Router API key required for /backends.json (401)", "warn", "key");
-        return false;
+        return;
       }
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
       backendsPollOk = true;
+      telemetryDirty = true;
       setBanner("backends", null);
       renderBackends(data);
-      return true;
     } catch (err) {
       backendsPollOk = false;
       setBanner("backends", "Failed to poll /backends.json (" + err.message + ")");
-      return false;
     } finally {
       busy.backends = false;
     }
@@ -2496,27 +2494,26 @@
   }
 
   async function pollDisplay() {
-    if (busy.display) return false;
+    if (busy.display) return;
     busy.display = true;
     try {
       const res = await fetchJson(ROUTES.displayState, { headers: authHeaders() });
       if (res.status === 404) {
         setBanner("display", null);
         renderDisplayDisabled();
-        return false;
+        return;
       }
       if (res.status === 401) {
         setBanner("display", "API key required to view display status (401)", "warn", "key");
-        return false;
+        return;
       }
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
+      telemetryDirty = true;
       setBanner("display", null);
       renderDisplay(data);
-      return true;
     } catch (err) {
       setBanner("display", "Failed to poll /display/state.json (" + err.message + ")");
-      return false;
     } finally {
       busy.display = false;
     }
@@ -2701,25 +2698,19 @@
     window.addEventListener("resize", redrawVisibleCanvases);
   }
 
-  async function pollAll() {
-    const gen = ++telemetryGen;
-    const pStats = pollStats();
-    const pReqs = pollRequests();
-    const [backendsFresh, displayFresh] = await Promise.all([
-      pollBackends(),
-      pollDisplay(),
-    ]);
-    if (backendsFresh || displayFresh) telemetryDirty = true;
-    const anyTelemetryLive = backendsFresh || displayFresh || busy.backends || busy.display;
-    if (gen === telemetryGen) {
-      if (telemetryDirty && anyTelemetryLive) {
-        telemetryDirty = false;
-        renderTelemetryStrip(true);
-      } else if (!anyTelemetryLive) {
-        telemetryDirty = false;
-      }
+  function pollAll() {
+    pollStats();
+    pollBackends();
+    pollRequests();
+    pollDisplay();
+  }
+
+  function onPollTick() {
+    if (telemetryDirty) {
+      telemetryDirty = false;
+      renderTelemetryStrip(true);
     }
-    await Promise.all([pStats, pReqs]);
+    pollAll();
   }
 
   applyTheme(memTheme);
@@ -2734,5 +2725,5 @@
   }
 
   pollAll();
-  setInterval(pollAll, POLL_MS);
+  setInterval(onPollTick, POLL_MS);
 })();
