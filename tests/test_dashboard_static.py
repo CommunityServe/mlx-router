@@ -496,6 +496,7 @@ async function fakeFetch(url, opts) {
             { id: "buf-json", ts_start: 970, ts_end: 980, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 10000, ttft_ms: null, dur_ms: 10000, total_ms: 10000, prompt_tokens: 100, cached_tokens: null, completion_tokens: 50, bytes_in: 2048, bytes_out: 512, client: "127.0.0.1", ua: "curl" },
             { id: "held-1", ts_start: 900, ts_end: 961, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 100, ttft_ms: 120, dur_ms: 1000, total_ms: 61000, held_ms: 60000, prompt_tokens: 100, cached_tokens: null, completion_tokens: 11, bytes_in: 1024, bytes_out: 256, client: "127.0.0.1", ua: "curl" },
             { id: "rec-old", ts_start: 800, ts_end: 861, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 100, ttft_ms: null, dur_ms: 61000, held_ms: 60000, prompt_tokens: 50, cached_tokens: 25, completion_tokens: 10, bytes_in: 512, bytes_out: 128, client: "127.0.0.1", ua: "curl" },
+            { id: "partial-tok", ts_start: 700, ts_end: 701, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 50, ttft_ms: null, dur_ms: 1000, total_ms: 1000, prompt_tokens: 100, cached_tokens: null, completion_tokens: null, bytes_in: 512, bytes_out: 64, client: "127.0.0.1", ua: "curl" },
           ],
           direct: {
             S1: {
@@ -1153,12 +1154,19 @@ sandbox.window.document = sandbox.document;
   const oldRecRow = detNodes[4];
   assert.strictEqual(oldRecRow.querySelector(".trace-lat").textContent, "61.00s", "old recovery-held row must not double-count held_ms, got: " + oldRecRow.querySelector(".trace-lat").textContent);
 
+  // Partial token row (prompt_tokens=100, cached_tokens=null, completion_tokens=null): renders 100 → ? and neutral .tb-prompt bar (never .tb-pre or 100 → 0).
+  const partRow = detNodes[5];
+  assert.strictEqual(partRow.querySelector(".trace-toks").textContent, "100 → ?", "unknown completion_tokens must render ?, not 0, got: " + partRow.querySelector(".trace-toks").textContent);
+  assert(partRow.querySelector(".tb-prompt") && !partRow.querySelector(".tb-pre"), "unknown cached_tokens must render neutral .tb-prompt bar, not prefill .tb-pre");
+
   // Queue pill must NOT report "0 queued" when sampler/admission telemetry is missing (backendsHttpFail=true, admission absent).
   const reqPillsUnknown = byId.get("overview-req-pills").textContent;
   assert(reqPillsUnknown.includes("queue —") && !reqPillsUnknown.includes("0 queued"), "missing queue telemetry must show queue —, not 0 queued, got: " + reqPillsUnknown);
 
   // With admission waiters=1 and recovery_waiters=1 (subset of waiters), queue pill must count 1, NOT 2.
   clusterPayload.admission = { holding: true, waiters: 1, recovery_waiters: 1 };
+  clusterPayload.switcher.member_waiters = 0;
+  clusterPayload.switcher.prompt_waiters = 0;
   intervalCb();
   await new Promise(r => setTimeout(r, 25));
   const reqPillsHold = byId.get("overview-req-pills").textContent;
@@ -1185,11 +1193,23 @@ sandbox.window.document = sandbox.document;
   groupsOverride.S2.state = "drained";
   groupsOverride.S3.state = "drained";
   groupsOverride.S4.state = "drained";
+  clusterPayload.switcher.enabled = true;
   clusterPayload.switcher.formed = [{ group: "T4", members: ["S1", "S2", "S3", "S4"], leader: "S1", N: 4 }];
   intervalCb();
   await new Promise(r => setTimeout(r, 25));
   const reqPillsTp4 = byId.get("overview-req-pills").textContent;
   assert(reqPillsTp4.includes("0 queued"), "TP4 formed followers must not poison queue pill to unknown, got: " + reqPillsTp4);
+
+  // Grouped switcher waiters (member_waiters=1, prompt_waiters=1) must be counted even when admission.waiters=0.
+  clusterPayload.switcher.member_waiters = 1;
+  clusterPayload.switcher.prompt_waiters = 1;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const reqPillsGrouped = byId.get("overview-req-pills").textContent;
+  assert(reqPillsGrouped.includes("2 queued (hold:2)"), "grouped switcher member+prompt waiters must surface in queue pill, got: " + reqPillsGrouped);
+  clusterPayload.switcher.member_waiters = 0;
+  clusterPayload.switcher.prompt_waiters = 0;
+  clusterPayload.switcher.enabled = false;
 
   // When /stats.json fails while /backends.json reports waiting=0, admission queue is unknown -> must show "queue —", NOT "0 queued".
   statsHttpFail = true;

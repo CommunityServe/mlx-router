@@ -1692,6 +1692,7 @@ impl SwitchController {
         obj.insert("groups".to_string(), Value::Object(groups));
         obj.insert("reserved".to_string(), json!(reserved));
         obj.insert("member_waiters".to_string(), json!(inner.member_waiters));
+        obj.insert("prompt_waiters".to_string(), json!(inner.prompt_homes.len()));
         obj.insert("active_sessions".to_string(), json!(active_sessions));
         obj.insert("active_generations".to_string(), json!(active_generations));
         obj.insert("live_concurrency".to_string(), json!(live_concurrency));

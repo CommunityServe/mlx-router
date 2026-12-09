@@ -111,6 +111,7 @@ pub struct UsageTail {
     stream_output_tokens: Option<u64>,
     stream_refused: bool,
     first_token_seen: bool,
+    first_token_lost: bool,
 }
 
 fn non_empty_str(obj: &Map<String, Value>, key: &str) -> bool {
@@ -183,11 +184,12 @@ impl UsageTail {
             stream_output_tokens: None,
             stream_refused: false,
             first_token_seen: false,
+            first_token_lost: false,
         }
     }
 
     pub fn has_first_token(&self) -> bool {
-        self.first_token_seen
+        self.first_token_seen && !self.first_token_lost
     }
 
     pub fn flush_sse_line(&mut self) {
@@ -215,8 +217,8 @@ impl UsageTail {
         if !self.stream_refused && is_memory_refusal(trimmed, true) {
             self.stream_refused = true;
         }
-        // Only JSON-parse SSE lines before the first token is seen or when usage is present.
-        let need_token = !self.first_token_seen;
+        // Only JSON-parse SSE lines before the first token is seen (and not lost) or when usage is present.
+        let need_token = !self.first_token_seen && !self.first_token_lost;
         let has_usage = payload.contains("\"usage\"");
         if !need_token && !has_usage {
             return;
@@ -292,6 +294,9 @@ impl UsageTail {
                     } else {
                         self.sse_line_buf.clear();
                         self.sse_line_overflow = true;
+                        if !self.first_token_seen {
+                            self.first_token_lost = true;
+                        }
                     }
                 }
             }
@@ -333,6 +338,7 @@ impl UsageTail {
                 stream_output_tokens: output,
                 stream_refused: self.stream_refused,
                 first_token_seen: self.first_token_seen,
+                first_token_lost: self.first_token_lost,
             };
             probe.inspect_sse_line(&self.sse_line_buf);
             input = probe.stream_input_tokens;

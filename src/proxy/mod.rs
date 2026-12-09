@@ -1062,6 +1062,10 @@ async fn handle_request_with_stream(
         }
     }
 
+    // Capture request entry timestamps before reading the body so total_ms includes upload time.
+    let ts_start = unix_now_s();
+    let t_req_start = state.router.now();
+
     // Read request body (rejecting chunked POST/PUT/PATCH and enforcing size + read timeout bounds).
     let (parts, incoming_body) = req.into_parts();
     if matches!(method, Method::POST | Method::PUT | Method::PATCH)
@@ -1121,8 +1125,6 @@ async fn handle_request_with_stream(
 
     // Start request tracking in feed.
     let rid = next_request_id();
-    let ts_start = unix_now_s();
-    let t_req_start = state.router.now();
     let ua: String = parts
         .headers
         .get(http::header::USER_AGENT)
@@ -4002,6 +4004,13 @@ mod tests {
         assert!(!resp.has_first_token());
         resp.feed(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"A\"}\n\n");
         assert!(resp.has_first_token());
+
+        // Oversized first SSE delta (>64KB) marks first token lost so later small deltas never fake TTFT.
+        let mut big = UsageTail::new(true);
+        let huge = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n", "a".repeat(70_000));
+        big.feed(huge.as_bytes());
+        big.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"later\"}}]}\n\n");
+        assert!(!big.has_first_token());
 
         // Buffered JSON response never sets first_token_seen.
         let mut buf = UsageTail::new(false);

@@ -297,11 +297,11 @@
   }
 
   function computeRequestSpeeds(r) {
-    const prompt = Number.isFinite(r.prompt_tokens) ? r.prompt_tokens : 0;
-    const cachedKnown = Number.isFinite(r.cached_tokens);
-    const cached = cachedKnown ? Math.min(Math.max(0, r.cached_tokens), prompt) : 0;
-    const comp = Number.isFinite(r.completion_tokens) ? r.completion_tokens : 0;
-    const uncached = cachedKnown ? Math.max(0, prompt - cached) : prompt;
+    const prompt = Number.isFinite(r.prompt_tokens) ? Math.max(0, r.prompt_tokens) : null;
+    const comp = Number.isFinite(r.completion_tokens) ? Math.max(0, r.completion_tokens) : null;
+    const cachedKnown = prompt != null && Number.isFinite(r.cached_tokens);
+    const cached = cachedKnown ? Math.min(Math.max(0, r.cached_tokens), prompt) : null;
+    const uncached = cachedKnown ? Math.max(0, prompt - cached) : null;
     const ttftMs = Number.isFinite(r.ttft_ms) ? r.ttft_ms : null;
     const ttfbMs = Number.isFinite(r.ttfb_ms) ? r.ttfb_ms : null;
     const durMs = Number.isFinite(r.dur_ms) ? r.dur_ms : null;
@@ -320,7 +320,7 @@
     const decMs = (durMs != null && ttftMs != null && durMs >= ttftMs)
       ? (durMs - ttftMs)
       : null;
-    const decodeTps = (comp >= 2 && decMs != null && decMs >= 10)
+    const decodeTps = (comp != null && comp >= 2 && decMs != null && decMs >= 10)
       ? ((comp - 1) / (decMs / 1000))
       : null;
     const cachePct = (cachedKnown && prompt > 0) ? Math.round((cached / prompt) * 100) : null;
@@ -358,9 +358,11 @@
       if (sp.prefillTps != null) parts.push("pre " + fmtRate(sp.prefillTps, "t/s"));
       add("Speed", parts.join(" · "));
     }
-    if (sp.prompt > 0 || sp.comp > 0) {
+    if (sp.prompt != null || sp.comp != null) {
+      const pStr = sp.prompt != null ? fmtTokCompact(sp.prompt) : "?";
       const cStr = sp.cachePct != null ? " (" + sp.cachePct + "% cached)" : "";
-      add("Tokens", fmtTokCompact(sp.prompt) + cStr + " → " + fmtTokCompact(sp.comp));
+      const gStr = sp.comp != null ? fmtTokCompact(sp.comp) : "?";
+      add("Tokens", pStr + cStr + " → " + gStr);
     }
     if (r.bytes_in != null || r.bytes_out != null) {
       add("Size", fmtBytes(r.bytes_in || 0) + " in / " + fmtBytes(r.bytes_out || 0) + " out");
@@ -2184,23 +2186,36 @@
         }
       }
       const admObj = clusterObj && typeof clusterObj.admission === "object" ? clusterObj.admission : null;
-      const admWaiters = admObj && Number.isFinite(admObj.waiters) ? admObj.waiters : null;
+      const swObj = clusterObj && typeof clusterObj.switcher === "object" ? clusterObj.switcher : null;
+      const swGrouped = Boolean(swObj && swObj.enabled && swObj.groups && Object.keys(swObj.groups).length > 0);
+      const admQueueWaiters = admObj && Number.isFinite(admObj.waiters) ? admObj.waiters : null;
+      const swMemberWaiters = swObj && Number.isFinite(swObj.member_waiters) ? swObj.member_waiters : null;
+      const swPromptWaiters = swObj && Number.isFinite(swObj.prompt_waiters) ? swObj.prompt_waiters : null;
+      const groupedHoldWaiters = swGrouped
+        ? ((swMemberWaiters != null && swPromptWaiters != null) ? (swMemberWaiters + swPromptWaiters) : null)
+        : 0;
+      const groupedKnownPartial = swGrouped
+        ? ((swMemberWaiters != null ? swMemberWaiters : 0) + (swPromptWaiters != null ? swPromptWaiters : 0))
+        : 0;
+      const groupedAnyKnown = swGrouped && (swMemberWaiters != null || swPromptWaiters != null);
+      const holdWaitersKnown = (admQueueWaiters != null ? admQueueWaiters : 0) + groupedKnownPartial;
+      const holdAnyKnown = admQueueWaiters != null || groupedAnyKnown;
       const admDisabled = Boolean(statsLive && !(clusterObj && clusterObj.enabled));
-      const admComplete = admDisabled || admWaiters != null;
-      if (admWaiters != null && admWaiters > 0) hotParts.push("hold:" + admWaiters);
-      const anyKnown = knownBackends > 0 || admWaiters != null;
+      const admComplete = admDisabled || (admQueueWaiters != null && (!swGrouped || groupedHoldWaiters != null));
+      if (holdAnyKnown && holdWaitersKnown > 0) hotParts.push("hold:" + holdWaitersKnown);
+      const anyKnown = knownBackends > 0 || holdAnyKnown;
       const backendsComplete = statsLive && missingBackends === 0;
       const allKnown = backendsComplete && admComplete && (anyKnown || admDisabled);
-      const totalQueued = anyKnown ? (backendQueued + (admWaiters != null ? admWaiters : 0)) : (allKnown ? 0 : null);
-      if (totalQueued != null && totalQueued > 0) {
-        const qCls = totalQueued >= 3 ? "badge st-err" : "badge st-warn";
-        const qTxt = totalQueued + (allKnown ? " queued" : "+ queued") + (hotParts.length ? " (" + hotParts.join(" ") + ")" : "");
+      const queuedTotal = anyKnown ? (backendQueued + holdWaitersKnown) : (allKnown ? 0 : null);
+      if (queuedTotal != null && queuedTotal > 0) {
+        const qCls = queuedTotal >= 3 ? "badge st-err" : "badge st-warn";
+        const qTxt = queuedTotal + (allKnown ? " queued" : "+ queued") + (hotParts.length ? " (" + hotParts.join(" ") + ")" : "");
         pills.push(el("span", {
           className: qCls,
           title: "Queued: " + hotParts.join(" · ") + (allKnown ? "" : " (partial telemetry)"),
           textContent: qTxt,
         }));
-      } else if (allKnown && totalQueued === 0) {
+      } else if (allKnown && queuedTotal === 0) {
         pills.push(el("span", {
           className: "badge",
           title: "No requests waiting in backend or admission queues",
@@ -2300,10 +2315,13 @@
       const isAnth = pathStr.indexOf("messages") !== -1;
       const client = [r.ua, r.client].filter(Boolean)[0] || "client";
       const sp = computeRequestSpeeds(r);
-      const total = Math.max(1, sp.prompt + sp.comp);
-      const wHit = (sp.cached / total) * 100;
-      const wPre = (sp.uncached / total) * 100;
-      const wDec = (sp.comp / total) * 100;
+      const promptNum = sp.prompt != null ? sp.prompt : 0;
+      const compNum = sp.comp != null ? sp.comp : 0;
+      const total = Math.max(1, promptNum + compNum);
+      const wHit = sp.cachedKnown ? (sp.cached / total) * 100 : 0;
+      const wPre = sp.cachedKnown ? (sp.uncached / total) * 100 : 0;
+      const wPromptUnknown = !sp.cachedKnown && promptNum > 0 ? (promptNum / total) * 100 : 0;
+      const wDec = (compNum / total) * 100;
 
       const badges = [];
       if (r.moved_from) {
@@ -2313,16 +2331,18 @@
         badges.push(el("span", { className: "badge st-err", textContent: r.status != null ? String(r.status) : "err" }));
       }
 
-      const hasTokens = sp.prompt > 0 || sp.comp > 0;
+      const hasTokens = sp.prompt != null || sp.comp != null;
       const hasBytes = (r.bytes_in || 0) > 0 || (r.bytes_out || 0) > 0;
+      const promptLabel = sp.prompt != null ? fmtTokCompact(sp.prompt) : "?";
+      const compLabel = sp.comp != null ? fmtTokCompact(sp.comp) : "?";
       const tokTxt = hasTokens
-        ? (fmtTokCompact(sp.prompt) + " → " + fmtTokCompact(sp.comp))
-        : (hasBytes ? fmtBytes(r.bytes_in || r.bytes_out || 0) : "0 → 0");
+        ? (promptLabel + " → " + compLabel)
+        : (hasBytes ? fmtBytes(r.bytes_in || r.bytes_out || 0) : "—");
       const tokTitle = hasTokens
         ? (
-          "prompt " + sp.prompt +
+          "prompt " + (sp.prompt != null ? sp.prompt : "?") +
           (sp.cachedKnown ? " (cached " + sp.cached + ")" : "") +
-          " → out " + sp.comp +
+          " → out " + (sp.comp != null ? sp.comp : "?") +
           (hasBytes ? " · " + fmtBytes(r.bytes_in || 0) + " in / " + fmtBytes(r.bytes_out || 0) + " out" : "")
         )
         : (hasBytes ? (fmtBytes(r.bytes_in || 0) + " in / " + fmtBytes(r.bytes_out || 0) + " out") : "");
@@ -2351,8 +2371,8 @@
       ].filter(Boolean).join(" · ");
       const ts = r.ts_end || r.ts_start;
       const barTitle = sp.cachedKnown
-        ? ("cached " + sp.cached + " · new " + sp.uncached + " · out " + sp.comp)
-        : ("prompt " + sp.prompt + " · out " + sp.comp);
+        ? ("cached " + sp.cached + " · new " + sp.uncached + " · out " + (sp.comp != null ? sp.comp : "?"))
+        : ("prompt " + (sp.prompt != null ? sp.prompt : "?") + " · out " + (sp.comp != null ? sp.comp : "?"));
 
       const line = el("div", { className: "trace-line" }, [
         el("span", { className: "trace-time", title: fmtTime(ts), textContent: fmtClock(ts) }),
@@ -2363,6 +2383,7 @@
         el("div", { className: "trace-bar", title: barTitle }, [
           wHit > 0.5 ? el("div", { className: "tb-hit", style: "width:" + wHit.toFixed(1) + "%" }) : null,
           wPre > 0.5 ? el("div", { className: "tb-pre", style: "width:" + wPre.toFixed(1) + "%" }) : null,
+          wPromptUnknown > 0.5 ? el("div", { className: "tb-prompt", style: "width:" + wPromptUnknown.toFixed(1) + "%" }) : null,
           wDec > 0.5 ? el("div", { className: "tb-dec", style: "width:" + wDec.toFixed(1) + "%" }) : null,
         ]),
         el("span", { className: "trace-toks", title: tokTitle, textContent: tokTxt }),

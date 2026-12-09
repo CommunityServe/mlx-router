@@ -334,6 +334,7 @@ struct QueuedMove {
 struct MoverState {
     queue: VecDeque<QueuedMove>,
     pending: HashSet<String>,
+    pending_src: HashMap<String, String>,
     parked: HashMap<String, QueuedMove>,
     touched: HashSet<String>,
     key_inflight: HashMap<String, usize>,
@@ -482,6 +483,7 @@ impl Mover {
             state.queue.push_back(mv);
         }
         state.pending.insert(key.to_string());
+        state.pending_src.insert(key.to_string(), src.to_string());
         host.acquire_inflight(src);
         if let Some(d) = dst {
             host.acquire_inflight(d);
@@ -576,15 +578,13 @@ impl Mover {
         if home.down || home.drained || !self.host.transfer_open(&home_name) {
             return false;
         }
-        let ranked = Self::ranked_targets(&snapshots, &home_name, &HashSet::new());
-        let Some(target) = ranked.into_iter().find(|b| {
-            self.host.transfer_open(&b.spec.name)
-                && home.active_sessions >= b.active_sessions + 2
-                && state
-                    .pair_block
-                    .get(&(home_name.clone(), b.spec.name.clone()))
-                    .is_none_or(|&exp| exp <= now)
-        }) else {
+        let Some(target) = self.best_rebalance_target(
+            state,
+            &snapshots,
+            &home_name,
+            home.active_sessions,
+            now,
+        ) else {
             return false;
         };
         Self::enqueue_locked(
@@ -596,6 +596,26 @@ impl Mover {
             MoveKind::Rebalance,
             false,
         )
+    }
+
+    fn best_rebalance_target<'a>(
+        &self,
+        state: &MoverState,
+        snapshots: &'a [BackendMoverSnapshot],
+        src_name: &str,
+        src_active: usize,
+        now: Instant,
+    ) -> Option<&'a BackendMoverSnapshot> {
+        Self::ranked_targets(snapshots, src_name, &HashSet::new())
+            .into_iter()
+            .find(|b| {
+                self.host.transfer_open(&b.spec.name)
+                    && src_active >= b.active_sessions + 2
+                    && state
+                        .pair_block
+                        .get(&(src_name.to_string(), b.spec.name.clone()))
+                        .is_none_or(|&exp| exp <= now)
+            })
     }
 
     fn ranked_targets<'a>(
@@ -727,11 +747,12 @@ impl Mover {
         {
             let mut state = self.state.lock().expect("mover mutex poisoned");
             for (src_name, budget, keys) in candidates {
-                let already_pending = keys
-                    .iter()
-                    .filter(|k| state.pending.contains(k.as_str()))
+                let pending_for_src = state
+                    .pending_src
+                    .values()
+                    .filter(|s| s.as_str() == src_name.as_str())
                     .count();
-                let mut need = budget.saturating_sub(already_pending);
+                let mut need = budget.saturating_sub(pending_for_src);
                 if need == 0 {
                     continue;
                 }
@@ -1003,6 +1024,7 @@ impl Mover {
         {
             let mut state = self.state.lock().expect("mover mutex poisoned");
             state.pending.remove(key);
+            state.pending_src.remove(key);
             state.touched.remove(key);
         }
         self.pending_done.notify_waiters();
@@ -1099,6 +1121,19 @@ impl Mover {
                             mv.dst
                                 .as_deref()
                                 .and_then(|d| snapshots.iter().find(|b| b.spec.name == d))
+                        } else if mv.kind == MoveKind::Rebalance {
+                            snapshots
+                                .iter()
+                                .find(|b| b.spec.name == mv.src)
+                                .and_then(|src_snap| {
+                                    self.best_rebalance_target(
+                                        &state,
+                                        &snapshots,
+                                        &mv.src,
+                                        src_snap.active_sessions,
+                                        now,
+                                    )
+                                })
                         } else {
                             Self::ranked_targets(&snapshots, &mv.src, &HashSet::new())
                                 .into_iter()
@@ -2040,5 +2075,59 @@ mod tests {
         for n in ["S1", "S2", "S3", "S4"] {
             assert_eq!(counts.get(n).copied().unwrap_or(0), 2, "expected 2 sessions on {n}, got {counts:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn rebalance_skips_pair_blocked_lightest_target_and_moves_to_next_peer() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("fetch.on"), "").unwrap();
+        let host = Arc::new(MockHost::new(dir.path().to_path_buf(), &["S1", "S2", "S3"]));
+        for i in 1..=4 {
+            let key = format!("k{i}");
+            host.table.lock().unwrap().insert(key.clone(), "S1".into());
+            host.sids.lock().unwrap().insert(key.clone(), key.clone());
+            host.active_keys.lock().unwrap().insert(key, (100.0, "S1".into()));
+        }
+        host.backends.lock().unwrap()[0].active_sessions = 4;
+        host.backends.lock().unwrap()[2].active_sessions = 1; // S2 (0) is strictly lighter than S3 (1)
+        let exec = Arc::new(ScriptedExecutor::new(|_k, _src, dst| {
+            if dst == "S2" {
+                PeerFetchResult {
+                    ok: false,
+                    transport: "rdma".to_string(),
+                    stage: Some("export".to_string()),
+                    outcome: "mixed_build".to_string(),
+                    message: "mismatched S2".to_string(),
+                    bytes: 0,
+                    offer_ms: None,
+                    transfer_ms: None,
+                    attach_ms: None,
+                    total_ms: 1.0,
+                    terminal: true,
+                    memory_refused: false,
+                    duplicate: false,
+                }
+            } else {
+                ok_res()
+            }
+        }));
+        let mover = Arc::new(Mover::new(
+            MoverConfig {
+                enabled: true,
+                interval_s: 0.1,
+                max_concurrent: 1,
+            },
+            Arc::clone(&host) as Arc<dyn MoverHost>,
+            Arc::clone(&exec) as Arc<dyn MoveTransferExecutor>,
+        ));
+
+        // First move hits S2 -> pair-blocks (S1, S2). Next rebalance must pick S3 and succeed!
+        assert!(mover.consider_key("k1"));
+        assert!(mover.process_next().await);
+        assert_eq!(host.table_home("k1").as_deref(), Some("S1"));
+
+        assert!(mover.consider_key("k2"));
+        assert!(mover.process_next().await);
+        assert_eq!(host.table_home("k2").as_deref(), Some("S3"), "rebalance must skip pair-blocked S2 and transfer to S3");
     }
 }

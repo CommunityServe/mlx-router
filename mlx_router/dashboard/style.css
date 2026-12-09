@@ -1678,6 +1678,7 @@ h2.panel-title {
 
 .tb-hit { height: 100%; background: var(--led-gpu); }
 .tb-pre { height: 100%; background: var(--led-prefill); }
+.tb-prompt { height: 100%; background: var(--border-strong); }
 .tb-dec { height: 100%; background: var(--led-decode); }
 .tb-live {
   height: 100%;
