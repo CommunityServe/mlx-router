@@ -118,6 +118,7 @@ pub struct UsageTail {
     stream_cached_tokens: Option<u64>,
     stream_cache_creation_tokens: Option<u64>,
     stream_output_tokens: Option<u64>,
+    stream_usage_is_anthropic: bool,
     stream_model: Option<String>,
     stream_refused: bool,
     first_token_seen: bool,
@@ -193,6 +194,7 @@ impl UsageTail {
             stream_cached_tokens: None,
             stream_cache_creation_tokens: None,
             stream_output_tokens: None,
+            stream_usage_is_anthropic: false,
             stream_model: None,
             stream_refused: false,
             first_token_seen: false,
@@ -267,6 +269,7 @@ impl UsageTail {
             .and_then(|m| m.get("usage"))
             .and_then(|u| u.as_object())
         {
+            self.stream_usage_is_anthropic = true;
             if let Some(v) = u.get("input_tokens").and_then(|v| v.as_u64()) {
                 self.stream_input_tokens = Some(v);
             }
@@ -280,7 +283,21 @@ impl UsageTail {
                 self.stream_output_tokens = Some(v);
             }
         }
-        if let Some(u) = obj.get("usage").and_then(|u| u.as_object()) {
+        if let Some(u) = obj
+            .get("usage")
+            .or_else(|| obj.get("response").and_then(|r| r.get("usage")))
+            .and_then(|u| u.as_object())
+        {
+            if u.contains_key("cache_read_input_tokens")
+                || u.contains_key("cache_creation_input_tokens")
+            {
+                self.stream_usage_is_anthropic = true;
+            } else if u.contains_key("prompt_tokens")
+                || u.contains_key("prompt_tokens_details")
+                || u.contains_key("input_tokens_details")
+            {
+                self.stream_usage_is_anthropic = false;
+            }
             if let Some(v) = u
                 .get("input_tokens")
                 .or_else(|| u.get("prompt_tokens"))
@@ -368,6 +385,7 @@ impl UsageTail {
         let mut cached = self.stream_cached_tokens;
         let mut cache_creation = self.stream_cache_creation_tokens;
         let mut output = self.stream_output_tokens;
+        let mut is_anthropic = self.stream_usage_is_anthropic;
         if !self.sse_line_overflow && !self.sse_line_buf.is_empty() {
             let mut probe = Self {
                 is_stream: true,
@@ -378,6 +396,7 @@ impl UsageTail {
                 stream_cached_tokens: cached,
                 stream_cache_creation_tokens: cache_creation,
                 stream_output_tokens: output,
+                stream_usage_is_anthropic: is_anthropic,
                 stream_model: self.stream_model.clone(),
                 stream_refused: self.stream_refused,
                 first_token_seen: self.first_token_seen,
@@ -388,6 +407,7 @@ impl UsageTail {
             cached = probe.stream_cached_tokens;
             cache_creation = probe.stream_cache_creation_tokens;
             output = probe.stream_output_tokens;
+            is_anthropic = probe.stream_usage_is_anthropic;
         }
 
         if input.is_none() && cached.is_none() && cache_creation.is_none() && output.is_none() {
@@ -416,10 +436,17 @@ impl UsageTail {
             || merged.contains_key("cache_read_input_tokens");
         if !has_cached {
             if let Some(v) = cached {
-                merged.insert("cache_read_input_tokens".to_string(), Value::from(v));
+                if is_anthropic {
+                    merged.insert("cache_read_input_tokens".to_string(), Value::from(v));
+                } else {
+                    merged.insert(
+                        "input_tokens_details".to_string(),
+                        serde_json::json!({ "cached_tokens": v }),
+                    );
+                }
             }
         }
-        if !merged.contains_key("cache_creation_input_tokens") {
+        if is_anthropic && !merged.contains_key("cache_creation_input_tokens") {
             if let Some(v) = cache_creation {
                 merged.insert("cache_creation_input_tokens".to_string(), Value::from(v));
             }
@@ -1189,5 +1216,42 @@ pub fn attach_request_meta(entry: &mut Value, meta: &RequestMeta, active_wh: Opt
     }
     if let Some(wh) = active_wh {
         obj.insert("active_wh".into(), Value::from(wh));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streamed_openai_responses_usage_does_not_double_count_cached_tokens() {
+        let mut tail = UsageTail::new(true);
+        tail.feed(
+            b"data: {\"type\":\"response.created\",\"response\":{\"usage\":{\"input_tokens\":100,\"input_tokens_details\":{\"cached_tokens\":80}}}}\n\n",
+        );
+        tail.feed(
+            b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"output_tokens\":25}}}\n\n",
+        );
+        let usage = tail.usage().expect("usage extracted");
+        let (pt, ct, ctok) = extract_normalized_usage_counts("/v1/responses", Some(&usage));
+        assert_eq!(pt, Some(100), "OpenAI Responses input_tokens already includes cached_tokens");
+        assert_eq!(ct, Some(80));
+        assert_eq!(ctok, Some(25));
+    }
+
+    #[test]
+    fn streamed_anthropic_messages_usage_normalizes_total_prompt_tokens() {
+        let mut tail = UsageTail::new(true);
+        tail.feed(
+            b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":800,\"cache_creation_input_tokens\":200}}}\n\n",
+        );
+        tail.feed(
+            b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":45}}\n\n",
+        );
+        let usage = tail.usage().expect("usage extracted");
+        let (pt, ct, ctok) = extract_normalized_usage_counts("/v1/messages", Some(&usage));
+        assert_eq!(pt, Some(1100), "Anthropic total input = 100 + 800 + 200");
+        assert_eq!(ct, Some(800));
+        assert_eq!(ctok, Some(45));
     }
 }

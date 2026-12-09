@@ -37,7 +37,7 @@
   let lastDisplay = null;
   let lastStatsHistory = null;
   let statsWindow = "7d";
-  const statsFilter = { model: "", swarm: "", member: "", session: "" };
+  const statsFilter = { model: "", modelMissing: false, swarm: "", member: "", memberMissing: false, session: "" };
   let statsEntityTab = "swarms";
   let statsEntityTabPinned = false;
   let statsEntitySearch = "";
@@ -1570,7 +1570,7 @@
       if (members.length < 2) continue;
       const leaderName = members[0];
       const info = {
-        groupName: String((fg && fg.name) || ("TP" + members.length)),
+        groupName: String((fg && (fg.group || fg.name)) || ("TP" + members.length)),
         width: members.length,
         leaderName,
         members,
@@ -3426,10 +3426,14 @@
     }
   }
 
+  const MISSING_MODEL_OPTION = "__mlx_missing_model__";
+
   function clearStatsFilters() {
     statsFilter.model = "";
+    statsFilter.modelMissing = false;
     statsFilter.swarm = "";
     statsFilter.member = "";
+    statsFilter.memberMissing = false;
     statsFilter.session = "";
     pollStatsHistory(true);
   }
@@ -3437,9 +3441,11 @@
   function buildStatsHistoryUrl() {
     const qs = new URLSearchParams();
     qs.set("window", statsWindow);
-    if (statsFilter.model) qs.set("model", statsFilter.model);
+    if (statsFilter.modelMissing) qs.set("model_missing", "1");
+    else if (statsFilter.model) qs.set("model", statsFilter.model);
     if (statsFilter.swarm) qs.set("swarm", statsFilter.swarm);
-    if (statsFilter.member) qs.set("member", statsFilter.member);
+    if (statsFilter.memberMissing) qs.set("member_missing", "1");
+    else if (statsFilter.member) qs.set("member", statsFilter.member);
     if (statsFilter.session) qs.set("session", statsFilter.session);
     return ROUTES.statsHistory + "?" + qs.toString();
   }
@@ -3529,11 +3535,14 @@
       rateInp.value = rate.toFixed(2);
     }
 
+    const modelOpts = (Array.isArray(opts.models) ? opts.models : []).map((m) => (
+      m == null ? { value: MISSING_MODEL_OPTION, label: "(unrecorded)" } : { value: String(m), label: String(m) }
+    ));
     populateStatsSelect(
       document.getElementById("stats-filter-model"),
       "All models",
-      Array.isArray(opts.models) ? opts.models : [],
-      statsFilter.model
+      modelOpts,
+      statsFilter.modelMissing ? MISSING_MODEL_OPTION : statsFilter.model
     );
     populateStatsSelect(
       document.getElementById("stats-filter-swarm"),
@@ -3559,15 +3568,16 @@
 
     const memberChip = document.getElementById("stats-member-chip");
     if (memberChip) {
-      if (statsFilter.member) {
+      if (statsFilter.member || statsFilter.memberMissing) {
         memberChip.hidden = false;
         const xBtn = el("button", { type: "button", textContent: "×", title: "Clear member filter" });
         xBtn.addEventListener("click", () => {
           statsFilter.member = "";
+          statsFilter.memberMissing = false;
           pollStatsHistory(true);
         });
         memberChip.replaceChildren(
-          el("span", { textContent: "member: " + statsFilter.member }),
+          el("span", { textContent: "member: " + (statsFilter.memberMissing ? "(unnamed)" : statsFilter.member) }),
           xBtn
         );
       } else {
@@ -3576,7 +3586,7 @@
     }
     const clearBtn = document.getElementById("stats-filter-clear");
     if (clearBtn) {
-      clearBtn.hidden = !(statsFilter.model || statsFilter.swarm || statsFilter.member || statsFilter.session);
+      clearBtn.hidden = !(statsFilter.model || statsFilter.modelMissing || statsFilter.swarm || statsFilter.member || statsFilter.memberMissing || statsFilter.session);
     }
 
     const covEl = document.getElementById("stats-coverage-meta");
@@ -3905,8 +3915,9 @@
       ]));
     } else {
       for (const r of rows) {
-        const mdl = String(r.model || "(unrecorded)");
-        const selected = statsFilter.model === mdl;
+        const isMissing = r.model == null;
+        const mdl = isMissing ? "(unrecorded)" : String(r.model);
+        const selected = isMissing ? statsFilter.modelMissing : (!statsFilter.modelMissing && statsFilter.model === mdl);
         const wh = Number.isFinite(r.attributed_active_wh) ? r.attributed_active_wh : null;
         const usd = wh != null ? (wh / 1000) * rate : null;
         const tr = el("tr", {
@@ -3925,7 +3936,16 @@
           el("td", { className: "num mono", textContent: usd != null ? fmtUsd(usd) : "—" }),
         ]);
         tr.addEventListener("click", () => {
-          statsFilter.model = statsFilter.model === mdl ? "" : mdl;
+          if (selected) {
+            statsFilter.model = "";
+            statsFilter.modelMissing = false;
+          } else if (isMissing) {
+            statsFilter.model = "";
+            statsFilter.modelMissing = true;
+          } else {
+            statsFilter.model = mdl;
+            statsFilter.modelMissing = false;
+          }
           pollStatsHistory(true);
         });
         bodyRows.push(tr);
@@ -3976,8 +3996,8 @@
         for (const sw of swarms) {
           const swName = String(sw.swarm || "");
           const members = Array.isArray(sw.members) ? sw.members : [];
-          const expanded = statsExpandedSwarms.has(swName) || (q !== "" && members.some((m) => String(m.member || "").toLowerCase().includes(q)));
-          const selected = statsFilter.swarm === swName && !statsFilter.member;
+          const expanded = statsExpandedSwarms.has(swName) || (q !== "" && members.some((m) => String(m.member == null ? "(unnamed)" : m.member).toLowerCase().includes(q)));
+          const selected = statsFilter.swarm === swName && !statsFilter.member && !statsFilter.memberMissing;
           const wh = Number.isFinite(sw.attributed_active_wh) ? sw.attributed_active_wh : null;
           const usd = wh != null ? (wh / 1000) * rate : null;
 
@@ -4014,11 +4034,12 @@
             el("td", { className: "num mono", textContent: fmtRelTs(sw.last_ts, now) }),
           ]);
           tr.addEventListener("click", () => {
-            if (statsFilter.swarm === swName && !statsFilter.member) {
+            if (statsFilter.swarm === swName && !statsFilter.member && !statsFilter.memberMissing) {
               statsFilter.swarm = "";
             } else {
               statsFilter.swarm = swName;
               statsFilter.member = "";
+              statsFilter.memberMissing = false;
             }
             pollStatsHistory(true);
           });
@@ -4026,8 +4047,9 @@
 
           if (expanded) {
             for (const m of members) {
-              const mName = String(m.member || "(unnamed)");
-              const mSelected = statsFilter.swarm === swName && statsFilter.member === mName;
+              const mMissing = m.member == null;
+              const mName = mMissing ? "(unnamed)" : String(m.member);
+              const mSelected = statsFilter.swarm === swName && (mMissing ? statsFilter.memberMissing : (!statsFilter.memberMissing && statsFilter.member === mName));
               const mWh = Number.isFinite(m.attributed_active_wh) ? m.attributed_active_wh : null;
               const mUsd = mWh != null ? (mWh / 1000) * rate : null;
               const mTr = el("tr", {
@@ -4046,11 +4068,13 @@
                 el("td", { className: "num mono", textContent: fmtRelTs(m.last_ts, now) }),
               ]);
               mTr.addEventListener("click", () => {
-                if (statsFilter.swarm === swName && statsFilter.member === mName) {
+                if (mSelected) {
                   statsFilter.member = "";
+                  statsFilter.memberMissing = false;
                 } else {
                   statsFilter.swarm = swName;
-                  statsFilter.member = mName;
+                  statsFilter.member = mMissing ? "" : mName;
+                  statsFilter.memberMissing = mMissing;
                 }
                 pollStatsHistory(true);
               });
@@ -4262,7 +4286,13 @@
     const mdlSel = document.getElementById("stats-filter-model");
     if (mdlSel) {
       mdlSel.addEventListener("change", () => {
-        statsFilter.model = mdlSel.value;
+        if (mdlSel.value === MISSING_MODEL_OPTION) {
+          statsFilter.model = "";
+          statsFilter.modelMissing = true;
+        } else {
+          statsFilter.model = mdlSel.value;
+          statsFilter.modelMissing = false;
+        }
         pollStatsHistory(true);
       });
     }
@@ -4271,6 +4301,7 @@
       swSel.addEventListener("change", () => {
         statsFilter.swarm = swSel.value;
         statsFilter.member = "";
+        statsFilter.memberMissing = false;
         pollStatsHistory(true);
       });
     }

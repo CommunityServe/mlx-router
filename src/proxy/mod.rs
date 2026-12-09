@@ -950,14 +950,36 @@ fn finalize_request_record(
         .unwrap_or_else(unix_now_s);
     let active_wh = stats_store.and_then(|st| st.finish_request_energy(rid, ts_end));
     attach_request_meta(&mut entry, meta, active_wh);
+    let path_str = entry
+        .get("path")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let norm_counts = if usage.is_some() {
+        Some(extract_normalized_usage_counts(&path_str, usage))
+    } else {
+        None
+    };
+    if let (Some((norm_pt, _, _)), Some(obj)) = (norm_counts, entry.as_object_mut()) {
+        if let Some(npt) = norm_pt {
+            if obj.get("prompt_tokens").and_then(Value::as_u64) != Some(npt) {
+                obj.insert("stats_prompt_tokens".into(), Value::from(npt));
+            }
+        }
+        if let Some(cc) = usage
+            .and_then(Value::as_object)
+            .and_then(|u| u.get("cache_creation_input_tokens"))
+            .and_then(Value::as_u64)
+        {
+            obj.insert("cache_creation_tokens".into(), Value::from(cc));
+        }
+    }
     feed.finish(rid, entry.clone());
     if is_post {
         feed.write_log(&entry);
         if let Some(st) = stats_store {
             if let Some(mut row) = crate::stats::row_from_log_entry(&entry, active_wh) {
-                if usage.is_some() {
-                    let (norm_pt, norm_ct, norm_ctok) =
-                        extract_normalized_usage_counts(&row.path, usage);
+                if let Some((norm_pt, norm_ct, norm_ctok)) = norm_counts {
                     row.prompt_tokens = norm_pt;
                     row.cached_tokens = norm_ct;
                     row.completion_tokens = norm_ctok;
@@ -1054,11 +1076,18 @@ async fn handle_request_with_stream(
                         .filter(|s| !s.is_empty())
                         .map(String::from)
                 };
+                let flag_param = |k: &str| {
+                    query_param(&params, k)
+                        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                        .unwrap_or(false)
+                };
                 let query = HistoryQuery {
                     window,
                     model: opt_param("model"),
+                    model_missing: flag_param("model_missing"),
                     swarm: opt_param("swarm"),
                     member: opt_param("member"),
+                    member_missing: flag_param("member_missing"),
                     session: opt_param("session"),
                     now: unix_now_s(),
                 };
@@ -1749,13 +1778,6 @@ async fn handle_request_with_stream(
             Arc::clone(&state.router),
             backend.name.clone(),
         );
-        if let Some(ref st) = state.stats_store {
-            let mut nodes = state.cluster.serving_nodes(&backend.name);
-            if nodes.is_empty() && !backend.box_name.is_empty() {
-                nodes.push(backend.box_name.clone());
-            }
-            st.update_request_nodes(&rid, nodes, unix_now_s());
-        }
         // After admission and route pick, resolve/allocate the branch ID and hold an RAII
         // in-flight branch guard that releases automatically on retry, refusal, error, or EOF.
         let (session_id, mut branch_guard): (Option<String>, Option<crate::router::InflightBranchGuard>) = match (
@@ -2154,6 +2176,41 @@ async fn handle_request_with_stream(
                 );
             }
         };
+        // Attach serving nodes for power attribution ONLY after branch-cap, connect, and HTTP
+        // handshake have succeeded; RAII guard detaches automatically if this attempt retries.
+        struct StatsNodesGuard {
+            store: Option<Arc<StatsStore>>,
+            rid: String,
+            armed: bool,
+        }
+        impl StatsNodesGuard {
+            fn disarm(&mut self) {
+                self.armed = false;
+            }
+        }
+        impl Drop for StatsNodesGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    if let Some(ref st) = self.store {
+                        st.update_request_nodes(&self.rid, Vec::new(), unix_now_s());
+                    }
+                }
+            }
+        }
+        let mut stats_nodes_guard = StatsNodesGuard {
+            store: state.stats_store.clone(),
+            rid: rid.clone(),
+            armed: false,
+        };
+        if let Some(ref st) = state.stats_store {
+            let mut nodes = state.cluster.serving_nodes(&backend.name);
+            if nodes.is_empty() && !backend.box_name.is_empty() {
+                nodes.push(backend.box_name.clone());
+            }
+            st.update_request_nodes(&rid, nodes, unix_now_s());
+            stats_nodes_guard.armed = true;
+        }
+
         let mut prefill_cancel_guard = PrefillCancelGuard {
             on_cancel: Some(record_prefill_client_gone),
         };
@@ -2515,6 +2572,7 @@ async fn handle_request_with_stream(
         let status_u16 = status.as_u16();
         // Transfer ownership of feed_guard, branch_guard, route_claim, inflight_guard, gen_guard, and key_guard into the streaming finalizer!
         feed_guard.active = false;
+        stats_nodes_guard.disarm();
         let held_branch = branch_guard.take();
         let mut held_route_claim = route_claim;
         let held_inflight = inflight_guard.take();

@@ -1099,15 +1099,26 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
 
     let stats_store: Option<Arc<StatsStore>> = if cfg.stats.enabled {
         let resolved_db: Option<PathBuf> = cfg.stats.db_path.as_deref().map(expand_tilde);
-        let store = StatsStore::open(resolved_db.as_deref(), cfg.stats.electricity_usd_per_kwh)?;
-        if let Some(raw_log) = cfg.request_log.path.as_deref() {
-            let expanded = expand_tilde(raw_log);
-            store.schedule_backfill(&expanded);
+        match StatsStore::open(resolved_db.as_deref(), cfg.stats.electricity_usd_per_kwh) {
+            Ok(store) => {
+                if let Some(raw_log) = cfg.request_log.path.as_deref() {
+                    let expanded = expand_tilde(raw_log);
+                    store.schedule_backfill(&expanded);
+                }
+                if let Some(ref disp) = display {
+                    disp.set_stats_store(Arc::clone(&store));
+                }
+                Some(store)
+            }
+            Err(err) => {
+                emit_structured_log(&json!({
+                    "event": "stats_db_open_failed",
+                    "path": resolved_db.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    "error": err,
+                }));
+                None
+            }
         }
-        if let Some(ref disp) = display {
-            disp.set_stats_store(Arc::clone(&store));
-        }
-        Some(store)
     } else {
         None
     };

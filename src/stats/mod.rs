@@ -7,9 +7,10 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, SyncSender};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::UNIX_EPOCH;
 
 use rusqlite::{params, Connection, OptionalExtension, ToSql};
 use serde_json::{json, Value};
@@ -18,13 +19,9 @@ use sha2::{Digest, Sha256};
 use crate::types::unix_now_s;
 use crate::util::emit_structured_log;
 
-const CHANNEL_CAPACITY: usize = 8192;
-const MAX_RETRY_BATCH: usize = 4096;
 const POWER_FLUSH_INTERVAL_S: f64 = 15.0;
 const POWER_MAX_TICK_DT_S: f64 = 5.0;
 const POWER_LAST_WATTS_FRESH_S: f64 = 15.0;
-pub const UNRECORDED_MODEL_SENTINEL: &str = "(unrecorded)";
-pub const UNNAMED_MEMBER_SENTINEL: &str = "(unnamed)";
 
 /// Supported trailing windows for `/stats/history.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -121,8 +118,10 @@ impl StatsWindow {
 pub struct HistoryQuery {
     pub window: StatsWindow,
     pub model: Option<String>,
+    pub model_missing: bool,
     pub swarm: Option<String>,
     pub member: Option<String>,
+    pub member_missing: bool,
     pub session: Option<String>,
     pub now: f64,
 }
@@ -188,6 +187,7 @@ struct LivePowerState {
     last_power_tick_ts: HashMap<String, f64>,
     last_attr_ts: HashMap<String, f64>,
     last_watts: HashMap<String, (f64, f64)>,
+    active_dt_since_tick: HashMap<String, f64>,
     inflight: HashMap<String, InflightEnergy>,
     pending_minutes: HashMap<(i64, String), PowerMinuteDelta>,
     last_flush_ts: f64,
@@ -198,7 +198,6 @@ enum DbMsg {
     UpsertPower(Vec<PowerMinuteDelta>),
     BackfillJsonl(PathBuf),
     Query(PendingQuery),
-    Shutdown,
 }
 
 struct PendingQuery {
@@ -209,11 +208,10 @@ struct PendingQuery {
 
 /// Thread-safe, non-blocking SQLite stats store backed by a dedicated writer/reader actor thread.
 pub struct StatsStore {
-    tx: SyncSender<DbMsg>,
+    tx: Mutex<Option<Sender<DbMsg>>>,
     live: Mutex<LivePowerState>,
     worker: Mutex<Option<JoinHandle<()>>>,
     electricity_usd_per_kwh: f64,
-    dropped_writes: Arc<AtomicU64>,
     write_errors: Arc<AtomicU64>,
     db_path: Option<PathBuf>,
 }
@@ -223,7 +221,6 @@ impl std::fmt::Debug for StatsStore {
         f.debug_struct("StatsStore")
             .field("db_path", &self.db_path)
             .field("electricity_usd_per_kwh", &self.electricity_usd_per_kwh)
-            .field("dropped_writes", &self.dropped_writes.load(Ordering::Relaxed))
             .field("write_errors", &self.write_errors.load(Ordering::Relaxed))
             .finish()
     }
@@ -234,25 +231,30 @@ impl StatsStore {
     pub fn open(path: Option<&Path>, electricity_usd_per_kwh: f64) -> Result<Arc<Self>, String> {
         let conn = open_and_init_db(path)?;
         let db_path = path.map(PathBuf::from);
-        let dropped_writes = Arc::new(AtomicU64::new(0));
         let write_errors = Arc::new(AtomicU64::new(0));
-        let dw_c = Arc::clone(&dropped_writes);
         let we_c = Arc::clone(&write_errors);
-        let (tx, rx) = mpsc::sync_channel::<DbMsg>(CHANNEL_CAPACITY);
+        let (tx, rx) = mpsc::channel::<DbMsg>();
         let handle = thread::Builder::new()
             .name("mlx-router-stats-db".to_string())
-            .spawn(move || run_db_actor(conn, rx, dw_c, we_c))
+            .spawn(move || run_db_actor(conn, rx, we_c))
             .map_err(|e| format!("failed spawning stats db thread: {e}"))?;
 
         Ok(Arc::new(Self {
-            tx,
+            tx: Mutex::new(Some(tx)),
             live: Mutex::new(LivePowerState::default()),
             worker: Mutex::new(Some(handle)),
             electricity_usd_per_kwh,
-            dropped_writes,
             write_errors,
             db_path,
         }))
+    }
+
+    fn send_msg(&self, msg: DbMsg) -> bool {
+        let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        match guard.as_ref() {
+            Some(tx) => tx.send(msg).is_ok(),
+            None => false,
+        }
     }
 
     pub fn db_path(&self) -> Option<&Path> {
@@ -263,9 +265,9 @@ impl StatsStore {
         self.electricity_usd_per_kwh
     }
 
-    /// Schedule one-time idempotent backfill from an existing `request_log` JSONL file (and `.1`).
+    /// Schedule idempotent catch-up backfill from a `request_log` JSONL file (and `.1`).
     pub fn schedule_backfill(&self, jsonl_path: &Path) {
-        let _ = self.tx.send(DbMsg::BackfillJsonl(jsonl_path.to_path_buf()));
+        let _ = self.send_msg(DbMsg::BackfillJsonl(jsonl_path.to_path_buf()));
     }
 
     /// Register an active routed request so event-time power settlement attributes exact active Wh to it.
@@ -383,7 +385,16 @@ impl StatsStore {
                     .inflight
                     .values()
                     .any(|infl| infl.nodes.iter().any(|n| n == &sample.node));
-                let node_is_active = sample.active || has_inflight;
+                let routed_active_s = live
+                    .active_dt_since_tick
+                    .remove(&sample.node)
+                    .unwrap_or(0.0)
+                    .min(dt);
+                let active_frac = if sample.active || has_inflight {
+                    1.0
+                } else {
+                    (routed_active_s / dt).clamp(0.0, 1.0)
+                };
 
                 // Split [now - dt, now] across minute boundaries so each minute bucket stays exact.
                 let mut seg_start = now - dt;
@@ -396,11 +407,8 @@ impl StatsStore {
                         break;
                     }
                     let total_wh = sample.watts * seg_dt / 3600.0;
-                    let (active_wh, idle_wh) = if node_is_active {
-                        (total_wh, 0.0)
-                    } else {
-                        (0.0, total_wh)
-                    };
+                    let active_wh = total_wh * active_frac;
+                    let idle_wh = total_wh - active_wh;
                     let entry = live
                         .pending_minutes
                         .entry((m_ts, sample.node.clone()))
@@ -443,8 +451,8 @@ impl StatsStore {
             }
         };
 
-        if !to_flush.is_empty() && self.tx.try_send(DbMsg::UpsertPower(to_flush)).is_err() {
-            self.dropped_writes.fetch_add(1, Ordering::Relaxed);
+        if !to_flush.is_empty() {
+            let _ = self.send_msg(DbMsg::UpsertPower(to_flush));
         }
     }
 
@@ -456,28 +464,26 @@ impl StatsStore {
             live.pending_minutes.drain().map(|(_, v)| v).collect()
         };
         if !to_flush.is_empty() {
-            let _ = self.tx.send(DbMsg::UpsertPower(to_flush));
+            let _ = self.send_msg(DbMsg::UpsertPower(to_flush));
         }
     }
 
     /// Enqueue a finished request row without blocking the proxy hot path.
     pub fn record_request(&self, row: RequestStatsRow) {
-        if self.tx.try_send(DbMsg::InsertRequest(Box::new(row))).is_err() {
-            self.dropped_writes.fetch_add(1, Ordering::Relaxed);
-        }
+        let _ = self.send_msg(DbMsg::InsertRequest(Box::new(row)));
     }
 
     /// Query historical stats synchronously (intended to be called inside `spawn_blocking`).
     pub fn query_history_blocking(&self, query: HistoryQuery) -> Result<Value, String> {
         self.flush_power();
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.tx
-            .send(DbMsg::Query(PendingQuery {
-                query,
-                electricity_usd_per_kwh: self.electricity_usd_per_kwh,
-                reply: reply_tx,
-            }))
-            .map_err(|_| "stats db worker closed".to_string())?;
+        if !self.send_msg(DbMsg::Query(PendingQuery {
+            query,
+            electricity_usd_per_kwh: self.electricity_usd_per_kwh,
+            reply: reply_tx,
+        })) {
+            return Err("stats db worker closed".to_string());
+        }
         reply_rx
             .recv()
             .map_err(|_| "stats db worker dropped query".to_string())?
@@ -491,10 +497,11 @@ impl StatsStore {
             .map_err(|e| format!("stats query join error: {e}"))?
     }
 
-    /// Flush all buffered power deltas and join the DB worker cleanly on shutdown.
+    /// Flush all buffered power deltas, close the channel, and join the DB worker cleanly.
     pub fn shutdown(&self) {
         self.flush_power();
-        let _ = self.tx.send(DbMsg::Shutdown);
+        // Closing the sender signals EOF after all queued writes drain, so join can never deadlock.
+        let _ = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
         }
@@ -503,10 +510,7 @@ impl StatsStore {
 
 impl Drop for StatsStore {
     fn drop(&mut self) {
-        let _ = self.tx.try_send(DbMsg::Shutdown);
-        if let Some(handle) = self.worker.get_mut().ok().and_then(|g| g.take()) {
-            let _ = handle.join();
-        }
+        self.shutdown();
     }
 }
 
@@ -524,6 +528,16 @@ fn settle_node_attribution(
     if dt <= 0.0 {
         return;
     }
+    let matching: Vec<String> = live
+        .inflight
+        .iter()
+        .filter(|(_, infl)| infl.nodes.iter().any(|n| n == node))
+        .map(|(rid, _)| rid.clone())
+        .collect();
+    if matching.is_empty() {
+        return;
+    }
+    *live.active_dt_since_tick.entry(node.to_string()).or_insert(0.0) += dt;
     let watts = match watts_override {
         Some(w) if w.is_finite() && w >= 0.0 => w,
         _ => match live.last_watts.get(node) {
@@ -535,15 +549,6 @@ fn settle_node_attribution(
             _ => return,
         },
     };
-    let matching: Vec<String> = live
-        .inflight
-        .iter()
-        .filter(|(_, infl)| infl.nodes.iter().any(|n| n == node))
-        .map(|(rid, _)| rid.clone())
-        .collect();
-    if matching.is_empty() {
-        return;
-    }
     let share_wh = (watts * dt / 3600.0) / (matching.len() as f64);
     for rid in matching {
         if let Some(infl) = live.inflight.get_mut(&rid) {
@@ -647,28 +652,43 @@ fn open_and_init_db(path: Option<&Path>) -> Result<Connection, String> {
 fn run_db_actor(
     mut conn: Connection,
     rx: mpsc::Receiver<DbMsg>,
-    dropped_writes: Arc<AtomicU64>,
     write_errors: Arc<AtomicU64>,
 ) {
     let mut pending_reqs: Vec<RequestStatsRow> = Vec::new();
-    let mut pending_power: Vec<PowerMinuteDelta> = Vec::new();
+    let mut pending_power: HashMap<(i64, String), PowerMinuteDelta> = HashMap::new();
 
     while let Ok(mut msg) = rx.recv() {
-        let mut should_shutdown = false;
         let mut query_opt: Option<PendingQuery> = None;
         let mut backfill_paths: Vec<PathBuf> = Vec::new();
 
         loop {
             match msg {
                 DbMsg::InsertRequest(r) => pending_reqs.push(*r),
-                DbMsg::UpsertPower(p) => pending_power.extend(p),
+                DbMsg::UpsertPower(deltas) => {
+                    for p in deltas {
+                        let key = (p.minute_ts, p.node.clone());
+                        let entry = pending_power.entry(key).or_insert_with(|| PowerMinuteDelta {
+                            minute_ts: p.minute_ts,
+                            node: p.node,
+                            watts_ws: 0.0,
+                            measured_s: 0.0,
+                            active_wh: 0.0,
+                            idle_wh: 0.0,
+                            total_wh: 0.0,
+                        });
+                        entry.watts_ws += p.watts_ws;
+                        entry.measured_s = (entry.measured_s + p.measured_s).min(60.0);
+                        entry.active_wh += p.active_wh;
+                        entry.idle_wh += p.idle_wh;
+                        entry.total_wh += p.total_wh;
+                    }
+                }
                 DbMsg::BackfillJsonl(p) => backfill_paths.push(p),
                 DbMsg::Query(q) => {
                     query_opt = Some(q);
                 }
-                DbMsg::Shutdown => should_shutdown = true,
             }
-            if query_opt.is_some() || should_shutdown || pending_reqs.len() >= 128 {
+            if query_opt.is_some() || pending_reqs.len() >= 128 {
                 break;
             }
             match rx.try_recv() {
@@ -678,7 +698,8 @@ fn run_db_actor(
         }
 
         if !pending_reqs.is_empty() || !pending_power.is_empty() {
-            match flush_write_batch(&mut conn, &pending_reqs, &pending_power) {
+            let power_slice: Vec<PowerMinuteDelta> = pending_power.values().cloned().collect();
+            match flush_write_batch(&mut conn, &pending_reqs, &power_slice) {
                 Ok(()) => {
                     pending_reqs.clear();
                     pending_power.clear();
@@ -691,16 +712,6 @@ fn run_db_actor(
                         "pending_requests": pending_reqs.len(),
                         "pending_power": pending_power.len(),
                     }));
-                    if pending_reqs.len() > MAX_RETRY_BATCH {
-                        let excess = pending_reqs.len() - MAX_RETRY_BATCH;
-                        pending_reqs.drain(..excess);
-                        dropped_writes.fetch_add(excess as u64, Ordering::Relaxed);
-                    }
-                    if pending_power.len() > MAX_RETRY_BATCH {
-                        let excess = pending_power.len() - MAX_RETRY_BATCH;
-                        pending_power.drain(..excess);
-                        dropped_writes.fetch_add(excess as u64, Ordering::Relaxed);
-                    }
                 }
             }
         }
@@ -722,13 +733,22 @@ fn run_db_actor(
                 &pq.query,
                 pq.electricity_usd_per_kwh,
                 write_errors.load(Ordering::Relaxed),
-                dropped_writes.load(Ordering::Relaxed),
             );
             let _ = pq.reply.send(res);
         }
+    }
 
-        if should_shutdown {
-            break;
+    // Final flush attempt on clean channel close before exiting.
+    if !pending_reqs.is_empty() || !pending_power.is_empty() {
+        let power_slice: Vec<PowerMinuteDelta> = pending_power.values().cloned().collect();
+        if let Err(err) = flush_write_batch(&mut conn, &pending_reqs, &power_slice) {
+            write_errors.fetch_add(1, Ordering::Relaxed);
+            emit_structured_log(&json!({
+                "event": "stats_db_shutdown_flush_error",
+                "error": err.to_string(),
+                "pending_requests": pending_reqs.len(),
+                "pending_power": pending_power.len(),
+            }));
         }
     }
 }
@@ -812,24 +832,49 @@ fn flush_write_batch(
     tx.commit()
 }
 
-fn run_jsonl_backfill(conn: &mut Connection, path: &Path) -> Result<(), String> {
-    let already: Option<String> = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'jsonl_backfill_v1'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|e| format!("meta query error: {e}"))?;
-    if already.as_deref() == Some("done") {
-        return Ok(());
-    }
+fn file_backfill_sig(meta: &std::fs::Metadata) -> String {
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}:{mtime_ns}", meta.len())
+}
 
+fn run_jsonl_backfill(conn: &mut Connection, path: &Path) -> Result<(), String> {
     let mut rotated = OsString::from(path.as_os_str());
     rotated.push(".1");
     let sources = [PathBuf::from(rotated), path.to_path_buf()];
 
-    let mut files_read = 0usize;
+    let mut to_import: Vec<(PathBuf, String, String)> = Vec::new();
+    for src in &sources {
+        let meta = match std::fs::metadata(src) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("stat {} failed: {e}", src.display())),
+        };
+        let canon = std::fs::canonicalize(src).unwrap_or_else(|_| src.clone());
+        let sig_key = format!("backfill_sig:{}", canon.to_string_lossy());
+        let cur_sig = file_backfill_sig(&meta);
+        let prev_sig: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![sig_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("meta query error: {e}"))?;
+        if prev_sig.as_deref() == Some(cur_sig.as_str()) {
+            continue;
+        }
+        to_import.push((src.clone(), sig_key, cur_sig));
+    }
+
+    if to_import.is_empty() {
+        return Ok(());
+    }
+
     let tx = conn
         .transaction()
         .map_err(|e| format!("backfill begin tx error: {e}"))?;
@@ -850,13 +895,9 @@ fn run_jsonl_backfill(conn: &mut Connection, path: &Path) -> Result<(), String> 
             )
             .map_err(|e| format!("backfill prepare error: {e}"))?;
 
-        for src in &sources {
-            let file = match File::open(src) {
-                Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(format!("open {} failed: {e}", src.display())),
-            };
-            files_read += 1;
+        for (src, _, _) in &to_import {
+            let file =
+                File::open(src).map_err(|e| format!("open {} failed: {e}", src.display()))?;
             let reader = BufReader::new(file);
             for line in reader.lines() {
                 let line = line.map_err(|e| format!("read {} failed: {e}", src.display()))?;
@@ -900,14 +941,13 @@ fn run_jsonl_backfill(conn: &mut Connection, path: &Path) -> Result<(), String> 
             }
         }
     }
-    if files_read == 0 {
-        return Ok(());
+    for (_, sig_key, cur_sig) in to_import {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+            params![sig_key, cur_sig],
+        )
+        .map_err(|e| format!("backfill meta update error: {e}"))?;
     }
-    tx.execute(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES ('jsonl_backfill_v1', 'done')",
-        [],
-    )
-    .map_err(|e| format!("backfill meta update error: {e}"))?;
     tx.commit()
         .map_err(|e| format!("backfill commit error: {e}"))
 }
@@ -960,14 +1000,26 @@ fn parse_jsonl_row(obj: &serde_json::Map<String, Value>) -> Option<RequestStatsR
     };
 
     let cached_tokens = obj.get("cached_tokens").and_then(|v| v.as_u64());
-    let mut prompt_tokens = obj.get("prompt_tokens").and_then(|v| v.as_u64());
-    if path == "/v1/messages" {
-        if let (Some(pt), Some(ct)) = (prompt_tokens, cached_tokens) {
-            if ct > pt {
-                prompt_tokens = Some(pt.saturating_add(ct));
+    let cache_creation_tokens = obj.get("cache_creation_tokens").and_then(|v| v.as_u64());
+    let prompt_tokens = if let Some(norm_pt) =
+        obj.get("stats_prompt_tokens").and_then(|v| v.as_u64())
+    {
+        Some(norm_pt)
+    } else {
+        let raw_pt = obj.get("prompt_tokens").and_then(|v| v.as_u64());
+        if path == "/v1/messages" {
+            match (raw_pt, cached_tokens, cache_creation_tokens) {
+                (None, None, None) => None,
+                (p, c, cc) => Some(
+                    p.unwrap_or(0)
+                        .saturating_add(c.unwrap_or(0))
+                        .saturating_add(cc.unwrap_or(0)),
+                ),
             }
+        } else {
+            raw_pt
         }
-    }
+    };
 
     Some(RequestStatsRow {
         id,
@@ -1017,30 +1069,28 @@ impl SqlFilter {
     fn build(
         since: Option<f64>,
         model: Option<&str>,
+        model_missing: bool,
         swarm: Option<&str>,
         member: Option<&str>,
+        member_missing: bool,
         session: Option<&str>,
     ) -> Self {
         let mut f = Self::default();
         if let Some(s) = since {
             f.push_cmp("ts_end >= ?", rusqlite::types::Value::Real(s));
         }
-        if let Some(m) = model {
-            if m == UNRECORDED_MODEL_SENTINEL || m == "__unrecorded__" {
-                f.clauses.push("model IS NULL".to_string());
-            } else {
-                f.push_cmp("model = ?", rusqlite::types::Value::Text(m.to_string()));
-            }
+        if model_missing {
+            f.clauses.push("model IS NULL".to_string());
+        } else if let Some(m) = model {
+            f.push_cmp("model = ?", rusqlite::types::Value::Text(m.to_string()));
         }
         if let Some(sw) = swarm {
             f.push_cmp("swarm = ?", rusqlite::types::Value::Text(sw.to_string()));
         }
-        if let Some(mb) = member {
-            if mb == UNNAMED_MEMBER_SENTINEL || mb == "__unnamed__" {
-                f.clauses.push("member IS NULL".to_string());
-            } else {
-                f.push_cmp("member = ?", rusqlite::types::Value::Text(mb.to_string()));
-            }
+        if member_missing {
+            f.clauses.push("member IS NULL".to_string());
+        } else if let Some(mb) = member {
+            f.push_cmp("member = ?", rusqlite::types::Value::Text(mb.to_string()));
         }
         if let Some(sess) = session {
             f.push_cmp(
@@ -1074,7 +1124,6 @@ fn execute_history_query(
     q: &HistoryQuery,
     electricity_usd_per_kwh: f64,
     write_errors: u64,
-    dropped_writes: u64,
 ) -> Result<Value, String> {
     let now = q.now;
     let first_request_ts: Option<f64> = conn
@@ -1109,8 +1158,10 @@ fn execute_history_query(
     let filter = SqlFilter::build(
         since,
         q.model.as_deref(),
+        q.model_missing,
         q.swarm.as_deref(),
         q.member.as_deref(),
+        q.member_missing,
         q.session.as_deref(),
     );
     let where_sql = filter.where_sql();
@@ -1254,8 +1305,10 @@ fn execute_history_query(
 
     let total_tokens = prompt_tokens + completion_tokens;
     let is_filtered = q.model.is_some()
+        || q.model_missing
         || q.swarm.is_some()
         || q.member.is_some()
+        || q.member_missing
         || q.session.is_some();
 
     let effective_wh_for_rate = if is_filtered {
@@ -1330,8 +1383,10 @@ fn execute_history_query(
         "filtered": is_filtered,
         "filters": {
             "model": q.model,
+            "model_missing": q.model_missing,
             "swarm": q.swarm,
             "member": q.member,
+            "member_missing": q.member_missing,
             "session": q.session,
         },
         "electricity_usd_per_kwh": electricity_usd_per_kwh,
@@ -1342,7 +1397,6 @@ fn execute_history_query(
             "power_nodes": power_nodes_count,
             "total_requests_in_db": total_requests_in_db,
             "write_errors": write_errors,
-            "dropped_writes": dropped_writes,
         },
         "summary": {
             "requests": requests,
@@ -1490,33 +1544,40 @@ fn query_time_series(
         }
     }
 
-    // Power series overlay (prorating any boundary minute for bucket_s >= 60)
+    // Power series overlay (prorating any boundary minute for bucket_s >= 60).
+    // Cluster average watts divides total watt-seconds by effective covered wall-clock seconds
+    // (capped by SUM(measured_s) per minute), so staggered partial node coverage never overstates watts.
     let mut minute_watts: HashMap<i64, (f64, f64, f64, f64)> = HashMap::new();
     let power_sql = if power_window.is_some() {
-        "SELECT minute_ts, SUM(active_wh), SUM(idle_wh), SUM(watts_sum), MAX(measured_s)
+        "SELECT minute_ts, SUM(active_wh), SUM(idle_wh), SUM(watts_sum), SUM(measured_s)
          FROM power_minutes WHERE minute_ts >= ?1 GROUP BY minute_ts"
     } else {
-        "SELECT minute_ts, SUM(active_wh), SUM(idle_wh), SUM(watts_sum), MAX(measured_s)
+        "SELECT minute_ts, SUM(active_wh), SUM(idle_wh), SUM(watts_sum), SUM(measured_s)
          FROM power_minutes GROUP BY minute_ts"
     };
     let mut pstmt = conn
         .prepare(power_sql)
         .map_err(|e| format!("power series prepare error: {e}"))?;
-    let mut collect_power = |minute_ts: i64, act_wh: f64, idle_wh: f64, wsum: f64, meas_s: f64| {
+    let mut collect_power = |minute_ts: i64, act_wh: f64, idle_wh: f64, wsum: f64, sum_meas_s: f64| {
+        let m_start = (minute_ts as f64).max(start_ts);
+        let m_end = ((minute_ts + 60) as f64).min(now);
+        let wall_s = (m_end - m_start).clamp(1.0, 60.0);
         if bucket_s >= 60 {
             let scale = match power_window {
                 Some((pmin, frac)) if minute_ts == pmin => frac,
                 _ => 1.0,
             };
+            let covered_s = wall_s.min((sum_meas_s * scale).max(0.0));
             let bkt = minute_ts.div_euclid(bucket_s) * bucket_s;
             if let Some(entry) = buckets.get_mut(&bkt) {
                 entry.cluster_active_wh += act_wh * scale;
                 entry.cluster_idle_wh += idle_wh * scale;
                 entry.watts_ws += wsum * scale;
-                entry.measured_s += meas_s * scale;
+                entry.measured_s += covered_s;
             }
         } else {
-            minute_watts.insert(minute_ts, (act_wh, idle_wh, wsum, meas_s));
+            let covered_s = wall_s.min(sum_meas_s.max(0.0));
+            minute_watts.insert(minute_ts, (act_wh, idle_wh, wsum, covered_s));
         }
     };
     if let Some((pmin, _)) = power_window {
@@ -1601,7 +1662,7 @@ fn query_by_model(
 ) -> Result<Vec<Value>, String> {
     let sql = format!(
         "SELECT
-            COALESCE(model, '{UNRECORDED_MODEL_SENTINEL}') AS mdl,
+            model,
             COUNT(*),
             SUM(CASE WHEN is_error != 0 THEN 1 ELSE 0 END),
             SUM(COALESCE(prompt_tokens, 0)),
@@ -1617,7 +1678,7 @@ fn query_by_model(
             MAX(ts_end)
          FROM requests
          WHERE {where_sql}
-         GROUP BY mdl
+         GROUP BY model
          ORDER BY (SUM(COALESCE(prompt_tokens, 0)) + SUM(COALESCE(completion_tokens, 0))) DESC, COUNT(*) DESC
          LIMIT 100"
     );
@@ -1626,7 +1687,7 @@ fn query_by_model(
         .map_err(|e| format!("by_model prepare error: {e}"))?;
     let rows = stmt
         .query_map(params_vec, |row| {
-            let model: String = row.get(0)?;
+            let model: Option<String> = row.get(0)?;
             let reqs: i64 = row.get::<_, Option<i64>>(1)?.unwrap_or(0);
             let errs: i64 = row.get::<_, Option<i64>>(2)?.unwrap_or(0);
             let prompt: i64 = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
@@ -1672,7 +1733,7 @@ fn query_by_swarm(
     let member_sql = format!(
         "SELECT
             swarm,
-            COALESCE(member, '{UNNAMED_MEMBER_SENTINEL}') AS mbr,
+            member,
             COUNT(*),
             SUM(CASE WHEN is_error != 0 THEN 1 ELSE 0 END),
             SUM(COALESCE(prompt_tokens, 0)),
@@ -1690,7 +1751,7 @@ fn query_by_swarm(
             COUNT(DISTINCT COALESCE(session_id, sticky_key))
          FROM requests
          WHERE {where_sql} AND swarm IS NOT NULL
-         GROUP BY swarm, mbr
+         GROUP BY swarm, member
          ORDER BY (SUM(COALESCE(prompt_tokens, 0)) + SUM(COALESCE(completion_tokens, 0))) DESC"
     );
 
@@ -1702,7 +1763,7 @@ fn query_by_swarm(
         let rows = stmt
             .query_map(params_vec, |row| {
                 let sw: String = row.get(0)?;
-                let mbr: String = row.get(1)?;
+                let mbr: Option<String> = row.get(1)?;
                 let reqs: i64 = row.get::<_, Option<i64>>(2)?.unwrap_or(0);
                 let errs: i64 = row.get::<_, Option<i64>>(3)?.unwrap_or(0);
                 let prompt: i64 = row.get::<_, Option<i64>>(4)?.unwrap_or(0);
@@ -1751,7 +1812,7 @@ fn query_by_swarm(
     let sql = format!(
         "SELECT
             swarm,
-            GROUP_CONCAT(DISTINCT COALESCE(model, '{UNRECORDED_MODEL_SENTINEL}')),
+            GROUP_CONCAT(DISTINCT model),
             COUNT(DISTINCT member),
             COUNT(DISTINCT COALESCE(session_id, sticky_key)),
             COUNT(*),
@@ -1843,7 +1904,7 @@ fn query_by_session(
             COALESCE(session_id, sticky_key) AS sid,
             MAX(swarm),
             MAX(member),
-            MAX(COALESCE(model, '{UNRECORDED_MODEL_SENTINEL}')),
+            MAX(model),
             MAX(ua),
             COUNT(*),
             SUM(CASE WHEN is_error != 0 THEN 1 ELSE 0 END),
@@ -1918,21 +1979,21 @@ fn query_by_session(
 }
 
 fn query_filter_options(conn: &Connection, since: Option<f64>) -> Result<Value, String> {
-    let base = SqlFilter::build(since, None, None, None, None);
+    let base = SqlFilter::build(since, None, false, None, None, false, None);
     let where_sql = base.where_sql();
     let params_vec = base.as_params();
 
-    let models: Vec<String> = {
+    let models: Vec<Option<String>> = {
         let sql = format!(
-            "SELECT COALESCE(model, '{UNRECORDED_MODEL_SENTINEL}') AS mdl
+            "SELECT model
              FROM requests WHERE {where_sql}
-             GROUP BY mdl ORDER BY COUNT(*) DESC LIMIT 100"
+             GROUP BY model ORDER BY COUNT(*) DESC LIMIT 100"
         );
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|e| format!("filter models prepare error: {e}"))?;
         let rows = stmt
-            .query_map(params_vec.as_slice(), |r| r.get::<_, String>(0))
+            .query_map(params_vec.as_slice(), |r| r.get::<_, Option<String>>(0))
             .map_err(|e| format!("filter models query error: {e}"))?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|e| format!("filter models row error: {e}"))?
@@ -2097,8 +2158,10 @@ mod tests {
             .query_history_blocking(HistoryQuery {
                 window: StatsWindow::M5,
                 model: None,
+                model_missing: false,
                 swarm: None,
                 member: None,
+                member_missing: false,
                 session: None,
                 now,
             })
@@ -2118,8 +2181,10 @@ mod tests {
             .query_history_blocking(HistoryQuery {
                 window: StatsWindow::D7,
                 model: None,
+                model_missing: false,
                 swarm: None,
                 member: None,
+                member_missing: false,
                 session: None,
                 now,
             })
@@ -2137,8 +2202,10 @@ mod tests {
             .query_history_blocking(HistoryQuery {
                 window: StatsWindow::D7,
                 model: None,
+                model_missing: false,
                 swarm: Some("heeler-2".to_string()),
                 member: Some("sushi-2".to_string()),
+                member_missing: false,
                 session: None,
                 now,
             })
@@ -2147,19 +2214,50 @@ mod tests {
         assert_eq!(rep_member["summary"]["prompt_tokens"], 4_000);
         assert_eq!(rep_member["filtered"], true);
 
-        // Filter by unrecorded model
+        // Filter by missing model (SQL NULL) and verify it does NOT collide with a literal "(unrecorded)" model
+        store.record_request(sample_row(
+            "r4",
+            now - 10.0,
+            Some("(unrecorded)"),
+            None,
+            None,
+            Some("sess-lit"),
+            1_234,
+            Some(0),
+            10,
+            None,
+        ));
         let rep_unrec = store
             .query_history_blocking(HistoryQuery {
                 window: StatsWindow::D7,
-                model: Some(UNRECORDED_MODEL_SENTINEL.to_string()),
+                model: None,
+                model_missing: true,
                 swarm: None,
                 member: None,
+                member_missing: false,
                 session: None,
                 now,
             })
             .unwrap();
         assert_eq!(rep_unrec["summary"]["requests"], 1);
         assert_eq!(rep_unrec["summary"]["prompt_tokens"], 5_000);
+        assert_eq!(rep_unrec["by_model"][0]["model"], Value::Null);
+
+        let rep_lit = store
+            .query_history_blocking(HistoryQuery {
+                window: StatsWindow::D7,
+                model: Some("(unrecorded)".to_string()),
+                model_missing: false,
+                swarm: None,
+                member: None,
+                member_missing: false,
+                session: None,
+                now,
+            })
+            .unwrap();
+        assert_eq!(rep_lit["summary"]["requests"], 1);
+        assert_eq!(rep_lit["summary"]["prompt_tokens"], 1_234);
+        assert_eq!(rep_lit["by_model"][0]["model"], "(unrecorded)");
 
         store.shutdown();
     }
@@ -2188,8 +2286,10 @@ mod tests {
             .query_history_blocking(HistoryQuery {
                 window: StatsWindow::Lifetime,
                 model: None,
+                model_missing: false,
                 swarm: None,
                 member: None,
+                member_missing: false,
                 session: None,
                 now: 1_795_000_000.0,
             })
@@ -2201,21 +2301,59 @@ mod tests {
         assert_eq!(rep["by_swarm"][0]["swarm"], "room1");
         store.shutdown();
 
-        // Re-opening must not double-count on second schedule_backfill
+        // Re-opening must not double-count on unchanged file, and MUST catch up when new rows are appended
         let store2 = StatsStore::open(Some(&db_path), 0.15).unwrap();
         store2.schedule_backfill(&log_path);
         let rep2 = store2
             .query_history_blocking(HistoryQuery {
                 window: StatsWindow::Lifetime,
                 model: None,
+                model_missing: false,
                 swarm: None,
                 member: None,
+                member_missing: false,
                 session: None,
                 now: 1_795_000_000.0,
             })
             .unwrap();
         assert_eq!(rep2["summary"]["requests"], 2);
         store2.shutdown();
+
+        // Append a new legacy Anthropic /v1/messages row and a stats_prompt_tokens row, then reopen
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+        writeln!(
+            f,
+            r#"{{"id":"anth-legacy","ts_start":1794593930.0,"ts_end":1794593932.0,"model":"claude-x","status":200,"error":false,"bytes_in":100,"bytes_out":200,"path":"/v1/messages","key":"k3","prompt_tokens":1000,"cached_tokens":500,"cache_creation_tokens":200,"completion_tokens":40}}"#
+        )
+        .unwrap();
+        writeln!(
+            f,
+            r#"{{"id":"anth-norm","ts_start":1794593940.0,"ts_end":1794593942.0,"model":"claude-x","status":200,"error":false,"bytes_in":100,"bytes_out":200,"path":"/v1/messages","key":"k3","prompt_tokens":300,"stats_prompt_tokens":1200,"cached_tokens":900,"completion_tokens":60}}"#
+        )
+        .unwrap();
+        drop(f);
+
+        let store3 = StatsStore::open(Some(&db_path), 0.15).unwrap();
+        store3.schedule_backfill(&log_path);
+        let rep3 = store3
+            .query_history_blocking(HistoryQuery {
+                window: StatsWindow::Lifetime,
+                model: Some("claude-x".to_string()),
+                model_missing: false,
+                swarm: None,
+                member: None,
+                member_missing: false,
+                session: None,
+                now: 1_795_000_000.0,
+            })
+            .unwrap();
+        assert_eq!(rep3["summary"]["requests"], 2);
+        // anth-legacy: 1000 + 500 + 200 = 1700; anth-norm: stats_prompt_tokens = 1200 -> total 2900
+        assert_eq!(rep3["summary"]["prompt_tokens"], 2900);
+        assert_eq!(rep3["summary"]["cached_tokens"], 1400);
+        assert_eq!(rep3["summary"]["uncached_tokens"], 1500);
+        store3.shutdown();
     }
 
     #[test]
@@ -2281,6 +2419,111 @@ mod tests {
     }
 
     #[test]
+    fn subsecond_request_between_ticks_splits_cluster_active_and_idle_energy() {
+        let store = StatsStore::open(None, 0.15).unwrap();
+        let t0 = 1_800_000_000.0;
+        store.record_power_tick(
+            t0,
+            &[NodePowerSample {
+                node: "studio1".to_string(),
+                watts: 360.0, // 0.1 Wh/s
+                active: false,
+            }],
+        );
+        // Request runs entirely between t0 and t0+1.0 (for 0.4s)
+        store.begin_request("fast", vec!["studio1".to_string()], t0 + 0.2);
+        let fast_wh = store.finish_request_energy("fast", t0 + 0.6).unwrap();
+        assert!((fast_wh - 0.04).abs() < 1e-6, "expected 0.04 Wh, got {fast_wh}");
+
+        // Next 1 Hz tick arrives with active=false (request already finished)
+        store.record_power_tick(
+            t0 + 1.0,
+            &[NodePowerSample {
+                node: "studio1".to_string(),
+                watts: 360.0,
+                active: false,
+            }],
+        );
+
+        let rep = store
+            .query_history_blocking(HistoryQuery {
+                window: StatsWindow::M5,
+                model: None,
+                model_missing: false,
+                swarm: None,
+                member: None,
+                member_missing: false,
+                session: None,
+                now: t0 + 5.0,
+            })
+            .unwrap();
+        let act = rep["summary"]["cluster_active_wh"].as_f64().unwrap();
+        let idle = rep["summary"]["cluster_idle_wh"].as_f64().unwrap();
+        assert!(
+            (act - 0.04).abs() < 1e-6,
+            "0.4s sub-tick request should classify 0.04 Wh as cluster active, got {act}"
+        );
+        assert!(
+            (idle - 0.16).abs() < 1e-6,
+            "remaining 1.6s (initial 1s + 0.6s) should be 0.16 Wh idle, got {idle}"
+        );
+        store.shutdown();
+    }
+
+    #[test]
+    fn staggered_partial_node_coverage_does_not_overstate_cluster_avg_watts() {
+        let store = StatsStore::open(None, 0.15).unwrap();
+        let m0 = 1_800_000_000.0; // exact minute boundary
+        // First half of minute: only studio1 reports 100W for 30s
+        for s in 0..30 {
+            store.record_power_tick(
+                m0 + s as f64 + 0.5,
+                &[NodePowerSample {
+                    node: "studio1".to_string(),
+                    watts: 100.0,
+                    active: true,
+                }],
+            );
+        }
+        // Second half of minute: only studio2 reports 100W for 30s
+        for s in 30..60 {
+            store.record_power_tick(
+                m0 + s as f64 + 0.5,
+                &[NodePowerSample {
+                    node: "studio2".to_string(),
+                    watts: 100.0,
+                    active: true,
+                }],
+            );
+        }
+
+        // Query 1h window (bucket_s = 60) after minute completes
+        let rep = store
+            .query_history_blocking(HistoryQuery {
+                window: StatsWindow::H1,
+                model: None,
+                model_missing: false,
+                swarm: None,
+                member: None,
+                member_missing: false,
+                session: None,
+                now: m0 + 65.0,
+            })
+            .unwrap();
+        let series = rep["series"].as_array().unwrap();
+        let bucket = series
+            .iter()
+            .find(|b| b["ts"].as_i64() == Some(m0 as i64))
+            .expect("minute bucket present");
+        let avg_w = bucket["avg_watts"].as_f64().unwrap();
+        assert!(
+            (avg_w - 100.0).abs() < 1.0,
+            "staggered 30s@100W + 30s@100W must average ~100W (not 200W), got {avg_w}"
+        );
+        store.shutdown();
+    }
+
+    #[test]
     fn unnamed_member_unknown_cache_backfill_active_wh_and_boundary_proration() {
         let dir = TempDir::new().unwrap();
         let log_path = dir.path().join("req.jsonl");
@@ -2293,8 +2536,10 @@ mod tests {
             .query_history_blocking(HistoryQuery {
                 window: StatsWindow::Lifetime,
                 model: None,
+                model_missing: false,
                 swarm: None,
                 member: None,
+                member_missing: false,
                 session: None,
                 now: 1_800_000_400.0,
             })
@@ -2331,13 +2576,16 @@ mod tests {
             .query_history_blocking(HistoryQuery {
                 window: StatsWindow::M5,
                 model: None,
+                model_missing: false,
                 swarm: Some("s1".to_string()),
-                member: Some(UNNAMED_MEMBER_SENTINEL.to_string()),
+                member: None,
+                member_missing: true,
                 session: None,
                 now: 1_800_000_359.0,
             })
             .unwrap();
         assert_eq!(rep["summary"]["requests"], 1, "unnamed member filter must match NULL member");
+        assert_eq!(rep["by_swarm"][0]["members"][0]["member"], Value::Null);
         assert_eq!(rep["summary"]["uncached_tokens"], 0, "NULL cached_tokens must NOT be counted as uncached");
         assert_eq!(rep["summary"]["unknown_cache_tokens"], 1000);
         assert!((rep["summary"]["attributed_active_wh"].as_f64().unwrap() - 0.25).abs() < 1e-6);
