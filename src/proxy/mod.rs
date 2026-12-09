@@ -29,9 +29,9 @@ use crate::stats::{HistoryQuery, StatsStore, StatsWindow};
 use crate::types::{unix_now_s, BackendSpec, ClusterApi, DisplayApi, NoopCluster, SamplerApi};
 use relay::{
     attach_request_meta, build_buffered_response, build_log_entry, connection_hop_headers,
-    empty_body, extract_request_meta, full_body, is_hop_header, peek_client_gone,
-    read_buffered_400, start_streaming_relay, Buffered400, ProxyBody, RelayOutcome, RequestMeta,
-    UsageTail, PIN_GROUP_HEADER, REQUEST_ID_HEADER, SESSION_KEY_HEADER,
+    empty_body, extract_normalized_usage_counts, extract_request_meta, full_body, is_hop_header,
+    peek_client_gone, read_buffered_400, start_streaming_relay, Buffered400, ProxyBody,
+    RelayOutcome, RequestMeta, UsageTail, PIN_GROUP_HEADER, REQUEST_ID_HEADER, SESSION_KEY_HEADER,
 };
 
 pub const FEED_MAX: usize = 1000;
@@ -941,6 +941,7 @@ fn finalize_request_record(
     rid: &str,
     mut entry: Value,
     meta: &RequestMeta,
+    usage: Option<&Value>,
     is_post: bool,
 ) {
     let ts_end = entry
@@ -953,7 +954,14 @@ fn finalize_request_record(
     if is_post {
         feed.write_log(&entry);
         if let Some(st) = stats_store {
-            if let Some(row) = crate::stats::row_from_log_entry(&entry, active_wh) {
+            if let Some(mut row) = crate::stats::row_from_log_entry(&entry, active_wh) {
+                if usage.is_some() {
+                    let (norm_pt, norm_ct, norm_ctok) =
+                        extract_normalized_usage_counts(&row.path, usage);
+                    row.prompt_tokens = norm_pt;
+                    row.cached_tokens = norm_ct;
+                    row.completion_tokens = norm_ctok;
+                }
                 st.record_request(row);
             }
         }
@@ -1021,6 +1029,12 @@ async fn handle_request_with_stream(
                 return Ok(json_value_reply(StatusCode::OK, &stats));
             }
             "/stats/history.json" => {
+                if !feed_allowed(client_ip, req.headers(), state.router.api_key()) {
+                    return Ok(json_reply(
+                        StatusCode::UNAUTHORIZED,
+                        br#"{"error":"/stats/history.json needs the router API key (Authorization: Bearer or x-api-key)"}"#,
+                    ));
+                }
                 let Some(store) = state.stats_store.as_ref() else {
                     return Ok(json_reply(
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -1329,6 +1343,7 @@ async fn handle_request_with_stream(
                 &rid,
                 entry,
                 &req_meta,
+                None,
                 method == Method::POST,
             );
             feed_guard.active = false;
@@ -1457,6 +1472,7 @@ async fn handle_request_with_stream(
                     &rid,
                     entry,
                     &req_meta,
+                    None,
                     method == Method::POST,
                 );
                 feed_guard.active = false;
@@ -1603,6 +1619,7 @@ async fn handle_request_with_stream(
                     &rid,
                     entry,
                     &req_meta,
+                    usage.as_ref(),
                     method == Method::POST,
                 );
                 feed_guard.active = false;
@@ -1709,6 +1726,7 @@ async fn handle_request_with_stream(
                 &rid,
                 entry,
                 &req_meta,
+                None,
                 method == Method::POST,
             );
             feed_guard.active = false;
@@ -1872,6 +1890,7 @@ async fn handle_request_with_stream(
                             &rid,
                             entry,
                             &req_meta,
+                            None,
                             method == Method::POST,
                         );
                         feed_guard.active = false;
@@ -2130,6 +2149,7 @@ async fn handle_request_with_stream(
                     &rid_c,
                     entry,
                     &req_meta_c,
+                    None,
                     is_post,
                 );
             }
@@ -2228,6 +2248,7 @@ async fn handle_request_with_stream(
                     &rid,
                     entry,
                     &req_meta,
+                    None,
                     method == Method::POST,
                 );
                 feed_guard.active = false;
@@ -2296,6 +2317,7 @@ async fn handle_request_with_stream(
                     &rid,
                     entry,
                     &req_meta,
+                    None,
                     method == Method::POST,
                 );
                 feed_guard.active = false;
@@ -2369,6 +2391,7 @@ async fn handle_request_with_stream(
                         &rid,
                         entry,
                         &req_meta,
+                        None,
                         method == Method::POST,
                     );
                     feed_guard.active = false;
@@ -2448,6 +2471,7 @@ async fn handle_request_with_stream(
                         &rid,
                         entry,
                         &req_meta,
+                        usage.as_ref(),
                         method == Method::POST,
                     );
                     feed_guard.active = false;
@@ -2601,6 +2625,7 @@ async fn handle_request_with_stream(
                 &rid_c,
                 entry,
                 &req_meta_c,
+                usage.as_ref(),
                 is_post,
             );
             drop(held_branch);
@@ -4473,36 +4498,48 @@ mod tests {
         let leaked = Arc::new(Mutex::new(Vec::<String>::new()));
         let leaked_c = Arc::clone(&leaked);
         let up_task = tokio::spawn(async move {
-            let (sock, _) = up_listener.accept().await.unwrap();
-            let svc = service_fn(move |req: Request<Incoming>| {
+            for idx in 0..2 {
+                let (sock, _) = up_listener.accept().await.unwrap();
                 let leaked_c = Arc::clone(&leaked_c);
-                async move {
-                    for h in ["x-swarm-room", "x-swarm-member", "x-session-id"] {
-                        if req.headers().contains_key(h) {
-                            leaked_c.lock().unwrap().push(h.to_string());
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let leaked_c = Arc::clone(&leaked_c);
+                    async move {
+                        for h in ["x-swarm-room", "x-swarm-member", "x-session-id"] {
+                            if req.headers().contains_key(h) {
+                                leaked_c.lock().unwrap().push(h.to_string());
+                            }
                         }
+                        let sse: &'static str = if idx == 0 {
+                            concat!(
+                                "data: {\"id\":\"c1\",\"model\":\"ds4.1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                                "data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"prompt_tokens_details\":{\"cached_tokens\":800},\"completion_tokens\":40}}\n\n",
+                                "data: [DONE]\n\n"
+                            )
+                        } else {
+                            concat!(
+                                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-local\",\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":10000,\"cache_creation_input_tokens\":500,\"output_tokens\":1}}}\n\n",
+                                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                                "event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":25}}\n\n"
+                            )
+                        };
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header("Content-Type", "text/event-stream")
+                                .body(Full::new(Bytes::from_static(sse.as_bytes())))
+                                .unwrap(),
+                        )
                     }
-                    let sse = concat!(
-                        "data: {\"id\":\"c1\",\"model\":\"ds4.1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
-                        "data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"prompt_tokens_details\":{\"cached_tokens\":800},\"completion_tokens\":40}}\n\n",
-                        "data: [DONE]\n\n"
-                    );
-                    Ok::<_, std::convert::Infallible>(
-                        Response::builder()
-                            .status(StatusCode::OK)
-                            .header("Content-Type", "text/event-stream")
-                            .body(Full::new(Bytes::from_static(sse.as_bytes())))
-                            .unwrap(),
-                    )
-                }
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(TokioIo::new(sock), svc)
-                .await;
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(sock), svc)
+                    .await;
+            }
         });
 
         let router = Router::builder(vec![make_spec("S1", up_addr.port(), "studio1")])
             .prober(StaticProber::new(&[("S1", true)]))
+            .api_key(Some("router-secret".to_string()))
             .build();
         let store = StatsStore::open(None, 0.20).unwrap();
         let now = unix_now_s();
@@ -4517,7 +4554,7 @@ mod tests {
         let state = Arc::new(
             ProxyState::new(Arc::clone(&router)).with_stats_store(Arc::clone(&store)),
         );
-        let (addr, tx, handle) = spawn_test_server(state).await;
+        let (addr, tx, handle) = spawn_test_server(Arc::clone(&state)).await;
 
         let req_body = br#"{"model":"ds4.1","stream":true,"messages":[{"role":"user","content":"hello"}]}"#;
         let (st, _, _) = http_send(
@@ -4541,6 +4578,22 @@ mod tests {
             "internal swarm/session headers must not leak upstream: {:?}",
             leaked.lock().unwrap()
         );
+
+        // Second request: Anthropic /v1/messages verifying normalized prompt_tokens = input + cache_read + cache_creation
+        let anth_body = br#"{"model":"claude-local","stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/v1/messages",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Session-Id", "sess-anth"),
+            ],
+            Some(anth_body),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
 
         // Invalid window returns 400
         let (st, _, _) = http_send(addr, "GET", "/stats/history.json?window=bogus", &[], None)
@@ -4570,6 +4623,58 @@ mod tests {
         assert_eq!(rep["by_swarm"][0]["members"][0]["member"], "sushi-1");
         assert_eq!(rep["by_session"][0]["session_id"], "sess-xyz");
         assert!(rep["summary"]["attributed_active_wh"].as_f64().is_some());
+
+        // Anthropic /v1/messages normalized totals: 10 + 10000 + 500 = 10510 prompt, 10000 cached, 510 uncached
+        let (st, _, body) = http_send(
+            addr,
+            "GET",
+            "/stats/history.json?window=5m&session=sess-anth",
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+        let anth_rep: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(anth_rep["summary"]["prompt_tokens"], 10510);
+        assert_eq!(anth_rep["summary"]["cached_tokens"], 10000);
+        assert_eq!(anth_rep["summary"]["uncached_tokens"], 510);
+        assert_eq!(anth_rep["summary"]["completion_tokens"], 25);
+
+        // Non-loopback caller must provide router API key for /stats/history.json
+        let remote_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote_addr = remote_listener.local_addr().unwrap();
+        let remote_state = Arc::clone(&state);
+        let remote_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (s, _) = remote_listener.accept().await.unwrap();
+                let st_clone = Arc::clone(&remote_state);
+                tokio::spawn(async move {
+                    let remote_ip = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 9));
+                    let svc = service_fn(move |req| {
+                        handle_request(req, remote_ip, Arc::clone(&st_clone))
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(s), svc)
+                        .await;
+                });
+            }
+        });
+        let (st, _, _) = http_send(remote_addr, "GET", "/stats/history.json?window=5m", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(st, 401);
+        let (st, _, _) = http_send(
+            remote_addr,
+            "GET",
+            "/stats/history.json?window=5m",
+            &[("Authorization", "Bearer router-secret")],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+        let _ = remote_task.await;
 
         let _ = tx.send(true);
         let _ = handle.await;

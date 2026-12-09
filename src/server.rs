@@ -1098,25 +1098,7 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
     };
 
     let stats_store: Option<Arc<StatsStore>> = if cfg.stats.enabled {
-        let resolved_db: Option<PathBuf> = cfg
-            .stats
-            .db_path
-            .as_deref()
-            .map(expand_tilde)
-            .or_else(|| {
-                cfg.display
-                    .state_file
-                    .as_deref()
-                    .map(expand_tilde)
-                    .and_then(|p| p.parent().map(|d| d.join("stats.db")))
-            })
-            .or_else(|| {
-                cfg.request_log
-                    .path
-                    .as_deref()
-                    .map(expand_tilde)
-                    .and_then(|p| p.parent().map(|d| d.join("stats.db")))
-            });
+        let resolved_db: Option<PathBuf> = cfg.stats.db_path.as_deref().map(expand_tilde);
         let store = StatsStore::open(resolved_db.as_deref(), cfg.stats.electricity_usd_per_kwh)?;
         if let Some(raw_log) = cfg.request_log.path.as_deref() {
             let expanded = expand_tilde(raw_log);

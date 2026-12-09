@@ -1556,11 +1556,48 @@
     }
 
     const cl = (lastStats && lastStats.cluster) || {};
-    const leader = cl.leader || (cl.switcher && cl.switcher.leader) || null;
+    const sw = (cl.switcher && typeof cl.switcher === "object") ? cl.switcher : ((cl.switch && typeof cl.switch === "object") ? cl.switch : {});
+    const modeRaw = String(cl.mode || sw.mode || "tp1").toLowerCase();
+    const clusterLeader = cl.leader || sw.leader || null;
 
-    const cards = [];
-    const draws = [];
+    // Detect active formed TP2 / TP4 groups so linked studios render as a unified hardware unit
+    // and follower cards inherit live decode/prefill/mood state instead of looking idle.
+    const formedUnits = [];
+    const memberToGroup = new Map();
+    const formedList = Array.isArray(sw.formed) ? sw.formed : [];
+    for (const fg of formedList) {
+      const members = Array.isArray(fg && fg.members) ? fg.members.filter((m) => names.includes(m)) : [];
+      if (members.length < 2) continue;
+      const leaderName = members[0];
+      const info = {
+        groupName: String((fg && fg.name) || ("TP" + members.length)),
+        width: members.length,
+        leaderName,
+        members,
+      };
+      formedUnits.push(info);
+      for (const m of members) memberToGroup.set(m, info);
+    }
+    if (formedUnits.length === 0 && modeRaw === "tp4" && clusterLeader && names.includes(String(clusterLeader))) {
+      const liveMembers = names.filter((n) => {
+        const g = groups[n] || {};
+        return !g.down && g.state !== "down";
+      });
+      if (liveMembers.length >= 2) {
+        const ordered = [String(clusterLeader), ...liveMembers.filter((n) => n !== String(clusterLeader))];
+        const info = {
+          groupName: "TP4",
+          width: ordered.length,
+          leaderName: String(clusterLeader),
+          members: ordered,
+        };
+        formedUnits.push(info);
+        for (const m of ordered) memberToGroup.set(m, info);
+      }
+    }
 
+    // Precompute per-node raw live metrics so TP followers can inherit their leader's live activity
+    const rawMetrics = new Map();
     for (const name of names) {
       const g = groups[name] || {};
       const b = backends[name] || {};
@@ -1581,16 +1618,48 @@
       const isBurst = !isDown && (prefilling > 0 || (pre != null && pre > 100));
       const isActive = !isDown && (running > 0 || (waiting != null && waiting > 0) || isBurst || (dec != null && dec > 0.5));
       const mood = isDown ? "down" : isBurst ? "burst" : isActive ? "busy" : "sleep";
-
       const gpuPct = dn && dn.gpu != null ? dn.gpu : (liveSampler ? l.gpu_pct : null);
       const cpuPct = dn && dn.cpu != null ? dn.cpu : null;
       const memGb = liveSampler ? l.memory_gb : null;
       const memTotal = b.mem_total_gb;
       const memPct = dn && dn.mem != null ? dn.mem : (memGb != null && memTotal ? Math.min(100, (100 * memGb) / memTotal) : null);
-
       const temp = dn && dn.temp != null ? dn.temp : null;
       const watts = dn && dn.watts != null ? dn.watts : null;
       const hitRate = w5.cache_hit_rate != null ? w5.cache_hit_rate : null;
+      const sessions = Array.isArray(b.sessions) ? b.sessions : [];
+      const stickyCount = g.sessions || sessions.length || 0;
+
+      rawMetrics.set(name, {
+        g, b, l, s, w5, boxName, dn,
+        isDown, samplerDown, liveSampler,
+        dec, pre, running, waiting, prefilling, isBurst, isActive, mood,
+        gpuPct, cpuPct, memGb, memTotal, memPct, temp, watts, hitRate,
+        sessions, stickyCount,
+      });
+    }
+
+    const draws = [];
+
+    const buildNodeCard = (name) => {
+      const rm = rawMetrics.get(name);
+      const tpInfo = memberToGroup.get(name) || null;
+      const isTpFollower = Boolean(tpInfo && tpInfo.leaderName !== name && !rm.isDown);
+      const isTpLeader = Boolean(tpInfo && tpInfo.leaderName === name && !rm.isDown);
+      const leadRm = isTpFollower ? rawMetrics.get(tpInfo.leaderName) : null;
+
+      const { g, b, s, boxName, isDown, gpuPct, cpuPct, memGb, memTotal, memPct, temp, watts } = rm;
+      const samplerDown = isTpFollower ? false : rm.samplerDown;
+      const dec = isTpFollower && leadRm ? leadRm.dec : rm.dec;
+      const pre = isTpFollower && leadRm ? leadRm.pre : rm.pre;
+      const running = isTpFollower && leadRm ? leadRm.running : rm.running;
+      const waiting = isTpFollower && leadRm ? leadRm.waiting : rm.waiting;
+      const prefilling = isTpFollower && leadRm ? leadRm.prefilling : rm.prefilling;
+      const isActive = isTpFollower && leadRm ? leadRm.isActive : rm.isActive;
+      const mood = isTpFollower && leadRm ? (leadRm.isDown ? "sleep" : leadRm.mood) : rm.mood;
+      const hitRate = isTpFollower && leadRm ? leadRm.hitRate : rm.hitRate;
+      const sparkSeries = isTpFollower && leadRm
+        ? { decode_tps: leadRm.s.decode_tps, prefill_tps: leadRm.s.prefill_tps, gpu_pct: s.gpu_pct }
+        : s;
 
       // Compact silicon spec line (honoring user's explicit CPU/GPU core spec request!)
       const specParts = [];
@@ -1615,24 +1684,26 @@
       const faceCanvas = el("canvas", { className: "pixel-face-canvas", width: "38", height: "26" });
       const sparkCanvas = el("canvas", { className: "node-spark-canvas", height: "40" });
       const ringCanvas = el("canvas", { className: "ring-canvas", width: "14", height: "14" });
-      draws.push({ faceCanvas, mood, sparkCanvas, s, ringCanvas, hitRate });
+      draws.push({ faceCanvas, mood, sparkCanvas, s: sparkSeries, ringCanvas, hitRate });
 
       // Client summary + state-encoded slot pips (Carbon #2)
-      const sessions = Array.isArray(b.sessions) ? b.sessions : [];
-      const stickyCount = g.sessions || sessions.length || 0;
+      const sessions = isTpFollower && leadRm ? leadRm.sessions : rm.sessions;
+      const stickyCount = isTpFollower && leadRm ? leadRm.stickyCount : rm.stickyCount;
       const clientCounts = new Map();
       for (const sess of sessions) {
         const cn = sess.client || "";
         if (cn) clientCounts.set(cn, (clientCounts.get(cn) || 0) + 1);
       }
       let clientLabel = "";
-      if (clientCounts.size > 0) {
+      if (isDown) {
+        clientLabel = g.last_error || b.note || "offline";
+      } else if (isTpFollower && tpInfo) {
+        clientLabel = "TP" + tpInfo.width + " linked → " + tpInfo.leaderName;
+      } else if (clientCounts.size > 0) {
         clientLabel = Array.from(clientCounts.entries())
           .map(([c, n]) => (n > 1 ? c + " ×" + n : c))
           .slice(0, 2)
           .join(", ");
-      } else if (isDown) {
-        clientLabel = g.last_error || b.note || "offline";
       }
 
       const waitingCount = waiting != null ? waiting : 0;
@@ -1652,10 +1723,18 @@
 
       const tempCls = temp != null ? (temp >= 85 ? "temp-hot" : temp >= 70 ? "temp-warm" : "") : "";
       const headBadges = [];
-      if (leader && String(leader) === name) {
+      if (isTpLeader && tpInfo) {
+        headBadges.push(el("span", { className: "badge st-ok", textContent: "TP" + tpInfo.width + " Leader" }));
+      } else if (isTpFollower && tpInfo) {
+        headBadges.push(el("span", {
+          className: "badge " + (isActive ? "st-ok" : "st-info"),
+          title: "Tensor-parallel rank linked to " + tpInfo.leaderName,
+          textContent: "TP" + tpInfo.width + " → " + tpInfo.leaderName,
+        }));
+      } else if (clusterLeader && String(clusterLeader) === name) {
         headBadges.push(el("span", { className: "badge st-ok", textContent: "Leader" }));
       }
-      if (waiting != null && waiting > 0) {
+      if (!isTpFollower && waiting != null && waiting > 0) {
         headBadges.push(
           el("span", {
             className: "badge " + (waiting >= 3 ? "st-err" : "st-warn"),
@@ -1670,9 +1749,11 @@
         headBadges.push(el("span", { className: "badge st-warn", title: b.note || "Metrics sampler unavailable", textContent: "metrics off" }));
       }
 
-      const cardCls = "node-card" + (isDown ? " is-down" : !isActive ? " is-idle" : "");
-      cards.push(
-        el("article", { className: cardCls }, [
+      const cardCls = "node-card"
+        + (isDown ? " is-down" : !isActive ? " is-idle" : "")
+        + (tpInfo ? " is-tp-member" : "")
+        + (isTpFollower ? " is-tp-follower" : "");
+      return el("article", { className: cardCls }, [
           el("div", { className: "node-head", title: fullSpecTitle }, [
             el("div", { className: "node-head-top" }, [
               el("div", { className: "node-ident" }, [
@@ -1690,14 +1771,14 @@
             el("div", { className: "oled-hero" }, [
               el("div", { className: "oled-rates" }, [
                 el("div", { className: "rate-block" }, [
-                  el("span", { className: "rate-label dec", textContent: "Decode" }),
+                  el("span", { className: "rate-label dec", textContent: isTpFollower ? "TP Decode" : "Decode" }),
                   el("span", { className: "rate-num" }, [
                     isDown ? "OFF" : fmtRateCompact(dec),
                     !isDown && dec != null ? el("span", { className: "rate-unit", textContent: "t/s" }) : null,
                   ]),
                 ]),
                 el("div", { className: "rate-block" }, [
-                  el("span", { className: "rate-label pre", textContent: "Prefill" }),
+                  el("span", { className: "rate-label pre", textContent: isTpFollower ? "TP Prefill" : "Prefill" }),
                   el("span", { className: "rate-num" }, [
                     isDown ? "—" : fmtRateCompact(pre),
                     !isDown && pre != null ? el("span", { className: "rate-unit", textContent: "t/s" }) : null,
@@ -1743,7 +1824,7 @@
           ]),
 
           el("div", { className: "node-chassis-foot" }, [
-            el("span", { className: "node-client" + (clientLabel ? "" : " is-empty"), textContent: clientLabel || "—" }),
+            el("span", { className: "node-client" + (clientLabel ? "" : " is-empty") + (isTpFollower ? " is-tp-link" : ""), textContent: clientLabel || "—" }),
             el("div", { className: "node-slots-wrap" }, [
               (!isDown && (running > 0 || (waiting != null && waiting > 0)))
                 ? el("span", {
@@ -1755,11 +1836,65 @@
               el("div", { className: "slot-pips", title: running + " active" + (waiting != null ? " · " + waiting + " queued" : "") + " · " + stickyCount + " sticky" }, pips),
             ]),
           ]),
-        ])
-      );
+        ]);
+    };
+
+    const gridItems = [];
+    const emittedGroups = new Set();
+    for (const name of names) {
+      const grp = memberToGroup.get(name);
+      if (grp) {
+        if (emittedGroups.has(grp)) continue;
+        emittedGroups.add(grp);
+        const leadRm = rawMetrics.get(grp.leaderName);
+        const grpActive = Boolean(leadRm && leadRm.isActive);
+        const grpWatts = grp.members.reduce((acc, m) => {
+          const rm = rawMetrics.get(m);
+          return rm && rm.watts != null ? acc + rm.watts : acc;
+        }, 0);
+        const hasWatts = grp.members.some((m) => {
+          const rm = rawMetrics.get(m);
+          return rm && rm.watts != null;
+        });
+        const gpuVals = grp.members
+          .map((m) => rawMetrics.get(m))
+          .filter((rm) => rm && rm.gpuPct != null)
+          .map((rm) => rm.gpuPct);
+        const avgGpu = gpuVals.length ? Math.round(gpuVals.reduce((a, b) => a + b, 0) / gpuVals.length) : null;
+        const metaParts = [];
+        if (leadRm && leadRm.dec != null && leadRm.dec > 0.5) metaParts.push(fmtRateCompact(leadRm.dec) + " t/s");
+        else if (leadRm && leadRm.pre != null && leadRm.pre > 10) metaParts.push("prefill " + fmtRateCompact(leadRm.pre) + " t/s");
+        if (avgGpu != null) metaParts.push(avgGpu + "% GPU");
+        if (hasWatts) metaParts.push(Math.round(grpWatts) + "W");
+        if (leadRm && leadRm.running > 0) metaParts.push(leadRm.running + " active");
+
+        const railTitle = "TP" + grp.width + " LINKED"
+          + (grp.groupName && grp.groupName !== ("TP" + grp.width) ? " · " + grp.groupName : "")
+          + " · " + grp.members.join(" + ");
+
+        gridItems.push(
+          el("div", {
+            className: "tp-group-chassis is-tp" + grp.width + (grpActive ? " is-active" : " is-quiet"),
+            dataset: { tpGroup: grp.groupName },
+          }, [
+            el("div", { className: "tp-group-rail mono" }, [
+              el("span", { className: "tp-group-rail-left" }, [
+                el("span", { className: "tp-link-dot" }),
+                el("span", { textContent: railTitle }),
+              ]),
+              metaParts.length
+                ? el("span", { className: "tp-group-rail-right", textContent: metaParts.join(" · ") })
+                : el("span", { className: "tp-group-rail-right", textContent: "formed · ready" }),
+            ]),
+            el("div", { className: "tp-group-cards is-cols-" + grp.members.length }, grp.members.map(buildNodeCard)),
+          ])
+        );
+      } else {
+        gridItems.push(buildNodeCard(name));
+      }
     }
 
-    wrap.replaceChildren(...cards);
+    wrap.replaceChildren(...gridItems);
     if (activeTab === "overview") {
       requestAnimationFrame(() => {
         for (const d of draws) {
@@ -3314,8 +3449,24 @@
     busy.statsHistory = true;
     const seq = ++statsHistorySeq;
     try {
-      const res = await fetchJson(buildStatsHistoryUrl());
+      const usedKey = loadKey();
+      const res = await fetchJson(buildStatsHistoryUrl(), { headers: authHeaders() });
       if (seq !== statsHistorySeq) return;
+      if (res.status === 401) {
+        const msg = usedKey ? "Invalid router API key for /stats/history.json (401)" : "Router API key required to view Stats history (401)";
+        setBanner("statsHistory", msg, "warn", "key");
+        const kpis = document.getElementById("stats-kpis");
+        if (kpis) {
+          kpis.replaceChildren(
+            el("div", { className: "stats-kpi-card" }, [
+              el("div", { className: "stats-kpi-label", textContent: "Authentication required" }),
+              el("div", { className: "stats-kpi-sub", textContent: msg }),
+              makeAddKeyButton(usedKey ? "Update API key" : "Add API key"),
+            ])
+          );
+        }
+        return;
+      }
       if (res.status === 503) {
         setBanner("statsHistory", null);
         renderStatsDisabled();
@@ -3444,6 +3595,7 @@
       const promptTok = numOr(sum.prompt_tokens, 0);
       const cachedTok = numOr(sum.cached_tokens, 0);
       const uncachedTok = numOr(sum.uncached_tokens, 0);
+      const unknownCacheTok = numOr(sum.unknown_cache_tokens, 0);
       const compTok = numOr(sum.completion_tokens, 0);
       const hitRate = Number.isFinite(sum.cache_hit_rate) ? sum.cache_hit_rate : null;
       const decTps = Number.isFinite(sum.decode_tps) ? sum.decode_tps : null;
@@ -3452,18 +3604,20 @@
       const errs = numOr(sum.errors, 0);
       const errRate = reqs > 0 ? (errs / reqs) * 100 : 0;
 
-      const tokDenom = Math.max(1, cachedTok + uncachedTok + compTok);
-      const tokBar = el("div", { className: "stats-prop-bar", title: "Cached / Uncached / Output token share" }, [
+      const tokDenom = Math.max(1, cachedTok + uncachedTok + unknownCacheTok + compTok);
+      const tokBar = el("div", { className: "stats-prop-bar", title: "Cached / Uncached / Unknown-cache / Output token share" }, [
         el("div", { className: "stats-prop-cached", style: "width:" + ((cachedTok / tokDenom) * 100).toFixed(1) + "%" }),
         el("div", { className: "stats-prop-uncached", style: "width:" + ((uncachedTok / tokDenom) * 100).toFixed(1) + "%" }),
+        unknownCacheTok > 0
+          ? el("div", { className: "stats-prop-unknown", style: "width:" + ((unknownCacheTok / tokDenom) * 100).toFixed(1) + "%" })
+          : null,
         el("div", { className: "stats-prop-output", style: "width:" + ((compTok / tokDenom) * 100).toFixed(1) + "%" }),
       ]);
 
       const hitCls = hitRate == null ? "" : (hitRate >= 0.8 ? " is-ok" : (hitRate >= 0.5 ? " is-warn" : " is-err"));
-      const knownPrompt = numOr(sum.known_cache_prompt_tokens, 0);
       const hitSub = hitRate != null
-        ? fmtTokCompact(cachedTok) + " cached · " + fmtTokCompact(uncachedTok) + " uncached" + (knownPrompt < promptTok ? " (partial)" : "")
-        : "No cache usage reported in window";
+        ? fmtTokCompact(cachedTok) + " cached · " + fmtTokCompact(uncachedTok) + " uncached" + (unknownCacheTok > 0 ? " · " + fmtTokCompact(unknownCacheTok) + " ?" : "")
+        : (unknownCacheTok > 0 ? fmtTokCompact(unknownCacheTok) + " prompt (cache unreported)" : "No cache usage reported in window");
 
       const clusterTotalWh = Number.isFinite(sum.cluster_total_wh) ? sum.cluster_total_wh : null;
       const clusterActiveWh = Number.isFinite(sum.cluster_active_wh) ? sum.cluster_active_wh : null;
@@ -3510,7 +3664,9 @@
           el("div", { className: "stats-kpi-val", textContent: fmtTokCompact(totalTok) }),
           el("div", {
             className: "stats-kpi-sub",
-            textContent: fmtTokCompact(promptTok) + " in (" + fmtTokCompact(uncachedTok) + " uncached) · " + fmtTokCompact(compTok) + " out",
+            textContent: fmtTokCompact(promptTok) + " in (" + fmtTokCompact(uncachedTok) + " uncached"
+              + (unknownCacheTok > 0 ? ", " + fmtTokCompact(unknownCacheTok) + " ?" : "")
+              + ") · " + fmtTokCompact(compTok) + " out",
           }),
           tokBar,
         ]),
@@ -3609,6 +3765,7 @@
     const mutedC = styles.getPropertyValue("--muted").trim() || "#929c96";
     const cCached = "#00c8ff";
     const cUncached = "#ffbe28";
+    const cUnknown = "#64748b";
     const cOut = "#00e178";
     const cPwr = "#c77dff";
 
@@ -3634,7 +3791,7 @@
     let maxTok = 1;
     let maxPwr = 0;
     for (const b of series) {
-      const tot = numOr(b.cached_tokens, 0) + numOr(b.uncached_tokens, 0) + numOr(b.completion_tokens, 0);
+      const tot = numOr(b.cached_tokens, 0) + numOr(b.uncached_tokens, 0) + numOr(b.unknown_cache_tokens, 0) + numOr(b.completion_tokens, 0);
       if (tot > maxTok) maxTok = tot;
       const pv = isFiltered ? b.attributed_active_wh : b.avg_watts;
       if (pv != null && Number.isFinite(pv) && pv > maxPwr) maxPwr = pv;
@@ -3667,6 +3824,7 @@
       const x = padL + i * step + (step - barW) / 2;
       const cached = numOr(b.cached_tokens, 0);
       const uncached = numOr(b.uncached_tokens, 0);
+      const unk = numOr(b.unknown_cache_tokens, 0);
       const out = numOr(b.completion_tokens, 0);
       let yBottom = padT + plotH;
 
@@ -3680,6 +3838,7 @@
       };
       drawSeg(cached, cCached);
       drawSeg(uncached, cUncached);
+      drawSeg(unk, cUnknown);
       drawSeg(out, cOut);
     }
 
@@ -4047,6 +4206,7 @@
         showKeyDrawer(false);
         pollRequests();
         pollDisplay();
+        if (activeTab === "stats") pollStatsHistory(true);
       });
     }
 
@@ -4061,6 +4221,7 @@
         showKeyDrawer(false);
         pollRequests();
         pollDisplay();
+        if (activeTab === "stats") pollStatsHistory(true);
       });
     }
 
@@ -4109,7 +4270,7 @@
     if (swSel) {
       swSel.addEventListener("change", () => {
         statsFilter.swarm = swSel.value;
-        if (!statsFilter.swarm) statsFilter.member = "";
+        statsFilter.member = "";
         pollStatsHistory(true);
       });
     }

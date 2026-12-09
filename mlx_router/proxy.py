@@ -482,6 +482,18 @@ class Handler(BaseHTTPRequestHandler):
             return self.health()
         if path == "/stats.json":
             return self.reply(200, json_bytes(self._router().stats()), "application/json")
+        if path == "/stats/history.json":
+            if not self.feed_caller():
+                return self.reply(
+                    401,
+                    b'{"error":"/stats/history.json needs the router API key (Authorization: Bearer or x-api-key)"}',
+                    "application/json",
+                )
+            return self.reply(
+                503,
+                b'{"error":"stats store unavailable"}',
+                "application/json",
+            )
         if path == "/requests.json":
             if not self.feed_caller():
                 return self.reply(

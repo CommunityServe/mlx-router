@@ -47,7 +47,7 @@ impl Default for StatsConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            db_path: None,
+            db_path: Some("~/.mlx-router/stats.db".to_string()),
             electricity_usd_per_kwh: 0.15,
         }
     }

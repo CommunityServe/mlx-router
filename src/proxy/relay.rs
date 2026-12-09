@@ -116,6 +116,7 @@ pub struct UsageTail {
     sse_line_overflow: bool,
     stream_input_tokens: Option<u64>,
     stream_cached_tokens: Option<u64>,
+    stream_cache_creation_tokens: Option<u64>,
     stream_output_tokens: Option<u64>,
     stream_model: Option<String>,
     stream_refused: bool,
@@ -190,6 +191,7 @@ impl UsageTail {
             sse_line_overflow: false,
             stream_input_tokens: None,
             stream_cached_tokens: None,
+            stream_cache_creation_tokens: None,
             stream_output_tokens: None,
             stream_model: None,
             stream_refused: false,
@@ -271,6 +273,9 @@ impl UsageTail {
             if let Some(v) = u.get("cache_read_input_tokens").and_then(|v| v.as_u64()) {
                 self.stream_cached_tokens = Some(v);
             }
+            if let Some(v) = u.get("cache_creation_input_tokens").and_then(|v| v.as_u64()) {
+                self.stream_cache_creation_tokens = Some(v);
+            }
             if let Some(v) = u.get("output_tokens").and_then(|v| v.as_u64()) {
                 self.stream_output_tokens = Some(v);
             }
@@ -290,9 +295,17 @@ impl UsageTail {
                         .and_then(|d| d.as_object())
                         .and_then(|d| d.get("cached_tokens"))
                 })
+                .or_else(|| {
+                    u.get("input_tokens_details")
+                        .and_then(|d| d.as_object())
+                        .and_then(|d| d.get("cached_tokens"))
+                })
                 .and_then(|v| v.as_u64())
             {
                 self.stream_cached_tokens = Some(v);
+            }
+            if let Some(v) = u.get("cache_creation_input_tokens").and_then(|v| v.as_u64()) {
+                self.stream_cache_creation_tokens = Some(v);
             }
             if let Some(v) = u
                 .get("output_tokens")
@@ -353,6 +366,7 @@ impl UsageTail {
         // Also inspect any trailing unterminated SSE line.
         let mut input = self.stream_input_tokens;
         let mut cached = self.stream_cached_tokens;
+        let mut cache_creation = self.stream_cache_creation_tokens;
         let mut output = self.stream_output_tokens;
         if !self.sse_line_overflow && !self.sse_line_buf.is_empty() {
             let mut probe = Self {
@@ -362,6 +376,7 @@ impl UsageTail {
                 sse_line_overflow: false,
                 stream_input_tokens: input,
                 stream_cached_tokens: cached,
+                stream_cache_creation_tokens: cache_creation,
                 stream_output_tokens: output,
                 stream_model: self.stream_model.clone(),
                 stream_refused: self.stream_refused,
@@ -371,10 +386,11 @@ impl UsageTail {
             probe.inspect_sse_line(&self.sse_line_buf);
             input = probe.stream_input_tokens;
             cached = probe.stream_cached_tokens;
+            cache_creation = probe.stream_cache_creation_tokens;
             output = probe.stream_output_tokens;
         }
 
-        if input.is_none() && cached.is_none() && output.is_none() {
+        if input.is_none() && cached.is_none() && cache_creation.is_none() && output.is_none() {
             return base;
         }
 
@@ -392,10 +408,20 @@ impl UsageTail {
             .and_then(|d| d.as_object())
             .and_then(|d| d.get("cached_tokens"))
             .is_some()
+            || merged
+                .get("input_tokens_details")
+                .and_then(|d| d.as_object())
+                .and_then(|d| d.get("cached_tokens"))
+            .is_some()
             || merged.contains_key("cache_read_input_tokens");
         if !has_cached {
             if let Some(v) = cached {
                 merged.insert("cache_read_input_tokens".to_string(), Value::from(v));
+            }
+        }
+        if !merged.contains_key("cache_creation_input_tokens") {
+            if let Some(v) = cache_creation {
+                merged.insert("cache_creation_input_tokens".to_string(), Value::from(v));
             }
         }
         if !merged.contains_key("completion_tokens") && !merged.contains_key("output_tokens") {
@@ -505,6 +531,11 @@ pub fn extract_usage_counts(usage: Option<&Value>) -> (Option<u64>, Option<u64>,
         .get("prompt_tokens_details")
         .and_then(|d| d.as_object())
         .and_then(|d| d.get("cached_tokens"))
+        .or_else(|| {
+            u.get("input_tokens_details")
+                .and_then(|d| d.as_object())
+                .and_then(|d| d.get("cached_tokens"))
+        })
         .or_else(|| u.get("cache_read_input_tokens"))
         .and_then(|v| v.as_u64());
     let completion_tokens = u
@@ -512,6 +543,50 @@ pub fn extract_usage_counts(usage: Option<&Value>) -> (Option<u64>, Option<u64>,
         .or_else(|| u.get("output_tokens"))
         .and_then(|v| v.as_u64());
     (prompt_tokens, cached_tokens, completion_tokens)
+}
+
+/// Extract normalized `(total_prompt_tokens, cached_tokens, completion_tokens)` for analytics.
+/// For Anthropic `/v1/messages` usage objects (`input_tokens` without `prompt_tokens`, paired with
+/// `cache_read_input_tokens` and/or `cache_creation_input_tokens`), Anthropic reports `input_tokens`
+/// excluding cache read and cache creation tokens, so we sum all three into `total_prompt_tokens`.
+pub fn extract_normalized_usage_counts(
+    path: &str,
+    usage: Option<&Value>,
+) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let Some(Value::Object(u)) = usage else {
+        return (None, None, None);
+    };
+    let (raw_pt, ct, ctok) = extract_usage_counts(usage);
+    let is_anthropic_shape = !u.contains_key("prompt_tokens")
+        && !u.contains_key("input_tokens_details")
+        && (u.contains_key("cache_read_input_tokens")
+            || u.contains_key("cache_creation_input_tokens")
+            || path == "/v1/messages");
+    if is_anthropic_shape {
+        let input = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let cache_read = u
+            .get("cache_read_input_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let cache_create = u
+            .get("cache_creation_input_tokens")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let has_any_prompt = u.get("input_tokens").and_then(|v| v.as_u64()).is_some()
+            || u.get("cache_read_input_tokens")
+                .and_then(|v| v.as_u64())
+                .is_some()
+            || u.get("cache_creation_input_tokens")
+                .and_then(|v| v.as_u64())
+                .is_some();
+        let total_pt = if has_any_prompt {
+            Some(input.saturating_add(cache_read).saturating_add(cache_create))
+        } else {
+            raw_pt
+        };
+        return (total_pt, ct, ctok);
+    }
+    (raw_pt, ct, ctok)
 }
 
 /// Non-blocking socket peek to detect client disconnect / EOF / RST while held.
