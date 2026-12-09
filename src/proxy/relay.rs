@@ -110,6 +110,63 @@ pub struct UsageTail {
     stream_cached_tokens: Option<u64>,
     stream_output_tokens: Option<u64>,
     stream_refused: bool,
+    first_token_seen: bool,
+}
+
+fn non_empty_str(obj: &Map<String, Value>, key: &str) -> bool {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty())
+}
+
+fn sse_has_token_delta(obj: &Map<String, Value>) -> bool {
+    if let Some(ev_type) = obj.get("type").and_then(Value::as_str) {
+        if ev_type == "content_block_delta" {
+            if let Some(delta) = obj.get("delta").and_then(Value::as_object) {
+                if non_empty_str(delta, "text")
+                    || non_empty_str(delta, "thinking")
+                    || non_empty_str(delta, "partial_json")
+                {
+                    return true;
+                }
+            }
+        } else if matches!(
+            ev_type,
+            "response.output_text.delta"
+                | "response.reasoning_text.delta"
+                | "response.reasoning_summary_text.delta"
+                | "response.function_call_arguments.delta"
+        ) && non_empty_str(obj, "delta")
+        {
+            return true;
+        }
+    }
+    if let Some(choices) = obj.get("choices").and_then(Value::as_array) {
+        for choice in choices {
+            let Some(c) = choice.as_object() else {
+                continue;
+            };
+            if non_empty_str(c, "text") {
+                return true;
+            }
+            if let Some(delta) = c.get("delta").and_then(Value::as_object) {
+                if non_empty_str(delta, "content")
+                    || non_empty_str(delta, "reasoning_content")
+                    || non_empty_str(delta, "reasoning")
+                {
+                    return true;
+                }
+                if delta
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 impl UsageTail {
@@ -123,7 +180,22 @@ impl UsageTail {
             stream_cached_tokens: None,
             stream_output_tokens: None,
             stream_refused: false,
+            first_token_seen: false,
         }
+    }
+
+    pub fn has_first_token(&self) -> bool {
+        self.first_token_seen
+    }
+
+    pub fn flush_sse_line(&mut self) {
+        if self.is_stream && !self.sse_line_overflow && !self.sse_line_buf.is_empty() {
+            let line = std::mem::take(&mut self.sse_line_buf);
+            self.inspect_sse_line(&line);
+        } else {
+            self.sse_line_buf.clear();
+        }
+        self.sse_line_overflow = false;
     }
 
     fn inspect_sse_line(&mut self, line: &[u8]) {
@@ -141,13 +213,21 @@ impl UsageTail {
         if !self.stream_refused && is_memory_refusal(trimmed, true) {
             self.stream_refused = true;
         }
-        // Quick byte prefilter so we only JSON-parse SSE lines mentioning usage.
-        if !payload.contains("\"usage\"") {
+        // Only JSON-parse SSE lines before the first token is seen or when usage is present.
+        let need_token = !self.first_token_seen;
+        let has_usage = payload.contains("\"usage\"");
+        if !need_token && !has_usage {
             return;
         }
         let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(payload) else {
             return;
         };
+        if need_token && sse_has_token_delta(&obj) {
+            self.first_token_seen = true;
+        }
+        if !has_usage {
+            return;
+        }
         if let Some(u) = obj
             .get("message")
             .and_then(|m| m.as_object())
@@ -250,6 +330,7 @@ impl UsageTail {
                 stream_cached_tokens: cached,
                 stream_output_tokens: output,
                 stream_refused: self.stream_refused,
+                first_token_seen: self.first_token_seen,
             };
             probe.inspect_sse_line(&self.sse_line_buf);
             input = probe.stream_input_tokens;
@@ -485,6 +566,7 @@ pub type RelayFinalizeFn =
 #[derive(Debug, Clone)]
 pub struct RelayOutcome {
     pub ttfb_ms: Option<f64>,
+    pub ttft_ms: Option<f64>,
     pub duration_ms: f64,
     pub bytes_out: u64,
     pub was_cut: bool,
@@ -606,6 +688,7 @@ pub fn start_streaming_relay(
         }
         let outcome = RelayOutcome {
             ttfb_ms: Some((router.now() - t0) * 1000.0),
+            ttft_ms: None,
             duration_ms: (router.now() - t0) * 1000.0,
             bytes_out: 0,
             was_cut: false,
@@ -631,6 +714,7 @@ pub fn start_streaming_relay(
     tokio::spawn(async move {
         let mut tail = UsageTail::new(is_stream);
         let mut ttfb_ms: Option<f64> = None;
+        let mut ttft_ms: Option<f64> = None;
         let mut bytes_from_upstream: u64 = 0;
         let mut was_cut = false;
         let mut client_gone = false;
@@ -659,6 +743,9 @@ pub fn start_streaming_relay(
                                 ttfb_ms = Some((router.now() - t0) * 1000.0);
                             }
                             tail.feed(data);
+                            if is_stream && ttft_ms.is_none() && tail.has_first_token() {
+                                ttft_ms = Some((router.now() - t0) * 1000.0);
+                            }
                             enum SendOutcome {
                                 Sent,
                                 Cancelled,
@@ -721,6 +808,12 @@ pub fn start_streaming_relay(
                             break;
                         }
                     }
+                    if is_stream && ttft_ms.is_none() {
+                        tail.flush_sse_line();
+                        if tail.has_first_token() {
+                            ttft_ms = Some((router.now() - t0) * 1000.0);
+                        }
+                    }
                     if ttfb_ms.is_none() {
                         ttfb_ms = Some((router.now() - t0) * 1000.0);
                     }
@@ -745,6 +838,7 @@ pub fn start_streaming_relay(
         let dur_ms = (router.now() - t0) * 1000.0;
         on_finish(RelayOutcome {
             ttfb_ms,
+            ttft_ms,
             duration_ms: dur_ms,
             bytes_out,
             was_cut,
@@ -776,7 +870,9 @@ pub fn build_log_entry(
     ts_start: f64,
     ts_end: f64,
     ttfb_ms: Option<f64>,
+    ttft_ms: Option<f64>,
     dur_ms: f64,
+    total_ms: f64,
     status: Option<u16>,
     is_error: bool,
     cut: bool,
@@ -806,7 +902,9 @@ pub fn build_log_entry(
     map.insert("ts_start".into(), Value::from(ts_start));
     map.insert("ts_end".into(), Value::from(ts_end));
     map.insert("ttfb_ms".into(), ttfb_ms.map(Value::from).unwrap_or(Value::Null));
+    map.insert("ttft_ms".into(), ttft_ms.map(Value::from).unwrap_or(Value::Null));
     map.insert("dur_ms".into(), Value::from(dur_ms));
+    map.insert("total_ms".into(), Value::from(total_ms));
     map.insert("status".into(), status.map(Value::from).unwrap_or(Value::Null));
     map.insert("error".into(), Value::from(is_error));
     map.insert("cut".into(), Value::from(cut));

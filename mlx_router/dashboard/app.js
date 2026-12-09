@@ -297,22 +297,32 @@
 
   function computeRequestSpeeds(r) {
     const prompt = Number.isFinite(r.prompt_tokens) ? r.prompt_tokens : 0;
-    const cached = Number.isFinite(r.cached_tokens) ? Math.min(r.cached_tokens, prompt) : 0;
+    const cachedKnown = Number.isFinite(r.cached_tokens);
+    const cached = cachedKnown ? Math.min(Math.max(0, r.cached_tokens), prompt) : 0;
     const comp = Number.isFinite(r.completion_tokens) ? r.completion_tokens : 0;
-    const uncached = Math.max(0, prompt - cached);
+    const uncached = cachedKnown ? Math.max(0, prompt - cached) : prompt;
+    const ttftMs = Number.isFinite(r.ttft_ms) ? r.ttft_ms : null;
     const ttfbMs = Number.isFinite(r.ttfb_ms) ? r.ttfb_ms : null;
     const durMs = Number.isFinite(r.dur_ms) ? r.dur_ms : null;
-    const prefillTps = (uncached > 0 && ttfbMs != null && ttfbMs >= 5)
-      ? (uncached / (ttfbMs / 1000))
+    const heldMs = Number.isFinite(r.held_ms) && r.held_ms > 0 ? r.held_ms : 0;
+    const totalMs = Number.isFinite(r.total_ms)
+      ? r.total_ms
+      : (durMs != null ? durMs + heldMs : (heldMs > 0 ? heldMs : null));
+    const prefillTps = (cachedKnown && uncached > 0 && ttftMs != null && ttftMs >= 5)
+      ? (uncached / (ttftMs / 1000))
       : null;
-    const decMs = (durMs != null && ttfbMs != null)
-      ? Math.max(0, durMs - ttfbMs)
-      : durMs;
+    const decMs = (durMs != null && ttftMs != null && durMs >= ttftMs)
+      ? (durMs - ttftMs)
+      : null;
     const decodeTps = (comp >= 2 && decMs != null && decMs >= 10)
-      ? (comp / (decMs / 1000))
+      ? ((comp - 1) / (decMs / 1000))
       : null;
-    const cachePct = prompt > 0 ? Math.round((cached / prompt) * 100) : null;
-    return { prompt, cached, comp, uncached, ttfbMs, durMs, prefillTps, decodeTps, cachePct };
+    const cachePct = (cachedKnown && prompt > 0) ? Math.round((cached / prompt) * 100) : null;
+    return {
+      prompt, cached, cachedKnown, comp, uncached,
+      ttftMs, ttfbMs, durMs, heldMs, totalMs,
+      prefillTps, decodeTps, cachePct,
+    };
   }
 
   function buildTraceMetaGrid(r, sp) {
@@ -328,11 +338,12 @@
     };
     const ts = r.ts_end || r.ts_start;
     if (ts != null) add("Time", fmtTime(ts));
-    if (sp.durMs != null || sp.ttfbMs != null) {
+    if (sp.totalMs != null || sp.ttftMs != null || sp.ttfbMs != null) {
       const parts = [];
-      if (sp.durMs != null) parts.push(fmtMs(sp.durMs));
-      if (sp.ttfbMs != null) parts.push("TTFT " + fmtMs(sp.ttfbMs));
-      if (r.held_ms > 0) parts.push("held " + fmtMs(r.held_ms));
+      if (sp.totalMs != null) parts.push(fmtMs(sp.totalMs));
+      if (sp.ttftMs != null) parts.push("TTFT " + fmtMs(sp.ttftMs));
+      else if (sp.ttfbMs != null) parts.push("TTFB " + fmtMs(sp.ttfbMs));
+      if (sp.heldMs > 0) parts.push("held " + fmtMs(sp.heldMs));
       add("Timing", parts.join(" · "));
     }
     if (sp.decodeTps != null || sp.prefillTps != null) {
@@ -2124,7 +2135,7 @@
       const isAnth = pathStr.indexOf("messages") !== -1;
       const client = [r.ua, r.client].filter(Boolean)[0] || "client";
       const pct = Math.min(92, 18 + Math.round((r.age_s || 0) * 8));
-      const sizeTxt = r.bytes_in > 0 ? fmtBytes(r.bytes_in) : "";
+      const sizeTxt = Number.isFinite(r.bytes_in) && r.bytes_in > 0 ? fmtBytes(r.bytes_in) : "";
       rows.push(
         el("div", { className: "trace-row is-live" }, [
           el("div", { className: "trace-line" }, [
@@ -2165,13 +2176,15 @@
         r.group || "",
         r.status || "",
         r.error ? 1 : 0,
-        r.prompt_tokens || 0,
-        r.cached_tokens || 0,
-        r.completion_tokens || 0,
+        r.prompt_tokens == null ? "" : r.prompt_tokens,
+        r.cached_tokens == null ? "" : r.cached_tokens,
+        r.completion_tokens == null ? "" : r.completion_tokens,
         r.bytes_in || 0,
         r.bytes_out || 0,
-        r.ttfb_ms || "",
-        r.dur_ms || "",
+        r.ttfb_ms == null ? "" : r.ttfb_ms,
+        r.ttft_ms == null ? "" : r.ttft_ms,
+        r.dur_ms == null ? "" : r.dur_ms,
+        r.total_ms == null ? "" : r.total_ms,
         r.held_ms || 0,
         r.mode || "",
         r.N || "",
@@ -2212,7 +2225,12 @@
         ? (fmtTokCompact(sp.prompt) + " → " + fmtTokCompact(sp.comp))
         : (hasBytes ? fmtBytes(r.bytes_in || r.bytes_out || 0) : "0 → 0");
       const tokTitle = hasTokens
-        ? ("prompt " + sp.prompt + " (cached " + sp.cached + ") → out " + sp.comp + (hasBytes ? " · " + fmtBytes(r.bytes_in || 0) + " in / " + fmtBytes(r.bytes_out || 0) + " out" : ""))
+        ? (
+          "prompt " + sp.prompt +
+          (sp.cachedKnown ? " (cached " + sp.cached + ")" : "") +
+          " → out " + sp.comp +
+          (hasBytes ? " · " + fmtBytes(r.bytes_in || 0) + " in / " + fmtBytes(r.bytes_out || 0) + " out" : "")
+        )
         : (hasBytes ? (fmtBytes(r.bytes_in || 0) + " in / " + fmtBytes(r.bytes_out || 0) + " out") : "");
 
       let speedTxt = "";
@@ -2226,17 +2244,21 @@
         speedTxt = fmtRateCompact(sp.prefillTps) + " p/s";
         speedCls += " is-pre";
         speedTitle = "Prefill " + fmtRate(sp.prefillTps, "t/s");
-      } else if (badges.length && sp.durMs != null) {
-        speedTxt = fmtMs(sp.durMs);
-        speedTitle = "Duration " + fmtMs(sp.durMs);
+      } else if (badges.length && sp.totalMs != null) {
+        speedTxt = fmtMs(sp.totalMs);
+        speedTitle = "Total " + fmtMs(sp.totalMs) + (sp.heldMs > 0 ? " · Held " + fmtMs(sp.heldMs) : "");
       }
 
-      const latTxt = sp.durMs != null ? fmtMs(sp.durMs) : fmtMs(sp.ttfbMs);
+      const latTxt = sp.totalMs != null ? fmtMs(sp.totalMs) : fmtMs(sp.ttfbMs);
       const latTitle = [
-        sp.durMs != null ? "Total " + fmtMs(sp.durMs) : null,
-        sp.ttfbMs != null ? "TTFT " + fmtMs(sp.ttfbMs) : null,
+        sp.totalMs != null ? "Total " + fmtMs(sp.totalMs) : null,
+        sp.heldMs > 0 ? "Held " + fmtMs(sp.heldMs) : null,
+        sp.ttftMs != null ? "TTFT " + fmtMs(sp.ttftMs) : (sp.ttfbMs != null ? "TTFB " + fmtMs(sp.ttfbMs) : null),
       ].filter(Boolean).join(" · ");
       const ts = r.ts_end || r.ts_start;
+      const barTitle = sp.cachedKnown
+        ? ("cached " + sp.cached + " · new " + sp.uncached + " · out " + sp.comp)
+        : ("prompt " + sp.prompt + " · out " + sp.comp);
 
       const line = el("div", { className: "trace-line" }, [
         el("span", { className: "trace-time", title: fmtTime(ts), textContent: fmtClock(ts) }),
@@ -2244,7 +2266,7 @@
         el("span", { className: "trace-proto", title: (r.method || "POST") + " " + pathStr, textContent: isAnth ? "A" : "◎" }),
         el("span", { className: "trace-client", title: client, textContent: client }),
         sessionChip(r.key),
-        el("div", { className: "trace-bar", title: "cached " + sp.cached + " · new " + sp.uncached + " · out " + sp.comp }, [
+        el("div", { className: "trace-bar", title: barTitle }, [
           wHit > 0.5 ? el("div", { className: "tb-hit", style: "width:" + wHit.toFixed(1) + "%" }) : null,
           wPre > 0.5 ? el("div", { className: "tb-pre", style: "width:" + wPre.toFixed(1) + "%" }) : null,
           wDec > 0.5 ? el("div", { className: "tb-dec", style: "width:" + wDec.toFixed(1) + "%" }) : null,
@@ -2584,6 +2606,7 @@
       }
       for (const r of recent) {
         const bad = Boolean(r.error || r.status == null || r.status >= 400);
+        const sp = computeRequestSpeeds(r);
         rows.push(
           el("tr", { className: bad ? "bad" : "" }, [
             el("td", { textContent: fmtTime(r.ts_start) }),
@@ -2592,7 +2615,7 @@
             el("td", { className: "st", textContent: r.status == null ? "none" : String(r.status) }),
             el("td", { textContent: fmtTok(r.prompt_tokens, r.cached_tokens, r.completion_tokens) }),
             el("td", { textContent: fmtMs(r.ttfb_ms) }),
-            el("td", { textContent: fmtMs(r.dur_ms) }),
+            el("td", { textContent: fmtMs(sp.totalMs) }),
             el("td", { className: "sans", textContent: [r.client, r.ua].filter(Boolean).join(" ") || "—" }),
             el("td", { textContent: r.key || "—" }),
             el("td", { className: "sans", textContent: routerNotes(r) }),

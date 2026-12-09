@@ -486,10 +486,12 @@ async function fakeFetch(url, opts) {
       async json() {
         return {
           now: 1000.0, seeded: 1,
-          inflight: [{ id: "live-1", ts_start: 999, age_s: 1.0, method: "POST", path: "/v1/chat/completions", group: "S1", client: "127.0.0.1", ua: "<img src=x onerror=alert(1)>", key: "abc", prompt_tail: "<script>alert(1)</script> hello" }],
+          inflight: [{ id: "live-1", ts_start: 999, age_s: 1.0, method: "POST", path: "/v1/chat/completions", bytes_in: 8192, group: "S1", client: "127.0.0.1", ua: "<img src=x onerror=alert(1)>", key: "abc", prompt_tail: "<script>alert(1)</script> hello" }],
           recent: [
-            { id: "done-1", ts_start: 990, ts_end: 990.12, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 15, dur_ms: 120, prompt_tokens: 10, cached_tokens: 4, completion_tokens: 8, bytes_in: 4096, bytes_out: 1024, mode: "tp4", N: 4, client: "127.0.0.1", ua: "curl", key: "abc", prompt_tail: "tail text 1" },
-            { id: "err-503", ts_start: 985, ts_end: 985.003, status: 503, error: true, method: "POST", path: "/v1/chat/completions", group: null, ttfb_ms: null, dur_ms: 3.0, bytes_in: 65536, bytes_out: 32, reason: "no backend reachable", client: "127.0.0.1", ua: "omp/19.4.9", key: "def" },
+            { id: "done-1", ts_start: 990, ts_end: 990.12, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 15, ttft_ms: 20, dur_ms: 120, total_ms: 120, prompt_tokens: 10, cached_tokens: 4, completion_tokens: 8, bytes_in: 4096, bytes_out: 1024, mode: "tp4", N: 4, client: "127.0.0.1", ua: "curl", key: "abc", prompt_tail: "tail text 1" },
+            { id: "err-503", ts_start: 985, ts_end: 985.003, status: 503, error: true, method: "POST", path: "/v1/chat/completions", group: null, ttfb_ms: null, ttft_ms: null, dur_ms: 3.0, total_ms: 3.0, bytes_in: 65536, bytes_out: 32, reason: "no backend reachable", client: "127.0.0.1", ua: "omp/19.4.9", key: "def" },
+            { id: "buf-json", ts_start: 970, ts_end: 980, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 10000, ttft_ms: null, dur_ms: 10000, total_ms: 10000, prompt_tokens: 100, cached_tokens: null, completion_tokens: 50, bytes_in: 2048, bytes_out: 512, client: "127.0.0.1", ua: "curl" },
+            { id: "held-1", ts_start: 900, ts_end: 961, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 100, ttft_ms: 120, dur_ms: 1000, held_ms: 60000, prompt_tokens: 100, cached_tokens: null, completion_tokens: 11, bytes_in: 1024, bytes_out: 256, client: "127.0.0.1", ua: "curl" },
           ],
           direct: {
             S1: {
@@ -1110,18 +1112,38 @@ sandbox.window.document = sandbox.document;
   assert.strictEqual(byId.get("overview-cluster-body").querySelectorAll(".tp-seg-btn").length, 0, "disabled switcher must not render interactive mode buttons");
   assert(byId.get("overview-cluster-body").querySelector(".tp-rocker"), "disabled switcher must render read-only rocker fallback");
 
-  // 8) Overview Live & Recent Requests rows show time, size on 0-token errors, decode/prefill speed, and expandable meta drawer.
+  // 8) Overview Live & Recent Requests rows show time, live bytes_in, honest TTFT/TTFB, admission-inclusive duration, and unknown-cache handling.
   const reqStream = byId.get("overview-req-stream");
+  const liveRow = reqStream.querySelector(".is-live");
+  assert(liveRow && liveRow.querySelector(".trace-toks").textContent === "8.0 KB", "live inflight row must display bytes_in size, got: " + (liveRow && liveRow.querySelector(".trace-toks").textContent));
   const detNodes = reqStream.querySelectorAll("details.trace-details");
-  assert(detNodes.length >= 2, "expected every completed row (including 503 without prompt_tail) to be expandable, got " + detNodes.length);
+  assert(detNodes.length >= 4, "expected all 4 completed rows to be expandable, got " + detNodes.length);
   const doneRow = detNodes[0];
   assert(doneRow.querySelector(".trace-time").textContent.includes(":"), "expected HH:MM:SS clock in trace-time");
-  assert(doneRow.querySelector(".trace-speed").textContent.includes("t/s"), "expected decode tok/s in collapsed row, got: " + doneRow.querySelector(".trace-speed").textContent);
+  assert(doneRow.querySelector(".trace-speed").textContent.includes("t/s"), "expected decode tok/s in collapsed streaming row, got: " + doneRow.querySelector(".trace-speed").textContent);
   const doneMeta = doneRow.querySelector(".trace-meta-grid").textContent;
-  assert(doneMeta.includes("TTFT 15ms") && doneMeta.includes("4.0 KB in / 1.0 KB out") && doneMeta.includes("pre "), "expected timing, size, and prefill speed in expanded meta drawer, got: " + doneMeta);
+  assert(doneMeta.includes("TTFT 20ms") && doneMeta.includes("4.0 KB in / 1.0 KB out") && doneMeta.includes("pre ") && doneMeta.includes("40% cached"), "expected timing, size, cache%, and prefill speed in expanded meta drawer, got: " + doneMeta);
   const errRow = detNodes[1];
   assert.strictEqual(errRow.querySelector(".trace-toks").textContent, "64.0 KB", "expected byte size fallback on 0-token 503 row, got: " + errRow.querySelector(".trace-toks").textContent);
   assert(errRow.querySelector(".trace-meta-grid").textContent.includes("no backend reachable"), "expected failure reason in expanded 503 drawer");
+
+  // Buffered JSON row (ttft_ms: null, ttfb_ms: 10000, cached_tokens: null): must NOT invent TTFT, prefill/decode speeds, or 0% cached.
+  const bufRow = detNodes[2];
+  assert.strictEqual(bufRow.querySelector(".trace-speed").textContent, "", "buffered JSON without ttft_ms must not fabricate tok/s, got: " + bufRow.querySelector(".trace-speed").textContent);
+  const bufMeta = bufRow.querySelector(".trace-meta-grid").textContent;
+  assert(bufMeta.includes("TTFB 10.00s") && !bufMeta.includes("TTFT"), "buffered JSON must label ttfb_ms as TTFB, not TTFT, got: " + bufMeta);
+  assert(!bufMeta.includes("0% cached"), "unknown cached_tokens=null must not render 0% cached, got: " + bufMeta);
+  assert(!bufMeta.includes("Speed"), "buffered JSON without ttft_ms must omit Speed row, got: " + bufMeta);
+
+  // Held row (dur_ms: 1000, held_ms: 60000, ttft_ms: 120, cached_tokens: null): total duration includes admission wait (61.00s), decode speed still works, prefill & 0% cached omitted.
+  const heldRow = detNodes[3];
+  const heldLat = heldRow.querySelector(".trace-lat");
+  assert.strictEqual(heldLat.textContent, "61.00s", "held row latency must include admission held_ms (61.00s), got: " + heldLat.textContent);
+  const heldTitle = heldLat.getAttribute("title") || "";
+  assert(heldTitle.includes("Total 61.00s") && heldTitle.includes("Held 60.00s") && heldTitle.includes("TTFT 120ms"), "held row tooltip must report Total, Held, and TTFT, got: " + heldTitle);
+  assert(heldRow.querySelector(".trace-speed").textContent.includes("t/s"), "held streaming row must still compute decode tok/s from post-hold dur_ms - ttft_ms");
+  const heldMeta = heldRow.querySelector(".trace-meta-grid").textContent;
+  assert(heldMeta.includes("61.00s") && heldMeta.includes("held 60.00s") && !heldMeta.includes("0% cached") && !heldMeta.includes("pre "), "held row meta must include 61.00s total and omit 0% cached & prefill when cached_tokens is null, got: " + heldMeta);
 
   // 9) Failed Last KV transfer (e.g. mixed_build, 0 B) must NOT draw cyan RDMA edge or 3-part transfer bar.
   clusterPayload.rdma_pairs = [["S1", "S2"], ["S2", "S4"], ["S1", "S3"], ["S3", "S4"]];
