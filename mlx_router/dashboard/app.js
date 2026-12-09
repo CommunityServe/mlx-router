@@ -3426,7 +3426,15 @@
     }
   }
 
-  const MISSING_MODEL_OPTION = "__mlx_missing_model__";
+  function encodeModelOption(model) {
+    return model == null ? "missing" : "val:" + String(model);
+  }
+  function decodeModelOption(raw) {
+    if (!raw) return { model: "", modelMissing: false };
+    if (raw === "missing") return { model: "", modelMissing: true };
+    if (raw.startsWith("val:")) return { model: raw.slice(4), modelMissing: false };
+    return { model: raw, modelMissing: false };
+  }
 
   function clearStatsFilters() {
     statsFilter.model = "";
@@ -3504,7 +3512,7 @@
     }
   }
 
-  function populateStatsSelect(selEl, allLabel, items, currentValue) {
+  function populateStatsSelect(selEl, allLabel, items, currentValue, currentLabel) {
     if (!selEl) return;
     const opts = [el("option", { value: "", textContent: allLabel })];
     let found = currentValue === "";
@@ -3515,7 +3523,7 @@
       opts.push(el("option", { value: val, textContent: lbl }));
     }
     if (!found && currentValue) {
-      opts.push(el("option", { value: currentValue, textContent: currentValue }));
+      opts.push(el("option", { value: currentValue, textContent: currentLabel || currentValue }));
     }
     selEl.replaceChildren(...opts);
     selEl.value = currentValue;
@@ -3536,13 +3544,20 @@
     }
 
     const modelOpts = (Array.isArray(opts.models) ? opts.models : []).map((m) => (
-      m == null ? { value: MISSING_MODEL_OPTION, label: "(unrecorded)" } : { value: String(m), label: String(m) }
+      m == null
+        ? { value: encodeModelOption(null), label: "(unrecorded)" }
+        : { value: encodeModelOption(m), label: String(m) }
     ));
+    const curModelVal = statsFilter.modelMissing
+      ? encodeModelOption(null)
+      : (statsFilter.model ? encodeModelOption(statsFilter.model) : "");
+    const curModelLbl = statsFilter.modelMissing ? "(unrecorded)" : statsFilter.model;
     populateStatsSelect(
       document.getElementById("stats-filter-model"),
       "All models",
       modelOpts,
-      statsFilter.modelMissing ? MISSING_MODEL_OPTION : statsFilter.model
+      curModelVal,
+      curModelLbl
     );
     populateStatsSelect(
       document.getElementById("stats-filter-swarm"),
@@ -4286,13 +4301,9 @@
     const mdlSel = document.getElementById("stats-filter-model");
     if (mdlSel) {
       mdlSel.addEventListener("change", () => {
-        if (mdlSel.value === MISSING_MODEL_OPTION) {
-          statsFilter.model = "";
-          statsFilter.modelMissing = true;
-        } else {
-          statsFilter.model = mdlSel.value;
-          statsFilter.modelMissing = false;
-        }
+        const parsed = decodeModelOption(mdlSel.value);
+        statsFilter.model = parsed.model;
+        statsFilter.modelMissing = parsed.modelMissing;
         pollStatsHistory(true);
       });
     }

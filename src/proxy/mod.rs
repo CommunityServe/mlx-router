@@ -962,7 +962,9 @@ fn finalize_request_record(
     };
     if let (Some((norm_pt, _, _)), Some(obj)) = (norm_counts, entry.as_object_mut()) {
         if let Some(npt) = norm_pt {
-            if obj.get("prompt_tokens").and_then(Value::as_u64) != Some(npt) {
+            if path_str == "/v1/messages"
+                || obj.get("prompt_tokens").and_then(Value::as_u64) != Some(npt)
+            {
                 obj.insert("stats_prompt_tokens".into(), Value::from(npt));
             }
         }
