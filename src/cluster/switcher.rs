@@ -100,8 +100,13 @@ pub trait SwitchHost: Send + Sync {
 
     fn mark_backend_down(&self, _backend_name: &str) {}
 
-    /// Active sticky sessions across the cluster, each counted once: the demand signal for groups.
+    /// Active sticky sessions across the cluster, each counted once.
     fn active_sessions(&self) -> u64 {
+        0
+    }
+
+    /// Live concurrent generation requests running at the router (the demand signal for grouped auto mode).
+    fn active_generations(&self) -> u64 {
         0
     }
 

@@ -196,6 +196,10 @@ impl SwitchHost for ClusterSwitchHost {
         self.router.active_session_total()
     }
 
+    fn active_generations(&self) -> u64 {
+        self.router.active_generations()
+    }
+
     fn inflight_of(&self, backend_names: &[String]) -> u64 {
         self.router.inflight_of(backend_names)
     }

@@ -933,6 +933,13 @@ async fn handle_request_with_stream(
         return Ok(not_found_reply());
     }
 
+    // Router does not expose Prometheus /metrics (only /metrics.json?node=<name>);
+    // return 404 directly so local scrapers (e.g. mlxtop) do not pollute Live & Recent Requests
+    // or router error counters.
+    if path == "/metrics" {
+        return Ok(not_found_reply());
+    }
+
     // Display routes (/display/*, /layout, /ingest).
     if is_display_path(&raw_uri) {
         return Ok(handle_display_route(req, &path, &params, client_ip, &state).await);
@@ -3365,6 +3372,50 @@ mod tests {
         assert_eq!(stats["groups"]["A"]["refused"], 1);
         assert_eq!(stats["groups"]["A"]["s5xx"], 2);
         assert_eq!(stats["groups"]["A"]["inflight"], 0);
+        let reqs_before = stats["total"]["windows"]["1m"]["requests"].as_u64().unwrap();
+        let errs_before = stats["total"]["windows"]["1m"]["errors"].as_u64().unwrap();
+
+        // 3b. Prometheus /metrics returns 404 locally without polluting /requests.json or error counters.
+        let (st, _, _) = http_send(
+            addr,
+            "GET",
+            "/metrics",
+            &[("User-Agent", "ureq/3.4.2")],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 404);
+        let (st, _, _) = http_send(
+            addr,
+            "GET",
+            "/metrics?format=prometheus",
+            &[("User-Agent", "ureq/3.4.2")],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 404);
+        let (st, _, raw) = http_send(addr, "GET", "/requests.json?limit=5", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        let feed_after = serde_json::from_slice::<Value>(&raw).unwrap();
+        assert_eq!(feed_after["recent"][0]["path"], "/metrics.json");
+        assert!(feed_after["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["path"] != "/metrics"));
+        let stats_after = router.stats(&NoopCluster).await;
+        assert_eq!(
+            stats_after["total"]["windows"]["1m"]["requests"].as_u64().unwrap(),
+            reqs_before
+        );
+        assert_eq!(
+            stats_after["total"]["windows"]["1m"]["errors"].as_u64().unwrap(),
+            errs_before
+        );
 
         // 4. Down backend on /metrics.json?node=studio2 returns 503
         sb.stop();

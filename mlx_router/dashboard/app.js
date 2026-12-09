@@ -288,6 +288,84 @@
     return new Date(ts * 1000).toLocaleTimeString();
   }
 
+  function fmtClock(ts) {
+    if (ts == null || !Number.isFinite(ts)) return "—";
+    const d = new Date(ts * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+  }
+
+  function computeRequestSpeeds(r) {
+    const prompt = Number.isFinite(r.prompt_tokens) ? r.prompt_tokens : 0;
+    const cached = Number.isFinite(r.cached_tokens) ? Math.min(r.cached_tokens, prompt) : 0;
+    const comp = Number.isFinite(r.completion_tokens) ? r.completion_tokens : 0;
+    const uncached = Math.max(0, prompt - cached);
+    const ttfbMs = Number.isFinite(r.ttfb_ms) ? r.ttfb_ms : null;
+    const durMs = Number.isFinite(r.dur_ms) ? r.dur_ms : null;
+    const prefillTps = (uncached > 0 && ttfbMs != null && ttfbMs >= 5)
+      ? (uncached / (ttfbMs / 1000))
+      : null;
+    const decMs = (durMs != null && ttfbMs != null)
+      ? Math.max(0, durMs - ttfbMs)
+      : durMs;
+    const decodeTps = (comp >= 2 && decMs != null && decMs >= 10)
+      ? (comp / (decMs / 1000))
+      : null;
+    const cachePct = prompt > 0 ? Math.round((cached / prompt) * 100) : null;
+    return { prompt, cached, comp, uncached, ttfbMs, durMs, prefillTps, decodeTps, cachePct };
+  }
+
+  function buildTraceMetaGrid(r, sp) {
+    const items = [];
+    const add = (label, val, cls) => {
+      if (val == null || val === "") return;
+      items.push(
+        el("div", { className: "trace-meta-item" + (cls ? " " + cls : "") }, [
+          el("span", { className: "trace-meta-k", textContent: label }),
+          el("span", { className: "trace-meta-v", textContent: String(val) }),
+        ])
+      );
+    };
+    const ts = r.ts_end || r.ts_start;
+    if (ts != null) add("Time", fmtTime(ts));
+    if (sp.durMs != null || sp.ttfbMs != null) {
+      const parts = [];
+      if (sp.durMs != null) parts.push(fmtMs(sp.durMs));
+      if (sp.ttfbMs != null) parts.push("TTFT " + fmtMs(sp.ttfbMs));
+      if (r.held_ms > 0) parts.push("held " + fmtMs(r.held_ms));
+      add("Timing", parts.join(" · "));
+    }
+    if (sp.decodeTps != null || sp.prefillTps != null) {
+      const parts = [];
+      if (sp.decodeTps != null) parts.push("dec " + fmtRate(sp.decodeTps, "t/s"));
+      if (sp.prefillTps != null) parts.push("pre " + fmtRate(sp.prefillTps, "t/s"));
+      add("Speed", parts.join(" · "));
+    }
+    if (sp.prompt > 0 || sp.comp > 0) {
+      const cStr = sp.cachePct != null ? " (" + sp.cachePct + "% cached)" : "";
+      add("Tokens", fmtTokCompact(sp.prompt) + cStr + " → " + fmtTokCompact(sp.comp));
+    }
+    if (r.bytes_in != null || r.bytes_out != null) {
+      add("Size", fmtBytes(r.bytes_in || 0) + " in / " + fmtBytes(r.bytes_out || 0) + " out");
+    }
+    const routeParts = [(r.method || "POST") + " " + String(r.path || "")];
+    if (r.mode) routeParts.push(String(r.mode).toUpperCase() + (r.N != null ? " N=" + r.N : ""));
+    add("Route", routeParts.join(" · "));
+    if (r.client || r.key) {
+      const cParts = [];
+      if (r.client) cParts.push(String(r.client));
+      if (r.key) cParts.push("key " + String(r.key).slice(0, 8));
+      add("Client", cParts.join(" · "));
+    }
+    if (r.fetch && r.fetch !== "none") {
+      add("KV Fetch", r.fetch + (r.fetch_ms != null ? " (" + fmtMs(r.fetch_ms) + ")" : ""));
+    }
+    if (r.reason) {
+      add("Reason", r.reason, "is-err");
+    }
+    return el("div", { className: "trace-meta-grid" }, items);
+  }
+
   function fmtTok(prompt, cached, completion) {
     if (prompt == null && completion == null) return "—";
     const p = prompt == null ? "?" : String(prompt);
@@ -981,28 +1059,26 @@
     return m.toUpperCase();
   }
 
-  function formatLiveAllocation(modeRaw, formedGroups, nodeCount) {
+  function formatLiveAllocation(modeRaw, formedGroups, liveSoloCount) {
     const counts = new Map();
-    let covered = 0;
     if (Array.isArray(formedGroups)) {
       for (const fg of formedGroups) {
         if (!fg || !Array.isArray(fg.members) || fg.members.length < 2) continue;
         const sz = fg.members.length;
         counts.set(sz, (counts.get(sz) || 0) + 1);
-        covered += sz;
       }
     }
+    const solo = Math.max(0, liveSoloCount);
     if (counts.size > 0) {
       const sizes = Array.from(counts.keys()).sort((a, b) => b - a);
       const parts = sizes.map((sz) => {
         const cnt = counts.get(sz);
         return cnt > 1 ? ("TP" + sz + "×" + cnt) : ("TP" + sz);
       });
-      const solo = Math.max(0, nodeCount - covered);
       if (solo > 0) parts.push("TP1×" + solo);
       return parts.join(" + ");
     }
-    if (modeRaw === "tp1") return "TP1×" + nodeCount;
+    if (modeRaw === "tp1") return "TP1×" + solo;
     return modeRaw.toUpperCase();
   }
 
@@ -1735,11 +1811,37 @@
     // Interactive TP allocation selector (Auto | TP1 | TP2 | TP4) when switcher supports modes, else read-only rocker
     const selectedMode = pendingClusterMode || manualMode || "auto";
     const nodeCount = nodeNames.length || 4;
+    const coveredMembers = new Set();
+    for (const fg of formedGroups) {
+      if (!fg || !Array.isArray(fg.members) || fg.members.length < 2) continue;
+      for (const m of fg.members) {
+        coveredMembers.add(boxToNode.get(String(m)) || String(m));
+      }
+    }
+    const backendsMap = (lastBackends && lastBackends.backends) || {};
+    let liveSoloCount = 0;
+    if (nodeNames.length > 0) {
+      for (const nm of nodeNames) {
+        if (coveredMembers.has(nm)) continue;
+        const g = groupsObj[nm] || {};
+        const bx = g.box ? String(g.box) : null;
+        const isDown = Boolean(g.down || g.state === "down");
+        const isBorrowed = Boolean(g.borrowed || borrowedSet.has(nm) || (bx && borrowedSet.has(bx)));
+        const isDrained = Boolean(g.drained || g.draining || drainingSet.has(nm) || (bx && drainingSet.has(bx)));
+        const b = Object.prototype.hasOwnProperty.call(backendsMap, nm) ? backendsMap[nm] : null;
+        const samplerDown = Boolean(b && b.ok === false);
+        if (!isDown && !isBorrowed && !isDrained && !samplerDown) {
+          liveSoloCount += 1;
+        }
+      }
+    } else {
+      liveSoloCount = Math.max(0, nodeCount - coveredMembers.size);
+    }
     const pinState = pendingClusterMode
       ? "requesting"
       : evaluatePinState(manualMode, modeRaw, formedGroups, sw);
     const isPendingVisual = pinState === "requesting" || pinState === "switching";
-    const liveLabel = formatLiveAllocation(modeRaw, formedGroups, nodeCount);
+    const liveLabel = formatLiveAllocation(modeRaw, formedGroups, liveSoloCount);
     let modeControlNode;
     if (canControlMode) {
       let statusText;
@@ -2002,15 +2104,18 @@
       const isAnth = pathStr.indexOf("messages") !== -1;
       const client = [r.ua, r.client].filter(Boolean)[0] || "client";
       const pct = Math.min(92, 18 + Math.round((r.age_s || 0) * 8));
+      const sizeTxt = r.bytes_in > 0 ? fmtBytes(r.bytes_in) : "";
       rows.push(
         el("div", { className: "trace-row is-live" }, [
           el("div", { className: "trace-line" }, [
+            el("span", { className: "trace-time", title: fmtTime(r.ts_start), textContent: fmtClock(r.ts_start) }),
             el("span", { className: "trace-node", textContent: r.group || "…" }),
             el("span", { className: "trace-proto", title: (r.method || "POST") + " " + pathStr, textContent: isAnth ? "A" : "◎" }),
             el("span", { className: "trace-client", title: client, textContent: client }),
             sessionChip(r.key),
             el("div", { className: "trace-bar" }, el("div", { className: "tb-live", style: "width:" + pct + "%" })),
-            el("span", { className: "trace-toks", style: "color:var(--led-decode)", textContent: "◐ " + fmtDur(r.age_s) }),
+            el("span", { className: "trace-toks", textContent: sizeTxt }),
+            el("span", { className: "trace-speed", style: "color:var(--led-decode)", textContent: "◐ " + fmtDur(r.age_s) }),
             el("span", { className: "trace-lat", textContent: "" }),
           ]),
           r.prompt_tail ? el("div", { className: "trace-tail", textContent: String(r.prompt_tail).replace(/\s+/g, " ").trim() }) : null,
@@ -2028,26 +2133,35 @@
       }
     }
 
-    // Completed rows collapsed into 1-line trace strips (Carbon #1 + #7 exception-only badging)
+    // Completed rows collapsed into 1-line trace strips with expandable detail drawer (Carbon #1 + #7)
     const maxRecent = Math.max(5, 10 - inflight.length);
     const seenOvTails = new Set();
     for (const r of recent.slice(0, maxRecent)) {
       const pathStr = String(r.path || "");
       const rowKey = "rec:" + String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"));
       const rowSig = [
+        r.ts_start || 0,
+        r.ts_end || 0,
         r.group || "",
         r.status || "",
         r.error ? 1 : 0,
         r.prompt_tokens || 0,
         r.cached_tokens || 0,
         r.completion_tokens || 0,
+        r.bytes_in || 0,
+        r.bytes_out || 0,
         r.ttfb_ms || "",
         r.dur_ms || "",
+        r.held_ms || 0,
+        r.mode || "",
+        r.N || "",
+        r.fetch || "",
+        r.reason || "",
         r.moved_from || "",
         r.prompt_tail || "",
       ].join("|");
       const tailKey = "ov:" + String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"));
-      if (r.prompt_tail) seenOvTails.add(tailKey);
+      seenOvTails.add(tailKey);
 
       const prevRow = existingByKey.get(rowKey);
       if (prevRow && prevRow.dataset && prevRow.dataset.rowSig === rowSig) {
@@ -2058,13 +2172,11 @@
 
       const isAnth = pathStr.indexOf("messages") !== -1;
       const client = [r.ua, r.client].filter(Boolean)[0] || "client";
-      const prompt = r.prompt_tokens || 0;
-      const cached = r.cached_tokens || 0;
-      const comp = r.completion_tokens || 0;
-      const total = Math.max(1, prompt + comp);
-      const wHit = (Math.min(cached, prompt) / total) * 100;
-      const wPre = (Math.max(0, prompt - cached) / total) * 100;
-      const wDec = (comp / total) * 100;
+      const sp = computeRequestSpeeds(r);
+      const total = Math.max(1, sp.prompt + sp.comp);
+      const wHit = (sp.cached / total) * 100;
+      const wPre = (sp.uncached / total) * 100;
+      const wDec = (sp.comp / total) * 100;
 
       const badges = [];
       if (r.moved_from) {
@@ -2074,38 +2186,69 @@
         badges.push(el("span", { className: "badge st-err", textContent: r.status != null ? String(r.status) : "err" }));
       }
 
-      const tokTxt = fmtTokCompact(prompt) + " → " + fmtTokCompact(comp);
-      const latTxt = r.ttfb_ms != null ? fmtMs(r.ttfb_ms) : fmtMs(r.dur_ms);
+      const hasTokens = sp.prompt > 0 || sp.comp > 0;
+      const hasBytes = (r.bytes_in || 0) > 0 || (r.bytes_out || 0) > 0;
+      const tokTxt = hasTokens
+        ? (fmtTokCompact(sp.prompt) + " → " + fmtTokCompact(sp.comp))
+        : (hasBytes ? fmtBytes(r.bytes_in || r.bytes_out || 0) : "0 → 0");
+      const tokTitle = hasTokens
+        ? ("prompt " + sp.prompt + " (cached " + sp.cached + ") → out " + sp.comp + (hasBytes ? " · " + fmtBytes(r.bytes_in || 0) + " in / " + fmtBytes(r.bytes_out || 0) + " out" : ""))
+        : (hasBytes ? (fmtBytes(r.bytes_in || 0) + " in / " + fmtBytes(r.bytes_out || 0) + " out") : "");
+
+      let speedTxt = "";
+      let speedCls = "trace-speed";
+      let speedTitle = "";
+      if (sp.decodeTps != null) {
+        speedTxt = fmtRateCompact(sp.decodeTps) + " t/s";
+        speedCls += " is-dec";
+        speedTitle = "Decode " + fmtRate(sp.decodeTps, "t/s") + (sp.prefillTps != null ? " · Prefill " + fmtRate(sp.prefillTps, "t/s") : "");
+      } else if (sp.prefillTps != null) {
+        speedTxt = fmtRateCompact(sp.prefillTps) + " p/s";
+        speedCls += " is-pre";
+        speedTitle = "Prefill " + fmtRate(sp.prefillTps, "t/s");
+      } else if (badges.length && sp.durMs != null) {
+        speedTxt = fmtMs(sp.durMs);
+        speedTitle = "Duration " + fmtMs(sp.durMs);
+      }
+
+      const latTxt = sp.durMs != null ? fmtMs(sp.durMs) : fmtMs(sp.ttfbMs);
+      const latTitle = [
+        sp.durMs != null ? "Total " + fmtMs(sp.durMs) : null,
+        sp.ttfbMs != null ? "TTFT " + fmtMs(sp.ttfbMs) : null,
+      ].filter(Boolean).join(" · ");
+      const ts = r.ts_end || r.ts_start;
 
       const line = el("div", { className: "trace-line" }, [
+        el("span", { className: "trace-time", title: fmtTime(ts), textContent: fmtClock(ts) }),
         el("span", { className: "trace-node", textContent: r.group || "—" }),
         el("span", { className: "trace-proto", title: (r.method || "POST") + " " + pathStr, textContent: isAnth ? "A" : "◎" }),
         el("span", { className: "trace-client", title: client, textContent: client }),
         sessionChip(r.key),
-        el("div", { className: "trace-bar", title: "cached " + cached + " · new " + Math.max(0, prompt - cached) + " · out " + comp }, [
+        el("div", { className: "trace-bar", title: "cached " + sp.cached + " · new " + sp.uncached + " · out " + sp.comp }, [
           wHit > 0.5 ? el("div", { className: "tb-hit", style: "width:" + wHit.toFixed(1) + "%" }) : null,
           wPre > 0.5 ? el("div", { className: "tb-pre", style: "width:" + wPre.toFixed(1) + "%" }) : null,
           wDec > 0.5 ? el("div", { className: "tb-dec", style: "width:" + wDec.toFixed(1) + "%" }) : null,
         ]),
-        el("span", { className: "trace-toks", textContent: tokTxt }),
+        el("span", { className: "trace-toks", title: tokTitle, textContent: tokTxt }),
+        el("span", { className: speedCls, title: speedTitle, textContent: speedTxt }),
         badges.length
           ? el("span", { className: "trace-badges" }, badges)
-          : el("span", { className: "trace-lat", title: "Duration " + fmtMs(r.dur_ms), textContent: latTxt }),
+          : el("span", { className: "trace-lat", title: latTitle, textContent: latTxt }),
       ]);
 
+      const detChildren = [
+        el("summary", null, line),
+        buildTraceMetaGrid(r, sp),
+      ];
       if (r.prompt_tail) {
-        const det = el("details", { className: "trace-details", dataset: { tail: tailKey }, open: openTails.has(tailKey) }, [
-          el("summary", null, line),
-          el("pre", { textContent: String(r.prompt_tail) }),
-        ]);
-        det.addEventListener("toggle", () => {
-          if (det.open) openTails.set(tailKey, true);
-          else openTails.delete(tailKey);
-        });
-        rows.push(el("div", { className: "trace-row is-compact", dataset: { rowKey, rowSig } }, [det]));
-      } else {
-        rows.push(el("div", { className: "trace-row is-compact", dataset: { rowKey, rowSig } }, line));
+        detChildren.push(el("pre", { textContent: String(r.prompt_tail) }));
       }
+      const det = el("details", { className: "trace-details", dataset: { tail: tailKey }, open: openTails.has(tailKey) }, detChildren);
+      det.addEventListener("toggle", () => {
+        if (det.open) openTails.set(tailKey, true);
+        else openTails.delete(tailKey);
+      });
+      rows.push(el("div", { className: "trace-row is-compact", dataset: { rowKey, rowSig } }, [det]));
     }
     for (const k of Array.from(openTails.keys())) {
       if (k.startsWith("ov:") && !seenOvTails.has(k)) openTails.delete(k);
@@ -2121,9 +2264,11 @@
         const p = dr.prompt_tokens || 0;
         const c = dr.cached_tokens || 0;
         const hitW = p > 0 ? (Math.min(c, p) / p) * 100 : 0;
+        const dTs = dr.ts_end || dr.ts_start;
         rows.push(
           el("div", { className: "trace-row is-compact" }, [
             el("div", { className: "trace-line" }, [
+              el("span", { className: "trace-time", title: fmtTime(dTs), textContent: fmtClock(dTs) }),
               el("span", { className: "trace-node", style: "color:var(--led-prefill)", textContent: bName }),
               el("span", { className: "trace-proto", title: dr.path || "direct", textContent: "!" }),
               el("span", { className: "trace-client", textContent: dr.client || dr.peer || "direct" }),
@@ -2133,6 +2278,7 @@
                 el("div", { className: "tb-pre", style: "width:" + Math.max(0, 100 - hitW).toFixed(1) + "%" }),
               ]),
               el("span", { className: "trace-toks", textContent: fmtTokCompact(p) }),
+              el("span", { className: "trace-speed", textContent: "" }),
               el("span", { className: "badge st-warn", textContent: "Direct" }),
             ]),
           ])

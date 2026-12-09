@@ -118,11 +118,12 @@ fn client_gone(rx: &mut Option<oneshot::Receiver<()>>) -> bool {
         .is_some_and(|rx| !matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)))
 }
 
-/// Widest group the demand table allows: 0-1 sessions any width, 2 sessions pairs, 3+ none.
-fn widest_for(sessions: u64) -> u32 {
-    match sessions {
-        0 | 1 => u32::MAX,
-        2 => 2,
+/// Widest group the live concurrency table allows:
+/// 0-2 concurrent generations prefer TP4, 3-4 fall back to 2xTP2, 5+ fall back to 4xTP1.
+fn widest_for(concurrent: u64) -> u32 {
+    match concurrent {
+        0..=2 => u32::MAX,
+        3..=4 => 2,
         _ => 0,
     }
 }
@@ -927,16 +928,23 @@ impl SwitchController {
         self.demand_plan_with_epoch(borrows).0
     }
 
+    fn live_concurrency_locked(inner: &SwitchInner, active_generations: u64) -> u64 {
+        active_generations
+            .saturating_add(inner.member_waiters as u64)
+            .saturating_add(inner.prompt_homes.len() as u64)
+    }
+
     /// The demand target, each group demand would pick that cannot form on its members'
     /// latest reports, and the `manual_epoch` observed atomically with `manual_width`.
     fn demand_plan_with_epoch(&self, borrows: &HashSet<String>) -> (Vec<String>, Vec<Unfit>, u64) {
-        let active_sessions = self.host.active_sessions();
+        let active_generations = self.host.active_generations();
         let mut unfit: Vec<Unfit> = Vec::new();
         let (mut eligible, plan_epoch): (Vec<&SwitchGroup>, u64) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let live_concurrency = Self::live_concurrency_locked(&inner, active_generations);
             let widest = inner
                 .manual_width
-                .unwrap_or_else(|| widest_for(active_sessions));
+                .unwrap_or_else(|| widest_for(live_concurrency));
             let epoch = inner.manual_epoch;
             let healthy = self
                 .groups
@@ -1595,8 +1603,10 @@ impl SwitchController {
         let borrows = read_all_borrows(&self.layout_dir);
         let facts: Vec<GroupFacts> = self.groups.iter().map(|g| self.group_facts(g, &borrows)).collect();
         let active_sessions = self.host.active_sessions();
+        let active_generations = self.host.active_generations();
         let now = (self.clock)();
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let live_concurrency = Self::live_concurrency_locked(&inner, active_generations);
 
         let mut groups = serde_json::Map::new();
         let mut formed = Vec::new();
@@ -1638,6 +1648,8 @@ impl SwitchController {
         obj.insert("reserved".to_string(), json!(reserved));
         obj.insert("member_waiters".to_string(), json!(inner.member_waiters));
         obj.insert("active_sessions".to_string(), json!(active_sessions));
+        obj.insert("active_generations".to_string(), json!(active_generations));
+        obj.insert("live_concurrency".to_string(), json!(live_concurrency));
         for b in &self.backends {
             let Some(rep) = inner.reports.get(&b.name) else {
                 continue;

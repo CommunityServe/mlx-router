@@ -302,6 +302,7 @@ impl InternalApi for FakeCluster {
 #[derive(Default)]
 struct GroupHost {
     active: AtomicU64,
+    sessions: AtomicU64,
     inflight: Mutex<HashMap<String, u64>>,
     parked: Mutex<HashSet<String>>,
     down: Mutex<HashSet<String>>,
@@ -316,6 +317,9 @@ impl SwitchHost for GroupHost {
         self.inflight.lock().unwrap().values().sum()
     }
     fn active_sessions(&self) -> u64 {
+        self.sessions.load(Ordering::Relaxed)
+    }
+    fn active_generations(&self) -> u64 {
         self.active.load(Ordering::Relaxed)
     }
     fn inflight_of(&self, backend_names: &[String]) -> u64 {
@@ -499,7 +503,7 @@ impl Rig {
     /// Fresh cluster settled into `P12` at attempt 1 and `P34` at attempt 2.
     async fn with_pairs() -> Self {
         let rig = Self::new();
-        rig.settle(2).await;
+        rig.settle(3).await;
         assert_eq!(rig.formed(), pairs(1, 2));
         rig.clear_calls();
         rig
@@ -616,7 +620,9 @@ async fn quiesce_listeners_then(on_quiesce: Arc<dyn Fn() + Send + Sync>) -> ([u1
 async fn demand_policy_maps_sessions_to_layout_under_one_hold() {
     let rig = Rig::new();
 
-    // 0-1 sessions want T4, but only after the layout has been wanted for the whole hold.
+    // 0-2 concurrent generations prefer T4 (even with many idle sessions), after the hold.
+    rig.host.sessions.store(10, Ordering::Relaxed);
+    rig.host.active.store(2, Ordering::Relaxed);
     rig.tick().await;
     rig.advance(HOLD_S - 1.0);
     rig.tick().await;
@@ -627,30 +633,37 @@ async fn demand_policy_maps_sessions_to_layout_under_one_hold() {
     assert_eq!(rig.formed(), only("T4", 1));
     assert_eq!(rig.admitted(), ["S1"]);
     assert_eq!(rig.ctl.layout_mode_n(), ("tp4".to_string(), 1));
+    assert_eq!(rig.stat("/active_sessions"), json!(10));
+    assert_eq!(rig.stat("/active_generations"), json!(2));
+    assert_eq!(rig.stat("/live_concurrency"), json!(2));
 
-    // A change of mind inside the hold restarts it: 2 sessions at t, 3 sessions at t+20.
-    rig.host.active.store(2, Ordering::Relaxed);
+    // A change of mind inside the hold restarts it: 3 concurrent at t, 5 concurrent at t+20.
+    rig.host.active.store(3, Ordering::Relaxed);
     rig.tick().await;
     rig.advance(20.0);
-    rig.host.active.store(3, Ordering::Relaxed);
+    rig.host.active.store(5, Ordering::Relaxed);
     rig.tick().await;
     rig.advance(15.0);
     rig.tick().await;
     assert_eq!(rig.formed(), only("T4", 1), "35 s after the first change, 15 s after the second");
     rig.advance(16.0);
     rig.tick().await;
-    assert!(rig.formed().is_empty(), "3+ sessions run 4xTP1");
+    assert!(rig.formed().is_empty(), "5+ concurrent generations run 4xTP1");
     assert_eq!(rig.admitted(), NAMES);
     assert_eq!(rig.ctl.layout_mode_n().0, "tp1");
 
-    // 2 sessions run both pairs.
-    rig.settle(2).await;
+    // 3-4 concurrent generations run both pairs.
+    rig.settle(3).await;
     assert_eq!(rig.formed(), pairs(2, 3));
     assert_eq!(rig.admitted(), ["S1", "S3"]);
     assert_eq!(rig.ctl.layout_mode_n(), ("tp2".to_string(), 3));
     assert_eq!(rig.stat("/desired"), json!(["P12", "P34"]));
+    rig.host.active.store(4, Ordering::Relaxed);
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), pairs(2, 3), "4 concurrent generations stay in 2xTP2");
 
-    // 1 session with a borrowed S4: T4 is out, the healthy disjoint pair stays, S3 serves TP1.
+    // 1 concurrent generation with a borrowed S4: T4 is out, the healthy disjoint pair stays, S3 serves TP1.
     // The borrow bypasses the hold.
     rig.host.active.store(1, Ordering::Relaxed);
     rig.host.parked.lock().unwrap().insert("S4".to_string());
@@ -661,12 +674,68 @@ async fn demand_policy_maps_sessions_to_layout_under_one_hold() {
 }
 
 #[tokio::test]
+async fn queued_admission_waiters_count_toward_live_concurrency() {
+    let rig = Rig::new();
+    rig.settle(1).await;
+    assert_eq!(rig.formed(), only("T4", 1));
+
+    // Start draining T4 under 3 live concurrent generations while S1 is busy.
+    rig.host.inflight.lock().unwrap().insert("S1".to_string(), 1);
+    rig.host.active.store(3, Ordering::Relaxed);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("T4", 1), "T4 is draining while S1 still has work");
+
+    // Suppose 2 of the 3 running requests finish (active drops to 1), while 2 new requests
+    // are queued behind T4's drain in wait_admission_for -> live_concurrency stays 1 + 2 = 3 (2xTP2).
+    // Once wait_admission_for returns, each request immediately enters generation_guard() (active += 1),
+    // conserving live_concurrency = 3 across the handoff just like src/proxy/mod.rs.
+    rig.host.active.store(1, Ordering::Relaxed);
+    let ctl1 = Arc::clone(&rig.ctl);
+    let ctl2 = Arc::clone(&rig.ctl);
+    let h1 = Arc::clone(&rig.host);
+    let h2 = Arc::clone(&rig.host);
+    let w1 = tokio::spawn(async move {
+        let r = ctl1.wait_admission_for(Some("S1"), None, None).await;
+        if r.is_ok() {
+            h1.active.fetch_add(1, Ordering::Relaxed);
+        }
+        r
+    });
+    let w2 = tokio::spawn(async move {
+        let r = ctl2.wait_admission_for(Some("S1"), None, None).await;
+        if r.is_ok() {
+            h2.active.fetch_add(1, Ordering::Relaxed);
+        }
+        r
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while rig.stat("/member_waiters") != json!(2) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(rig.stat("/member_waiters"), json!(2));
+    assert_eq!(rig.stat("/live_concurrency"), json!(3));
+
+    // Tick while still busy: drain is NOT cancelled because live_concurrency == 3 still wants 2xTP2.
+    rig.tick().await;
+    assert_eq!(rig.stat("/desired"), json!(["P12", "P34"]));
+
+    // Once S1 finishes its in-flight request, T4 releases and forms P12 + P34 cleanly.
+    rig.host.inflight.lock().unwrap().clear();
+    rig.tick().await;
+    assert_eq!(rig.formed(), pairs(2, 3));
+    assert!(within(w1).await.unwrap().is_ok());
+    assert!(within(w2).await.unwrap().is_ok());
+}
+
+#[tokio::test]
 async fn form_and_join_carry_group_rank_coordinator_and_devices_after_quiesce_and_drain() {
     let rig = Rig::seeded(|dir, boxes| {
         std::fs::write(dir.join("switch.n"), "10\n").unwrap();
         boxes.get_mut("S3").unwrap().hw = 15;
     });
-    rig.settle(2).await;
+    rig.settle(3).await;
 
     // One root counter: above the persisted switch.n and every observed high-water.
     assert_eq!(rig.formed(), pairs(16, 17));
@@ -719,7 +788,7 @@ async fn form_and_join_carry_group_rank_coordinator_and_devices_after_quiesce_an
 async fn switch_n_persist_failure_sends_nothing_and_unreadable_counter_freezes_formations() {
     // Persist failure: switch.n cannot be replaced, so no member hears about the attempt.
     let rig = Rig::new();
-    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.active.store(3, Ordering::Relaxed);
     rig.tick().await;
     std::fs::create_dir(rig.dir.path().join("switch.n")).unwrap();
     rig.advance(HOLD_S + 1.0);
@@ -756,7 +825,7 @@ async fn f1_a_cache_transfer_that_takes_a_slot_before_quiesce_stops_the_formatio
     .await;
     let rig = Rig::build(group_cfg(), ports, |_, _| {});
     assert!(late_host.set(rig.host.clone()).is_ok());
-    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.active.store(3, Ordering::Relaxed);
     rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
     rig.tick().await;
     rig.advance(HOLD_S + 1.0);
@@ -785,7 +854,7 @@ async fn f10_a_complete_pair_is_adopted_without_waiting_on_an_unrelated_box() {
         p12_formed(boxes);
         boxes.get_mut("S4").unwrap().poll_status = Some(503);
     });
-    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.active.store(3, Ordering::Relaxed);
     rig.tick().await;
     assert_eq!(rig.formed(), only("P12", 5));
     assert_eq!(rig.admitted(), ["S1", "S3"]);
@@ -796,7 +865,7 @@ async fn f10_a_complete_pair_is_adopted_without_waiting_on_an_unrelated_box() {
         p12_formed(boxes);
         boxes.get_mut("S2").unwrap().poll_status = Some(503);
     });
-    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.active.store(3, Ordering::Relaxed);
     rig.tick().await;
     assert!(rig.formed().is_empty());
     assert_eq!(rig.admitted(), ["S3", "S4"]);
@@ -812,7 +881,7 @@ async fn f10_formation_counts_only_members_seen_formed_on_the_same_poll() {
     let rig = Rig::new();
     rig.with_box("S1", |b| b.formed_polls = vec![true, false]);
     rig.with_box("S2", |b| b.formed_polls = vec![false, true]);
-    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.active.store(3, Ordering::Relaxed);
     rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
     rig.tick().await;
     rig.advance(HOLD_S + 1.0);
@@ -871,7 +940,7 @@ async fn f15_members_that_agree_with_each_other_but_not_the_router_cannot_meet_t
                 b.skew_ms = skew_ms;
             }
         });
-        rig.settle(2).await;
+        rig.settle(3).await;
         assert!(rig.formed().is_empty(), "{label}");
         assert_eq!(rig.sent_to(&NAMES), Vec::<String>::new(), "{label}");
         let events = rig.host.events.lock().unwrap();
@@ -888,7 +957,7 @@ async fn f15_members_that_agree_with_each_other_but_not_the_router_cannot_meet_t
 async fn a_spent_attempt_counter_sends_nothing_and_never_wraps() {
     for (label, on_disk) in [("largest wire n", i64::MAX as u64), ("past the wire range", u64::MAX)] {
         let rig = Rig::seeded(|dir, _| std::fs::write(dir.join("switch.n"), format!("{on_disk}\n")).unwrap());
-        rig.settle(2).await;
+        rig.settle(3).await;
         assert!(rig.formed().is_empty(), "{label}");
         assert_eq!(rig.sent_to(&NAMES), Vec::<String>::new(), "{label}");
         assert_eq!(rig.blocker("P12"), json!("counter"), "{label}");
@@ -898,7 +967,7 @@ async fn a_spent_attempt_counter_sends_nothing_and_never_wraps() {
     // One below the limit is the last attempt that can be sent.
     let rig = Rig::seeded(|dir, _| std::fs::write(dir.join("switch.n"), format!("{}\n", i64::MAX - 1)).unwrap());
     rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
-    rig.settle(2).await;
+    rig.settle(3).await;
     assert_eq!(rig.formed(), only("P12", i64::MAX as u64));
     assert_eq!(rig.blocker("P34"), json!("counter"));
 }
@@ -911,11 +980,11 @@ async fn f3_an_attempt_superseded_before_it_is_published_aborts_at_its_own_n() {
         ("overlapping borrow", |rig| {
             rig.host.parked.lock().unwrap().insert("S2".to_string());
         }),
-        ("demand moved on", |rig| rig.host.active.store(3, Ordering::Relaxed)),
+        ("demand moved on", |rig| rig.host.active.store(5, Ordering::Relaxed)),
     ];
     for (label, change) in changes {
         let rig = Rig::new();
-        rig.host.active.store(2, Ordering::Relaxed);
+        rig.host.active.store(3, Ordering::Relaxed);
         rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
         rig.tick().await;
         rig.advance(HOLD_S + 1.0);
@@ -941,7 +1010,7 @@ async fn f3_an_attempt_superseded_before_it_is_published_aborts_at_its_own_n() {
 async fn f1_p12_forms_touching_only_s1_s2_while_s3_keeps_streaming() {
     let (ports, quiesced) = quiesce_listeners().await;
     let rig = Rig::build(group_cfg(), ports, |_, _| {});
-    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.active.store(3, Ordering::Relaxed);
     rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
     rig.tick().await;
     rig.advance(HOLD_S + 1.0);
@@ -981,12 +1050,12 @@ async fn f1_p12_forms_touching_only_s1_s2_while_s3_keeps_streaming() {
 
     // An abort of the pair's attempt stays inside the pair too.
     let rig = Rig::new();
-    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.active.store(3, Ordering::Relaxed);
     rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
     rig.with_box("S2", |b| {
         b.fail.insert("join");
     });
-    rig.settle(2).await;
+    rig.settle(3).await;
     assert!(rig.formed().is_empty());
     assert_eq!(rig.sent_to(&["S3", "S4"]), Vec::<String>::new());
     assert!(rig.sent_to(&["S1", "S2"]).ends_with(&["S1:abort:1".to_string(), "S2:abort:1".to_string()]));
@@ -996,7 +1065,7 @@ async fn f1_p12_forms_touching_only_s1_s2_while_s3_keeps_streaming() {
 #[tokio::test]
 async fn f3_abort_during_form_never_routes_the_uncommitted_group_and_fences_late_joins() {
     let rig = Rig::new();
-    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.active.store(3, Ordering::Relaxed);
     rig.with_box("S2", |b| {
         b.fail.insert("join");
     });
@@ -1038,7 +1107,7 @@ async fn f3_abort_during_form_never_routes_the_uncommitted_group_and_fences_late
     rig.with_box("S4", |b| {
         b.fail.insert("drain");
     });
-    rig.settle(2).await;
+    rig.settle(3).await;
     assert_eq!(rig.formed(), only("P12", 1));
     assert_eq!(rig.sent_to(&["S3", "S4"]), ["S3:drain:2", "S4:drain:2", "S3:abort:2", "S4:abort:2"]);
 }
@@ -1281,7 +1350,7 @@ async fn f9_a_tp1_stall_verdict_is_dropped_when_the_box_formed_before_it_could_a
     // P34 serves. S1 is plain TP1 with a request that stopped making progress.
     let rig = Rig::new();
     rig.host.inflight.lock().unwrap().insert("S1".to_string(), 1);
-    rig.settle(2).await;
+    rig.settle(3).await;
     assert_eq!(rig.formed(), only("P34", 1));
     let (wd, effects) = watchdog_on_s1(&rig, StuckSampler::new(&rig));
     assert!(wd.check_once().await.is_empty());
@@ -1314,7 +1383,7 @@ async fn f9_a_tp1_stall_verdict_is_dropped_when_the_box_formed_before_it_could_a
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn f9_a_formation_waits_for_a_tp1_stall_verdict_that_is_being_applied() {
     let rig = Rig::new();
-    rig.settle(3).await;
+    rig.settle(5).await;
     let (wd, effects) = watchdog_on_s1(&rig, StuckSampler::new(&rig));
     assert!(wd.check_once().await.is_empty());
     rig.advance(121.0);
@@ -1349,7 +1418,7 @@ async fn f9_a_formation_waits_for_a_tp1_stall_verdict_that_is_being_applied() {
 async fn f9_a_stall_on_a_box_that_keeps_its_role_is_still_acted_on() {
     // Plain TP1: three sessions want no group.
     let rig = Rig::new();
-    rig.settle(3).await;
+    rig.settle(5).await;
     assert!(rig.formed().is_empty());
     let (wd, effects) = watchdog_on_s1(&rig, StuckSampler::new(&rig));
     assert!(wd.check_once().await.is_empty());
@@ -1384,7 +1453,7 @@ async fn f9_every_role_change_retires_what_was_seen_on_the_box_before_it() {
     // Reserved for P12: S2 has been drained, so what was seen on it in TP1 is over.
     let rig = Rig::new();
     let plain = rig.ctl.stall_scope("S2");
-    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.active.store(3, Ordering::Relaxed);
     rig.tick().await;
     rig.advance(HOLD_S + 1.0);
     let gate = rig.fake.gate("S1", "drain");
@@ -1403,7 +1472,7 @@ async fn f9_every_role_change_retires_what_was_seen_on_the_box_before_it() {
     assert!(!still_acted_on(&rig, "S2", plain).await);
 
     // Draining for a release, then released back to TP1.
-    rig.host.active.store(3, Ordering::Relaxed);
+    rig.host.active.store(5, Ordering::Relaxed);
     rig.tick().await;
     rig.advance(HOLD_S + 1.0);
     let gate = rig.fake.gate("S1", "tp1");
@@ -1430,7 +1499,7 @@ async fn f9_every_role_change_retires_what_was_seen_on_the_box_before_it() {
         boxes.insert("S2".into(), FakeBox::formed("P12", 2, 5, "follower"));
     });
     let unknown = rig.ctl.stall_scope("S2");
-    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.active.store(3, Ordering::Relaxed);
     rig.tick().await;
     assert_eq!(rig.formed(), only("P12", 5));
     assert!(!still_acted_on(&rig, "S2", unknown).await);
@@ -1440,7 +1509,7 @@ async fn f9_every_role_change_retires_what_was_seen_on_the_box_before_it() {
 async fn f9_a_sample_taken_across_a_layout_change_is_dropped() {
     // S1 is plain TP1 and leads nothing; three sessions want no group.
     let rig = Rig::new();
-    rig.settle(3).await;
+    rig.settle(5).await;
     assert!(rig.formed().is_empty());
     let sampler = StuckSampler::new(&rig);
     let (wd, effects) = watchdog_on_s1(&rig, sampler.clone());
@@ -1551,7 +1620,7 @@ fn two_second_hold() -> SwitcherConfig {
 #[tokio::test]
 async fn f7_a_formation_that_no_longer_fits_the_shared_hold_waits_for_the_next_tick() {
     let rig = Rig::build(two_second_hold(), [1; 4], |_, _| {});
-    rig.settle(2).await;
+    rig.settle(3).await;
     assert_eq!(rig.formed(), pairs(1, 2));
     rig.host.active.store(1, Ordering::Relaxed);
     rig.tick().await;
@@ -1668,7 +1737,7 @@ async fn f7_a_grouped_drain_carries_no_wall_deadline_for_a_skewed_box_to_refuse(
 
     // Every box runs 100 ms ahead of the router, which preflight allows.
     let rig = Rig::build(group_cfg(), [1; 4], ahead_100ms);
-    rig.settle(2).await;
+    rig.settle(3).await;
     assert_eq!(rig.formed(), pairs(1, 2));
     assert_eq!(drains(&rig).len(), 4);
     for payload in drains(&rig) {
@@ -1681,7 +1750,7 @@ async fn f7_a_grouped_drain_carries_no_wall_deadline_for_a_skewed_box_to_refuse(
     let mut cfg = group_cfg();
     cfg.hold_max_s = 1.7;
     let rig = Rig::build(cfg, [1; 4], ahead_100ms);
-    rig.settle(2).await;
+    rig.settle(3).await;
     assert_eq!(rig.stat("/failed"), json!(0));
     for payload in drains(&rig) {
         assert!(payload.get("deadline_ms").is_none(), "{payload}");
@@ -1692,7 +1761,7 @@ async fn f7_a_grouped_drain_carries_no_wall_deadline_for_a_skewed_box_to_refuse(
     let mut cfg = group_cfg();
     cfg.hold_max_s = 1.5;
     let rig = Rig::build(cfg, [1; 4], ahead_100ms);
-    rig.settle(2).await;
+    rig.settle(3).await;
     assert_eq!(rig.stat("/failed"), json!(0));
     assert!(rig.calls().is_empty());
     assert_eq!(rig.blocker("P12"), json!("budget"));
@@ -1703,7 +1772,7 @@ async fn f7_a_hold_too_short_for_one_formation_blocks_it_by_name() {
     let mut cfg = group_cfg();
     cfg.hold_max_s = 1.0;
     let rig = Rig::build(cfg, [1; 4], |_, _| {});
-    rig.settle(2).await;
+    rig.settle(3).await;
     assert!(rig.formed().is_empty());
     assert!(rig.calls().is_empty());
     assert_eq!(rig.blocker("P12"), json!("budget"));
@@ -1712,7 +1781,7 @@ async fn f7_a_hold_too_short_for_one_formation_blocks_it_by_name() {
 #[tokio::test]
 async fn f16_a_drain_on_another_pair_does_not_stretch_a_hold_on_this_one() {
     let rig = Rig::new();
-    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.active.store(3, Ordering::Relaxed);
     rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
     rig.tick().await;
     rig.advance(HOLD_S + 1.0);
@@ -1753,9 +1822,9 @@ async fn f16_a_drain_on_another_pair_does_not_stretch_a_hold_on_this_one() {
 #[tokio::test]
 async fn f9_stale_watcher_and_stale_abort_cannot_reach_a_newer_group() {
     let rig = Rig::with_pairs().await;
-    rig.settle(3).await;
+    rig.settle(5).await;
     assert!(rig.formed().is_empty());
-    rig.settle(2).await;
+    rig.settle(3).await;
     assert_eq!(rig.formed(), pairs(3, 4));
     rig.clear_calls();
 
@@ -1793,7 +1862,7 @@ async fn f10_router_restart_adopts_pairs_independently_at_different_attempts() {
         std::fs::write(dir.join("switch.n"), "7\n").unwrap();
         seed_pairs(boxes);
     });
-    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.active.store(3, Ordering::Relaxed);
     for _ in 0..3 {
         rig.tick().await;
         rig.advance(HOLD_S);
@@ -1809,7 +1878,7 @@ async fn f10_router_restart_adopts_pairs_independently_at_different_attempts() {
         seed_pairs(boxes);
         boxes.insert("S4".into(), FakeBox::formed("P34", 2, 7, "leader"));
     });
-    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.active.store(3, Ordering::Relaxed);
     rig.tick().await;
     assert_eq!(rig.formed(), only("P12", 5));
 
@@ -1819,7 +1888,7 @@ async fn f10_router_restart_adopts_pairs_independently_at_different_attempts() {
         seed_pairs(boxes);
         boxes.insert("S2".into(), FakeBox::tp1());
     });
-    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.active.store(3, Ordering::Relaxed);
     rig.tick().await;
     assert_eq!(rig.formed(), only("P34", 7));
     assert!(rig.ctl.admits("S3"));
@@ -1867,7 +1936,7 @@ async fn f12_borrow_off_and_breaker_release_only_the_affected_group() {
     rig.with_box("S2", |b| {
         b.fail.insert("join");
     });
-    rig.settle(2).await;
+    rig.settle(3).await;
     assert_eq!(rig.formed(), only("P34", 2));
     for _ in 0..2 {
         rig.advance(61.0);
@@ -1907,7 +1976,7 @@ async fn f12_cache_moves_only_between_plain_tp1_boxes_beside_a_pair() {
     let rig = Rig::build(group_cfg(), ports, |_, _| {});
     let open = |rig: &Rig| NAMES.iter().copied().filter(|b| rig.ctl.transfer_open(b)).collect::<Vec<_>>();
     assert_eq!(open(&rig), Vec::<&str>::new(), "no box is verified before its first poll");
-    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.active.store(3, Ordering::Relaxed);
     rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
     rig.tick().await;
     assert_eq!(open(&rig), NAMES);
@@ -1973,7 +2042,7 @@ async fn f13_prompt_cap_uses_the_candidate_leader_and_cannot_be_bypassed() {
             Some(text) => std::fs::write(&cap, text).unwrap(),
             None => std::fs::remove_file(&cap).unwrap(),
         }
-        rig.settle(2).await;
+        rig.settle(3).await;
         assert!(rig.formed().is_empty(), "cap {bad:?}");
         assert!(rig.calls().is_empty());
         assert_eq!(rig.blocker("P12"), json!("cap"));
@@ -2045,7 +2114,7 @@ async fn f14_a_bad_box_blocks_only_the_groups_it_belongs_to() {
     for (label, bad_box, fault) in faults {
         let rig = Rig::new();
         rig.with_box(bad_box, fault);
-        rig.settle(2).await;
+        rig.settle(3).await;
         assert_eq!(rig.formed(), only("P12", 1), "{label}");
         assert_eq!(rig.admitted().first(), Some(&"S1"), "{label}");
         let touched: Vec<String> = rig
@@ -2059,7 +2128,7 @@ async fn f14_a_bad_box_blocks_only_the_groups_it_belongs_to() {
     // Preflight verdicts are reported per group.
     let rig = Rig::new();
     rig.with_box("S3", |b| b.room_mib = 100);
-    rig.settle(2).await;
+    rig.settle(3).await;
     let skipped: Vec<Value> = rig
         .host
         .events
@@ -2075,7 +2144,7 @@ async fn f14_a_bad_box_blocks_only_the_groups_it_belongs_to() {
     // The pair floor is its own file.
     let rig = Rig::new();
     std::fs::write(rig.dir.path().join("tp2.floor_mib"), "65536\n").unwrap();
-    rig.settle(2).await;
+    rig.settle(3).await;
     assert!(rig.formed().is_empty());
     rig.settle(1).await;
     assert_eq!(rig.formed(), only("T4", 1), "tp4.floor_mib still admits T4");
@@ -2089,7 +2158,7 @@ async fn f15_failed_cleanup_quarantines_the_member_and_orders_a_restart() {
         b.ignores_release = true;
         b.fail.insert("abort");
     });
-    rig.settle(3).await;
+    rig.settle(5).await;
     assert!(rig.formed().is_empty());
     assert!(rig.host.down.lock().unwrap().contains("S2"));
     assert!(rig.restart_ordered("studio2"));
@@ -2165,7 +2234,7 @@ async fn f16_cancelled_timed_out_and_dropped_holds_release_exactly_once() {
 
     // A transition whose task is dropped mid-flight leaves no reservation behind.
     let rig = Rig::new();
-    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.active.store(3, Ordering::Relaxed);
     rig.tick().await;
     rig.advance(HOLD_S + 1.0);
     let gate = rig.fake.gate("S1", "form");
@@ -2191,7 +2260,7 @@ async fn f17_width_changes_discard_follower_credit_and_keep_the_leader() {
     };
 
     // TP1 -> pairs: followers lose credit, each pair leader keeps its committed sessions.
-    rig.settle(2).await;
+    rig.settle(3).await;
     assert_eq!(dropped(&rig), ["S2", "S4"]);
 
     // Pairs -> TP1 -> T4: S3 led P34, so its credit is stale once it follows S1.
@@ -2200,9 +2269,9 @@ async fn f17_width_changes_discard_follower_credit_and_keep_the_leader() {
     assert_eq!(dropped(&rig), ["S2", "S3", "S4"]);
 
     // A clean release keeps the leader's credit; a fall keeps nobody's.
-    rig.settle(3).await;
+    rig.settle(5).await;
     assert_eq!(dropped(&rig), ["S2", "S3", "S4"]);
-    rig.settle(2).await;
+    rig.settle(3).await;
     dropped(&rig);
     assert!(rig.ctl.fall_group_owned("P34", 5, "fault").await);
     assert_eq!(dropped(&rig), ["S3", "S4"]);
@@ -2388,7 +2457,7 @@ async fn grouped_manual_mode_reallocates_tp1_tp2_tp4_immediately_and_respects_sa
     assert!(rig.formed().is_empty());
 
     // Even with 4 active sessions (auto would want TP1), pinning TP4 forms T4 immediately.
-    rig.host.active.store(4, Ordering::SeqCst);
+    rig.host.active.store(5, Ordering::SeqCst);
     rig.ctl.set_manual_mode("tp4").expect("pin tp4");
     rig.tick().await;
     assert_eq!(rig.ctl.layout_mode_n().0, "tp4");
@@ -2426,7 +2495,7 @@ async fn grouped_noop_auto_respects_hold_and_pin_skips_stay_tp1_calm() {
     assert_eq!(rig.formed(), only("T4", 1));
 
     // Sessions spike to 4, then no-op set_manual_mode("auto") must NOT cut hold_s short.
-    rig.host.active.store(4, Ordering::SeqCst);
+    rig.host.active.store(5, Ordering::SeqCst);
     rig.ctl.set_manual_mode("auto").expect("noop auto");
     rig.tick().await;
     assert_eq!(rig.formed(), only("T4", 1), "noop auto must not release T4 inside hold_s");

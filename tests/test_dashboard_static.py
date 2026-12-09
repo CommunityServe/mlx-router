@@ -487,7 +487,10 @@ async function fakeFetch(url, opts) {
         return {
           now: 1000.0, seeded: 1,
           inflight: [{ id: "live-1", ts_start: 999, age_s: 1.0, method: "POST", path: "/v1/chat/completions", group: "S1", client: "127.0.0.1", ua: "<img src=x onerror=alert(1)>", key: "abc", prompt_tail: "<script>alert(1)</script> hello" }],
-          recent: [{ id: "done-1", ts_start: 990, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 15, dur_ms: 120, prompt_tokens: 10, cached_tokens: 4, completion_tokens: 8, client: "127.0.0.1", ua: "curl", key: "abc", prompt_tail: "tail text 1" }],
+          recent: [
+            { id: "done-1", ts_start: 990, ts_end: 990.12, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 15, dur_ms: 120, prompt_tokens: 10, cached_tokens: 4, completion_tokens: 8, bytes_in: 4096, bytes_out: 1024, mode: "tp4", N: 4, client: "127.0.0.1", ua: "curl", key: "abc", prompt_tail: "tail text 1" },
+            { id: "err-503", ts_start: 985, ts_end: 985.003, status: 503, error: true, method: "POST", path: "/v1/chat/completions", group: null, ttfb_ms: null, dur_ms: 3.0, bytes_in: 65536, bytes_out: 32, reason: "no backend reachable", client: "127.0.0.1", ua: "omp/19.4.9", key: "def" },
+          ],
           direct: {
             S1: {
               at: "127.0.0.1:11311", available: true, note: "", via_router: 1, total: 2,
@@ -1028,6 +1031,28 @@ sandbox.window.document = sandbox.document;
   const degTxt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
   assert(degTxt.includes("TP4 unavailable"), "expected TP4 unavailable when desired has no size-4 group, got: " + degTxt);
 
+  // Down/borrowed node must be excluded from live TP1 count (TP1x3 instead of TP1x4, and TP2 + TP1x1).
+  groupsOverride.S4.down = true;
+  clusterPayload.layout = { S4: { borrowed: true, drained: true } };
+  clusterPayload.mode = "tp2";
+  clusterPayload.switcher.mode = "tp2";
+  clusterPayload.switcher.manual_mode = "auto";
+  clusterPayload.switcher.formed = [{ group: "P12", members: ["S1", "S2"], leader: "S1", N: 5 }];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const downPairTxt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
+  assert.strictEqual(downPairTxt, "Live TP2 + TP1×1", "down/borrowed S4 must not be counted in solo TP1 count, got: " + downPairTxt);
+
+  clusterPayload.mode = "tp1";
+  clusterPayload.switcher.mode = "tp1";
+  clusterPayload.switcher.formed = [];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const downTp1Txt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
+  assert.strictEqual(downTp1Txt, "Live TP1×3", "3 live TP1 nodes with 1 down must read Live TP1×3, got: " + downTp1Txt);
+  delete groupsOverride.S4.down;
+  delete clusterPayload.layout;
+
   // When switcher is disabled, fall back to read-only rocker with 0 interactive buttons.
   clusterPayload.switcher.enabled = false;
   clusterPayload.switcher.available_modes = [];
@@ -1035,6 +1060,19 @@ sandbox.window.document = sandbox.document;
   await new Promise(r => setTimeout(r, 25));
   assert.strictEqual(byId.get("overview-cluster-body").querySelectorAll(".tp-seg-btn").length, 0, "disabled switcher must not render interactive mode buttons");
   assert(byId.get("overview-cluster-body").querySelector(".tp-rocker"), "disabled switcher must render read-only rocker fallback");
+
+  // 8) Overview Live & Recent Requests rows show time, size on 0-token errors, decode/prefill speed, and expandable meta drawer.
+  const reqStream = byId.get("overview-req-stream");
+  const detNodes = reqStream.querySelectorAll("details.trace-details");
+  assert(detNodes.length >= 2, "expected every completed row (including 503 without prompt_tail) to be expandable, got " + detNodes.length);
+  const doneRow = detNodes[0];
+  assert(doneRow.querySelector(".trace-time").textContent.includes(":"), "expected HH:MM:SS clock in trace-time");
+  assert(doneRow.querySelector(".trace-speed").textContent.includes("t/s"), "expected decode tok/s in collapsed row, got: " + doneRow.querySelector(".trace-speed").textContent);
+  const doneMeta = doneRow.querySelector(".trace-meta-grid").textContent;
+  assert(doneMeta.includes("TTFT 15ms") && doneMeta.includes("4.0 KB in / 1.0 KB out") && doneMeta.includes("pre "), "expected timing, size, and prefill speed in expanded meta drawer, got: " + doneMeta);
+  const errRow = detNodes[1];
+  assert.strictEqual(errRow.querySelector(".trace-toks").textContent, "64.0 KB", "expected byte size fallback on 0-token 503 row, got: " + errRow.querySelector(".trace-toks").textContent);
+  assert(errRow.querySelector(".trace-meta-grid").textContent.includes("no backend reachable"), "expected failure reason in expanded 503 drawer");
 })();
 """
         proc = subprocess.run(

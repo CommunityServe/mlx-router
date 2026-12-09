@@ -988,6 +988,12 @@ impl Router {
         }
     }
 
+    /// Current number of live generation requests running at the router.
+    pub fn active_generations(&self) -> u64 {
+        let core = self.core.lock().expect("router core poisoned");
+        core.generating as u64
+    }
+
     /// Return peak concurrent generation requests since the last call, resetting `generating_peak = generating`.
     pub fn take_generation_peak(&self) -> usize {
         let mut core = self.core.lock().expect("router core poisoned");
