@@ -548,7 +548,9 @@ impl WiredCluster {
         let internal: Arc<dyn crate::types::InternalApi> =
             Arc::new(InternalClient::new(internal_key_path));
         let cache_transfer_key = resolve_cache_transfer_key(cfg).map_err(|e| e.to_string())?;
-        let backend_api_key = resolve_backend_api_key(cfg).map_err(|e| e.to_string())?;
+        let backend_api_key = resolve_backend_api_key(cfg)
+            .map_err(|e| e.to_string())?
+            .or_else(|| api_key.clone());
 
         let failure_hook: BackendFailureHook = {
             let r = Arc::clone(&router);

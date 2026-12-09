@@ -492,6 +492,7 @@ async function fakeFetch(url, opts) {
             { id: "err-503", ts_start: 985, ts_end: 985.003, status: 503, error: true, method: "POST", path: "/v1/chat/completions", group: null, ttfb_ms: null, ttft_ms: null, dur_ms: 3.0, total_ms: 3.0, bytes_in: 65536, bytes_out: 32, reason: "no backend reachable", client: "127.0.0.1", ua: "omp/19.4.9", key: "def" },
             { id: "buf-json", ts_start: 970, ts_end: 980, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 10000, ttft_ms: null, dur_ms: 10000, total_ms: 10000, prompt_tokens: 100, cached_tokens: null, completion_tokens: 50, bytes_in: 2048, bytes_out: 512, client: "127.0.0.1", ua: "curl" },
             { id: "held-1", ts_start: 900, ts_end: 961, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 100, ttft_ms: 120, dur_ms: 1000, held_ms: 60000, prompt_tokens: 100, cached_tokens: null, completion_tokens: 11, bytes_in: 1024, bytes_out: 256, client: "127.0.0.1", ua: "curl" },
+            { id: "rec-old", ts_start: 800, ts_end: 861, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 100, ttft_ms: null, dur_ms: 61000, held_ms: 60000, prompt_tokens: 50, cached_tokens: 25, completion_tokens: 10, bytes_in: 512, bytes_out: 128, client: "127.0.0.1", ua: "curl" },
           ],
           direct: {
             S1: {
@@ -1144,6 +1145,14 @@ sandbox.window.document = sandbox.document;
   assert(heldRow.querySelector(".trace-speed").textContent.includes("t/s"), "held streaming row must still compute decode tok/s from post-hold dur_ms - ttft_ms");
   const heldMeta = heldRow.querySelector(".trace-meta-grid").textContent;
   assert(heldMeta.includes("61.00s") && heldMeta.includes("held 60.00s") && !heldMeta.includes("0% cached") && !heldMeta.includes("pre "), "held row meta must include 61.00s total and omit 0% cached & prefill when cached_tokens is null, got: " + heldMeta);
+
+  // Old recovery-held row (dur_ms=61000 already includes held_ms=60000, no total_ms, ts_end-ts_start=61s): must NOT double-count to 121s.
+  const oldRecRow = detNodes[4];
+  assert.strictEqual(oldRecRow.querySelector(".trace-lat").textContent, "61.00s", "old recovery-held row must not double-count held_ms, got: " + oldRecRow.querySelector(".trace-lat").textContent);
+
+  // Queue pill appears in Live & Recent Requests header and reflects backend waiting + admission waiters.
+  const reqPillsTxt = byId.get("overview-req-pills").textContent;
+  assert(reqPillsTxt.includes("queued"), "overview request header must display queue length pill, got: " + reqPillsTxt);
 
   // 9) Failed Last KV transfer (e.g. mixed_build, 0 B) must NOT draw cyan RDMA edge or 3-part transfer bar.
   clusterPayload.rdma_pairs = [["S1", "S2"], ["S2", "S4"], ["S1", "S3"], ["S3", "S4"]];

@@ -305,9 +305,14 @@
     const ttfbMs = Number.isFinite(r.ttfb_ms) ? r.ttfb_ms : null;
     const durMs = Number.isFinite(r.dur_ms) ? r.dur_ms : null;
     const heldMs = Number.isFinite(r.held_ms) && r.held_ms > 0 ? r.held_ms : 0;
+    const wallMs = (Number.isFinite(r.ts_start) && Number.isFinite(r.ts_end) && r.ts_end >= r.ts_start)
+      ? (r.ts_end - r.ts_start) * 1000
+      : null;
     const totalMs = Number.isFinite(r.total_ms)
       ? r.total_ms
-      : (durMs != null ? durMs + heldMs : (heldMs > 0 ? heldMs : null));
+      : (wallMs != null && heldMs > 0
+          ? Math.max(wallMs, durMs != null ? durMs : 0)
+          : (durMs != null ? durMs + heldMs : (heldMs > 0 ? heldMs : null)));
     const prefillTps = (cachedKnown && uncached > 0 && ttftMs != null && ttftMs >= 5)
       ? (uncached / (ttftMs / 1000))
       : null;
@@ -1484,9 +1489,10 @@
       const dec = dn && dn.dec != null ? dn.dec : (liveSampler ? l.decode_tps : null);
       const pre = dn && dn.pre != null ? dn.pre : (liveSampler ? l.prefill_tps : null);
       const running = liveSampler && l.running != null ? l.running : (g.inflight || 0);
+      const waiting = liveSampler && l.waiting != null ? l.waiting : 0;
       const prefilling = liveSampler ? (l.prefilling || 0) : 0;
       const isBurst = !isDown && (prefilling > 0 || (pre != null && pre > 100));
-      const isActive = !isDown && (running > 0 || isBurst || (dec != null && dec > 0.5));
+      const isActive = !isDown && (running > 0 || waiting > 0 || isBurst || (dec != null && dec > 0.5));
       const mood = isDown ? "down" : isBurst ? "burst" : isActive ? "busy" : "sleep";
 
       const gpuPct = dn && dn.gpu != null ? dn.gpu : (liveSampler ? l.gpu_pct : null);
@@ -1542,13 +1548,15 @@
         clientLabel = g.last_error || b.note || "offline";
       }
 
-      const pipCount = Math.max(4, Math.min(8, Math.max(running + prefilling, stickyCount)));
+      const pipCount = Math.max(4, Math.min(8, Math.max(running + prefilling + waiting, stickyCount)));
       const pips = [];
+      let remWait = waiting;
       let remPre = prefilling;
       let remDec = Math.max(0, running - prefilling);
       let remWarm = Math.max(0, stickyCount - running);
       for (let p = 0; p < pipCount; p += 1) {
-        if (remPre > 0) { pips.push(el("span", { className: "pip pre", title: "Prefilling" })); remPre -= 1; }
+        if (remWait > 0) { pips.push(el("span", { className: "pip wait", title: "Queued (waiting)" })); remWait -= 1; }
+        else if (remPre > 0) { pips.push(el("span", { className: "pip pre", title: "Prefilling" })); remPre -= 1; }
         else if (remDec > 0) { pips.push(el("span", { className: "pip dec", title: "Decoding" })); remDec -= 1; }
         else if (remWarm > 0) { pips.push(el("span", { className: "pip warm", title: "Warm sticky prefix" })); remWarm -= 1; }
         else { pips.push(el("span", { className: "pip", title: "Free slot" })); }
@@ -1558,6 +1566,15 @@
       const headBadges = [];
       if (leader && String(leader) === name) {
         headBadges.push(el("span", { className: "badge st-ok", textContent: "Leader" }));
+      }
+      if (!isDown && waiting > 0) {
+        headBadges.push(
+          el("span", {
+            className: "badge " + (waiting >= 3 ? "st-err" : "st-warn"),
+            title: waiting + " queued · " + running + " running · " + prefilling + " prefilling",
+            textContent: "Q " + waiting,
+          })
+        );
       }
       if (isDown) {
         headBadges.push(el("span", { className: "badge st-err", textContent: "DOWN" }));
@@ -1639,7 +1656,16 @@
 
           el("div", { className: "node-chassis-foot" }, [
             el("span", { className: "node-client" + (clientLabel ? "" : " is-empty"), textContent: clientLabel || "—" }),
-            el("div", { className: "slot-pips", title: running + " active · " + stickyCount + " sticky" }, pips),
+            el("div", { className: "node-slots-wrap" }, [
+              (!isDown && (running > 0 || waiting > 0))
+                ? el("span", {
+                    className: "node-q-stat" + (waiting >= 3 ? " is-hot" : waiting > 0 ? " is-warm" : ""),
+                    title: running + " running · " + waiting + " queued",
+                    textContent: waiting > 0 ? (running + "r · " + waiting + "q") : (running + "r"),
+                  })
+                : null,
+              el("div", { className: "slot-pips", title: running + " active · " + waiting + " queued · " + stickyCount + " sticky" }, pips),
+            ]),
           ]),
         ])
       );
@@ -2120,6 +2146,30 @@
       if (inflight.length > 0) {
         pills.push(el("span", { className: "badge st-ok", textContent: "● " + inflight.length + " streaming" }));
       }
+      let backendQueued = 0;
+      const hotParts = [];
+      const bMap = (lastBackends && lastBackends.backends) || {};
+      for (const name of Object.keys(bMap).sort()) {
+        const b = bMap[name] || {};
+        const w = b.ok !== false && b.latest && Number.isFinite(b.latest.waiting) ? b.latest.waiting : 0;
+        if (w > 0) {
+          backendQueued += w;
+          hotParts.push(name + ":" + w);
+        }
+      }
+      const adm = lastStats && lastStats.cluster && lastStats.cluster.admission;
+      const admQueued = adm ? (numOr(adm.waiters, 0) + numOr(adm.recovery_waiters, 0)) : 0;
+      if (admQueued > 0) hotParts.push("hold:" + admQueued);
+      const totalQueued = backendQueued + admQueued;
+      const qCls = totalQueued >= 3 ? "badge st-err" : totalQueued > 0 ? "badge st-warn" : "badge";
+      const qTxt = totalQueued > 0
+        ? (totalQueued + " queued" + (hotParts.length ? " (" + hotParts.join(" ") + ")" : ""))
+        : "0 queued";
+      pills.push(el("span", {
+        className: qCls,
+        title: hotParts.length ? ("Queued: " + hotParts.join(" · ")) : "No requests waiting in backend or admission queues",
+        textContent: qTxt,
+      }));
       const routed = lastStats && lastStats.total ? lastStats.total.routed : null;
       if (routed != null) {
         pills.push(el("span", { className: "badge", textContent: routed + " routed" }));
@@ -2129,8 +2179,8 @@
 
     const rows = [];
 
-    // Actively streaming rows keep 1-line prompt snippet (Carbon #1)
-    for (const r of inflight.slice(0, 4)) {
+    // Show every actively streaming row (no 4-row cap) with its 1-line prompt snippet
+    for (const r of inflight) {
       const pathStr = String(r.path || "");
       const isAnth = pathStr.indexOf("messages") !== -1;
       const client = [r.ua, r.client].filter(Boolean)[0] || "client";
@@ -2166,8 +2216,9 @@
 
     // Completed rows collapsed into 1-line trace strips with expandable detail drawer (Carbon #1 + #7)
     const maxRecent = Math.max(5, 10 - inflight.length);
+    const shownRecent = recent.slice(0, maxRecent);
     const seenOvTails = new Set();
-    for (const r of recent.slice(0, maxRecent)) {
+    for (const r of shownRecent) {
       const pathStr = String(r.path || "");
       const rowKey = "rec:" + String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"));
       const rowSig = [
@@ -2334,7 +2385,10 @@
 
     reconcileListChildren(wrap, rows);
     if (countEl) {
-      countEl.textContent = (inflight.length + recent.length) + " shown" + (directCount ? " · " + directCount + " direct" : "");
+      countEl.textContent =
+        (inflight.length ? inflight.length + " live · " : "") +
+        shownRecent.length + "/" + recent.length + " recent" +
+        (directCount ? " · " + directCount + " direct" : "");
     }
   }
 
@@ -2896,6 +2950,7 @@
       telemetryDirty = true;
       setBanner("backends", null);
       renderBackends(data);
+      if (lastRequests) renderOverviewRequests(lastRequests);
     } catch (err) {
       backendsPollOk = false;
       setBanner("backends", "Failed to poll /backends.json (" + err.message + ")");

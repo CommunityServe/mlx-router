@@ -156,12 +156,14 @@ fn sse_has_token_delta(obj: &Map<String, Value>) -> bool {
                 {
                     return true;
                 }
-                if delta
-                    .get("tool_calls")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| !a.is_empty())
-                {
-                    return true;
+                if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tool_calls {
+                        if let Some(func) = tc.get("function").and_then(Value::as_object) {
+                            if non_empty_str(func, "name") || non_empty_str(func, "arguments") {
+                                return true;
+                            }
+                        }
+                    }
                 }
             }
         }

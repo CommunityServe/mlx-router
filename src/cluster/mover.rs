@@ -695,6 +695,62 @@ impl Mover {
         }
     }
 
+    /// Proactively enqueue idle active sessions from overloaded backends onto lighter healthy
+    /// backends so step-downs (e.g. TP4 -> 2xTP2 / 4xTP1) redistribute KV caches immediately.
+    pub fn scan_rebalance(&self) {
+        if !self.enabled() {
+            return;
+        }
+        let snapshots = self.host.backends();
+        let eligible: Vec<&BackendMoverSnapshot> = snapshots
+            .iter()
+            .filter(|b| !b.down && !b.drained && b.admits && self.host.transfer_open(&b.spec.name))
+            .collect();
+        if eligible.len() < 2 {
+            return;
+        }
+        let Some(min_active) = eligible.iter().map(|b| b.active_sessions).min() else {
+            return;
+        };
+        let mut woke = false;
+        {
+            let mut state = self.state.lock().expect("mover mutex poisoned");
+            for src in &eligible {
+                if src.active_sessions < min_active + 2 {
+                    continue;
+                }
+                let budget = (src.active_sessions - min_active) / 2;
+                let already_queued = state
+                    .queue
+                    .iter()
+                    .filter(|m| m.src == src.spec.name && m.kind == MoveKind::Rebalance)
+                    .count();
+                let mut need = budget.saturating_sub(already_queued);
+                if need == 0 {
+                    continue;
+                }
+                let keys = self
+                    .host
+                    .active_session_keys(&src.spec.name, self.tuning.evac_active_s);
+                for key in keys {
+                    if need == 0 {
+                        break;
+                    }
+                    if state.key_inflight.get(&key).copied().unwrap_or(0) > 0 {
+                        continue;
+                    }
+                    if self.consider_locked(&mut state, &key) {
+                        need -= 1;
+                        woke = true;
+                    }
+                }
+            }
+        }
+        if woke {
+            self.wake.notify_one();
+        }
+    }
+
     /// Move active sessions from all other backends onto `leader_name` before a TP4 step-up.
     pub async fn preimport(&self, leader_name: &str, budget: Duration) -> PreimportReport {
         self.preimport_from(leader_name, None, budget).await
@@ -1256,6 +1312,7 @@ impl Mover {
                     }
                     _ = scan_tick.tick() => {
                         self.scan_drains();
+                        self.scan_rebalance();
                     }
                     _ = self.wake.notified() => {}
                 }
@@ -1300,6 +1357,7 @@ impl Mover {
                     }
                     _ = scan_tick.tick() => {
                         self.scan_drains();
+                        self.scan_rebalance();
                     }
                     _ = self.wake.notified() => {}
                 }
@@ -1540,6 +1598,17 @@ mod tests {
                 return false;
             }
             table.insert(key.to_string(), dst.to_string());
+            if let Some((_, home)) = self.active_keys.lock().unwrap().get_mut(key) {
+                *home = dst.to_string();
+            }
+            let mut snaps = self.backends.lock().unwrap();
+            for s in snaps.iter_mut() {
+                if s.spec.name == src {
+                    s.active_sessions = s.active_sessions.saturating_sub(1);
+                } else if s.spec.name == dst {
+                    s.active_sessions += 1;
+                }
+            }
             true
         }
 
@@ -1927,5 +1996,43 @@ mod tests {
 
         let _ = tx_stop.send(true);
         let _ = loop_task.await;
+    }
+
+    #[tokio::test]
+    async fn scan_rebalance_proactively_moves_idle_sessions_off_overloaded_leader() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("fetch.on"), "").unwrap();
+        let host = Arc::new(MockHost::new(dir.path().to_path_buf(), &["S1", "S2", "S3", "S4"]));
+        for i in 1..=8 {
+            let key = format!("k{i}");
+            host.table.lock().unwrap().insert(key.clone(), "S1".into());
+            host.sids.lock().unwrap().insert(key.clone(), key.clone());
+            host.active_keys.lock().unwrap().insert(key, (100.0, "S1".into()));
+        }
+        host.backends.lock().unwrap()[0].active_sessions = 8;
+        let exec = Arc::new(ScriptedExecutor::new(|_k, _src, _dst| ok_res()));
+        let mover = Arc::new(Mover::new(
+            MoverConfig {
+                enabled: true,
+                interval_s: 0.1,
+                max_concurrent: 1,
+            },
+            Arc::clone(&host) as Arc<dyn MoverHost>,
+            Arc::clone(&exec) as Arc<dyn MoveTransferExecutor>,
+        ));
+
+        // Repeated scan_rebalance + drain cycles spread 8 idle sessions across S1..S4 (2 each).
+        for _ in 0..4 {
+            mover.scan_rebalance();
+            while mover.process_next().await {}
+        }
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for i in 1..=8 {
+            let h = host.table_home(&format!("k{i}")).unwrap();
+            *counts.entry(h).or_insert(0) += 1;
+        }
+        for n in ["S1", "S2", "S3", "S4"] {
+            assert_eq!(counts.get(n).copied().unwrap_or(0), 2, "expected 2 sessions on {n}, got {counts:?}");
+        }
     }
 }

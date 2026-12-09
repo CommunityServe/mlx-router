@@ -518,7 +518,7 @@ impl RouterCore {
         live_indices: &[usize],
         now: f64,
     ) -> (Option<BackendSpec>, Option<BackendSpec>) {
-        let (chosen, prev, _, _) = self.pick_locked_with_claim(key, live_indices, now, true);
+        let (chosen, prev, _, _) = self.pick_locked_with_claim(key, live_indices, now, true, false);
         if chosen.is_some() {
             if let Some(k) = key {
                 if let Some(rec) = self.sessions.get_mut(k) {
@@ -535,6 +535,7 @@ impl RouterCore {
         live_indices: &[usize],
         now: f64,
         count_as_single: bool,
+        allow_rebalance_spill: bool,
     ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, Option<u64>) {
         let prev_name = key.and_then(|k| self.table.get(k).cloned());
         let prev = prev_name
@@ -546,15 +547,48 @@ impl RouterCore {
             return (None, prev, None, None);
         }
 
-        let chosen_idx = prev_name
-            .as_deref()
-            .and_then(|pn| {
-                live_indices
+        let prev_live_idx = prev_name.as_deref().and_then(|pn| {
+            live_indices
+                .iter()
+                .copied()
+                .find(|&i| self.backends[i].spec.name == pn)
+        });
+
+        let chosen_idx = match prev_live_idx {
+            Some(home_idx) if allow_rebalance_spill && live_indices.len() > 1 => {
+                let active = self.active_sessions_locked(now);
+                let home_inf = self.backends[home_idx].inflight;
+                let home_act = active
+                    .get(&self.backends[home_idx].spec.name)
+                    .copied()
+                    .unwrap_or(0);
+                let best_other = live_indices
                     .iter()
                     .copied()
-                    .find(|&i| self.backends[i].spec.name == pn)
-            })
-            .or_else(|| {
+                    .filter(|&i| i != home_idx)
+                    .min_by_key(|&i| {
+                        let b = &self.backends[i];
+                        (
+                            b.inflight,
+                            active.get(&b.spec.name).copied().unwrap_or(0),
+                            b.routed,
+                        )
+                    });
+                let spill = best_other.filter(|&other_idx| {
+                    let other_inf = self.backends[other_idx].inflight;
+                    let other_act = active
+                        .get(&self.backends[other_idx].spec.name)
+                        .copied()
+                        .unwrap_or(0);
+                    home_inf >= other_inf + 2
+                        || (home_inf >= 1
+                            && home_inf >= other_inf
+                            && home_act >= other_act + 2)
+                });
+                Some(spill.unwrap_or(home_idx))
+            }
+            Some(home_idx) => Some(home_idx),
+            None => {
                 if key.is_some() {
                     self.lightest_locked(live_indices, now)
                 } else {
@@ -563,7 +597,8 @@ impl RouterCore {
                         .copied()
                         .min_by_key(|&i| (self.backends[i].inflight, self.backends[i].routed))
                 }
-            });
+            }
+        };
 
         let Some(idx) = chosen_idx else {
             return (None, prev, None, None);
@@ -1186,7 +1221,9 @@ impl Router {
             &non_admitting,
             now,
         );
-        core.pick_locked_with_claim(key, &live, now, count_as_single)
+        let allow_rebalance_spill =
+            !count_as_single && pin_group.is_none() && cluster.fetch_enabled();
+        core.pick_locked_with_claim(key, &live, now, count_as_single, allow_rebalance_spill)
     }
 
     /// Collect non-admitting backend names from `ClusterApi` without holding `RouterCore`.
@@ -4027,5 +4064,114 @@ mod tests {
             r.fetch_sid_for_messages(key, Some("untagged"), Some(&branch_a_edit), None, Some("S2")),
             sa
         );
+    }
+
+    #[test]
+    fn live_sticky_spillover_balances_eight_sessions_off_s1_without_ping_pong() {
+        struct FetchEnabledCluster;
+        impl ClusterApi for FetchEnabledCluster {
+            fn fetch_enabled(&self) -> bool {
+                true
+            }
+        }
+
+        let r = Router::builder(vec![
+            make_spec("S1", 11311, "studio1"),
+            make_spec("S2", 11312, "studio2"),
+            make_spec("S3", 11313, "studio3"),
+            make_spec("S4", 11314, "studio4"),
+        ])
+        .build();
+        let msg = |role: &str, content: &str| serde_json::json!({"role": role, "content": content});
+        let cluster = FetchEnabledCluster;
+        let skip = HashSet::new();
+        let no_barred = || Vec::new();
+
+        // Seed 8 active chat sessions all sticky-homed on S1 (as after a TP4 -> 4xTP1 step-down).
+        let keys: Vec<String> = (1..=8).map(|i| format!("sess-{i}")).collect();
+        for k in &keys {
+            let msgs = vec![msg("user", k)];
+            let (chosen, _, _, _) = r.pick_route_for_request(
+                Some(k),
+                &skip,
+                false,
+                Some("S1"),
+                &cluster,
+                &no_barred,
+                true,
+            );
+            assert_eq!(chosen.unwrap().name, "S1");
+            let (sid, g) = r.claim_branch_for_backend(k, &msgs, None, "S1");
+            let _ = r.commit_session_branch(k, &sid, &msgs, None, "S1");
+            r.confirm_route_claim(Some(k), "S1");
+            drop(g);
+            r.release_inflight("S1");
+        }
+
+        // Now all 8 sessions fire concurrently in 4xTP1 -> must spread evenly (2 each) across S1..S4,
+        // returning prev=Some(S1) for spilled keys so proxy runs RDMA peer_fetch!
+        let mut held: Vec<(String, String)> = Vec::new();
+        let mut per_node: HashMap<String, usize> = HashMap::new();
+        let mut spilled_from_s1 = 0usize;
+        for k in &keys {
+            let (chosen, prev, _, _) = r.pick_route_for_request(
+                Some(k),
+                &skip,
+                false,
+                None,
+                &cluster,
+                &no_barred,
+                true,
+            );
+            let dst = chosen.unwrap().name;
+            if dst != "S1" {
+                assert_eq!(prev.as_ref().map(|b| b.name.as_str()), Some("S1"));
+                spilled_from_s1 += 1;
+            }
+            let msgs = vec![msg("user", k), msg("assistant", "a"), msg("user", "turn2")];
+            let (sid, g) = r.claim_branch_for_backend(k, &msgs, None, &dst);
+            let _ = r.commit_session_branch(k, &sid, &msgs, None, &dst);
+            r.confirm_route_claim(Some(k), &dst);
+            drop(g);
+            *per_node.entry(dst.clone()).or_insert(0) += 1;
+            held.push((k.clone(), dst));
+        }
+        assert_eq!(spilled_from_s1, 6, "6 of 8 sessions should spill off S1 via KV transfer");
+        for node in ["S1", "S2", "S3", "S4"] {
+            assert_eq!(per_node.get(node).copied().unwrap_or(0), 2, "node {node} should hold 2 sessions: {per_node:?}");
+        }
+        for (_, dst) in &held {
+            r.release_inflight(dst);
+        }
+
+        // Steady state: S1 has 1 inflight and S2 has 0 inflight, both have 2 active sessions ->
+        // S1's second session must stay sticky on S1 (no ping-pong!).
+        let s1_keys: Vec<String> = held
+            .iter()
+            .filter(|(_, d)| d == "S1")
+            .map(|(k, _)| k.clone())
+            .collect();
+        let (c1, _, _, _) = r.pick_route_for_request(
+            Some(&s1_keys[0]),
+            &skip,
+            false,
+            None,
+            &cluster,
+            &no_barred,
+            true,
+        );
+        assert_eq!(c1.unwrap().name, "S1");
+        let (c2, _, _, _) = r.pick_route_for_request(
+            Some(&s1_keys[1]),
+            &skip,
+            false,
+            None,
+            &cluster,
+            &no_barred,
+            true,
+        );
+        assert_eq!(c2.unwrap().name, "S1", "balanced 2-per-node steady state must not ping-pong");
+        r.release_inflight("S1");
+        r.release_inflight("S1");
     }
 }

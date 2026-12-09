@@ -3972,9 +3972,11 @@ mod tests {
         oai.feed(b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n");
         assert!(oai.has_first_token());
 
-        // OpenAI tool_calls delta counts as first token.
+        // OpenAI tool_calls metadata-only frame must NOT count; non-empty name/arguments DOES.
         let mut tc = UsageTail::new(true);
-        tc.feed(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0}]}}]}\n\n");
+        tc.feed(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"\",\"arguments\":\"\"}}]}}]}\n\n");
+        assert!(!tc.has_first_token());
+        tc.feed(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"x\\\":1}\"}}]}}]}\n\n");
         assert!(tc.has_first_token());
 
         // Responses API delta counts as first token.
