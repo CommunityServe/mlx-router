@@ -1122,6 +1122,29 @@ sandbox.window.document = sandbox.document;
   const errRow = detNodes[1];
   assert.strictEqual(errRow.querySelector(".trace-toks").textContent, "64.0 KB", "expected byte size fallback on 0-token 503 row, got: " + errRow.querySelector(".trace-toks").textContent);
   assert(errRow.querySelector(".trace-meta-grid").textContent.includes("no backend reachable"), "expected failure reason in expanded 503 drawer");
+
+  // 9) Failed Last KV transfer (e.g. mixed_build, 0 B) must NOT draw cyan RDMA edge or 3-part transfer bar.
+  clusterPayload.rdma_pairs = [["S1", "S2"], ["S2", "S4"], ["S1", "S3"], ["S3", "S4"]];
+  clusterPayload.peer_fetch = {
+    enabled: true, rdma: 0, relay: 0, failed: 24,
+    last: { src: "S4", dst: "S2", transport: "rdma", bytes: 0, stage_ms: { offer: null, transfer: null, attach: null, total: 1.0 }, outcome: "mixed_build" },
+  };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const failSegs = byId.get("overview-cluster-body").querySelectorAll(".seg-part");
+  assert.strictEqual(failSegs.length, 1, "failed Last KV must render 1 failure segment, not 3 transfer segments, got " + failSegs.length);
+  assert(!String(failSegs[0].style || "").includes("#00c8ff"), "failed Last KV bar must not render cyan transfer segment");
+  const meshFail = byId.get("overview-cluster-body").querySelector(".mesh-canvas");
+  assert(!meshFail._drawStats.strokes.includes("#00c8ff"), "failed Last KV must not highlight RDMA mesh edge in cyan");
+
+  // Successful Last KV transfer with stage timings renders all 3 phase segments and cyan mesh highlight.
+  clusterPayload.peer_fetch.last = { src: "S4", dst: "S2", transport: "rdma", bytes: 8192, stage_ms: { offer: 1.0, transfer: 4.0, attach: 1.0, total: 6.0 }, outcome: "imported" };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const okSegs = byId.get("overview-cluster-body").querySelectorAll(".seg-part");
+  assert.strictEqual(okSegs.length, 3, "successful Last KV with stage_ms must render 3 phase segments, got " + okSegs.length);
+  const meshOk = byId.get("overview-cluster-body").querySelector(".mesh-canvas");
+  assert(meshOk._drawStats.strokes.includes("#00c8ff"), "successful RDMA Last KV must highlight mesh edge in cyan");
 })();
 """
         proc = subprocess.run(

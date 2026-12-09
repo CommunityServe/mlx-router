@@ -840,6 +840,15 @@
     }
   }
 
+  function isLastTxSuccess(tx) {
+    if (!tx || typeof tx !== "object") return false;
+    if (tx.outcome != null && tx.outcome !== "") {
+      const out = String(tx.outcome).toLowerCase();
+      if (out !== "imported" && out !== "ok" && out !== "success") return false;
+    }
+    return true;
+  }
+
   function drawMeshCanvas(canvas, nodeNames, leader, lastTx, borrowedSet, drainingSet, tp4Active, rdmaEdges, rdmaLinkCount, formedGroups) {
     const view = setupCanvas(canvas, 0, 170);
     if (!view) return;
@@ -928,9 +937,10 @@
       ctx.stroke();
     }
 
-    // Highlight active/last transfer ONLY along a configured RDMA edge (never draw unconfigured relay links)
-    const txEdgeKey = lastTx && lastTx.src && lastTx.dst ? [lastTx.src, lastTx.dst].sort().join("<>") : null;
-    const isRdmaTx = lastTx && String(lastTx.transport || "rdma").toLowerCase() !== "relay";
+    // Highlight active/last successful transfer ONLY along a configured RDMA edge (never draw failed attempts or unconfigured relay links)
+    const txOk = isLastTxSuccess(lastTx);
+    const txEdgeKey = txOk && lastTx.src && lastTx.dst ? [lastTx.src, lastTx.dst].sort().join("<>") : null;
+    const isRdmaTx = txOk && String(lastTx.transport || "rdma").toLowerCase() !== "relay";
     if (txEdgeKey && isRdmaTx && configuredEdgeSet.has(txEdgeKey)) {
       const a = pos.get(lastTx.src);
       const b = pos.get(lastTx.dst);
@@ -966,7 +976,7 @@
       const [cx, cy] = coords[i];
       const fInfo = formedNodeInfo.get(nm) || null;
       const isLeader = fInfo ? fInfo.isLeader : (leader && String(leader) === nm);
-      const isTx = lastTx && (lastTx.src === nm || lastTx.dst === nm);
+      const isTx = txOk && (lastTx.src === nm || lastTx.dst === nm);
       const isWarn = borrowedSet.has(nm) || drainingSet.has(nm);
 
       ctx.beginPath();
@@ -992,9 +1002,9 @@
           : (fInfo.isLeader ? "TP" + fInfo.size + " LDR" : "TP" + fInfo.size);
       } else if (isLeader) {
         sub = "LEADER";
-      } else if (lastTx && lastTx.src === nm) {
+      } else if (txOk && lastTx.src === nm) {
         sub = "TX";
-      } else if (lastTx && lastTx.dst === nm) {
+      } else if (txOk && lastTx.dst === nm) {
         sub = "RX";
       } else {
         sub = tp4Active ? "TP4" : "OK";
@@ -1744,27 +1754,40 @@
       } else {
         totalMs = numOr(lastTx.stage_ms != null ? lastTx.stage_ms : lastTx.total_ms, null);
       }
+      const txOk = isLastTxSuccess(lastTx);
       const sumStages = (offMs || 0) + (xferMs || 0) + (attMs || 0);
-      const wOff = sumStages > 0 ? Math.max(4, ((offMs || 0) / sumStages) * 100) : 8;
-      const wAtt = sumStages > 0 ? Math.max(4, ((attMs || 0) / sumStages) * 100) : 8;
-      const wXfer = Math.max(10, 100 - wOff - wAtt);
-
       const stageStr = (offMs != null || xferMs != null || attMs != null)
         ? ("off " + fmtMs(offMs) + "/xfer " + fmtMs(xferMs) + "/att " + fmtMs(attMs))
         : "";
       const summaryLine = [route, txBytes, txRate !== "—" ? txRate : null, totalMs != null ? fmtMs(totalMs) : null, lastTx.outcome || null].filter(Boolean).join(" · ");
 
+      let barParts;
+      if (!txOk) {
+        barParts = [
+          el("div", { className: "seg-part", style: "width:100%;background:rgba(255,93,93,0.55)", title: String(lastTx.outcome || "failed") }),
+        ];
+      } else if (sumStages > 0) {
+        const wOff = Math.max(4, ((offMs || 0) / sumStages) * 100);
+        const wAtt = Math.max(4, ((attMs || 0) / sumStages) * 100);
+        const wXfer = Math.max(10, 100 - wOff - wAtt);
+        barParts = [
+          el("div", { className: "seg-part", style: "width:" + wOff.toFixed(1) + "%;background:#ffbe28", title: "offer " + fmtMs(offMs) }),
+          el("div", { className: "seg-part", style: "width:" + wXfer.toFixed(1) + "%;background:#00c8ff", title: "transfer " + fmtMs(xferMs) }),
+          el("div", { className: "seg-part", style: "width:" + wAtt.toFixed(1) + "%;background:#00e178", title: "attach " + fmtMs(attMs) }),
+        ];
+      } else {
+        barParts = [
+          el("div", { className: "seg-part", style: "width:100%;background:#00c8ff", title: "transfer " + fmtMs(totalMs) }),
+        ];
+      }
+
       phaseNodes = [
-        el("div", { className: "phase-block", title: stageStr }, [
+        el("div", { className: "phase-block", title: stageStr || String(lastTx.outcome || "") }, [
           el("div", { className: "micro-head" }, [
             el("span", { textContent: "Last KV" }),
             el("strong", { textContent: summaryLine, title: summaryLine }),
           ]),
-          el("div", { className: "seg-bar" }, [
-            el("div", { className: "seg-part", style: "width:" + wOff.toFixed(1) + "%;background:#ffbe28", title: "offer " + fmtMs(offMs) }),
-            el("div", { className: "seg-part", style: "width:" + wXfer.toFixed(1) + "%;background:#00c8ff", title: "transfer " + fmtMs(xferMs) }),
-            el("div", { className: "seg-part", style: "width:" + wAtt.toFixed(1) + "%;background:#00e178", title: "attach " + fmtMs(attMs) }),
-          ]),
+          el("div", { className: "seg-bar" }, barParts),
           stageStr ? el("div", { className: "cluster-inline-stats" }, [el("span", { textContent: stageStr })]) : null,
         ]),
       ];
