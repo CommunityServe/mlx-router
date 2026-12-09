@@ -936,7 +936,7 @@ async fn handle_request_with_stream(
     // Router does not expose Prometheus /metrics (only /metrics.json?node=<name>);
     // return 404 directly so local scrapers (e.g. mlxtop) do not pollute Live & Recent Requests
     // or router error counters.
-    if path == "/metrics" {
+    if is_under(&raw_uri, "/metrics") {
         return Ok(not_found_reply());
     }
 
@@ -3375,27 +3375,20 @@ mod tests {
         let reqs_before = stats["total"]["windows"]["1m"]["requests"].as_u64().unwrap();
         let errs_before = stats["total"]["windows"]["1m"]["errors"].as_u64().unwrap();
 
-        // 3b. Prometheus /metrics returns 404 locally without polluting /requests.json or error counters.
-        let (st, _, _) = http_send(
-            addr,
-            "GET",
+        // 3b. Prometheus /metrics (including trailing slash / case / query variants) returns 404 locally
+        // without polluting /requests.json or error counters.
+        for metrics_path in [
             "/metrics",
-            &[("User-Agent", "ureq/3.4.2")],
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(st, 404);
-        let (st, _, _) = http_send(
-            addr,
-            "GET",
+            "/metrics/",
+            "//metrics",
+            "/METRICS",
             "/metrics?format=prometheus",
-            &[("User-Agent", "ureq/3.4.2")],
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(st, 404);
+        ] {
+            let (st, _, _) = http_send(addr, "GET", metrics_path, &[], None)
+                .await
+                .unwrap();
+            assert_eq!(st, 404, "expected 404 for {metrics_path}");
+        }
         let (st, _, raw) = http_send(addr, "GET", "/requests.json?limit=5", &[], None)
             .await
             .unwrap();

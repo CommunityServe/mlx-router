@@ -248,6 +248,9 @@ pub struct SwitchInner {
     pub manual_epoch: u64,
     /// Latest `manual_epoch` already observed by the policy loop.
     pub applied_manual_epoch: u64,
+    /// Latched width cap + deadline `(width, until)` held across a demand-driven step-down drain
+    /// and its immediate target formation so draining requests or waiter->guard handoffs cannot self-cancel.
+    pub demand_step_down: Option<(u32, f64)>,
 }
 
 impl SwitchInner {
@@ -317,6 +320,7 @@ impl SwitchInner {
             manual_width: None,
             manual_epoch: 0,
             applied_manual_epoch: 0,
+            demand_step_down: None,
         }
     }
 
@@ -508,6 +512,7 @@ impl SwitchController {
             if changed {
                 inner.manual_width = next_width;
                 inner.manual_epoch = inner.manual_epoch.saturating_add(1);
+                inner.demand_step_down = None;
                 if next_width.is_some_and(|w| w > 1) {
                     // Explicit user step-up clears demand calm cooldown (fault backoffs stay intact).
                     inner.calm_until = 0.0;

@@ -617,7 +617,7 @@ async fn quiesce_listeners_then(on_quiesce: Arc<dyn Fn() + Send + Sync>) -> ([u1
 }
 
 #[tokio::test]
-async fn demand_policy_maps_sessions_to_layout_under_one_hold() {
+async fn demand_policy_maps_concurrency_to_layout_under_one_hold() {
     let rig = Rig::new();
 
     // 0-2 concurrent generations prefer T4 (even with many idle sessions), after the hold.
@@ -674,42 +674,35 @@ async fn demand_policy_maps_sessions_to_layout_under_one_hold() {
 }
 
 #[tokio::test]
-async fn queued_admission_waiters_count_toward_live_concurrency() {
+async fn queued_admission_waiters_and_step_down_drain_complete_without_self_cancel() {
     let rig = Rig::new();
     rig.settle(1).await;
     assert_eq!(rig.formed(), only("T4", 1));
 
-    // Start draining T4 under 3 live concurrent generations while S1 is busy.
-    rig.host.inflight.lock().unwrap().insert("S1".to_string(), 1);
+    // Start draining T4 under 3 live concurrent generations while S1 is busy (inflight=3, active=3).
+    rig.host.inflight.lock().unwrap().insert("S1".to_string(), 3);
     rig.host.active.store(3, Ordering::Relaxed);
     rig.tick().await;
     rig.advance(HOLD_S + 1.0);
     rig.tick().await;
     assert_eq!(rig.formed(), only("T4", 1), "T4 is draining while S1 still has work");
 
-    // Suppose 2 of the 3 running requests finish (active drops to 1), while 2 new requests
-    // are queued behind T4's drain in wait_admission_for -> live_concurrency stays 1 + 2 = 3 (2xTP2).
-    // Once wait_admission_for returns, each request immediately enters generation_guard() (active += 1),
-    // conserving live_concurrency = 3 across the handoff just like src/proxy/mod.rs.
+    // Repro 1B: As in-flight requests finish on S1 (3 -> 2 -> 1), live concurrency drops below 3,
+    // yet the latched demand step-down MUST NOT self-cancel the active T4 drain.
+    rig.host.inflight.lock().unwrap().insert("S1".to_string(), 2);
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.tick().await;
+    assert_eq!(rig.stat("/desired"), json!(["P12", "P34"]), "drain must stay targeted at 2xTP2");
+
+    // Also verify queued admission waiters count toward live_concurrency while T4 drains.
+    rig.host.inflight.lock().unwrap().insert("S1".to_string(), 1);
     rig.host.active.store(1, Ordering::Relaxed);
     let ctl1 = Arc::clone(&rig.ctl);
     let ctl2 = Arc::clone(&rig.ctl);
-    let h1 = Arc::clone(&rig.host);
-    let h2 = Arc::clone(&rig.host);
-    let w1 = tokio::spawn(async move {
-        let r = ctl1.wait_admission_for(Some("S1"), None, None).await;
-        if r.is_ok() {
-            h1.active.fetch_add(1, Ordering::Relaxed);
-        }
-        r
-    });
-    let w2 = tokio::spawn(async move {
-        let r = ctl2.wait_admission_for(Some("S1"), None, None).await;
-        if r.is_ok() {
-            h2.active.fetch_add(1, Ordering::Relaxed);
-        }
-        r
-    });
+    // Repro 1C: Waiters do NOT increment `active` immediately on wake (simulating async handoff gap
+    // between wait_admission_for returning and generation_guard); P12 and P34 must BOTH still form.
+    let w1 = tokio::spawn(async move { ctl1.wait_admission_for(Some("S1"), None, None).await });
+    let w2 = tokio::spawn(async move { ctl2.wait_admission_for(Some("S1"), None, None).await });
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while rig.stat("/member_waiters") != json!(2) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -717,16 +710,30 @@ async fn queued_admission_waiters_count_toward_live_concurrency() {
     assert_eq!(rig.stat("/member_waiters"), json!(2));
     assert_eq!(rig.stat("/live_concurrency"), json!(3));
 
-    // Tick while still busy: drain is NOT cancelled because live_concurrency == 3 still wants 2xTP2.
-    rig.tick().await;
-    assert_eq!(rig.stat("/desired"), json!(["P12", "P34"]));
-
-    // Once S1 finishes its in-flight request, T4 releases and forms P12 + P34 cleanly.
+    // Repro 1A: S1 finishes its last in-flight request (both inflight=0 AND active=0, matching production).
+    // T4 releases and forms BOTH P12 and P34 cleanly without superseded:demand even if waiters drop before generation_guard.
     rig.host.inflight.lock().unwrap().clear();
+    rig.host.active.store(0, Ordering::Relaxed);
     rig.tick().await;
     assert_eq!(rig.formed(), pairs(2, 3));
     assert!(within(w1).await.unwrap().is_ok());
     assert!(within(w2).await.unwrap().is_ok());
+    assert!(
+        rig.host
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|e| !(e["event"] == "down_drain" && e["outcome"] == "cleared")),
+        "T4 drain must never self-cancel as in-flight requests finish"
+    );
+
+    // After pairs settle and concurrency stays 0 for hold_s, auto smoothly steps back up to T4.
+    rig.tick().await;
+    assert_eq!(rig.formed(), pairs(2, 3), "pairs stay settled for hold_s before stepping back up");
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("T4", 4));
 }
 
 #[tokio::test]
@@ -1416,7 +1423,7 @@ async fn f9_a_formation_waits_for_a_tp1_stall_verdict_that_is_being_applied() {
 
 #[tokio::test]
 async fn f9_a_stall_on_a_box_that_keeps_its_role_is_still_acted_on() {
-    // Plain TP1: three sessions want no group.
+    // Plain TP1: 5+ concurrent generations want no group.
     let rig = Rig::new();
     rig.settle(5).await;
     assert!(rig.formed().is_empty());
@@ -1507,7 +1514,7 @@ async fn f9_every_role_change_retires_what_was_seen_on_the_box_before_it() {
 
 #[tokio::test]
 async fn f9_a_sample_taken_across_a_layout_change_is_dropped() {
-    // S1 is plain TP1 and leads nothing; three sessions want no group.
+    // S1 is plain TP1 and leads nothing; 5+ concurrent generations want no group.
     let rig = Rig::new();
     rig.settle(5).await;
     assert!(rig.formed().is_empty());
@@ -2456,14 +2463,14 @@ async fn grouped_manual_mode_reallocates_tp1_tp2_tp4_immediately_and_respects_sa
     assert_eq!(rig.ctl.layout_mode_n().0, "tp1");
     assert!(rig.formed().is_empty());
 
-    // Even with 4 active sessions (auto would want TP1), pinning TP4 forms T4 immediately.
+    // Even with 5 concurrent generations (auto would want TP1), pinning TP4 forms T4 immediately.
     rig.host.active.store(5, Ordering::SeqCst);
     rig.ctl.set_manual_mode("tp4").expect("pin tp4");
     rig.tick().await;
     assert_eq!(rig.ctl.layout_mode_n().0, "tp4");
     assert_eq!(rig.formed().into_iter().map(|(k, _)| k).collect::<Vec<_>>(), vec!["T4"]);
 
-    // Returning to Auto immediately yields back to demand (4 sessions -> TP1).
+    // Returning to Auto immediately yields back to demand (5 concurrent -> TP1).
     rig.ctl.set_manual_mode("auto").expect("return to auto");
     rig.tick().await;
     assert_eq!(rig.ctl.layout_mode_n().0, "tp1");
@@ -2494,7 +2501,7 @@ async fn grouped_noop_auto_respects_hold_and_pin_skips_stay_tp1_calm() {
     rig.tick().await;
     assert_eq!(rig.formed(), only("T4", 1));
 
-    // Sessions spike to 4, then no-op set_manual_mode("auto") must NOT cut hold_s short.
+    // Concurrency spikes to 5, then no-op set_manual_mode("auto") must NOT cut hold_s short.
     rig.host.active.store(5, Ordering::SeqCst);
     rig.ctl.set_manual_mode("auto").expect("noop auto");
     rig.tick().await;

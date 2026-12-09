@@ -1031,9 +1031,9 @@ sandbox.window.document = sandbox.document;
   const degTxt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
   assert(degTxt.includes("TP4 unavailable"), "expected TP4 unavailable when desired has no size-4 group, got: " + degTxt);
 
-  // Down/borrowed node must be excluded from live TP1 count (TP1x3 instead of TP1x4, and TP2 + TP1x1).
+  // Isolated per-condition exclusion checks (kills !isDown-only mutants):
+  // 1) Router down only (no layout borrow/drain)
   groupsOverride.S4.down = true;
-  clusterPayload.layout = { S4: { borrowed: true, drained: true } };
   clusterPayload.mode = "tp2";
   clusterPayload.switcher.mode = "tp2";
   clusterPayload.switcher.manual_mode = "auto";
@@ -1041,7 +1041,7 @@ sandbox.window.document = sandbox.document;
   intervalCb();
   await new Promise(r => setTimeout(r, 25));
   const downPairTxt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
-  assert.strictEqual(downPairTxt, "Live TP2 + TP1×1", "down/borrowed S4 must not be counted in solo TP1 count, got: " + downPairTxt);
+  assert.strictEqual(downPairTxt, "Live TP2 + TP1×1", "down S4 must not be counted in solo TP1 count, got: " + downPairTxt);
 
   clusterPayload.mode = "tp1";
   clusterPayload.switcher.mode = "tp1";
@@ -1051,7 +1051,48 @@ sandbox.window.document = sandbox.document;
   const downTp1Txt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
   assert.strictEqual(downTp1Txt, "Live TP1×3", "3 live TP1 nodes with 1 down must read Live TP1×3, got: " + downTp1Txt);
   delete groupsOverride.S4.down;
+
+  // 2) Switcher-drained state only (down=false, layout.drained=false, g.state="drained")
+  groupsOverride.S4.state = "drained";
+  clusterPayload.layout = { S4: { borrowed: false, drained: false } };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  assert.strictEqual(
+    byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent,
+    "Live TP1×3",
+    "g.state=drained alone must exclude S4 from live TP1 count"
+  );
+
+  // 3) g.state="borrowed" only (down=false, layout.borrowed=false)
+  groupsOverride.S4.state = "borrowed";
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  assert.strictEqual(
+    byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent,
+    "Live TP1×3",
+    "g.state=borrowed alone must exclude S4 from live TP1 count"
+  );
+  groupsOverride.S4.state = "serving";
+
+  // 4) layout.borrowed only (down=false, g.state="serving")
+  clusterPayload.layout = { S4: { borrowed: true, drained: false } };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  assert.strictEqual(
+    byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent,
+    "Live TP1×3",
+    "layout.borrowed alone must exclude S4 from live TP1 count"
+  );
   delete clusterPayload.layout;
+
+  // 5) Four serving nodes with a sampler-only failure (metrics off, !g.down) must still read Live TP1×4.
+  const prevBackendsOk = backendsOk;
+  backendsOk = false;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const samplerFailTp1Txt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
+  assert.strictEqual(samplerFailTp1Txt, "Live TP1×4", "sampler-only failure must not drop a serving TP1 node, got: " + samplerFailTp1Txt);
+  backendsOk = prevBackendsOk;
 
   // When switcher is disabled, fall back to read-only rocker with 0 interactive buttons.
   clusterPayload.switcher.enabled = false;

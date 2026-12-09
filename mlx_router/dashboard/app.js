@@ -1818,7 +1818,6 @@
         coveredMembers.add(boxToNode.get(String(m)) || String(m));
       }
     }
-    const backendsMap = (lastBackends && lastBackends.backends) || {};
     let liveSoloCount = 0;
     if (nodeNames.length > 0) {
       for (const nm of nodeNames) {
@@ -1826,11 +1825,9 @@
         const g = groupsObj[nm] || {};
         const bx = g.box ? String(g.box) : null;
         const isDown = Boolean(g.down || g.state === "down");
-        const isBorrowed = Boolean(g.borrowed || borrowedSet.has(nm) || (bx && borrowedSet.has(bx)));
-        const isDrained = Boolean(g.drained || g.draining || drainingSet.has(nm) || (bx && drainingSet.has(bx)));
-        const b = Object.prototype.hasOwnProperty.call(backendsMap, nm) ? backendsMap[nm] : null;
-        const samplerDown = Boolean(b && b.ok === false);
-        if (!isDown && !isBorrowed && !isDrained && !samplerDown) {
+        const isBorrowed = Boolean(g.borrowed || g.state === "borrowed" || borrowedSet.has(nm) || (bx && borrowedSet.has(bx)));
+        const isDrained = Boolean(g.drained || g.draining || g.state === "drained" || g.state === "draining" || drainingSet.has(nm) || (bx && drainingSet.has(bx)));
+        if (!isDown && !isBorrowed && !isDrained) {
           liveSoloCount += 1;
         }
       }

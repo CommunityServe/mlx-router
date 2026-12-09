@@ -923,7 +923,7 @@ impl SwitchController {
             && inner.reports.get(backend_name).is_some_and(|r| !r.quarantined)
     }
 
-    /// Groups the demand table wants now: the widest healthy, disjoint groups the sessions allow.
+    /// Groups the demand table wants now: the widest healthy, disjoint groups live concurrency allows.
     fn demand_target(&self, borrows: &HashSet<String>) -> Vec<String> {
         self.demand_plan_with_epoch(borrows).0
     }
@@ -938,13 +938,20 @@ impl SwitchController {
     /// latest reports, and the `manual_epoch` observed atomically with `manual_width`.
     fn demand_plan_with_epoch(&self, borrows: &HashSet<String>) -> (Vec<String>, Vec<Unfit>, u64) {
         let active_generations = self.host.active_generations();
+        let now = (self.clock)();
         let mut unfit: Vec<Unfit> = Vec::new();
         let (mut eligible, plan_epoch): (Vec<&SwitchGroup>, u64) = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.demand_step_down.is_some_and(|(_, until)| now >= until) {
+                inner.demand_step_down = None;
+            }
             let live_concurrency = Self::live_concurrency_locked(&inner, active_generations);
-            let widest = inner
-                .manual_width
-                .unwrap_or_else(|| widest_for(live_concurrency));
+            let base_widest = widest_for(live_concurrency);
+            let effective_widest = match inner.demand_step_down {
+                Some((cap, until)) if now < until => base_widest.min(cap),
+                _ => base_widest,
+            };
+            let widest = inner.manual_width.unwrap_or(effective_widest);
             let epoch = inner.manual_epoch;
             let healthy = self
                 .groups
@@ -1057,6 +1064,24 @@ impl SwitchController {
                 releases.push((g, n, reason));
             }
         }
+        let target_width = target
+            .iter()
+            .filter_map(|name| self.group(name).map(|g| g.size()))
+            .max()
+            .unwrap_or(0);
+        if releases
+            .iter()
+            .any(|(g, _, reason)| *reason == "demand" && target_width < g.size())
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.manual_width.is_none() {
+                let until = now + self.config.down_drain_s + self.config.hold_s;
+                inner.demand_step_down = Some(match inner.demand_step_down {
+                    Some((prev, prev_until)) if now < prev_until => (prev.min(target_width), until.max(prev_until)),
+                    _ => (target_width, until),
+                });
+            }
+        }
         self.cancel_unwanted_drains(&releases);
         let mut held_legs: Vec<(&SwitchGroup, HoldBudget)> = Vec::new();
         for (g, n, reason) in &releases {
@@ -1094,6 +1119,16 @@ impl SwitchController {
                 .map(|(_, budget)| *budget)
                 .min_by_key(HoldBudget::work_until);
             self.run_form_for(g, shared, Some(plan_epoch)).await;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.demand_step_down.is_some() {
+            let settled = inner.formed.len() == target.len()
+                && target.iter().all(|name| inner.formed.contains_key(name));
+            if settled {
+                inner.demand_step_down = None;
+                inner.desired = target;
+                inner.desired_due_at = Some((self.clock)() + self.config.hold_s);
+            }
         }
     }
 
@@ -1332,6 +1367,9 @@ impl SwitchController {
             if since.is_some() {
                 inner.reserved.retain(|_, r| r.group != group);
                 inner.release_retry_at.insert(group.to_string(), now + retry_after);
+                if outcome == "timeout" {
+                    inner.demand_step_down = None;
+                }
             }
             since
         };
