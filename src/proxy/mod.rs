@@ -2194,7 +2194,7 @@ async fn handle_request_with_stream(
             fn drop(&mut self) {
                 if self.armed {
                     if let Some(ref st) = self.store {
-                        st.discard_request_attempt(&self.rid);
+                        st.discard_request_attempt(&self.rid, unix_now_s());
                     }
                 }
             }

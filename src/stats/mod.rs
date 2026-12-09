@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
@@ -13,6 +13,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, ToSql};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -236,8 +237,10 @@ struct LivePowerState {
     last_cluster_tick_ts: Option<f64>,
     last_attr_ts: HashMap<String, f64>,
     last_watts: HashMap<String, (f64, f64)>,
-    active_dt_by_minute: HashMap<(i64, String), f64>,
-    active_dt_by_10s: HashMap<(i64, String), f64>,
+    /// Disjoint monotonic routed-activity intervals `(start_ts, end_ts)` per node.
+    /// Exact interval intersection prevents stale activity from unsampled gaps from
+    /// leaking into returning ticks or across minute/10s boundaries.
+    active_intervals: HashMap<String, Vec<(f64, f64)>>,
     inflight: HashMap<String, InflightEnergy>,
 }
 
@@ -259,6 +262,7 @@ struct GapTelemetry {
     write_errors: AtomicU64,
     unpersisted_gap_requests: AtomicU64,
     unpersisted_gap_power_deltas: AtomicU64,
+    unpersisted_backfill_incomplete: AtomicBool,
     last_gap_ts: AtomicU64,
     last_write_error: Mutex<Option<String>>,
 }
@@ -275,6 +279,14 @@ impl GapTelemetry {
     fn record_write_error(&self, err: &str) {
         self.write_errors.fetch_add(1, Ordering::Relaxed);
         self.set_last_error(err);
+    }
+
+    fn record_backfill_incomplete(&self, err: &str) {
+        self.unpersisted_backfill_incomplete
+            .store(true, Ordering::Release);
+        let ts = unix_now_s().max(0.0) as u64;
+        self.last_gap_ts.fetch_max(ts, Ordering::AcqRel);
+        self.record_write_error(err);
     }
 
     fn record_dropped_requests(&self, count: u64, err: &str) {
@@ -297,14 +309,15 @@ impl GapTelemetry {
         self.record_write_error(err);
     }
 
-    fn snapshot_unpersisted(&self) -> (u64, u64, u64) {
+    fn snapshot_unpersisted(&self) -> (u64, u64, bool, u64) {
         let reqs = self.unpersisted_gap_requests.load(Ordering::Acquire);
         let pwr = self.unpersisted_gap_power_deltas.load(Ordering::Acquire);
+        let bf_inc = self.unpersisted_backfill_incomplete.load(Ordering::Acquire);
         let ts = self.last_gap_ts.load(Ordering::Acquire);
-        (reqs, pwr, ts)
+        (reqs, pwr, bf_inc, ts)
     }
 
-    fn mark_persisted(&self, reqs: u64, pwr: u64) {
+    fn mark_persisted(&self, reqs: u64, pwr: u64, bf_inc: bool) {
         if reqs > 0 {
             self.unpersisted_gap_requests
                 .fetch_sub(reqs, Ordering::AcqRel);
@@ -312,6 +325,10 @@ impl GapTelemetry {
         if pwr > 0 {
             self.unpersisted_gap_power_deltas
                 .fetch_sub(pwr, Ordering::AcqRel);
+        }
+        if bf_inc {
+            self.unpersisted_backfill_incomplete
+                .store(false, Ordering::Release);
         }
     }
 
@@ -442,7 +459,7 @@ impl StatsStore {
     /// Update the set of cluster nodes serving an active request (e.g., on retry to another backend).
     /// Snapshot `(unpersisted_gap_requests, unpersisted_gap_power_deltas, write_errors)` for shutdown logging.
     pub fn gap_snapshot(&self) -> (u64, u64, u64) {
-        let (r, p, _) = self.telemetry.snapshot_unpersisted();
+        let (r, p, _, _) = self.telemetry.snapshot_unpersisted();
         (r, p, self.telemetry.write_errors.load(Ordering::Relaxed))
     }
 
@@ -477,10 +494,21 @@ impl StatsStore {
         }
     }
 
-    /// Detach a rejected or retried upstream attempt and clear any provisional energy attributed
-    /// to that rejected attempt so a subsequent retry starts with a clean slate.
-    pub fn discard_request_attempt(&self, rid: &str) {
+    /// Detach a rejected or retried upstream attempt: first settle shared nodes up to `now`
+    /// so concurrent peers receive their exact split for the shared sub-interval, then clear
+    /// `rid`'s own provisional energy so a subsequent retry starts with a clean slate.
+    pub fn discard_request_attempt(&self, rid: &str, now: f64) {
         let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
+        let nodes = live
+            .inflight
+            .get(rid)
+            .map(|e| e.nodes.clone())
+            .unwrap_or_default();
+        if now.is_finite() {
+            for node in &nodes {
+                settle_node_attribution(&mut live, node, now, None);
+            }
+        }
         if let Some(entry) = live.inflight.get_mut(rid) {
             entry.nodes.clear();
             entry.wh = 0.0;
@@ -611,35 +639,24 @@ impl StatsStore {
                 }
 
                 let dt = cluster_dt;
-                let mut node_had_routed_activity = false;
-                let mut minute_routed: Vec<(i64, f64, f64)> = Vec::new();
-                {
-                    let mut seg_start = now - dt;
-                    while seg_start < now - 1e-9 {
-                        let m_ts = (seg_start.floor() as i64).div_euclid(60) * 60;
-                        let seg_end = now.min((m_ts + 60) as f64);
-                        let seg_dt = (seg_end - seg_start).max(0.0);
-                        if seg_dt <= 0.0 {
-                            break;
-                        }
-                        let routed_s = live
-                            .active_dt_by_minute
-                            .remove(&(m_ts, sample.node.clone()))
-                            .unwrap_or(0.0)
-                            .clamp(0.0, seg_dt);
-                        if routed_s > 0.0 {
-                            node_had_routed_activity = true;
-                        }
-                        minute_routed.push((m_ts, seg_dt, routed_s));
-                        seg_start = seg_end;
-                    }
-                }
-                // Drop any older stale per-minute accumulator entries for this node.
-                let min_keep_m = ((now - dt).floor() as i64).div_euclid(60) * 60;
-                live.active_dt_by_minute
-                    .retain(|(m_ts, n), _| n != &sample.node || *m_ts >= min_keep_m);
+                let tick_start = now - dt;
+                let intervals = live
+                    .active_intervals
+                    .get(&sample.node)
+                    .cloned()
+                    .unwrap_or_default();
+                let node_had_routed_activity =
+                    interval_overlap_s(&intervals, tick_start, now) > 0.0;
 
-                for (m_ts, seg_dt, routed_s) in minute_routed {
+                let mut seg_start = tick_start;
+                while seg_start < now - 1e-9 {
+                    let m_ts = (seg_start.floor() as i64).div_euclid(60) * 60;
+                    let seg_end = now.min((m_ts + 60) as f64);
+                    let seg_dt = (seg_end - seg_start).max(0.0);
+                    if seg_dt <= 0.0 {
+                        break;
+                    }
+                    let routed_s = interval_overlap_s(&intervals, seg_start, seg_end).min(seg_dt);
                     let seg_active_s = if node_had_routed_activity {
                         routed_s
                     } else if sample.active {
@@ -666,10 +683,11 @@ impl StatsStore {
                     entry.active_wh += active_wh;
                     entry.idle_wh += idle_wh;
                     entry.total_wh += total_wh;
+                    seg_start = seg_end;
                 }
 
                 // Populate exact 10-second buckets for 5m / 15m charts without expanding minutes.
-                let mut seg_start = now - dt;
+                let mut seg_start = tick_start;
                 while seg_start < now - 1e-9 {
                     let b_ts = (seg_start.floor() as i64).div_euclid(10) * 10;
                     let seg_end = now.min((b_ts + 10) as f64);
@@ -677,11 +695,7 @@ impl StatsStore {
                     if seg_dt <= 0.0 {
                         break;
                     }
-                    let routed_10s = live
-                        .active_dt_by_10s
-                        .remove(&(b_ts, sample.node.clone()))
-                        .unwrap_or(0.0)
-                        .clamp(0.0, seg_dt);
+                    let routed_10s = interval_overlap_s(&intervals, seg_start, seg_end).min(seg_dt);
                     let seg_active_s = if node_had_routed_activity {
                         routed_10s
                     } else if sample.active {
@@ -699,10 +713,20 @@ impl StatsStore {
                     }
                     seg_start = seg_end;
                 }
-                let min_keep_10s = ((now - dt).floor() as i64).div_euclid(10) * 10;
-                live.active_dt_by_10s
-                    .retain(|(b_ts, n), _| n != &sample.node || *b_ts >= min_keep_10s);
+
+                // Prune intervals consumed by this tick for sample.node.
+                if let Some(list) = live.active_intervals.get_mut(&sample.node) {
+                    list.retain(|&(_, end)| end > now);
+                }
             }
+
+            // Prune stale intervals on absent nodes older than the current tick window so
+            // returning nodes never charge earlier unsampled activity into a later interval.
+            let prune_before = now - cluster_dt;
+            live.active_intervals.retain(|_, list| {
+                list.retain(|&(_, end)| end > prune_before);
+                !list.is_empty()
+            });
 
             let pm: Vec<PowerMinuteDelta> = tick_power.into_values().collect();
             let cov: Vec<CoverageMinuteDelta> = tick_coverage
@@ -836,36 +860,12 @@ fn settle_node_attribution(
     if matching.is_empty() {
         return;
     }
-    // Split [prev_ts, now] across minute and 10-second boundaries so active energy is never
-    // smeared into the wrong minute or bucket.
-    let mut seg_start = now - dt;
-    while seg_start < now - 1e-9 {
-        let m_ts = (seg_start.floor() as i64).div_euclid(60) * 60;
-        let seg_end = now.min((m_ts + 60) as f64);
-        let seg_dt = (seg_end - seg_start).max(0.0);
-        if seg_dt <= 0.0 {
-            break;
-        }
-        *live
-            .active_dt_by_minute
-            .entry((m_ts, node.to_string()))
-            .or_insert(0.0) += seg_dt;
-        seg_start = seg_end;
-    }
-    let mut seg_start = now - dt;
-    while seg_start < now - 1e-9 {
-        let b_ts = (seg_start.floor() as i64).div_euclid(10) * 10;
-        let seg_end = now.min((b_ts + 10) as f64);
-        let seg_dt = (seg_end - seg_start).max(0.0);
-        if seg_dt <= 0.0 {
-            break;
-        }
-        *live
-            .active_dt_by_10s
-            .entry((b_ts, node.to_string()))
-            .or_insert(0.0) += seg_dt;
-        seg_start = seg_end;
-    }
+    // Record the exact monotonic routed-activity interval `(now - dt, now)` for exact
+    // tick/minute/10s intersection (keeping at most recent intervals within POWER_MAX_TICK_DT_S).
+    let list = live.active_intervals.entry(node.to_string()).or_default();
+    let keep_after = now - POWER_MAX_TICK_DT_S - 1.0;
+    list.retain(|&(_, end)| end > keep_after);
+    list.push((now - dt, now));
     let watts = match watts_override {
         Some(w) if w.is_finite() && w >= 0.0 => w,
         _ => match live.last_watts.get(node) {
@@ -884,6 +884,20 @@ fn settle_node_attribution(
             infl.has_power = true;
         }
     }
+}
+
+fn interval_overlap_s(intervals: &[(f64, f64)], start: f64, end: f64) -> f64 {
+    if end <= start || intervals.is_empty() {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    for &(a, b) in intervals {
+        let ov = b.min(end) - a.max(start);
+        if ov > 0.0 {
+            total += ov;
+        }
+    }
+    total
 }
 
 fn dedup_nodes(nodes: Vec<String>) -> Vec<String> {
@@ -1049,8 +1063,114 @@ fn ensure_private_file_0600(_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// One-time bounded recovery of any legacy `.spool.jsonl` or `.spool.jsonl.replaying` file left
-/// behind by an earlier pre-redesign build on this branch. Never creates new spool files.
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum LegacySpoolRecord {
+    Request(Box<LegacySpoolRequest>),
+    Power(LegacySpoolPower),
+    Coverage(LegacySpoolCoverage),
+}
+
+#[derive(Deserialize)]
+struct LegacySpoolRequest {
+    id: String,
+    ts_start: f64,
+    ts_end: f64,
+    method: String,
+    path: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    swarm: Option<String>,
+    #[serde(default)]
+    member: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    sticky_key: Option<String>,
+    #[serde(default)]
+    ua: Option<String>,
+    #[serde(default)]
+    group_name: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    status: Option<i64>,
+    #[serde(default)]
+    is_error: bool,
+    #[serde(default)]
+    prompt_tokens: Option<u64>,
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+    #[serde(default)]
+    completion_tokens: Option<u64>,
+    #[serde(default)]
+    ttfb_ms: Option<f64>,
+    #[serde(default)]
+    ttft_ms: Option<f64>,
+    #[serde(default)]
+    dur_ms: Option<f64>,
+    #[serde(default)]
+    total_ms: Option<f64>,
+    #[serde(default)]
+    bytes_in: u64,
+    #[serde(default)]
+    bytes_out: u64,
+    #[serde(default)]
+    active_wh: Option<f64>,
+    #[serde(default)]
+    prompt_tokens_incomplete: bool,
+    #[serde(default)]
+    from_backfill: bool,
+}
+
+#[derive(Deserialize)]
+struct LegacySpoolPower {
+    minute_ts: i64,
+    node: String,
+    watts_ws: f64,
+    measured_s: f64,
+    active_wh: f64,
+    idle_wh: f64,
+    total_wh: f64,
+}
+
+#[derive(Deserialize)]
+struct LegacySpoolCoverage {
+    minute_ts: i64,
+    measured_s: f64,
+}
+
+fn sha256_file_streaming(path: &Path) -> Result<String, String> {
+    let mut f = File::open(path).map_err(|e| format!("open {} for hash failed: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("read {} for hash failed: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+fn applied_spools_table_exists(conn: &Connection) -> Result<bool, String> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'applied_spools'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("check applied_spools table error: {e}"))?;
+    Ok(exists.is_some())
+}
+
+/// One-time streaming, O(1)-RAM recovery of any legacy `.spool.jsonl` or `.spool.jsonl.replaying`
+/// file left behind by an earlier pre-redesign build on this branch. Never creates new spool files.
 fn recover_legacy_spool_if_present(conn: &mut Connection, db_path: &Path) -> Result<(), String> {
     let mut spool_os = OsString::from(db_path.as_os_str());
     spool_os.push(".spool.jsonl");
@@ -1058,6 +1178,8 @@ fn recover_legacy_spool_if_present(conn: &mut Connection, db_path: &Path) -> Res
     let mut rep_os = OsString::from(spool_path.as_os_str());
     rep_os.push(".replaying");
     let replaying_path = PathBuf::from(rep_os);
+
+    let has_applied_spools = applied_spools_table_exists(conn)?;
 
     for src in [replaying_path, spool_path] {
         let meta = match std::fs::metadata(&src) {
@@ -1069,10 +1191,32 @@ fn recover_legacy_spool_if_present(conn: &mut Connection, db_path: &Path) -> Res
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(format!("stat legacy spool {}: {e}", src.display())),
         };
+
+        // 1. Streaming SHA-256 check against old `applied_spools` table (prevents double-applying
+        //    a `.replaying` file committed by the previous build before unlink).
+        let batch_hash = sha256_file_streaming(&src)?;
+        if has_applied_spools {
+            let already_applied: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM applied_spools WHERE batch_id = ?1",
+                    params![batch_hash],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("query applied_spools error: {e}"))?;
+            if already_applied.is_some() {
+                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&src) {
+                    let _ = f.set_len(0);
+                }
+                let _ = std::fs::remove_file(&src);
+                continue;
+            }
+        }
+
         let canon = std::fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
         let sig_key = format!("legacy_spool_recovered:{}", canon.to_string_lossy());
-        let cur_sig = file_backfill_sig(&meta);
-        let already: Option<String> = conn
+        let file_sig = file_backfill_sig(&meta);
+        let already_meta: Option<String> = conn
             .query_row(
                 "SELECT value FROM meta WHERE key = ?1",
                 params![sig_key],
@@ -1080,114 +1224,157 @@ fn recover_legacy_spool_if_present(conn: &mut Connection, db_path: &Path) -> Res
             )
             .optional()
             .map_err(|e| format!("legacy spool meta query error: {e}"))?;
-        if already.as_deref() == Some(cur_sig.as_str()) {
+        if already_meta.as_deref() == Some(file_sig.as_str()) {
             let _ = std::fs::remove_file(&src);
             continue;
         }
 
+        // 2. Stream line-by-line directly into ONE SQLite transaction (strictly O(1) memory).
         let file = File::open(&src)
             .map_err(|e| format!("open legacy spool {}: {e}", src.display()))?;
         let mut reader = BufReader::new(file);
         let mut line_buf = Vec::new();
-        let mut reqs: Vec<RequestStatsRow> = Vec::new();
-        let mut power_map: HashMap<(i64, String), PowerMinuteDelta> = HashMap::new();
-        let mut cov_map: HashMap<i64, f64> = HashMap::new();
-        let mut line_no: u64 = 0;
+        let mut skipped_records: u64 = 0;
 
-        loop {
-            line_buf.clear();
-            let Some(complete) = read_bounded_line(&mut reader, &mut line_buf, MAX_BACKFILL_LINE_BYTES)
-                .map_err(|e| format!("read legacy spool {}: {e}", src.display()))?
-            else {
-                break;
-            };
-            line_no += 1;
-            if !complete {
-                continue;
-            }
-            let Ok(text) = std::str::from_utf8(&line_buf) else {
-                continue;
-            };
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
-                continue;
-            };
-            match obj.get("kind").and_then(Value::as_str) {
-                Some("request") => {
-                    if let Some(mut row) = parse_jsonl_row(&obj, Some((line_no, trimmed))) {
-                        row.provenance = RowProvenance::Live;
-                        reqs.push(row);
-                    }
-                }
-                Some("power") => {
-                    if let (
-                        Some(minute_ts),
-                        Some(node),
-                        Some(watts_ws),
-                        Some(measured_s),
-                        Some(active_wh),
-                        Some(idle_wh),
-                        Some(total_wh),
-                    ) = (
-                        obj.get("minute_ts").and_then(Value::as_i64),
-                        obj.get("node").and_then(Value::as_str),
-                        obj.get("watts_ws").and_then(Value::as_f64),
-                        obj.get("measured_s").and_then(Value::as_f64),
-                        obj.get("active_wh").and_then(Value::as_f64),
-                        obj.get("idle_wh").and_then(Value::as_f64),
-                        obj.get("total_wh").and_then(Value::as_f64),
-                    ) {
-                        merge_power_delta(
-                            &mut power_map,
-                            PowerMinuteDelta {
-                                minute_ts,
-                                node: node.to_string(),
-                                watts_ws,
-                                measured_s,
-                                active_wh,
-                                idle_wh,
-                                total_wh,
-                            },
-                        );
-                    }
-                }
-                Some("coverage") => {
-                    if let (Some(minute_ts), Some(measured_s)) = (
-                        obj.get("minute_ts").and_then(Value::as_i64),
-                        obj.get("measured_s").and_then(Value::as_f64),
-                    ) {
-                        merge_coverage_delta(
-                            &mut cov_map,
-                            CoverageMinuteDelta {
-                                minute_ts,
-                                measured_s,
-                            },
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let power_slice: Vec<PowerMinuteDelta> = power_map.into_values().collect();
-        let cov_slice: Vec<CoverageMinuteDelta> = cov_map
-            .into_iter()
-            .map(|(minute_ts, measured_s)| CoverageMinuteDelta {
-                minute_ts,
-                measured_s,
-            })
-            .collect();
         let tx = conn
             .transaction()
             .map_err(|e| format!("legacy spool begin tx error: {e}"))?;
-        write_batch_in_tx(&tx, &reqs, &power_slice, &cov_slice, &[])
-            .map_err(|e| format!("legacy spool apply error: {e}"))?;
+        {
+            let mut req_stmt = tx
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO requests (
+                        id, ts_start, ts_end, method, path, model, swarm, member, session_id, sticky_key,
+                        ua, group_name, mode, status, is_error, prompt_tokens, cached_tokens,
+                        completion_tokens, ttfb_ms, ttft_ms, dur_ms, total_ms, bytes_in, bytes_out,
+                        active_wh, prompt_tokens_incomplete, provenance
+                    ) VALUES (
+                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
+                        ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+                        ?18, ?19, ?20, ?21, ?22, ?23, ?24,
+                        ?25, ?26, ?27
+                    )",
+                )
+                .map_err(|e| format!("legacy spool req prepare error: {e}"))?;
+            let mut pwr_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO power_minutes (
+                        minute_ts, node, watts_sum, measured_s, active_wh, idle_wh, total_wh
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    ON CONFLICT(minute_ts, node) DO UPDATE SET
+                        watts_sum = watts_sum + excluded.watts_sum,
+                        measured_s = MIN(60.0, measured_s + excluded.measured_s),
+                        active_wh = active_wh + excluded.active_wh,
+                        idle_wh = idle_wh + excluded.idle_wh,
+                        total_wh = total_wh + excluded.total_wh",
+                )
+                .map_err(|e| format!("legacy spool pwr prepare error: {e}"))?;
+            let mut cov_stmt = tx
+                .prepare_cached(
+                    "INSERT INTO power_minute_coverage (minute_ts, measured_s)
+                     VALUES (?1, ?2)
+                     ON CONFLICT(minute_ts) DO UPDATE SET
+                         measured_s = MIN(60.0, measured_s + excluded.measured_s)",
+                )
+                .map_err(|e| format!("legacy spool cov prepare error: {e}"))?;
+
+            loop {
+                match read_capped_line(&mut reader, &mut line_buf, MAX_BACKFILL_LINE_BYTES, None)
+                    .map_err(|e| format!("read legacy spool {}: {e}", src.display()))?
+                {
+                    None => break,
+                    Some(false) => {
+                        skipped_records += 1;
+                        continue;
+                    }
+                    Some(true) => {}
+                }
+                let Ok(text) = std::str::from_utf8(&line_buf) else {
+                    skipped_records += 1;
+                    continue;
+                };
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<LegacySpoolRecord>(trimmed) {
+                    Ok(LegacySpoolRecord::Request(r)) => {
+                        let prov = if r.from_backfill { "backfill" } else { "live" };
+                        req_stmt
+                            .execute(params![
+                                r.id,
+                                r.ts_start,
+                                r.ts_end,
+                                r.method,
+                                r.path,
+                                r.model,
+                                r.swarm,
+                                r.member,
+                                r.session_id,
+                                r.sticky_key,
+                                r.ua,
+                                r.group_name,
+                                r.mode,
+                                r.status,
+                                if r.is_error { 1i64 } else { 0i64 },
+                                r.prompt_tokens.map(|v| v as i64),
+                                r.cached_tokens.map(|v| v as i64),
+                                r.completion_tokens.map(|v| v as i64),
+                                r.ttfb_ms,
+                                r.ttft_ms,
+                                r.dur_ms,
+                                r.total_ms,
+                                r.bytes_in as i64,
+                                r.bytes_out as i64,
+                                r.active_wh,
+                                if r.prompt_tokens_incomplete { 1i64 } else { 0i64 },
+                                prov,
+                            ])
+                            .map_err(|e| format!("legacy spool req insert error: {e}"))?;
+                    }
+                    Ok(LegacySpoolRecord::Power(p)) => {
+                        pwr_stmt
+                            .execute(params![
+                                p.minute_ts,
+                                p.node,
+                                p.watts_ws,
+                                p.measured_s.min(60.0),
+                                p.active_wh,
+                                p.idle_wh,
+                                p.total_wh,
+                            ])
+                            .map_err(|e| format!("legacy spool pwr insert error: {e}"))?;
+                    }
+                    Ok(LegacySpoolRecord::Coverage(c)) => {
+                        cov_stmt
+                            .execute(params![c.minute_ts, c.measured_s.min(60.0)])
+                            .map_err(|e| format!("legacy spool cov insert error: {e}"))?;
+                    }
+                    Err(_) => {
+                        skipped_records += 1;
+                    }
+                }
+            }
+        }
+        if skipped_records > 0 {
+            write_gap_meta_tx(
+                &tx,
+                skipped_records,
+                0,
+                None,
+                unix_now_s().max(0.0) as u64,
+            )
+            .map_err(|e| format!("legacy spool gap meta error: {e}"))?;
+        }
+        if has_applied_spools {
+            tx.execute(
+                "INSERT OR IGNORE INTO applied_spools (batch_id, applied_at) VALUES (?1, ?2)",
+                params![batch_hash, unix_now_s()],
+            )
+            .map_err(|e| format!("legacy spool applied_spools insert error: {e}"))?;
+        }
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![sig_key, cur_sig],
+            params![sig_key, file_sig],
         )
         .map_err(|e| format!("legacy spool meta update error: {e}"))?;
         tx.commit()
@@ -1320,6 +1507,7 @@ fn write_gap_meta_tx(
     tx: &rusqlite::Transaction<'_>,
     add_reqs: u64,
     add_pwr: u64,
+    backfill_incomplete: Option<bool>,
     last_gap_ts: u64,
 ) -> rusqlite::Result<()> {
     if add_reqs > 0 {
@@ -1338,7 +1526,14 @@ fn write_gap_meta_tx(
             params![add_pwr as i64],
         )?;
     }
-    if (add_reqs > 0 || add_pwr > 0) && last_gap_ts > 0 {
+    if let Some(inc) = backfill_incomplete {
+        let val = if inc { "1" } else { "0" };
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('backfill_incomplete', ?1)",
+            params![val],
+        )?;
+    }
+    if (add_reqs > 0 || add_pwr > 0 || backfill_incomplete == Some(true)) && last_gap_ts > 0 {
         tx.execute(
             "INSERT INTO meta (key, value) VALUES ('last_gap_ts', CAST(?1 AS TEXT))
              ON CONFLICT(key) DO UPDATE SET
@@ -1353,23 +1548,21 @@ fn persist_unpersisted_gaps(
     conn: &mut Connection,
     telemetry: &GapTelemetry,
 ) -> rusqlite::Result<()> {
-    let (snap_r, snap_p, snap_ts) = telemetry.snapshot_unpersisted();
-    if snap_r == 0 && snap_p == 0 {
+    let (snap_r, snap_p, snap_bf, snap_ts) = telemetry.snapshot_unpersisted();
+    if snap_r == 0 && snap_p == 0 && !snap_bf {
         return Ok(());
     }
     let tx = conn.transaction()?;
-    write_gap_meta_tx(&tx, snap_r, snap_p, snap_ts)?;
+    write_gap_meta_tx(
+        &tx,
+        snap_r,
+        snap_p,
+        if snap_bf { Some(true) } else { None },
+        snap_ts,
+    )?;
     tx.commit()?;
-    telemetry.mark_persisted(snap_r, snap_p);
+    telemetry.mark_persisted(snap_r, snap_p, snap_bf);
     Ok(())
-}
-
-fn write_backfill_incomplete_meta(conn: &mut Connection, incomplete: bool) {
-    let val = if incomplete { "1" } else { "0" };
-    let _ = conn.execute(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES ('backfill_incomplete', ?1)",
-        params![val],
-    );
 }
 
 fn run_db_actor(
@@ -1433,7 +1626,7 @@ fn run_db_actor(
         }
 
         // Emit structured drop telemetry from the actor thread (never blocking Tokio proxy tasks).
-        let (cur_unp_r, cur_unp_p, _) = telemetry.snapshot_unpersisted();
+        let (cur_unp_r, cur_unp_p, _, _) = telemetry.snapshot_unpersisted();
         if cur_unp_r > logged_gap_reqs || cur_unp_p > logged_gap_pwr {
             emit_structured_log(&json!({
                 "event": "stats_db_queue_drops_observed",
@@ -1470,7 +1663,7 @@ fn run_db_actor(
                 })
                 .collect();
             let b10_slice: Vec<Power10sDelta> = b10_map.into_values().collect();
-            let (snap_r, snap_p, snap_ts) = telemetry.snapshot_unpersisted();
+            let (snap_r, snap_p, snap_bf, snap_ts) = telemetry.snapshot_unpersisted();
             match commit_write_batch(
                 &mut conn,
                 &reqs,
@@ -1479,10 +1672,11 @@ fn run_db_actor(
                 &b10_slice,
                 snap_r,
                 snap_p,
+                snap_bf,
                 snap_ts,
             ) {
                 Ok(()) => {
-                    telemetry.mark_persisted(snap_r, snap_p);
+                    telemetry.mark_persisted(snap_r, snap_p, snap_bf);
                     logged_gap_reqs = logged_gap_reqs.saturating_sub(snap_r);
                     logged_gap_pwr = logged_gap_pwr.saturating_sub(snap_p);
                 }
@@ -1523,7 +1717,7 @@ fn run_db_actor(
                 match import_jsonl_backfill(&mut conn, &path, &shutting_down) {
                     Ok(()) => {}
                     Err(err) => {
-                        telemetry.record_write_error(&err);
+                        telemetry.record_backfill_incomplete(&err);
                         emit_structured_log(&json!({
                             "event": "stats_db_backfill_failed",
                             "path": path.to_string_lossy(),
@@ -1536,12 +1730,27 @@ fn run_db_actor(
             }
             pending_backfill = still_pending;
             if let Some(err) = had_error {
-                write_backfill_incomplete_meta(&mut conn, true);
+                // Best-effort immediate meta commit; if DB is still locked,
+                // unpersisted_backfill_incomplete remains true and commits on next recovery tx.
+                let _ = persist_unpersisted_gaps(&mut conn, &telemetry);
                 if shutting_down.load(Ordering::Acquire) && shutdown_failed_err.is_none() {
                     shutdown_failed_err = Some(err);
                 }
             } else {
-                write_backfill_incomplete_meta(&mut conn, false);
+                // All pending backfill paths succeeded: clear backfill_incomplete in a checked tx.
+                match conn.transaction().and_then(|tx| {
+                    write_gap_meta_tx(&tx, 0, 0, Some(false), 0)?;
+                    tx.commit()
+                }) {
+                    Ok(()) => {
+                        telemetry
+                            .unpersisted_backfill_incomplete
+                            .store(false, Ordering::Release);
+                    }
+                    Err(err) => {
+                        telemetry.record_write_error(&err.to_string());
+                    }
+                }
             }
         }
 
@@ -1559,11 +1768,12 @@ fn run_db_actor(
     if shutdown_failed_err.is_none() {
         let _ = conn.busy_timeout(Duration::from_millis(100));
         if !pending_backfill.is_empty() {
-            write_backfill_incomplete_meta(&mut conn, true);
-            shutdown_failed_err = Some(format!(
+            let msg = format!(
                 "backfill did not complete before shutdown ({} path(s) pending)",
                 pending_backfill.len()
-            ));
+            );
+            telemetry.record_backfill_incomplete(&msg);
+            shutdown_failed_err = Some(msg);
         }
         if let Err(err) = persist_unpersisted_gaps(&mut conn, &telemetry) {
             let err_s = err.to_string();
@@ -1589,11 +1799,18 @@ fn commit_write_batch(
     power_10s: &[Power10sDelta],
     gap_reqs: u64,
     gap_pwr: u64,
+    backfill_incomplete: bool,
     last_gap_ts: u64,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     write_batch_in_tx(&tx, reqs, power, coverage, power_10s)?;
-    write_gap_meta_tx(&tx, gap_reqs, gap_pwr, last_gap_ts)?;
+    write_gap_meta_tx(
+        &tx,
+        gap_reqs,
+        gap_pwr,
+        if backfill_incomplete { Some(true) } else { None },
+        last_gap_ts,
+    )?;
     tx.commit()
 }
 
@@ -1721,17 +1938,25 @@ fn write_batch_in_tx(
 }
 
 /// Read one newline-delimited byte slice up to `max_bytes` without ever allocating unboundedly.
+/// Checks `shutting_down` on every buffer chunk so even a huge newline-free file interrupts promptly.
 /// Returns `Ok(None)` at EOF, `Ok(Some(true))` for a complete line within `max_bytes`, or
 /// `Ok(Some(false))` if the line exceeded `max_bytes` (its tail up to `\n` was discarded).
-fn read_bounded_line<R: BufRead>(
+fn read_capped_line<R: BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_bytes: usize,
+    shutting_down: Option<&AtomicBool>,
 ) -> std::io::Result<Option<bool>> {
     buf.clear();
     let mut saw_any = false;
     let mut oversized = false;
     loop {
+        if shutting_down.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "backfill interrupted by shutdown",
+            ));
+        }
         let chunk = reader.fill_buf()?;
         if chunk.is_empty() {
             return Ok(if saw_any { Some(!oversized) } else { None });
@@ -1772,6 +1997,44 @@ fn file_backfill_sig(meta: &std::fs::Metadata) -> String {
     format!("{}:{mtime_ns}", meta.len())
 }
 
+/// Stable file identity across log rotation (`rename` preserves `(dev, ino)` on Unix, while
+/// distinct rotated vs current files have distinct inodes).
+fn file_identity_key(meta: &std::fs::Metadata, canon: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = canon;
+        format!("ino:{}:{}", meta.dev(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        let created_ns = meta
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("path:{}:{created_ns}", canon.to_string_lossy())
+    }
+}
+
+fn legacy_v1_id(
+    ts_start: f64,
+    ts_end: f64,
+    path: &str,
+    bytes_in: u64,
+    bytes_out: u64,
+    sticky_key: Option<&str>,
+) -> String {
+    let mut h = Sha256::new();
+    h.update(format!(
+        "legacy:{ts_start:.6}:{ts_end:.6}:{path}:{bytes_in}:{bytes_out}:{}",
+        sticky_key.unwrap_or("")
+    ));
+    let digest = h.finalize();
+    hex::encode(&digest[..8])
+}
+
 fn import_jsonl_backfill(
     conn: &mut Connection,
     path: &Path,
@@ -1781,7 +2044,7 @@ fn import_jsonl_backfill(
     rotated.push(".1");
     let sources = [PathBuf::from(rotated), path.to_path_buf()];
 
-    let mut to_import: Vec<(PathBuf, String, String)> = Vec::new();
+    let mut to_import: Vec<(PathBuf, String, String, String)> = Vec::new();
     for src in &sources {
         let meta = match std::fs::metadata(src) {
             Ok(m) => m,
@@ -1791,6 +2054,7 @@ fn import_jsonl_backfill(
         let canon = std::fs::canonicalize(src).unwrap_or_else(|_| src.clone());
         let sig_key = format!("backfill_v4_sig:{}", canon.to_string_lossy());
         let cur_sig = file_backfill_sig(&meta);
+        let file_id = file_identity_key(&meta, &canon);
         let prev_sig: Option<String> = conn
             .query_row(
                 "SELECT value FROM meta WHERE key = ?1",
@@ -1802,17 +2066,24 @@ fn import_jsonl_backfill(
         if prev_sig.as_deref() == Some(cur_sig.as_str()) {
             continue;
         }
-        to_import.push((src.clone(), sig_key, cur_sig));
+        to_import.push((src.clone(), sig_key, cur_sig, file_id));
     }
 
     if to_import.is_empty() {
         return Ok(());
     }
 
+    let mut skipped_lines: u64 = 0;
     let tx = conn
         .transaction()
         .map_err(|e| format!("backfill begin tx error: {e}"))?;
     {
+        let mut find_old_stmt = tx
+            .prepare("SELECT active_wh FROM requests WHERE id = ?1")
+            .map_err(|e| format!("backfill old-id lookup prepare error: {e}"))?;
+        let mut del_old_stmt = tx
+            .prepare("DELETE FROM requests WHERE id = ?1")
+            .map_err(|e| format!("backfill old-id delete prepare error: {e}"))?;
         let mut stmt = tx
             .prepare(
                 "INSERT INTO requests (
@@ -1879,27 +2150,32 @@ fn import_jsonl_backfill(
             )
             .map_err(|e| format!("backfill prepare error: {e}"))?;
 
-        for (src, _, _) in &to_import {
+        for (src, _, _, file_id) in &to_import {
             let file =
                 File::open(src).map_err(|e| format!("open {} failed: {e}", src.display()))?;
             let mut reader = BufReader::new(file);
             let mut line_buf = Vec::new();
             let mut line_no: u64 = 0;
             loop {
-                if line_no & 0xff == 0 && shutting_down.load(Ordering::Acquire) {
-                    return Err("backfill interrupted by shutdown".to_string());
+                match read_capped_line(
+                    &mut reader,
+                    &mut line_buf,
+                    MAX_BACKFILL_LINE_BYTES,
+                    Some(shutting_down),
+                )
+                .map_err(|e| format!("read {} failed: {e}", src.display()))?
+                {
+                    None => break,
+                    Some(false) => {
+                        line_no += 1;
+                        skipped_lines += 1;
+                        continue;
+                    }
+                    Some(true) => {}
                 }
-                let Some(complete) =
-                    read_bounded_line(&mut reader, &mut line_buf, MAX_BACKFILL_LINE_BYTES)
-                        .map_err(|e| format!("read {} failed: {e}", src.display()))?
-                else {
-                    break;
-                };
                 line_no += 1;
-                if !complete {
-                    continue;
-                }
                 let Ok(text) = std::str::from_utf8(&line_buf) else {
+                    skipped_lines += 1;
                     continue;
                 };
                 let trimmed = text.trim();
@@ -1907,11 +2183,37 @@ fn import_jsonl_backfill(
                     continue;
                 }
                 let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
+                    skipped_lines += 1;
                     continue;
                 };
-                let Some(row) = parse_jsonl_row(&obj, Some((line_no, trimmed))) else {
+                let Some(mut row) = parse_jsonl_row(&obj, Some((file_id.as_str(), line_no, trimmed)))
+                else {
                     continue;
                 };
+                // Seamless upgrade for ID-less rows previously imported under the v1 16-hex ID:
+                // migrate the old row into the new `(file_id, line_no, raw_line)` key so re-import
+                // never duplicates previously backfilled ID-less rows.
+                if non_empty_opt(obj.get("id").and_then(|v| v.as_str())).is_none() {
+                    let old_id = legacy_v1_id(
+                        row.ts_start,
+                        row.ts_end,
+                        &row.path,
+                        row.bytes_in,
+                        row.bytes_out,
+                        row.sticky_key.as_deref(),
+                    );
+                    if old_id != row.id {
+                        if let Ok(Some(old_wh)) = find_old_stmt
+                            .query_row(params![&old_id], |r| r.get::<_, Option<f64>>(0))
+                            .optional()
+                        {
+                            if row.active_wh.is_none() {
+                                row.active_wh = old_wh;
+                            }
+                            let _ = del_old_stmt.execute(params![&old_id]);
+                        }
+                    }
+                }
                 stmt.execute(params![
                     row.id,
                     row.ts_start,
@@ -1944,7 +2246,17 @@ fn import_jsonl_backfill(
             }
         }
     }
-    for (_, sig_key, cur_sig) in to_import {
+    if skipped_lines > 0 {
+        write_gap_meta_tx(
+            &tx,
+            skipped_lines,
+            0,
+            None,
+            unix_now_s().max(0.0) as u64,
+        )
+        .map_err(|e| format!("backfill gap meta error: {e}"))?;
+    }
+    for (_, sig_key, cur_sig, _) in to_import {
         tx.execute(
             "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
             params![sig_key, cur_sig],
@@ -1969,7 +2281,7 @@ pub fn row_from_log_entry(entry: &Value, active_wh: Option<f64>) -> Option<Reque
 
 fn parse_jsonl_row(
     obj: &serde_json::Map<String, Value>,
-    source_line: Option<(u64, &str)>,
+    source_line: Option<(&str, u64, &str)>,
 ) -> Option<RequestStatsRow> {
     let ts_start = obj.get("ts_start")?.as_f64()?;
     let ts_end = obj.get("ts_end").and_then(|v| v.as_f64()).unwrap_or(ts_start);
@@ -1999,11 +2311,14 @@ fn parse_jsonl_row(
         None => {
             let mut h = Sha256::new();
             match source_line {
-                Some((line_no, raw_line)) => {
-                    // Combine 1-based line position with full raw JSON line so distinct ID-less
-                    // records never collide while remaining idempotent across log rotation.
-                    h.update(b"line:");
-                    h.update(line_no.to_le_bytes());
+                Some((file_id, line_no, raw_line)) => {
+                    // Combine rotation-stable file identity (dev+ino), 1-based line number, and
+                    // raw line bytes so distinct ID-less records across current and rotated logs
+                    // never collide while remaining idempotent across log rotation.
+                    h.update(b"fileline:");
+                    h.update(file_id.as_bytes());
+                    h.update(b":");
+                    h.update(line_no.to_string().as_bytes());
                     h.update(b":");
                     h.update(raw_line.as_bytes());
                 }
@@ -2170,10 +2485,11 @@ fn execute_history_query(
         )
         .map_err(|e| format!("stats query error: {e}"))?;
 
-    let (unpersisted_r, unpersisted_p, unpersisted_ts) = telemetry.snapshot_unpersisted();
+    let (unpersisted_r, unpersisted_p, unpersisted_bf, unpersisted_ts) =
+        telemetry.snapshot_unpersisted();
     let gap_requests = read_meta_u64(conn, "gap_requests")?.saturating_add(unpersisted_r);
     let gap_power_deltas = read_meta_u64(conn, "gap_power_deltas")?.saturating_add(unpersisted_p);
-    let backfill_incomplete = read_meta_u64(conn, "backfill_incomplete")? != 0;
+    let backfill_incomplete = read_meta_u64(conn, "backfill_incomplete")? != 0 || unpersisted_bf;
     let last_gap_ts_raw = read_meta_u64(conn, "last_gap_ts")?.max(unpersisted_ts);
     let last_gap_ts = if last_gap_ts_raw > 0 {
         Some(last_gap_ts_raw as f64)
@@ -4331,6 +4647,229 @@ mod tests {
             .unwrap();
         assert!((rep["summary"]["cluster_total_wh"].as_f64().unwrap() - 10.0).abs() < 1e-6);
         assert!(!spool_path.exists());
+        store.shutdown();
+    }
+
+    #[test]
+    fn legacy_spool_skips_already_applied_spools_and_preserves_request_fields() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("stats.db");
+        let m0 = 1_800_000_000i64;
+        let mut spool_os = OsString::from(db_path.as_os_str());
+        spool_os.push(".spool.jsonl");
+        let spool_path = PathBuf::from(spool_os);
+        let mut rep_os = OsString::from(spool_path.as_os_str());
+        rep_os.push(".replaying");
+        let replaying_path = PathBuf::from(rep_os);
+
+        // 1. Pre-create DB with old `applied_spools` table and an already-committed 10 Wh delta
+        let replaying_payload = format!(
+            r#"{{"kind":"power","minute_ts":{m0},"node":"studio1","watts_ws":36000.0,"measured_s":60.0,"active_wh":10.0,"idle_wh":0.0,"total_wh":10.0}}"#
+        ) + "\n";
+        std::fs::write(&replaying_path, &replaying_payload).unwrap();
+        let replaying_hash = sha256_file_streaming(&replaying_path).unwrap();
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE applied_spools (batch_id TEXT PRIMARY KEY, applied_at REAL NOT NULL);
+                 CREATE TABLE power_minutes (minute_ts INTEGER NOT NULL, node TEXT NOT NULL, watts_sum REAL NOT NULL, measured_s REAL NOT NULL, active_wh REAL NOT NULL, idle_wh REAL NOT NULL, total_wh REAL NOT NULL, PRIMARY KEY (minute_ts, node));",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO applied_spools (batch_id, applied_at) VALUES (?1, 1.0)",
+                params![replaying_hash],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO power_minutes (minute_ts, node, watts_sum, measured_s, active_wh, idle_wh, total_wh) VALUES (?1, 'studio1', 36000.0, 60.0, 10.0, 0.0, 10.0)",
+                params![m0],
+            )
+            .unwrap();
+        }
+
+        // 2. Also write a .spool.jsonl with a persisted failed /v1/messages RequestStatsRow
+        std::fs::write(
+            &spool_path,
+            concat!(
+                r#"{"kind":"request","id":"sp-err-1","ts_start":1800000010.0,"ts_end":1800000012.0,"method":"POST","path":"/v1/messages","model":"claude-x","swarm":"sw1","member":"m1","session_id":null,"sticky_key":"sk-1","ua":"omp","group_name":"T4","mode":"tp4","status":500,"is_error":true,"prompt_tokens":1700,"cached_tokens":500,"completion_tokens":40,"bytes_in":100,"bytes_out":200,"active_wh":0.05,"prompt_tokens_incomplete":false,"from_backfill":false}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+
+        let store = StatsStore::open(Some(&db_path), 0.15).unwrap();
+        let rep = store
+            .query_history_blocking(HistoryQuery {
+                window: StatsWindow::H1,
+                model: None,
+                model_missing: false,
+                swarm: None,
+                member: None,
+                member_missing: false,
+                session: Some("sk-1".to_string()),
+                now: m0 as f64 + 65.0,
+            })
+            .unwrap();
+        // Power must stay 10.0 Wh (NOT 20.0 Wh!)
+        assert!((rep["summary"]["cluster_total_wh"].as_f64().unwrap() - 10.0).abs() < 1e-6);
+        // Request must keep is_error=true, sticky_key='sk-1', normalized prompt_tokens=1700 (NOT 2200!)
+        assert_eq!(rep["summary"]["requests"], 1);
+        assert_eq!(rep["summary"]["errors"], 1);
+        assert_eq!(rep["summary"]["prompt_tokens"], 1700);
+        assert!(!replaying_path.exists());
+        assert!(!spool_path.exists());
+        store.shutdown();
+    }
+
+    #[test]
+    fn discard_request_attempt_settles_concurrent_peer_before_clearing_refused_request() {
+        let store = StatsStore::open(None, 0.15).unwrap();
+        let t0 = 1_800_000_000.0;
+        store.record_power_tick(
+            t0,
+            &[NodePowerSample {
+                node: "studio1".to_string(),
+                watts: 360.0, // 0.1 Wh/s
+                active: false,
+            }],
+        );
+        store.begin_request("r1", vec!["studio1".to_string()], t0);
+        store.begin_request("r2", vec!["studio1".to_string()], t0);
+        // r1 is refused at t0 + 0.5 -> r2 gets 50% of [t0, t0+0.5] (0.025 Wh), r1 resets to 0
+        store.discard_request_attempt("r1", t0 + 0.5);
+        // r2 runs solo on [t0 + 0.5, t0 + 1.0] (0.05 Wh) -> total 0.075 Wh (NOT 0.10 Wh!)
+        let wh2 = store.finish_request_energy("r2", t0 + 1.0).unwrap();
+        let wh1 = store.finish_request_energy("r1", t0 + 1.0);
+        assert!(wh1.is_none(), "discarded r1 must carry zero energy, got {wh1:?}");
+        assert!(
+            (wh2 - 0.075).abs() < 1e-6,
+            "concurrent r2 must receive 0.025 + 0.05 = 0.075 Wh, got {wh2}"
+        );
+        store.shutdown();
+    }
+
+    #[test]
+    fn returning_node_does_not_charge_unsampled_earlier_activity_to_idle_returning_tick() {
+        let store = StatsStore::open(None, 0.15).unwrap();
+        let m0 = 1_800_000_000.0;
+        // t=1: A@100W idle
+        store.record_power_tick(
+            m0 + 1.0,
+            &[NodePowerSample {
+                node: "A".to_string(),
+                watts: 100.0,
+                active: false,
+            }],
+        );
+        // t=1.5..2.5: routed activity on A while A is ABSENT from samples (only B sampled at t=2, 3)
+        store.begin_request("r-absent", vec!["A".to_string()], m0 + 1.5);
+        store.record_power_tick(
+            m0 + 2.0,
+            &[NodePowerSample {
+                node: "B".to_string(),
+                watts: 100.0,
+                active: false,
+            }],
+        );
+        let _ = store.finish_request_energy("r-absent", m0 + 2.5);
+        store.record_power_tick(
+            m0 + 3.0,
+            &[NodePowerSample {
+                node: "B".to_string(),
+                watts: 100.0,
+                active: false,
+            }],
+        );
+        // t=4.0: A returns IDLE during [3.0, 4.0] -> must report 0 active Wh (NOT stale [1.5, 2.5] activity!)
+        store.record_power_tick(
+            m0 + 4.0,
+            &[
+                NodePowerSample {
+                    node: "A".to_string(),
+                    watts: 100.0,
+                    active: false,
+                },
+                NodePowerSample {
+                    node: "B".to_string(),
+                    watts: 100.0,
+                    active: false,
+                },
+            ],
+        );
+        let rep = store
+            .query_history_blocking(HistoryQuery {
+                window: StatsWindow::H1,
+                model: None,
+                model_missing: false,
+                swarm: None,
+                member: None,
+                member_missing: false,
+                session: None,
+                now: m0 + 65.0,
+            })
+            .unwrap();
+        assert!(
+            rep["summary"]["cluster_active_wh"].as_f64().unwrap().abs() < 1e-6,
+            "returning idle node must not charge earlier unsampled activity, got {:?}",
+            rep["summary"]["cluster_active_wh"]
+        );
+        store.shutdown();
+    }
+
+    #[test]
+    fn identical_idless_lines_across_current_and_rotated_logs_do_not_collide_and_v1_ids_migrate_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let log_cur = dir.path().join("req.jsonl");
+        let log_rot = dir.path().join("req.jsonl.1");
+        let db_path = dir.path().join("stats.db");
+        let line = concat!(
+            r#"{"ts_start":1794593907.0,"ts_end":1794593908.0,"model":"ds4.1","status":200,"error":false,"bytes_in":100,"bytes_out":200,"path":"/v1/chat/completions","key":"k1","prompt_tokens":1000,"cached_tokens":800,"completion_tokens":50}"#,
+            "\n"
+        );
+
+        // Pre-seed DB with the old v1 16-hex ID for that exact line (simulating upgrade)
+        let old_id = legacy_v1_id(
+            1_794_593_907.0,
+            1_794_593_908.0,
+            "/v1/chat/completions",
+            100,
+            200,
+            Some("k1"),
+        );
+        {
+            let conn = open_and_init_db(Some(&db_path)).unwrap();
+            conn.execute(
+                "INSERT INTO requests (id, ts_start, ts_end, method, path, model, status, is_error, prompt_tokens, cached_tokens, completion_tokens, bytes_in, bytes_out, active_wh, prompt_tokens_incomplete, provenance)
+                 VALUES (?1, 1794593907.0, 1794593908.0, 'POST', '/v1/chat/completions', 'ds4.1', 200, 0, 1000, 800, 50, 100, 200, 0.07, 0, 'backfill')",
+                params![old_id],
+            )
+            .unwrap();
+        }
+
+        // Put byte-for-byte identical ID-less lines at line 1 of BOTH req.jsonl.1 and req.jsonl
+        std::fs::write(&log_rot, line).unwrap();
+        std::fs::write(&log_cur, line).unwrap();
+
+        let store = StatsStore::open(Some(&db_path), 0.15).unwrap();
+        store.schedule_backfill(&log_cur);
+        let rep = store
+            .query_history_blocking(HistoryQuery {
+                window: StatsWindow::Lifetime,
+                model: None,
+                model_missing: false,
+                swarm: None,
+                member: None,
+                member_missing: false,
+                session: None,
+                now: 1_795_000_000.0,
+            })
+            .unwrap();
+        // Old v1 row migrated into req.jsonl.1's new ID (preserving active_wh=0.07), AND req.jsonl's
+        // distinct inode gives a second distinct ID -> total 2 rows (NOT 1 collided, NOT 3 duplicated!)
+        assert_eq!(rep["summary"]["requests"], 2);
+        assert_eq!(rep["summary"]["prompt_tokens"], 2000);
+        assert!((rep["summary"]["attributed_active_wh"].as_f64().unwrap() - 0.07).abs() < 1e-6);
         store.shutdown();
     }
 }
