@@ -60,6 +60,30 @@ impl NodeState {
     }
 }
 
+/// Single active or queued Latch job reported by a node agent.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LatchJob {
+    pub name: String,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub classification: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+/// Optional Latch scheduler lease snapshot reported by a node agent on `/ingest`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LatchStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_latch: Option<String>,
+    pub isolated: bool,
+    pub jobs: Vec<LatchJob>,
+}
+
 /// Display view of a single cluster node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
@@ -79,6 +103,7 @@ pub struct Node {
     pub cpu: Option<f64>,
     pub dec_peak: Option<f64>,
     pub pre_peak: Option<f64>,
+    pub latch: Option<LatchStatus>,
 }
 
 impl Node {
@@ -100,6 +125,7 @@ impl Node {
             cpu: None,
             dec_peak: None,
             pre_peak: None,
+            latch: None,
         }
     }
 

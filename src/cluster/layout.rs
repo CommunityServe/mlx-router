@@ -37,6 +37,10 @@ pub struct BorrowInfo {
     pub max_s: Option<i64>,
     pub fails: i64,
     pub holder: Option<i64>,
+    pub hold: Option<String>,
+    pub cmd: Option<String>,
+    pub owner: Option<String>,
+    pub lessee: Option<String>,
 }
 
 /// Parsed metadata from `layout_dir/switch.pinned`.
@@ -60,14 +64,134 @@ fn int_or_none(val: Option<&String>) -> Option<i64> {
     val.and_then(|s| s.trim().parse::<i64>().ok())
 }
 
+fn truncate_utf8(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn sanitize_borrow_cmd(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut redact_next = false;
+    for tok in trimmed.split_whitespace() {
+        if redact_next {
+            out.push("[REDACTED]".to_string());
+            redact_next = false;
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "--api-key" | "--key" | "--token" | "--secret" | "--password"
+        ) {
+            out.push(tok.to_string());
+            redact_next = true;
+            continue;
+        }
+        if let Some((k, _)) = tok.split_once('=') {
+            let kl = k.to_ascii_lowercase();
+            if kl.contains("key")
+                || kl.contains("token")
+                || kl.contains("secret")
+                || kl.contains("pass")
+            {
+                out.push(format!("{k}=[REDACTED]"));
+                continue;
+            }
+        }
+        out.push(tok.to_string());
+    }
+    let joined = out.join(" ");
+    if joined.is_empty() {
+        None
+    } else {
+        Some(truncate_utf8(&joined, 200))
+    }
+}
+
+fn infer_borrow_lessee(
+    owner: Option<&str>,
+    cmd: Option<&str>,
+    hold: Option<&str>,
+    holder: Option<i64>,
+) -> Option<String> {
+    if let Some(o) = owner.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(truncate_utf8(o, 80));
+    }
+    if let Some(c) = cmd {
+        if c.contains("sprint-lease") {
+            return Some("sprint-lease".to_string());
+        }
+        for tok in c.split_whitespace() {
+            let clean = tok.trim_matches(|ch: char| {
+                matches!(ch, '"' | '\'' | ';' | '(' | ')' | ',' | '[' | ']')
+            });
+            if clean.ends_with(".sh") || clean.ends_with(".py") {
+                if let Some(base) = clean.rsplit('/').next().filter(|s| !s.is_empty()) {
+                    return Some(truncate_utf8(base, 80));
+                }
+            }
+        }
+        for tok in c.split_whitespace() {
+            let clean = tok.trim_matches(|ch: char| matches!(ch, '"' | '\'' | ';'));
+            let base = clean.rsplit('/').next().unwrap_or(clean);
+            if base.is_empty()
+                || base.starts_with('-')
+                || base.contains('=')
+                || matches!(
+                    base,
+                    "bash" | "sh" | "zsh" | "env" | "nohup" | "exec" | "sudo" | "timeout"
+                )
+            {
+                continue;
+            }
+            return Some(truncate_utf8(base, 80));
+        }
+    }
+    if let Some(h) = hold.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(truncate_utf8(h, 80));
+    }
+    holder.map(|pid| format!("pid {pid}"))
+}
+
 fn borrow_from_kv(kv: &HashMap<String, String>) -> BorrowInfo {
     let phase = kv.get("phase").filter(|s| !s.is_empty()).cloned();
+    let hold = kv
+        .get("hold")
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_utf8(s, 80));
+    let cmd = kv.get("cmd").and_then(|s| sanitize_borrow_cmd(s));
+    let owner = ["owner", "who", "by", "label", "reason"]
+        .iter()
+        .find_map(|k| {
+            kv.get(*k)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|s| truncate_utf8(s, 80))
+        });
+    let holder = int_or_none(kv.get("holder"));
+    let lessee = infer_borrow_lessee(owner.as_deref(), cmd.as_deref(), hold.as_deref(), holder);
     BorrowInfo {
         phase,
         start: int_or_none(kv.get("start")),
         max_s: int_or_none(kv.get("max_s")),
         fails: int_or_none(kv.get("fails")).unwrap_or(0),
-        holder: int_or_none(kv.get("holder")),
+        holder,
+        hold,
+        cmd,
+        owner,
+        lessee,
     }
 }
 
@@ -359,14 +483,16 @@ pub fn order_restart(layout_dir: &Path, box_name: &str, reason: &str, n: u64) ->
     crate::cluster::switcher::write_atomic_if_absent(&path, &body).unwrap_or(false)
 }
 
-/// Build `/stats.json["layout"][group]` object matching `ds41-router.py:2036-2044`.
+/// Build `/stats.json["layout"][group]` object matching `ds41-router.py:2036-2044` plus lessee metadata.
 pub fn group_layout_stats(layout_dir: &Path, group: &str) -> Value {
     let drained = has_drain_file(layout_dir, group);
     let borrow = read_borrow(layout_dir, group);
     let borrowed = borrow.is_some();
-    let (phase, start, max_s, fails, holder) = match borrow {
-        Some(b) => (b.phase, b.start, b.max_s, b.fails, b.holder),
-        None => (None, None, None, 0, None),
+    let (phase, start, max_s, fails, holder, hold, cmd, owner, lessee) = match borrow {
+        Some(b) => (
+            b.phase, b.start, b.max_s, b.fails, b.holder, b.hold, b.cmd, b.owner, b.lessee,
+        ),
+        None => (None, None, None, 0, None, None, None, None, None),
     };
     json!({
         "borrowed": borrowed,
@@ -376,6 +502,10 @@ pub fn group_layout_stats(layout_dir: &Path, group: &str) -> Value {
         "max_s": max_s,
         "fails": fails,
         "holder": holder,
+        "hold": hold,
+        "cmd": cmd,
+        "owner": owner,
+        "lessee": lessee,
     })
 }
 
@@ -763,6 +893,44 @@ mod tests {
         assert_eq!(stats["drained"], false);
         assert_eq!(stats["phase"], "stopped");
         assert_eq!(stats["holder"], 42);
+        assert_eq!(stats["lessee"], "pid 42");
+    }
+
+    #[test]
+    fn borrow_lessee_and_secret_redaction() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path();
+
+        fs::write(
+            p.join("borrow.studio4"),
+            "holder=13049\ncmd=bash -c touch $HOME/.local/state/sprint-lease/studio4.ready; while [ ! -f $HOME/.local/state/sprint-lease/studio4.release ]; do sleep 1; done\nstart=1796846234\nmax_s=3600\ngroups=S4\nhold=borrow-studio4\nphase=stopped\n",
+        )
+        .unwrap();
+        let s4 = group_layout_stats(p, "S4");
+        assert_eq!(s4["borrowed"], true);
+        assert_eq!(s4["hold"], "borrow-studio4");
+        assert_eq!(s4["lessee"], "sprint-lease");
+
+        fs::write(
+            p.join("borrow.studio2"),
+            "holder=999\ngroups=S2\ncmd=bash ~/bench/lean-window.sh --api-key supersecret TOKEN=abc123\n",
+        )
+        .unwrap();
+        let s2 = group_layout_stats(p, "S2");
+        assert_eq!(s2["lessee"], "lean-window.sh");
+        let cmd = s2["cmd"].as_str().unwrap();
+        assert!(!cmd.contains("supersecret"));
+        assert!(!cmd.contains("abc123"));
+        assert!(cmd.contains("[REDACTED]"));
+
+        fs::write(
+            p.join("borrow.studio3"),
+            "holder=101\ngroups=S3\nowner=sam-bench\ncmd=bash ~/bench/foo.sh\n",
+        )
+        .unwrap();
+        let s3 = group_layout_stats(p, "S3");
+        assert_eq!(s3["owner"], "sam-bench");
+        assert_eq!(s3["lessee"], "sam-bench");
     }
 
     #[test]

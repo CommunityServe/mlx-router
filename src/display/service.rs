@@ -493,6 +493,7 @@ impl DisplayApi for DisplayService {
                     "watts": v.watts,
                     "cpu": v.cpu,
                     "tp": v.tp,
+                    "latch": v.latch,
                 })
             })
             .collect();
@@ -587,6 +588,11 @@ impl DisplayApi for DisplayService {
         if let Some(val) = obj.get("follows") {
             if !val.is_null() && !val.is_string() {
                 return Err("ingest field 'follows' must be a string or null".to_string());
+            }
+        }
+        if let Some(val) = obj.get("latch") {
+            if !val.is_null() && !val.is_object() {
+                return Err("ingest field 'latch' must be an object or null".to_string());
             }
         }
 

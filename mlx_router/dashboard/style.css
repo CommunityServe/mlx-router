@@ -620,6 +620,27 @@ h1 {
   border-top-color: var(--led-hot);
 }
 
+.node-card.is-leased {
+  border-top-color: #d99b26;
+  background: linear-gradient(180deg, rgba(217, 155, 38, 0.07) 0%, var(--surface) 44%);
+}
+
+.badge.st-lease {
+  background: rgba(217, 155, 38, 0.16);
+  color: #f6c453;
+  border: 1px solid rgba(217, 155, 38, 0.42);
+}
+
+.node-client.is-leased {
+  color: #f6c453;
+}
+
+.rate-num.is-lease {
+  font-size: 14px;
+  color: #f6c453;
+  letter-spacing: -0.01em;
+}
+
 .node-head {
   display: flex;
   flex-direction: column;
@@ -2211,6 +2232,104 @@ td.tail pre {
 .stats-select option {
   background: var(--surface);
   color: var(--fg);
+}
+
+.stats-session-combo {
+  position: relative;
+}
+
+.stats-combo-box {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.stats-combo-input {
+  background: transparent;
+  border: none;
+  color: var(--fg);
+  font-size: 12px;
+  width: 210px;
+  padding-right: 18px;
+  outline: none;
+}
+
+.stats-combo-input::placeholder {
+  color: var(--muted);
+}
+
+.stats-combo-clear {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  transform: translateY(-50%);
+  background: none;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 3px;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.stats-combo-clear:hover {
+  color: var(--fg);
+}
+
+.stats-combo-list {
+  position: absolute;
+  top: calc(100% + 7px);
+  left: -8px;
+  min-width: 310px;
+  max-width: 420px;
+  max-height: 280px;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-sm);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  z-index: 40;
+  padding: 4px;
+}
+
+.stats-combo-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  font-size: 11.5px;
+  color: var(--fg);
+}
+
+.stats-combo-item:hover,
+.stats-combo-item.is-active {
+  background: rgba(0, 200, 255, 0.14);
+}
+
+.stats-combo-item.is-selected {
+  color: var(--led-gpu);
+  font-weight: 600;
+}
+
+.stats-combo-item-main {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.stats-combo-item-meta {
+  flex: none;
+  color: var(--muted);
+  font-size: 10.5px;
+}
+
+.stats-combo-empty {
+  padding: 8px 10px;
+  color: var(--muted);
+  font-size: 11.5px;
 }
 
 .stats-member-chip {

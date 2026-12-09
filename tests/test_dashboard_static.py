@@ -1259,6 +1259,24 @@ sandbox.window.document = sandbox.document;
   assert.strictEqual(okSegs.length, 3, "successful Last KV with stage_ms must render 3 phase segments, got " + okSegs.length);
   const meshOk = byId.get("overview-cluster-body").querySelector(".mesh-canvas");
   assert(meshOk._drawStats.strokes.includes("#00c8ff"), "successful RDMA Last KV must highlight mesh edge in cyan");
+
+  // 10) Leased/borrowed offline Studio renders amber LEASED card with lessee instead of red DOWN/OFF.
+  groupsOverride.S4.state = "down";
+  groupsOverride.S4.down = true;
+  groupsOverride.S4.last_error = "connect: Connection refused";
+  clusterPayload.layout = {
+    S4: { borrowed: true, drained: true, phase: "stopped", start: Math.floor(Date.now() / 1000) - 600, max_s: 3600, holder: 13049, hold: "borrow-studio4", lessee: "sprint-lease" },
+  };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const nodesTxt = byId.get("overview-nodes").textContent;
+  assert(nodesTxt.includes("LEASED"), "borrowed offline studio must render LEASED badge, got: " + nodesTxt);
+  assert(nodesTxt.includes("sprint-lease"), "borrowed studio must show lessee name, got: " + nodesTxt);
+  assert(!nodesTxt.includes("Connection refused"), "borrowed studio must not show raw connection refused error, got: " + nodesTxt);
+  delete clusterPayload.layout;
+  groupsOverride.S4.state = "serving";
+  groupsOverride.S4.down = false;
+  delete groupsOverride.S4.last_error;
 })();
 """
         proc = subprocess.run(

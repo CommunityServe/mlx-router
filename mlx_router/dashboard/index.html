@@ -222,12 +222,14 @@
                   <option value="">All swarms</option>
                 </select>
               </label>
-              <label class="stats-select-wrap">
-                <span class="stats-select-lbl">Session</span>
-                <select id="stats-filter-session" class="stats-select mono">
-                  <option value="">All sessions</option>
-                </select>
-              </label>
+              <div class="stats-select-wrap stats-session-combo" id="stats-session-combo">
+                <label class="stats-select-lbl" for="stats-filter-session">Session</label>
+                <div class="stats-combo-box">
+                  <input id="stats-filter-session" class="stats-combo-input mono" type="text" autocomplete="off" spellcheck="false" placeholder="All sessions (search…)" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="stats-session-listbox">
+                  <button type="button" id="stats-session-clear" class="stats-combo-clear" title="Clear session filter" hidden>×</button>
+                  <div id="stats-session-listbox" class="stats-combo-list" role="listbox" hidden></div>
+                </div>
+              </div>
               <span class="stats-member-chip mono" id="stats-member-chip" hidden></span>
               <button type="button" class="btn btn-ghost stats-clear-btn" id="stats-filter-clear" hidden>Clear filters</button>
             </div>

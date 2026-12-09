@@ -1597,6 +1597,18 @@
     }
 
     // Precompute per-node raw live metrics so TP followers can inherit their leader's live activity
+    const layoutMap = (lastStats && lastStats.layout && typeof lastStats.layout === "object")
+      ? lastStats.layout
+      : ((cl && cl.layout && typeof cl.layout === "object") ? cl.layout : {});
+    const fmtLeaseDur = (secs) => {
+      if (secs == null || !Number.isFinite(secs) || secs < 0) return "";
+      const s = Math.floor(secs);
+      if (s < 60) return s + "s";
+      if (s < 3600) return Math.floor(s / 60) + "m";
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      return m > 0 ? (h + "h" + m + "m") : (h + "h");
+    };
     const rawMetrics = new Map();
     for (const name of names) {
       const g = groups[name] || {};
@@ -1606,8 +1618,45 @@
       const w5 = b.window_5m || {};
       const boxName = b.box || g.box || name;
       const dn = findDisplayNode(name, boxName);
+      const lay = layoutMap[name] || layoutMap[boxName] || null;
+      const dnLatch = (dn && dn.latch && typeof dn.latch === "object") ? dn.latch : null;
+      const latchJobs = Array.isArray(dnLatch && dnLatch.jobs)
+        ? dnLatch.jobs.filter((j) => j && j.state !== "complete")
+        : [];
+      const activeLatchJob = latchJobs.find((j) => j.state === "running") || latchJobs[0] || null;
+      const isBorrowed = Boolean((lay && lay.borrowed) || g.borrowed || g.state === "borrowed");
+      const isLeased = isBorrowed || Boolean(activeLatchJob) || Boolean(dnLatch && dnLatch.isolated);
+      const leaseWho = (lay && (lay.owner || lay.lessee))
+        || (activeLatchJob && (activeLatchJob.owner || activeLatchJob.name))
+        || (lay && lay.hold)
+        || (lay && lay.holder != null ? "pid " + lay.holder : null)
+        || (isLeased ? "latch" : null);
+      let leaseElapsed = null;
+      let leaseMax = null;
+      if (lay && Number.isFinite(lay.start)) {
+        leaseElapsed = Math.max(0, Math.floor(Date.now() / 1000 - lay.start));
+        if (Number.isFinite(lay.max_s) && lay.max_s > 0) leaseMax = lay.max_s;
+      } else if (activeLatchJob && Number.isFinite(activeLatchJob.elapsed_s)) {
+        leaseElapsed = Math.max(0, Math.floor(activeLatchJob.elapsed_s));
+      }
+      const leaseDurText = leaseElapsed != null
+        ? (leaseMax != null ? (fmtLeaseDur(leaseElapsed) + " / " + fmtLeaseDur(leaseMax)) : fmtLeaseDur(leaseElapsed))
+        : "";
+      const leaseTipParts = [];
+      if (leaseWho) leaseTipParts.push("Leased by: " + leaseWho);
+      if (lay && lay.hold && lay.hold !== leaseWho) leaseTipParts.push("hold: " + lay.hold);
+      if (lay && lay.phase) leaseTipParts.push("phase: " + lay.phase);
+      if (lay && lay.holder != null) leaseTipParts.push("pid: " + lay.holder);
+      if (leaseDurText) leaseTipParts.push("elapsed: " + leaseDurText);
+      if (activeLatchJob && activeLatchJob.name && activeLatchJob.name !== leaseWho) {
+        leaseTipParts.push("latch job: " + activeLatchJob.name + " (" + activeLatchJob.state + ")");
+      }
+      if (lay && lay.cmd) leaseTipParts.push("cmd: " + lay.cmd);
+      const leaseTooltip = leaseTipParts.join(" · ");
 
       const isDown = Boolean(g.down || g.state === "down");
+      const isLeasedOffline = isDown && isLeased;
+      const isHardDown = isDown && !isLeased;
       const samplerDown = Boolean(!isDown && lastBackends && Object.prototype.hasOwnProperty.call(backends, name) && b.ok === false);
       const liveSampler = Boolean(backendsPollOk && b.ok === true);
       const dec = dn && dn.dec != null ? dn.dec : (liveSampler ? l.decode_tps : null);
@@ -1617,7 +1666,7 @@
       const prefilling = liveSampler ? (l.prefilling || 0) : 0;
       const isBurst = !isDown && (prefilling > 0 || (pre != null && pre > 100));
       const isActive = !isDown && (running > 0 || (waiting != null && waiting > 0) || isBurst || (dec != null && dec > 0.5));
-      const mood = isDown ? "down" : isBurst ? "burst" : isActive ? "busy" : "sleep";
+      const mood = isHardDown ? "down" : isLeasedOffline ? "sleep" : isBurst ? "burst" : isActive ? "busy" : "sleep";
       const gpuPct = dn && dn.gpu != null ? dn.gpu : (liveSampler ? l.gpu_pct : null);
       const cpuPct = dn && dn.cpu != null ? dn.cpu : null;
       const memGb = liveSampler ? l.memory_gb : null;
@@ -1631,7 +1680,8 @@
 
       rawMetrics.set(name, {
         g, b, l, s, w5, boxName, dn,
-        isDown, samplerDown, liveSampler,
+        isDown, isHardDown, isLeased, isLeasedOffline, leaseWho, leaseDurText, leaseTooltip, lay,
+        samplerDown, liveSampler,
         dec, pre, running, waiting, prefilling, isBurst, isActive, mood,
         gpuPct, cpuPct, memGb, memTotal, memPct, temp, watts, hitRate,
         sessions, stickyCount,
@@ -1647,7 +1697,11 @@
       const isTpLeader = Boolean(tpInfo && tpInfo.leaderName === name && !rm.isDown);
       const leadRm = isTpFollower ? rawMetrics.get(tpInfo.leaderName) : null;
 
-      const { g, b, s, boxName, isDown, gpuPct, cpuPct, memGb, memTotal, memPct, temp, watts } = rm;
+      const {
+        g, b, s, boxName, isDown, isHardDown, isLeased, isLeasedOffline,
+        leaseWho, leaseDurText, leaseTooltip, lay,
+        gpuPct, cpuPct, memGb, memTotal, memPct, temp, watts,
+      } = rm;
       const samplerDown = isTpFollower ? false : rm.samplerDown;
       const dec = isTpFollower && leadRm ? leadRm.dec : rm.dec;
       const pre = isTpFollower && leadRm ? leadRm.pre : rm.pre;
@@ -1695,7 +1749,10 @@
         if (cn) clientCounts.set(cn, (clientCounts.get(cn) || 0) + 1);
       }
       let clientLabel = "";
-      if (isDown) {
+      if (isLeasedOffline) {
+        const whoText = leaseWho || "latch";
+        clientLabel = "latch: " + whoText + (leaseDurText ? " · " + leaseDurText : "");
+      } else if (isDown) {
         clientLabel = g.last_error || b.note || "offline";
       } else if (isTpFollower && tpInfo) {
         clientLabel = "TP" + tpInfo.width + " linked → " + tpInfo.leaderName;
@@ -1704,6 +1761,8 @@
           .map(([c, n]) => (n > 1 ? c + " ×" + n : c))
           .slice(0, 2)
           .join(", ");
+      } else if (isLeased && leaseWho) {
+        clientLabel = "latch: " + leaseWho + (leaseDurText ? " · " + leaseDurText : "");
       }
 
       const waitingCount = waiting != null ? waiting : 0;
@@ -1743,14 +1802,31 @@
           })
         );
       }
-      if (isDown) {
+      const shortWho = leaseWho && leaseWho.length > 18 ? leaseWho.slice(0, 16) + "…" : leaseWho;
+      if (isLeasedOffline) {
+        headBadges.push(el("span", {
+          className: "badge st-lease",
+          title: leaseTooltip || "Studio leased via Latch",
+          textContent: "LEASED",
+        }));
+      } else if (isHardDown) {
         headBadges.push(el("span", { className: "badge st-err", textContent: "DOWN" }));
-      } else if (samplerDown) {
-        headBadges.push(el("span", { className: "badge st-warn", title: b.note || "Metrics sampler unavailable", textContent: "metrics off" }));
+      } else {
+        if (isLeased) {
+          headBadges.push(el("span", {
+            className: "badge st-lease",
+            title: leaseTooltip || "Active Latch job on this Studio",
+            textContent: shortWho ? ("LATCH · " + shortWho) : "LATCH",
+          }));
+        }
+        if (samplerDown) {
+          headBadges.push(el("span", { className: "badge st-warn", title: b.note || "Metrics sampler unavailable", textContent: "metrics off" }));
+        }
       }
 
       const cardCls = "node-card"
-        + (isDown ? " is-down" : !isActive ? " is-idle" : "")
+        + (isLeasedOffline ? " is-leased" : isHardDown ? " is-down" : !isActive ? " is-idle" : "")
+        + (isLeased && !isLeasedOffline ? " is-leased" : "")
         + (tpInfo ? " is-tp-member" : "")
         + (isTpFollower ? " is-tp-follower" : "");
       return el("article", { className: cardCls }, [
@@ -1769,7 +1845,16 @@
 
           el("div", { className: "node-oled" }, [
             el("div", { className: "oled-hero" }, [
-              el("div", { className: "oled-rates" }, [
+              el("div", { className: "oled-rates" }, isLeasedOffline ? [
+                el("div", { className: "rate-block", title: leaseTooltip || "Studio leased via Latch" }, [
+                  el("span", { className: "rate-label pre", textContent: "Latch Lease" }),
+                  el("span", { className: "rate-num is-lease", textContent: shortWho || "held" }),
+                ]),
+                el("div", { className: "rate-block", title: leaseTooltip || "" }, [
+                  el("span", { className: "rate-label", textContent: lay && lay.phase ? lay.phase : "Elapsed" }),
+                  el("span", { className: "rate-num is-lease", textContent: leaseDurText || "active" }),
+                ]),
+              ] : [
                 el("div", { className: "rate-block" }, [
                   el("span", { className: "rate-label dec", textContent: isTpFollower ? "TP Decode" : "Decode" }),
                   el("span", { className: "rate-num" }, [
@@ -1824,7 +1909,11 @@
           ]),
 
           el("div", { className: "node-chassis-foot" }, [
-            el("span", { className: "node-client" + (clientLabel ? "" : " is-empty") + (isTpFollower ? " is-tp-link" : ""), textContent: clientLabel || "—" }),
+            el("span", {
+              className: "node-client" + (clientLabel ? "" : " is-empty") + (isLeased ? " is-leased" : isTpFollower ? " is-tp-link" : ""),
+              title: isLeased && leaseTooltip ? leaseTooltip : (clientLabel || ""),
+              textContent: clientLabel || "—",
+            }),
             el("div", { className: "node-slots-wrap" }, [
               (!isDown && (running > 0 || (waiting != null && waiting > 0)))
                 ? el("span", {
@@ -3512,6 +3601,131 @@
     }
   }
 
+  let statsSessionOptions = [];
+  let statsSessionComboOpen = false;
+  let statsSessionComboIdx = -1;
+
+  function formatSessionChoiceLabel(item) {
+    if (!item) return "";
+    const sid = String(item.value || "");
+    const shortId = sid.length > 16 ? sid.slice(0, 14) + "…" : sid;
+    const who = item.member || item.swarm || item.ua || "";
+    return who ? (shortId + " · " + who) : shortId;
+  }
+
+  function filteredSessionOptions(query) {
+    const q = String(query || "").trim().toLowerCase();
+    if (!q) return statsSessionOptions.slice(0, 50);
+    const prefix = [];
+    const sub = [];
+    for (const item of statsSessionOptions) {
+      const hay = item.search || "";
+      if (item.value.toLowerCase().startsWith(q) || (item.member && item.member.toLowerCase().startsWith(q))) {
+        prefix.push(item);
+      } else if (hay.includes(q)) {
+        sub.push(item);
+      }
+    }
+    return prefix.concat(sub).slice(0, 50);
+  }
+
+  function syncSessionComboInput() {
+    const inp = document.getElementById("stats-filter-session");
+    const clr = document.getElementById("stats-session-clear");
+    if (clr) clr.hidden = !statsFilter.session;
+    if (!inp || document.activeElement === inp) return;
+    if (!statsFilter.session) {
+      inp.value = "";
+      return;
+    }
+    const found = statsSessionOptions.find((x) => x.value === statsFilter.session);
+    inp.value = found ? formatSessionChoiceLabel(found) : statsFilter.session;
+  }
+
+  function closeSessionCombo(restore) {
+    statsSessionComboOpen = false;
+    statsSessionComboIdx = -1;
+    const inp = document.getElementById("stats-filter-session");
+    const list = document.getElementById("stats-session-listbox");
+    if (inp) inp.setAttribute("aria-expanded", "false");
+    if (list) list.hidden = true;
+    if (restore && inp) {
+      if (!statsFilter.session) {
+        inp.value = "";
+      } else {
+        const found = statsSessionOptions.find((x) => x.value === statsFilter.session);
+        inp.value = found ? formatSessionChoiceLabel(found) : statsFilter.session;
+      }
+    }
+  }
+
+  function applySessionFilter(sid) {
+    statsFilter.session = String(sid || "").trim();
+    closeSessionCombo(true);
+    const clr = document.getElementById("stats-session-clear");
+    if (clr) clr.hidden = !statsFilter.session;
+    pollStatsHistory(true);
+  }
+
+  function renderSessionComboList(query) {
+    const inp = document.getElementById("stats-filter-session");
+    const list = document.getElementById("stats-session-listbox");
+    if (!inp || !list) return;
+    const matches = filteredSessionOptions(query);
+    if (statsSessionComboIdx >= matches.length) statsSessionComboIdx = matches.length - 1;
+    const rows = [];
+    if (!String(query || "").trim()) {
+      const allRow = el("div", {
+        className: "stats-combo-item" + (statsFilter.session === "" ? " is-selected" : ""),
+        role: "option",
+      }, [
+        el("span", { className: "stats-combo-item-main", textContent: "All sessions" }),
+        el("span", { className: "stats-combo-item-meta", textContent: fmtInt(statsSessionOptions.length) + " recent" }),
+      ]);
+      allRow.addEventListener("mousedown", (ev) => {
+        ev.preventDefault();
+        applySessionFilter("");
+      });
+      rows.push(allRow);
+    }
+    if (!matches.length) {
+      const qTrim = String(query || "").trim();
+      rows.push(el("div", {
+        className: "stats-combo-empty",
+        textContent: qTrim ? ("No match in top " + statsSessionOptions.length + " — press Enter to filter exact ID") : "No sessions in this window",
+      }));
+    } else {
+      matches.forEach((item, idx) => {
+        const sid = item.value;
+        const shortId = sid.length > 18 ? sid.slice(0, 16) + "…" : sid;
+        const whoBits = [];
+        if (item.swarm) whoBits.push(item.swarm);
+        if (item.member) whoBits.push(item.member);
+        else if (item.ua) whoBits.push(item.ua);
+        const mainText = whoBits.length ? (shortId + " · " + whoBits.join("/")) : shortId;
+        const row = el("div", {
+          className: "stats-combo-item"
+            + (idx === statsSessionComboIdx ? " is-active" : "")
+            + (statsFilter.session === sid ? " is-selected" : ""),
+          role: "option",
+          title: sid + (whoBits.length ? " — " + whoBits.join(" / ") : ""),
+        }, [
+          el("span", { className: "stats-combo-item-main", textContent: mainText }),
+          el("span", { className: "stats-combo-item-meta", textContent: fmtInt(item.requests || 0) + " req" }),
+        ]);
+        row.addEventListener("mousedown", (ev) => {
+          ev.preventDefault();
+          applySessionFilter(sid);
+        });
+        rows.push(row);
+      });
+    }
+    list.replaceChildren(...rows);
+    list.hidden = false;
+    statsSessionComboOpen = true;
+    inp.setAttribute("aria-expanded", "true");
+  }
+
   function populateStatsSelect(selEl, allLabel, items, currentValue, currentLabel) {
     if (!selEl) return;
     const opts = [el("option", { value: "", textContent: allLabel })];
@@ -3565,21 +3779,26 @@
       Array.isArray(opts.swarms) ? opts.swarms : [],
       statsFilter.swarm
     );
-    const sessionOpts = (Array.isArray(opts.sessions) ? opts.sessions : []).map((s) => {
+    statsSessionOptions = (Array.isArray(opts.sessions) ? opts.sessions : []).map((s) => {
       const sid = String(s.session_id || "");
-      const shortId = sid.length > 14 ? sid.slice(0, 12) + "…" : sid;
-      const parts = [shortId];
-      if (s.member) parts.push(String(s.member));
-      else if (s.ua) parts.push(String(s.ua));
-      parts.push("(" + fmtInt(s.requests || 0) + ")");
-      return { value: sid, label: parts.join(" · ") };
+      const swarm = s.swarm ? String(s.swarm) : "";
+      const member = s.member ? String(s.member) : "";
+      const ua = s.ua ? String(s.ua) : "";
+      const requests = numOr(s.requests, 0);
+      return {
+        value: sid,
+        swarm,
+        member,
+        ua,
+        requests,
+        search: (sid + " " + swarm + " " + member + " " + ua).toLowerCase(),
+      };
     });
-    populateStatsSelect(
-      document.getElementById("stats-filter-session"),
-      "All sessions",
-      sessionOpts,
-      statsFilter.session
-    );
+    syncSessionComboInput();
+    if (statsSessionComboOpen) {
+      const seInp = document.getElementById("stats-filter-session");
+      if (seInp) renderSessionComboList(seInp.value);
+    }
 
     const memberChip = document.getElementById("stats-member-chip");
     if (memberChip) {
@@ -4329,11 +4548,63 @@
         pollStatsHistory(true);
       });
     }
-    const seSel = document.getElementById("stats-filter-session");
-    if (seSel) {
-      seSel.addEventListener("change", () => {
-        statsFilter.session = seSel.value;
-        pollStatsHistory(true);
+    const seInp = document.getElementById("stats-filter-session");
+    if (seInp) {
+      seInp.addEventListener("focus", () => {
+        if (statsFilter.session && seInp.value && seInp.value.includes(" · ")) {
+          seInp.value = statsFilter.session;
+          if (typeof seInp.select === "function") seInp.select();
+        }
+        statsSessionComboIdx = -1;
+        renderSessionComboList(seInp.value);
+      });
+      seInp.addEventListener("input", () => {
+        statsSessionComboIdx = 0;
+        renderSessionComboList(seInp.value);
+        if (!seInp.value.trim() && statsFilter.session) {
+          statsFilter.session = "";
+          const clr = document.getElementById("stats-session-clear");
+          if (clr) clr.hidden = true;
+          pollStatsHistory(true);
+        }
+      });
+      seInp.addEventListener("keydown", (ev) => {
+        const matches = filteredSessionOptions(seInp.value);
+        if (ev.key === "ArrowDown") {
+          ev.preventDefault();
+          if (!statsSessionComboOpen) {
+            statsSessionComboIdx = matches.length ? 0 : -1;
+          } else if (matches.length) {
+            statsSessionComboIdx = (statsSessionComboIdx + 1) % matches.length;
+          }
+          renderSessionComboList(seInp.value);
+        } else if (ev.key === "ArrowUp") {
+          ev.preventDefault();
+          if (matches.length) {
+            statsSessionComboIdx = statsSessionComboIdx <= 0 ? matches.length - 1 : statsSessionComboIdx - 1;
+          }
+          renderSessionComboList(seInp.value);
+        } else if (ev.key === "Enter") {
+          ev.preventDefault();
+          if (statsSessionComboIdx >= 0 && statsSessionComboIdx < matches.length) {
+            applySessionFilter(matches[statsSessionComboIdx].value);
+          } else {
+            applySessionFilter(seInp.value.trim());
+          }
+        } else if (ev.key === "Escape") {
+          ev.preventDefault();
+          closeSessionCombo(true);
+          if (typeof seInp.blur === "function") seInp.blur();
+        }
+      });
+      seInp.addEventListener("blur", () => {
+        closeSessionCombo(true);
+      });
+    }
+    const seClr = document.getElementById("stats-session-clear");
+    if (seClr) {
+      seClr.addEventListener("click", () => {
+        applySessionFilter("");
       });
     }
     const clrBtn = document.getElementById("stats-filter-clear");

@@ -3468,7 +3468,7 @@ fn query_filter_options(conn: &Connection, since: Option<f64>) -> Result<Value, 
              WHERE {where_sql} AND COALESCE(session_id, sticky_key) IS NOT NULL
              GROUP BY sid
              ORDER BY MAX(ts_end) DESC
-             LIMIT 100"
+             LIMIT 250"
         );
         let mut stmt = conn
             .prepare(&sql)
