@@ -4068,22 +4068,31 @@ mod tests {
 
     #[test]
     fn live_sticky_spillover_balances_eight_sessions_off_s1_without_ping_pong() {
-        struct FetchEnabledCluster;
+        struct FetchEnabledCluster {
+            router: Arc<Router>,
+        }
         impl ClusterApi for FetchEnabledCluster {
             fn fetch_enabled(&self) -> bool {
+                // Proves Router::pick_from_snapshot calls fetch_enabled() WITHOUT holding self.core;
+                // locking self.core inside report() would deadlock immediately on lock-order inversion.
+                let _ = self.router.report(&crate::types::NoopCluster);
                 true
             }
         }
 
-        let r = Router::builder(vec![
-            make_spec("S1", 11311, "studio1"),
-            make_spec("S2", 11312, "studio2"),
-            make_spec("S3", 11313, "studio3"),
-            make_spec("S4", 11314, "studio4"),
-        ])
-        .build();
+        let r = Arc::new(
+            Router::builder(vec![
+                make_spec("S1", 11311, "studio1"),
+                make_spec("S2", 11312, "studio2"),
+                make_spec("S3", 11313, "studio3"),
+                make_spec("S4", 11314, "studio4"),
+            ])
+            .build(),
+        );
         let msg = |role: &str, content: &str| serde_json::json!({"role": role, "content": content});
-        let cluster = FetchEnabledCluster;
+        let cluster = FetchEnabledCluster {
+            router: Arc::clone(&r),
+        };
         let skip = HashSet::new();
         let no_barred = || Vec::new();
 

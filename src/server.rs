@@ -564,7 +564,6 @@ impl WiredCluster {
             cluster_cfg.peer_fetch.offer_grace_ms,
         )
         .with_backend_api_key(backend_api_key.clone())
-        .with_fallback_api_key(api_key.clone())
         .with_cache_transfer_key(cache_transfer_key.clone())
         .with_failure_hook(Arc::clone(&failure_hook));
 
@@ -573,7 +572,6 @@ impl WiredCluster {
             cluster_cfg.peer_fetch.min_bytes_per_s,
         )
         .with_backend_api_key(backend_api_key.clone())
-        .with_fallback_api_key(api_key.clone())
         .with_cache_transfer_key(cache_transfer_key.clone())
         .with_failure_hook(failure_hook);
 

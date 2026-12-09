@@ -32,6 +32,7 @@
   let lastRequests = null;
   let lastDisplay = null;
   let backendsPollOk = false;
+  let statsPollOk = false;
   let telemetryDirty = false;
   let frameTick = 0;
   let pendingClusterMode = null;
@@ -1223,7 +1224,7 @@
     for (const name of bNames) {
       const b = backends[name] || {};
       const l = b.latest || {};
-      const liveSampler = Boolean(backendsPollOk && b.ok !== false);
+      const liveSampler = Boolean(backendsPollOk && b.ok === true);
       const hostKey = b.box || name;
       let h = hosts.get(hostKey);
       if (!h) {
@@ -1485,7 +1486,7 @@
 
       const isDown = Boolean(g.down || g.state === "down");
       const samplerDown = Boolean(!isDown && lastBackends && Object.prototype.hasOwnProperty.call(backends, name) && b.ok === false);
-      const liveSampler = Boolean(backendsPollOk && b.ok !== false);
+      const liveSampler = Boolean(backendsPollOk && b.ok === true);
       const dec = dn && dn.dec != null ? dn.dec : (liveSampler ? l.decode_tps : null);
       const pre = dn && dn.pre != null ? dn.pre : (liveSampler ? l.prefill_tps : null);
       const running = liveSampler && l.running != null ? l.running : (g.inflight || 0);
@@ -1568,7 +1569,7 @@
       if (leader && String(leader) === name) {
         headBadges.push(el("span", { className: "badge st-ok", textContent: "Leader" }));
       }
-      if (!isDown && waiting != null && waiting > 0) {
+      if (waiting != null && waiting > 0) {
         headBadges.push(
           el("span", {
             className: "badge " + (waiting >= 3 ? "st-err" : "st-warn"),
@@ -2149,15 +2150,27 @@
       }
       let backendQueued = 0;
       let knownBackends = 0;
-      let expectedBackends = 0;
+      let missingBackends = 0;
       const hotParts = [];
-      const gMap = (lastStats && lastStats.groups) || {};
+      const statsLive = Boolean(statsPollOk && lastStats && typeof lastStats === "object");
+      const gMap = (statsLive && lastStats.groups) || {};
+      const clusterObj = statsLive ? lastStats.cluster : null;
+      const layoutObj = (clusterObj && typeof clusterObj.layout === "object" && clusterObj.layout) || {};
+      const formedFollowers = new Set();
+      const formedList = (clusterObj && clusterObj.switcher && Array.isArray(clusterObj.switcher.formed))
+        ? clusterObj.switcher.formed
+        : [];
+      for (const fg of formedList) {
+        if (!fg || !Array.isArray(fg.members)) continue;
+        for (const m of fg.members) {
+          if (m && m !== fg.leader) formedFollowers.add(String(m));
+        }
+      }
       const bMap = (backendsPollOk && lastBackends && lastBackends.backends) || {};
       const allNodeNames = Array.from(new Set([...Object.keys(gMap), ...Object.keys(bMap)])).sort();
       for (const name of allNodeNames) {
         const g = gMap[name] || {};
-        if (g.down || g.state === "down" || g.borrowed || g.state === "borrowed") continue;
-        expectedBackends += 1;
+        const lay = layoutObj[name] || {};
         const b = bMap[name];
         const w = b && b.ok === true && b.latest && Number.isFinite(b.latest.waiting) ? b.latest.waiting : null;
         if (w != null) {
@@ -2166,16 +2179,19 @@
             backendQueued += w;
             hotParts.push(name + ":" + w);
           }
+        } else if (!(lay.borrowed || g.borrowed || g.state === "borrowed" || formedFollowers.has(name))) {
+          missingBackends += 1;
         }
       }
-      const clusterObj = lastStats && lastStats.cluster;
       const admObj = clusterObj && typeof clusterObj.admission === "object" ? clusterObj.admission : null;
       const admWaiters = admObj && Number.isFinite(admObj.waiters) ? admObj.waiters : null;
-      const admExpected = Boolean(clusterObj && clusterObj.enabled);
+      const admDisabled = Boolean(statsLive && !(clusterObj && clusterObj.enabled));
+      const admComplete = admDisabled || admWaiters != null;
       if (admWaiters != null && admWaiters > 0) hotParts.push("hold:" + admWaiters);
       const anyKnown = knownBackends > 0 || admWaiters != null;
-      const allKnown = anyKnown && knownBackends >= expectedBackends && (!admExpected || admWaiters != null);
-      const totalQueued = anyKnown ? (backendQueued + (admWaiters != null ? admWaiters : 0)) : null;
+      const backendsComplete = statsLive && missingBackends === 0;
+      const allKnown = backendsComplete && admComplete && (anyKnown || admDisabled);
+      const totalQueued = anyKnown ? (backendQueued + (admWaiters != null ? admWaiters : 0)) : (allKnown ? 0 : null);
       if (totalQueued != null && totalQueued > 0) {
         const qCls = totalQueued >= 3 ? "badge st-err" : "badge st-warn";
         const qTxt = totalQueued + (allKnown ? " queued" : "+ queued") + (hotParts.length ? " (" + hotParts.join(" ") + ")" : "");
@@ -2947,15 +2963,21 @@
     try {
       const res = await fetchJson(ROUTES.stats);
       if (res.status === 401) {
+        statsPollOk = false;
         setBanner("stats", "Router API key required for /stats.json (401)", "warn", "key");
+        if (lastRequests) renderOverviewRequests(lastRequests);
         return;
       }
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
+      statsPollOk = true;
       setBanner("stats", null);
       renderOverview(data);
+      if (lastRequests) renderOverviewRequests(lastRequests);
     } catch (err) {
+      statsPollOk = false;
       setBanner("stats", "Failed to poll /stats.json (" + err.message + ")");
+      if (lastRequests) renderOverviewRequests(lastRequests);
     } finally {
       busy.stats = false;
     }
@@ -2969,6 +2991,7 @@
       if (res.status === 401) {
         backendsPollOk = false;
         setBanner("backends", "Router API key required for /backends.json (401)", "warn", "key");
+        if (lastRequests) renderOverviewRequests(lastRequests);
         return;
       }
       if (!res.ok) throw new Error("HTTP " + res.status);
@@ -2981,6 +3004,7 @@
     } catch (err) {
       backendsPollOk = false;
       setBanner("backends", "Failed to poll /backends.json (" + err.message + ")");
+      if (lastRequests) renderOverviewRequests(lastRequests);
     } finally {
       busy.backends = false;
     }

@@ -407,8 +407,10 @@ let backendS1FetchedAt = 999.5;
 let backendS1MemGb = 64.5;
 let backendS1Dec = 44.2;
 let backendS1Pre = 310.5;
+let backendS1Wait = 0;
 let backendsDelayMs = 0;
 let backendsHttpFail = false;
+let statsHttpFail = false;
 let mirrorEnabled = false;
 let clusterPayload = null;
 let groupsOverride = null;
@@ -421,6 +423,7 @@ const fetchCalls = [];
 async function fakeFetch(url, opts) {
   fetchCalls.push({ url, opts: opts || {} });
   if (url === "/stats.json") {
+    if (statsHttpFail) return { ok: false, status: 503 };
     return {
       ok: true, status: 200,
       async json() {
@@ -466,7 +469,7 @@ async function fakeFetch(url, opts) {
           backends: {
             S1: {
               at: "127.0.0.1:11311", box: "studio1", mem_total_gb: 128, ok: backendsOk, note: backendsOk ? "" : "http 401", fetched_at: backendS1FetchedAt,
-              latest: { decode_tps: backendS1Dec, prefill_tps: backendS1Pre, running: 1, waiting: 0, prefilling: 0, memory_gb: backendS1MemGb, gpu_pct: 78.0 },
+              latest: { decode_tps: backendS1Dec, prefill_tps: backendS1Pre, running: 1, waiting: backendS1Wait, prefilling: 0, memory_gb: backendS1MemGb, gpu_pct: 78.0 },
               series: { t: [998, 999, 1000], decode_tps: [40, 42, backendS1Dec], prefill_tps: [300, 305, backendS1Pre], running: [1, 1, 1], waiting: [0, 0, 0], memory_gb: [64, 64.2, backendS1MemGb], gpu_pct: [70, 75, 78] },
               window_5m: { ttft_p50_ms: 42.0, ttft_p90_ms: 88.0, cache_hit_rate: 0.75, requests: 12 },
               sessions: [{ phase: "decode", context_tokens: 2048, cached_tokens: 1500, generated_tokens: 120, client: "127.0.0.1" }],
@@ -491,7 +494,7 @@ async function fakeFetch(url, opts) {
             { id: "done-1", ts_start: 990, ts_end: 990.12, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 15, ttft_ms: 20, dur_ms: 120, total_ms: 120, prompt_tokens: 10, cached_tokens: 4, completion_tokens: 8, bytes_in: 4096, bytes_out: 1024, mode: "tp4", N: 4, client: "127.0.0.1", ua: "curl", key: "abc", prompt_tail: "tail text 1" },
             { id: "err-503", ts_start: 985, ts_end: 985.003, status: 503, error: true, method: "POST", path: "/v1/chat/completions", group: null, ttfb_ms: null, ttft_ms: null, dur_ms: 3.0, total_ms: 3.0, bytes_in: 65536, bytes_out: 32, reason: "no backend reachable", client: "127.0.0.1", ua: "omp/19.4.9", key: "def" },
             { id: "buf-json", ts_start: 970, ts_end: 980, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 10000, ttft_ms: null, dur_ms: 10000, total_ms: 10000, prompt_tokens: 100, cached_tokens: null, completion_tokens: 50, bytes_in: 2048, bytes_out: 512, client: "127.0.0.1", ua: "curl" },
-            { id: "held-1", ts_start: 900, ts_end: 961, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 100, ttft_ms: 120, dur_ms: 1000, held_ms: 60000, prompt_tokens: 100, cached_tokens: null, completion_tokens: 11, bytes_in: 1024, bytes_out: 256, client: "127.0.0.1", ua: "curl" },
+            { id: "held-1", ts_start: 900, ts_end: 961, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 100, ttft_ms: 120, dur_ms: 1000, total_ms: 61000, held_ms: 60000, prompt_tokens: 100, cached_tokens: null, completion_tokens: 11, bytes_in: 1024, bytes_out: 256, client: "127.0.0.1", ua: "curl" },
             { id: "rec-old", ts_start: 800, ts_end: 861, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 100, ttft_ms: null, dur_ms: 61000, held_ms: 60000, prompt_tokens: 50, cached_tokens: 25, completion_tokens: 10, bytes_in: 512, bytes_out: 128, client: "127.0.0.1", ua: "curl" },
           ],
           direct: {
@@ -1160,6 +1163,47 @@ sandbox.window.document = sandbox.document;
   await new Promise(r => setTimeout(r, 25));
   const reqPillsHold = byId.get("overview-req-pills").textContent;
   assert(reqPillsHold.includes("1+ queued (hold:1)") && !reqPillsHold.includes("2 queued") && !reqPillsHold.includes("2+ queued"), "recovery_waiters subset must not be double-counted, got: " + reqPillsHold);
+
+  // A backend marked down in router cooldown whose sampler still reports waiting=1 must still surface in queue pill.
+  const prevBHttp = backendsHttpFail;
+  const prevBOk = backendsOk;
+  backendsHttpFail = false;
+  backendsOk = true;
+  backendS1Wait = 1;
+  groupsOverride.S1.down = true;
+  clusterPayload.layout = { S2: { borrowed: true }, S3: { borrowed: true }, S4: { borrowed: true } };
+  clusterPayload.admission = { holding: false, waiters: 0, recovery_waiters: 0 };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const reqPillsCooldown = byId.get("overview-req-pills").textContent;
+  assert(reqPillsCooldown.includes("1 queued (S1:1)"), "routing cooldown must not hide live sampler queue on S1, got: " + reqPillsCooldown);
+  delete groupsOverride.S1.down;
+
+  // TP4 formed group (S1 leader waiting=0, S2..S4 followers with state=drained and no standalone sampler) must report "0 queued", not "queue —".
+  backendS1Wait = 0;
+  delete clusterPayload.layout;
+  groupsOverride.S2.state = "drained";
+  groupsOverride.S3.state = "drained";
+  groupsOverride.S4.state = "drained";
+  clusterPayload.switcher.formed = [{ group: "T4", members: ["S1", "S2", "S3", "S4"], leader: "S1", N: 4 }];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const reqPillsTp4 = byId.get("overview-req-pills").textContent;
+  assert(reqPillsTp4.includes("0 queued"), "TP4 formed followers must not poison queue pill to unknown, got: " + reqPillsTp4);
+
+  // When /stats.json fails while /backends.json reports waiting=0, admission queue is unknown -> must show "queue —", NOT "0 queued".
+  statsHttpFail = true;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const reqPillsStatsFail = byId.get("overview-req-pills").textContent;
+  assert(reqPillsStatsFail.includes("queue —") && !reqPillsStatsFail.includes("0 queued"), "failed /stats.json must show queue —, not 0 queued, got: " + reqPillsStatsFail);
+  statsHttpFail = false;
+  groupsOverride.S2.state = "serving";
+  groupsOverride.S3.state = "serving";
+  groupsOverride.S4.state = "serving";
+  clusterPayload.switcher.formed = [];
+  backendsHttpFail = prevBHttp;
+  backendsOk = prevBOk;
   delete clusterPayload.admission;
 
   // 9) Failed Last KV transfer (e.g. mixed_build, 0 B) must NOT draw cyan RDMA edge or 3-part transfer bar.

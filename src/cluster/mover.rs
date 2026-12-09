@@ -573,23 +573,20 @@ impl Mover {
         let Some(home) = snapshots.iter().find(|b| b.spec.name == home_name) else {
             return false;
         };
-        if home.down || home.drained {
+        if home.down || home.drained || !self.host.transfer_open(&home_name) {
             return false;
         }
         let ranked = Self::ranked_targets(&snapshots, &home_name, &HashSet::new());
-        let Some(target) = ranked.first() else {
+        let Some(target) = ranked.into_iter().find(|b| {
+            self.host.transfer_open(&b.spec.name)
+                && home.active_sessions >= b.active_sessions + 2
+                && state
+                    .pair_block
+                    .get(&(home_name.clone(), b.spec.name.clone()))
+                    .is_none_or(|&exp| exp <= now)
+        }) else {
             return false;
         };
-        if home.active_sessions < target.active_sessions + 2 {
-            return false;
-        }
-        if state
-            .pair_block
-            .get(&(home_name.clone(), target.spec.name.clone()))
-            .is_some_and(|&exp| exp > now)
-        {
-            return false;
-        }
         Self::enqueue_locked(
             state,
             self.host.as_ref(),
@@ -713,30 +710,39 @@ impl Mover {
             return;
         };
         let mut woke = false;
-        {
-            let mut state = self.state.lock().expect("mover mutex poisoned");
-            for src in &eligible {
-                if src.active_sessions < min_active + 2 {
-                    continue;
-                }
+        let candidates: Vec<(String, usize, Vec<String>)> = eligible
+            .iter()
+            .filter(|src| src.active_sessions >= min_active + 2)
+            .map(|src| {
                 let budget = (src.active_sessions - min_active) / 2;
-                let already_queued = state
-                    .queue
-                    .iter()
-                    .filter(|m| m.src == src.spec.name && m.kind == MoveKind::Rebalance)
-                    .count();
-                let mut need = budget.saturating_sub(already_queued);
-                if need == 0 {
-                    continue;
-                }
                 let keys = self
                     .host
                     .active_session_keys(&src.spec.name, self.tuning.evac_active_s);
+                (src.spec.name.clone(), budget, keys)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        {
+            let mut state = self.state.lock().expect("mover mutex poisoned");
+            for (src_name, budget, keys) in candidates {
+                let already_pending = keys
+                    .iter()
+                    .filter(|k| state.pending.contains(k.as_str()))
+                    .count();
+                let mut need = budget.saturating_sub(already_pending);
+                if need == 0 {
+                    continue;
+                }
                 for key in keys {
                     if need == 0 {
                         break;
                     }
                     if state.key_inflight.get(&key).copied().unwrap_or(0) > 0 {
+                        continue;
+                    }
+                    if self.host.table_home(&key).as_deref() != Some(src_name.as_str()) {
                         continue;
                     }
                     if self.consider_locked(&mut state, &key) {
