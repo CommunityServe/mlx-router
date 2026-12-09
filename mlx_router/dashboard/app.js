@@ -3610,6 +3610,12 @@
       if (cov.first_request_ts) parts.push("since " + fmtDateShort(cov.first_request_ts));
       if (cov.first_power_ts) parts.push("power since " + fmtDateShort(cov.first_power_ts));
       else parts.push("power: awaiting display watts");
+      if (numOr(sum.incomplete_prompt_requests, 0) > 0) {
+        parts.push(fmtInt(sum.incomplete_prompt_requests) + " legacy /v1/messages (prompt lower bound)");
+      }
+      if (numOr(cov.dropped_writes, 0) > 0) {
+        parts.push(fmtInt(cov.dropped_writes) + " writes dropped (disk/DB error)");
+      }
       covEl.textContent = parts.join(" · ");
     }
 
