@@ -251,6 +251,7 @@ struct ClusterMoverHost {
     switcher_enabled: bool,
     switcher: Arc<SwitchController>,
     backend_api_key: Option<String>,
+    fallback_api_key: Option<String>,
 }
 
 impl MoverHost for ClusterMoverHost {
@@ -445,7 +446,7 @@ impl MoverHost for ClusterMoverHost {
 
     fn auth_headers(&self) -> HeaderMap {
         let mut hdrs = HeaderMap::new();
-        if let Some(ref key) = self.backend_api_key {
+        if let Some(ref key) = self.backend_api_key.as_ref().or(self.fallback_api_key.as_ref()) {
             if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {key}")) {
                 hdrs.insert(http::header::AUTHORIZATION, hv);
             }
@@ -548,9 +549,7 @@ impl WiredCluster {
         let internal: Arc<dyn crate::types::InternalApi> =
             Arc::new(InternalClient::new(internal_key_path));
         let cache_transfer_key = resolve_cache_transfer_key(cfg).map_err(|e| e.to_string())?;
-        let backend_api_key = resolve_backend_api_key(cfg)
-            .map_err(|e| e.to_string())?
-            .or_else(|| api_key.clone());
+        let backend_api_key = resolve_backend_api_key(cfg).map_err(|e| e.to_string())?;
 
         let failure_hook: BackendFailureHook = {
             let r = Arc::clone(&router);
@@ -565,6 +564,7 @@ impl WiredCluster {
             cluster_cfg.peer_fetch.offer_grace_ms,
         )
         .with_backend_api_key(backend_api_key.clone())
+        .with_fallback_api_key(api_key.clone())
         .with_cache_transfer_key(cache_transfer_key.clone())
         .with_failure_hook(Arc::clone(&failure_hook));
 
@@ -573,6 +573,7 @@ impl WiredCluster {
             cluster_cfg.peer_fetch.min_bytes_per_s,
         )
         .with_backend_api_key(backend_api_key.clone())
+        .with_fallback_api_key(api_key.clone())
         .with_cache_transfer_key(cache_transfer_key.clone())
         .with_failure_hook(failure_hook);
 
@@ -622,6 +623,7 @@ impl WiredCluster {
             switcher_enabled: cluster_cfg.switcher.enabled,
             switcher: Arc::clone(&switcher),
             backend_api_key,
+            fallback_api_key: api_key.clone(),
         });
         let move_executor: Arc<dyn MoveTransferExecutor> =
             Arc::new(CoordinatorMoveExecutor::new(Arc::clone(&peer_fetch)));

@@ -1211,6 +1211,8 @@ impl Router {
         let drained: HashSet<String> = self.collect_drained_from(cluster).into_iter().collect();
         let non_admitting = self.collect_non_admitting_from(cluster);
         let strict = strict_live || cluster.switcher_active();
+        let allow_rebalance_spill =
+            !count_as_single && pin_group.is_none() && cluster.fetch_enabled();
         let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
         let live = core.candidates_with_admits_locked(
@@ -1221,8 +1223,6 @@ impl Router {
             &non_admitting,
             now,
         );
-        let allow_rebalance_spill =
-            !count_as_single && pin_group.is_none() && cluster.fetch_enabled();
         core.pick_locked_with_claim(key, &live, now, count_as_single, allow_rebalance_spill)
     }
 

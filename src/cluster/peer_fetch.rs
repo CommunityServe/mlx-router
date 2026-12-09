@@ -243,6 +243,7 @@ fn connect_error_reason(err: Option<&str>) -> Option<String> {
 fn extract_props_auth_header(
     auth_headers: &HeaderMap,
     configured_backend_key: Option<&str>,
+    fallback_api_key: Option<&str>,
 ) -> Option<(&'static str, String)> {
     if let Some(k) = configured_backend_key
         .map(str::trim)
@@ -262,6 +263,12 @@ fn extract_props_auth_header(
         if let Some(v) = val {
             return Some((canonical, v.to_string()));
         }
+    }
+    if let Some(k) = fallback_api_key
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(("Authorization", format!("Bearer {k}")));
     }
     None
 }
@@ -290,6 +297,7 @@ async fn check_fresh_props(
     dst: &BackendSpec,
     auth_headers: &HeaderMap,
     backend_api_key: Option<&str>,
+    fallback_api_key: Option<&str>,
     deadline: tokio::time::Instant,
     expected: Option<&str>,
 ) -> Result<PropsGateOk, PropsCheckError> {
@@ -311,7 +319,7 @@ async fn check_fresh_props(
     }
     let remaining = deadline.saturating_duration_since(now);
     let probe_timeout = BUILD_PROBE_TIMEOUT.min(remaining);
-    let auth_owned = extract_props_auth_header(auth_headers, backend_api_key);
+    let auth_owned = extract_props_auth_header(auth_headers, backend_api_key, fallback_api_key);
     let auth_ref = auth_owned.as_ref().map(|(k, v)| (*k, v.as_str()));
 
     let (src_res, dst_res) = tokio::join!(
@@ -645,6 +653,7 @@ pub struct RdmaTransport {
     rdma_links: Vec<RdmaLinkConfig>,
     _internal: Option<Arc<dyn InternalApi>>,
     api_key: Option<String>,
+    fallback_api_key: Option<String>,
     cache_transfer_key: Option<String>,
     offer_grace_ms: u64,
     on_backend_failed: Option<BackendFailureHook>,
@@ -661,6 +670,7 @@ impl RdmaTransport {
             rdma_links,
             _internal: internal,
             api_key: None,
+            fallback_api_key: None,
             cache_transfer_key: None,
             offer_grace_ms,
             on_backend_failed: None,
@@ -670,6 +680,11 @@ impl RdmaTransport {
 
     pub fn with_backend_api_key(mut self, key: Option<String>) -> Self {
         self.api_key = key;
+        self
+    }
+
+    pub fn with_fallback_api_key(mut self, key: Option<String>) -> Self {
+        self.fallback_api_key = key;
         self
     }
 
@@ -1345,6 +1360,7 @@ impl CacheTransport for RdmaTransport {
             dst,
             auth_headers,
             self.api_key.as_deref(),
+            self.fallback_api_key.as_deref(),
             deadline,
             None,
         )
@@ -1812,6 +1828,7 @@ impl CacheTransport for RdmaTransport {
             dst,
             auth_headers,
             self.api_key.as_deref(),
+            self.fallback_api_key.as_deref(),
             deadline,
             Some(&gate.server_version),
         )
@@ -2268,6 +2285,7 @@ impl http_body::Body for ChannelBody {
 pub struct RelayTransport {
     _internal: Option<Arc<dyn InternalApi>>,
     api_key: Option<String>,
+    fallback_api_key: Option<String>,
     cache_transfer_key: Option<String>,
     min_bytes_per_s: u64,
     on_backend_failed: Option<BackendFailureHook>,
@@ -2278,6 +2296,7 @@ impl RelayTransport {
         Self {
             _internal: internal,
             api_key: None,
+            fallback_api_key: None,
             cache_transfer_key: None,
             min_bytes_per_s,
             on_backend_failed: None,
@@ -2286,6 +2305,11 @@ impl RelayTransport {
 
     pub fn with_backend_api_key(mut self, key: Option<String>) -> Self {
         self.api_key = key;
+        self
+    }
+
+    pub fn with_fallback_api_key(mut self, key: Option<String>) -> Self {
+        self.fallback_api_key = key;
         self
     }
 
@@ -2408,6 +2432,7 @@ impl CacheTransport for RelayTransport {
             dst,
             auth_headers,
             self.api_key.as_deref(),
+            self.fallback_api_key.as_deref(),
             deadline,
             None,
         )
@@ -2808,6 +2833,7 @@ impl CacheTransport for RelayTransport {
             dst,
             auth_headers,
             self.api_key.as_deref(),
+            self.fallback_api_key.as_deref(),
             deadline,
             Some(expected_version.as_str()),
         )
@@ -6567,6 +6593,39 @@ mod tests {
             .await;
         assert!(!res_unauth.ok);
         assert_eq!(res_unauth.outcome, "auth_error", "401 on /props must report auth_error, not mixed_build: {res_unauth:?}");
+
+        // Request auth header must win over fallback_api_key when backend_api_key is unset;
+        // fallback_api_key is used only when request auth headers are absent.
+        let mut client_hdrs = HeaderMap::new();
+        client_hdrs.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer backend-serving-key"),
+        );
+        let relay_client_wins = RelayTransport::new(None, 50_000_000)
+            .with_fallback_api_key(Some("different-router-key".to_string()));
+        let res_client = relay_client_wins
+            .transfer(
+                &backend_spec("S1", src_port, "studio1"),
+                &backend_spec("S2", dst_port, "studio2"),
+                "sess-client-wins",
+                &client_hdrs,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(res_client.ok, "client auth header must win over fallback_api_key: {res_client:?}");
+
+        let relay_fallback = RelayTransport::new(None, 50_000_000)
+            .with_fallback_api_key(Some("backend-serving-key".to_string()));
+        let res_fb = relay_fallback
+            .transfer(
+                &backend_spec("S1", src_port, "studio1"),
+                &backend_spec("S2", dst_port, "studio2"),
+                "sess-fallback",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(res_fb.ok, "fallback_api_key must authenticate when request headers are empty: {res_fb:?}");
 
         src_task.abort();
         dst_task.abort();

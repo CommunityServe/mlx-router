@@ -1150,9 +1150,17 @@ sandbox.window.document = sandbox.document;
   const oldRecRow = detNodes[4];
   assert.strictEqual(oldRecRow.querySelector(".trace-lat").textContent, "61.00s", "old recovery-held row must not double-count held_ms, got: " + oldRecRow.querySelector(".trace-lat").textContent);
 
-  // Queue pill appears in Live & Recent Requests header and reflects backend waiting + admission waiters.
-  const reqPillsTxt = byId.get("overview-req-pills").textContent;
-  assert(reqPillsTxt.includes("queued"), "overview request header must display queue length pill, got: " + reqPillsTxt);
+  // Queue pill must NOT report "0 queued" when sampler/admission telemetry is missing (backendsHttpFail=true, admission absent).
+  const reqPillsUnknown = byId.get("overview-req-pills").textContent;
+  assert(reqPillsUnknown.includes("queue —") && !reqPillsUnknown.includes("0 queued"), "missing queue telemetry must show queue —, not 0 queued, got: " + reqPillsUnknown);
+
+  // With admission waiters=1 and recovery_waiters=1 (subset of waiters), queue pill must count 1, NOT 2.
+  clusterPayload.admission = { holding: true, waiters: 1, recovery_waiters: 1 };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const reqPillsHold = byId.get("overview-req-pills").textContent;
+  assert(reqPillsHold.includes("1+ queued (hold:1)") && !reqPillsHold.includes("2 queued") && !reqPillsHold.includes("2+ queued"), "recovery_waiters subset must not be double-counted, got: " + reqPillsHold);
+  delete clusterPayload.admission;
 
   // 9) Failed Last KV transfer (e.g. mixed_build, 0 B) must NOT draw cyan RDMA edge or 3-part transfer bar.
   clusterPayload.rdma_pairs = [["S1", "S2"], ["S2", "S4"], ["S1", "S3"], ["S3", "S4"]];

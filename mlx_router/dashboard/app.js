@@ -1489,10 +1489,10 @@
       const dec = dn && dn.dec != null ? dn.dec : (liveSampler ? l.decode_tps : null);
       const pre = dn && dn.pre != null ? dn.pre : (liveSampler ? l.prefill_tps : null);
       const running = liveSampler && l.running != null ? l.running : (g.inflight || 0);
-      const waiting = liveSampler && l.waiting != null ? l.waiting : 0;
+      const waiting = (liveSampler && Number.isFinite(l.waiting)) ? l.waiting : null;
       const prefilling = liveSampler ? (l.prefilling || 0) : 0;
       const isBurst = !isDown && (prefilling > 0 || (pre != null && pre > 100));
-      const isActive = !isDown && (running > 0 || waiting > 0 || isBurst || (dec != null && dec > 0.5));
+      const isActive = !isDown && (running > 0 || (waiting != null && waiting > 0) || isBurst || (dec != null && dec > 0.5));
       const mood = isDown ? "down" : isBurst ? "burst" : isActive ? "busy" : "sleep";
 
       const gpuPct = dn && dn.gpu != null ? dn.gpu : (liveSampler ? l.gpu_pct : null);
@@ -1548,9 +1548,10 @@
         clientLabel = g.last_error || b.note || "offline";
       }
 
-      const pipCount = Math.max(4, Math.min(8, Math.max(running + prefilling + waiting, stickyCount)));
+      const waitingCount = waiting != null ? waiting : 0;
+      const pipCount = Math.max(4, Math.min(8, Math.max(running + prefilling + waitingCount, stickyCount)));
       const pips = [];
-      let remWait = waiting;
+      let remWait = waitingCount;
       let remPre = prefilling;
       let remDec = Math.max(0, running - prefilling);
       let remWarm = Math.max(0, stickyCount - running);
@@ -1567,7 +1568,7 @@
       if (leader && String(leader) === name) {
         headBadges.push(el("span", { className: "badge st-ok", textContent: "Leader" }));
       }
-      if (!isDown && waiting > 0) {
+      if (!isDown && waiting != null && waiting > 0) {
         headBadges.push(
           el("span", {
             className: "badge " + (waiting >= 3 ? "st-err" : "st-warn"),
@@ -1657,14 +1658,14 @@
           el("div", { className: "node-chassis-foot" }, [
             el("span", { className: "node-client" + (clientLabel ? "" : " is-empty"), textContent: clientLabel || "—" }),
             el("div", { className: "node-slots-wrap" }, [
-              (!isDown && (running > 0 || waiting > 0))
+              (!isDown && (running > 0 || (waiting != null && waiting > 0)))
                 ? el("span", {
-                    className: "node-q-stat" + (waiting >= 3 ? " is-hot" : waiting > 0 ? " is-warm" : ""),
-                    title: running + " running · " + waiting + " queued",
-                    textContent: waiting > 0 ? (running + "r · " + waiting + "q") : (running + "r"),
+                    className: "node-q-stat" + (waiting != null && waiting >= 3 ? " is-hot" : waiting != null && waiting > 0 ? " is-warm" : ""),
+                    title: running + " running" + (waiting != null ? " · " + waiting + " queued" : ""),
+                    textContent: waiting != null && waiting > 0 ? (running + "r · " + waiting + "q") : (running + "r"),
                   })
                 : null,
-              el("div", { className: "slot-pips", title: running + " active · " + waiting + " queued · " + stickyCount + " sticky" }, pips),
+              el("div", { className: "slot-pips", title: running + " active" + (waiting != null ? " · " + waiting + " queued" : "") + " · " + stickyCount + " sticky" }, pips),
             ]),
           ]),
         ])
@@ -2147,29 +2148,55 @@
         pills.push(el("span", { className: "badge st-ok", textContent: "● " + inflight.length + " streaming" }));
       }
       let backendQueued = 0;
+      let knownBackends = 0;
+      let expectedBackends = 0;
       const hotParts = [];
-      const bMap = (lastBackends && lastBackends.backends) || {};
-      for (const name of Object.keys(bMap).sort()) {
-        const b = bMap[name] || {};
-        const w = b.ok !== false && b.latest && Number.isFinite(b.latest.waiting) ? b.latest.waiting : 0;
-        if (w > 0) {
-          backendQueued += w;
-          hotParts.push(name + ":" + w);
+      const gMap = (lastStats && lastStats.groups) || {};
+      const bMap = (backendsPollOk && lastBackends && lastBackends.backends) || {};
+      const allNodeNames = Array.from(new Set([...Object.keys(gMap), ...Object.keys(bMap)])).sort();
+      for (const name of allNodeNames) {
+        const g = gMap[name] || {};
+        if (g.down || g.state === "down" || g.borrowed || g.state === "borrowed") continue;
+        expectedBackends += 1;
+        const b = bMap[name];
+        const w = b && b.ok === true && b.latest && Number.isFinite(b.latest.waiting) ? b.latest.waiting : null;
+        if (w != null) {
+          knownBackends += 1;
+          if (w > 0) {
+            backendQueued += w;
+            hotParts.push(name + ":" + w);
+          }
         }
       }
-      const adm = lastStats && lastStats.cluster && lastStats.cluster.admission;
-      const admQueued = adm ? (numOr(adm.waiters, 0) + numOr(adm.recovery_waiters, 0)) : 0;
-      if (admQueued > 0) hotParts.push("hold:" + admQueued);
-      const totalQueued = backendQueued + admQueued;
-      const qCls = totalQueued >= 3 ? "badge st-err" : totalQueued > 0 ? "badge st-warn" : "badge";
-      const qTxt = totalQueued > 0
-        ? (totalQueued + " queued" + (hotParts.length ? " (" + hotParts.join(" ") + ")" : ""))
-        : "0 queued";
-      pills.push(el("span", {
-        className: qCls,
-        title: hotParts.length ? ("Queued: " + hotParts.join(" · ")) : "No requests waiting in backend or admission queues",
-        textContent: qTxt,
-      }));
+      const clusterObj = lastStats && lastStats.cluster;
+      const admObj = clusterObj && typeof clusterObj.admission === "object" ? clusterObj.admission : null;
+      const admWaiters = admObj && Number.isFinite(admObj.waiters) ? admObj.waiters : null;
+      const admExpected = Boolean(clusterObj && clusterObj.enabled);
+      if (admWaiters != null && admWaiters > 0) hotParts.push("hold:" + admWaiters);
+      const anyKnown = knownBackends > 0 || admWaiters != null;
+      const allKnown = anyKnown && knownBackends >= expectedBackends && (!admExpected || admWaiters != null);
+      const totalQueued = anyKnown ? (backendQueued + (admWaiters != null ? admWaiters : 0)) : null;
+      if (totalQueued != null && totalQueued > 0) {
+        const qCls = totalQueued >= 3 ? "badge st-err" : "badge st-warn";
+        const qTxt = totalQueued + (allKnown ? " queued" : "+ queued") + (hotParts.length ? " (" + hotParts.join(" ") + ")" : "");
+        pills.push(el("span", {
+          className: qCls,
+          title: "Queued: " + hotParts.join(" · ") + (allKnown ? "" : " (partial telemetry)"),
+          textContent: qTxt,
+        }));
+      } else if (allKnown && totalQueued === 0) {
+        pills.push(el("span", {
+          className: "badge",
+          title: "No requests waiting in backend or admission queues",
+          textContent: "0 queued",
+        }));
+      } else {
+        pills.push(el("span", {
+          className: "badge",
+          title: "Queue telemetry unavailable or partial",
+          textContent: "queue —",
+        }));
+      }
       const routed = lastStats && lastStats.total ? lastStats.total.routed : null;
       if (routed != null) {
         pills.push(el("span", { className: "badge", textContent: routed + " routed" }));
