@@ -407,8 +407,10 @@ let backendS1FetchedAt = 999.5;
 let backendS1MemGb = 64.5;
 let backendS1Dec = 44.2;
 let backendS1Pre = 310.5;
+let backendS1Wait = 0;
 let backendsDelayMs = 0;
 let backendsHttpFail = false;
+let statsHttpFail = false;
 let mirrorEnabled = false;
 let clusterPayload = null;
 let groupsOverride = null;
@@ -421,6 +423,7 @@ const fetchCalls = [];
 async function fakeFetch(url, opts) {
   fetchCalls.push({ url, opts: opts || {} });
   if (url === "/stats.json") {
+    if (statsHttpFail) return { ok: false, status: 503 };
     return {
       ok: true, status: 200,
       async json() {
@@ -466,7 +469,7 @@ async function fakeFetch(url, opts) {
           backends: {
             S1: {
               at: "127.0.0.1:11311", box: "studio1", mem_total_gb: 128, ok: backendsOk, note: backendsOk ? "" : "http 401", fetched_at: backendS1FetchedAt,
-              latest: { decode_tps: backendS1Dec, prefill_tps: backendS1Pre, running: 1, waiting: 0, prefilling: 0, memory_gb: backendS1MemGb, gpu_pct: 78.0 },
+              latest: { decode_tps: backendS1Dec, prefill_tps: backendS1Pre, running: 1, waiting: backendS1Wait, prefilling: 0, memory_gb: backendS1MemGb, gpu_pct: 78.0 },
               series: { t: [998, 999, 1000], decode_tps: [40, 42, backendS1Dec], prefill_tps: [300, 305, backendS1Pre], running: [1, 1, 1], waiting: [0, 0, 0], memory_gb: [64, 64.2, backendS1MemGb], gpu_pct: [70, 75, 78] },
               window_5m: { ttft_p50_ms: 42.0, ttft_p90_ms: 88.0, cache_hit_rate: 0.75, requests: 12 },
               sessions: [{ phase: "decode", context_tokens: 2048, cached_tokens: 1500, generated_tokens: 120, client: "127.0.0.1" }],
@@ -486,8 +489,15 @@ async function fakeFetch(url, opts) {
       async json() {
         return {
           now: 1000.0, seeded: 1,
-          inflight: [{ id: "live-1", ts_start: 999, age_s: 1.0, method: "POST", path: "/v1/chat/completions", group: "S1", client: "127.0.0.1", ua: "<img src=x onerror=alert(1)>", key: "abc", prompt_tail: "<script>alert(1)</script> hello" }],
-          recent: [{ id: "done-1", ts_start: 990, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 15, dur_ms: 120, prompt_tokens: 10, cached_tokens: 4, completion_tokens: 8, client: "127.0.0.1", ua: "curl", key: "abc", prompt_tail: "tail text 1" }],
+          inflight: [{ id: "live-1", ts_start: 999, age_s: 1.0, method: "POST", path: "/v1/chat/completions", bytes_in: 8192, group: "S1", client: "127.0.0.1", ua: "<img src=x onerror=alert(1)>", key: "abc", prompt_tail: "<script>alert(1)</script> hello" }],
+          recent: [
+            { id: "done-1", ts_start: 990, ts_end: 990.12, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 15, ttft_ms: 20, dur_ms: 120, total_ms: 120, prompt_tokens: 10, cached_tokens: 4, completion_tokens: 8, bytes_in: 4096, bytes_out: 1024, mode: "tp4", N: 4, client: "127.0.0.1", ua: "curl", key: "abc", prompt_tail: "tail text 1" },
+            { id: "err-503", ts_start: 985, ts_end: 985.003, status: 503, error: true, method: "POST", path: "/v1/chat/completions", group: null, ttfb_ms: null, ttft_ms: null, dur_ms: 3.0, total_ms: 3.0, bytes_in: 65536, bytes_out: 32, reason: "no backend reachable", client: "127.0.0.1", ua: "omp/19.4.9", key: "def" },
+            { id: "buf-json", ts_start: 970, ts_end: 980, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 10000, ttft_ms: null, dur_ms: 10000, total_ms: 10000, prompt_tokens: 100, cached_tokens: null, completion_tokens: 50, bytes_in: 2048, bytes_out: 512, client: "127.0.0.1", ua: "curl" },
+            { id: "held-1", ts_start: 900, ts_end: 961, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 100, ttft_ms: 120, dur_ms: 1000, total_ms: 61000, held_ms: 60000, prompt_tokens: 100, cached_tokens: null, completion_tokens: 11, bytes_in: 1024, bytes_out: 256, client: "127.0.0.1", ua: "curl" },
+            { id: "rec-old", ts_start: 800, ts_end: 861, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 100, ttft_ms: null, dur_ms: 61000, held_ms: 60000, prompt_tokens: 50, cached_tokens: 25, completion_tokens: 10, bytes_in: 512, bytes_out: 128, client: "127.0.0.1", ua: "curl" },
+            { id: "partial-tok", ts_start: 700, ts_end: 701, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 50, ttft_ms: null, dur_ms: 1000, total_ms: 1000, prompt_tokens: 100, cached_tokens: null, completion_tokens: null, bytes_in: 512, bytes_out: 64, client: "127.0.0.1", ua: "curl" },
+          ],
           direct: {
             S1: {
               at: "127.0.0.1:11311", available: true, note: "", via_router: 1, total: 2,
@@ -1028,6 +1038,77 @@ sandbox.window.document = sandbox.document;
   const degTxt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
   assert(degTxt.includes("TP4 unavailable"), "expected TP4 unavailable when desired has no size-4 group, got: " + degTxt);
 
+  // Isolated per-condition exclusion checks (kills !isDown-only mutants):
+  // 1) Router down only (no layout borrow/drain)
+  groupsOverride.S4.down = true;
+  clusterPayload.mode = "tp2";
+  clusterPayload.switcher.mode = "tp2";
+  clusterPayload.switcher.manual_mode = "auto";
+  clusterPayload.switcher.formed = [{ group: "P12", members: ["S1", "S2"], leader: "S1", N: 5 }];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const downPairTxt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
+  assert.strictEqual(downPairTxt, "Live TP2 + TP1×1", "down S4 must not be counted in solo TP1 count, got: " + downPairTxt);
+
+  clusterPayload.mode = "tp1";
+  clusterPayload.switcher.mode = "tp1";
+  clusterPayload.switcher.formed = [];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const downTp1Txt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
+  assert.strictEqual(downTp1Txt, "Live TP1×3", "3 live TP1 nodes with 1 down must read Live TP1×3, got: " + downTp1Txt);
+  delete groupsOverride.S4.down;
+
+  // 2) Switcher-drained state only (down=false, layout.drained=false, g.state="drained")
+  groupsOverride.S4.state = "drained";
+  clusterPayload.layout = { S4: { borrowed: false, drained: false } };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  assert.strictEqual(
+    byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent,
+    "Live TP1×3",
+    "g.state=drained alone must exclude S4 from live TP1 count"
+  );
+
+  // 3) g.state="borrowed" only (down=false, layout.borrowed=false)
+  groupsOverride.S4.state = "borrowed";
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  assert.strictEqual(
+    byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent,
+    "Live TP1×3",
+    "g.state=borrowed alone must exclude S4 from live TP1 count"
+  );
+  groupsOverride.S4.state = "serving";
+
+  // 4) layout.borrowed only (down=false, g.state="serving")
+  clusterPayload.layout = { S4: { borrowed: true, drained: false } };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  assert.strictEqual(
+    byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent,
+    "Live TP1×3",
+    "layout.borrowed alone must exclude S4 from live TP1 count"
+  );
+  delete clusterPayload.layout;
+
+  // 5) Four serving nodes with a sampler-only failure (metrics off, !g.down) must still read Live TP1×4.
+  const prevBackendsHttpFail = backendsHttpFail;
+  const prevBackendsOk = backendsOk;
+  backendsHttpFail = false;
+  backendsOk = false;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  // Run a second tick so the stats render sees the updated lastBackends with ok:false.
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const nodeCardsTxt = byId.get("overview-nodes").textContent;
+  assert(nodeCardsTxt.includes("metrics off"), "expected sampler-only failure to surface as metrics off, got: " + nodeCardsTxt);
+  const samplerFailTp1Txt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
+  assert.strictEqual(samplerFailTp1Txt, "Live TP1×4", "sampler-only failure must not drop a serving TP1 node, got: " + samplerFailTp1Txt);
+  backendsOk = prevBackendsOk;
+  backendsHttpFail = prevBackendsHttpFail;
+
   // When switcher is disabled, fall back to read-only rocker with 0 interactive buttons.
   clusterPayload.switcher.enabled = false;
   clusterPayload.switcher.available_modes = [];
@@ -1035,6 +1116,138 @@ sandbox.window.document = sandbox.document;
   await new Promise(r => setTimeout(r, 25));
   assert.strictEqual(byId.get("overview-cluster-body").querySelectorAll(".tp-seg-btn").length, 0, "disabled switcher must not render interactive mode buttons");
   assert(byId.get("overview-cluster-body").querySelector(".tp-rocker"), "disabled switcher must render read-only rocker fallback");
+
+  // 8) Overview Live & Recent Requests rows show time, live bytes_in, honest TTFT/TTFB, admission-inclusive duration, and unknown-cache handling.
+  const reqStream = byId.get("overview-req-stream");
+  const liveRow = reqStream.querySelector(".is-live");
+  assert(liveRow && liveRow.querySelector(".trace-toks").textContent === "8.0 KB", "live inflight row must display bytes_in size, got: " + (liveRow && liveRow.querySelector(".trace-toks").textContent));
+  const detNodes = reqStream.querySelectorAll("details.trace-details");
+  assert(detNodes.length >= 4, "expected all 4 completed rows to be expandable, got " + detNodes.length);
+  const doneRow = detNodes[0];
+  assert(doneRow.querySelector(".trace-time").textContent.includes(":"), "expected HH:MM:SS clock in trace-time");
+  assert(doneRow.querySelector(".trace-speed").textContent.includes("t/s"), "expected decode tok/s in collapsed streaming row, got: " + doneRow.querySelector(".trace-speed").textContent);
+  const doneMeta = doneRow.querySelector(".trace-meta-grid").textContent;
+  assert(doneMeta.includes("TTFT 20ms") && doneMeta.includes("4.0 KB in / 1.0 KB out") && doneMeta.includes("pre ") && doneMeta.includes("40% cached"), "expected timing, size, cache%, and prefill speed in expanded meta drawer, got: " + doneMeta);
+  const errRow = detNodes[1];
+  assert.strictEqual(errRow.querySelector(".trace-toks").textContent, "64.0 KB", "expected byte size fallback on 0-token 503 row, got: " + errRow.querySelector(".trace-toks").textContent);
+  assert(errRow.querySelector(".trace-meta-grid").textContent.includes("no backend reachable"), "expected failure reason in expanded 503 drawer");
+
+  // Buffered JSON row (ttft_ms: null, ttfb_ms: 10000, cached_tokens: null): must NOT invent TTFT, prefill/decode speeds, or 0% cached.
+  const bufRow = detNodes[2];
+  assert.strictEqual(bufRow.querySelector(".trace-speed").textContent, "", "buffered JSON without ttft_ms must not fabricate tok/s, got: " + bufRow.querySelector(".trace-speed").textContent);
+  const bufMeta = bufRow.querySelector(".trace-meta-grid").textContent;
+  assert(bufMeta.includes("TTFB 10.00s") && !bufMeta.includes("TTFT"), "buffered JSON must label ttfb_ms as TTFB, not TTFT, got: " + bufMeta);
+  assert(!bufMeta.includes("0% cached"), "unknown cached_tokens=null must not render 0% cached, got: " + bufMeta);
+  assert(!bufMeta.includes("Speed"), "buffered JSON without ttft_ms must omit Speed row, got: " + bufMeta);
+
+  // Held row (dur_ms: 1000, held_ms: 60000, ttft_ms: 120, cached_tokens: null): total duration includes admission wait (61.00s), decode speed still works, prefill & 0% cached omitted.
+  const heldRow = detNodes[3];
+  const heldLat = heldRow.querySelector(".trace-lat");
+  assert.strictEqual(heldLat.textContent, "61.00s", "held row latency must include admission held_ms (61.00s), got: " + heldLat.textContent);
+  const heldTitle = heldLat.getAttribute("title") || "";
+  assert(heldTitle.includes("Total 61.00s") && heldTitle.includes("Held 60.00s") && heldTitle.includes("TTFT 120ms"), "held row tooltip must report Total, Held, and TTFT, got: " + heldTitle);
+  assert(heldRow.querySelector(".trace-speed").textContent.includes("t/s"), "held streaming row must still compute decode tok/s from post-hold dur_ms - ttft_ms");
+  const heldMeta = heldRow.querySelector(".trace-meta-grid").textContent;
+  assert(heldMeta.includes("61.00s") && heldMeta.includes("held 60.00s") && !heldMeta.includes("0% cached") && !heldMeta.includes("pre "), "held row meta must include 61.00s total and omit 0% cached & prefill when cached_tokens is null, got: " + heldMeta);
+
+  // Old recovery-held row (dur_ms=61000 already includes held_ms=60000, no total_ms, ts_end-ts_start=61s): must NOT double-count to 121s.
+  const oldRecRow = detNodes[4];
+  assert.strictEqual(oldRecRow.querySelector(".trace-lat").textContent, "61.00s", "old recovery-held row must not double-count held_ms, got: " + oldRecRow.querySelector(".trace-lat").textContent);
+
+  // Partial token row (prompt_tokens=100, cached_tokens=null, completion_tokens=null): renders 100 → ? and neutral .tb-prompt bar (never .tb-pre or 100 → 0).
+  const partRow = detNodes[5];
+  assert.strictEqual(partRow.querySelector(".trace-toks").textContent, "100 → ?", "unknown completion_tokens must render ?, not 0, got: " + partRow.querySelector(".trace-toks").textContent);
+  assert(partRow.querySelector(".tb-prompt") && !partRow.querySelector(".tb-pre"), "unknown cached_tokens must render neutral .tb-prompt bar, not prefill .tb-pre");
+
+  // Queue pill must NOT report "0 queued" when sampler/admission telemetry is missing (backendsHttpFail=true, admission absent).
+  const reqPillsUnknown = byId.get("overview-req-pills").textContent;
+  assert(reqPillsUnknown.includes("queue —") && !reqPillsUnknown.includes("0 queued"), "missing queue telemetry must show queue —, not 0 queued, got: " + reqPillsUnknown);
+
+  // With admission waiters=1 and recovery_waiters=1 (subset of waiters), queue pill must count 1, NOT 2.
+  clusterPayload.admission = { holding: true, waiters: 1, recovery_waiters: 1 };
+  clusterPayload.switcher.member_waiters = 0;
+  clusterPayload.switcher.prompt_waiters = 0;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const reqPillsHold = byId.get("overview-req-pills").textContent;
+  assert(reqPillsHold.includes("1+ queued (hold:1)") && !reqPillsHold.includes("2 queued") && !reqPillsHold.includes("2+ queued"), "recovery_waiters subset must not be double-counted, got: " + reqPillsHold);
+
+  // A backend marked down in router cooldown whose sampler still reports waiting=1 must still surface in queue pill.
+  const prevBHttp = backendsHttpFail;
+  const prevBOk = backendsOk;
+  backendsHttpFail = false;
+  backendsOk = true;
+  backendS1Wait = 1;
+  groupsOverride.S1.down = true;
+  clusterPayload.layout = { S2: { borrowed: true }, S3: { borrowed: true }, S4: { borrowed: true } };
+  clusterPayload.admission = { holding: false, waiters: 0, recovery_waiters: 0 };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const reqPillsCooldown = byId.get("overview-req-pills").textContent;
+  assert(reqPillsCooldown.includes("1 queued (S1:1)"), "routing cooldown must not hide live sampler queue on S1, got: " + reqPillsCooldown);
+  delete groupsOverride.S1.down;
+
+  // TP4 formed group (S1 leader waiting=0, S2..S4 followers with state=drained and no standalone sampler) must report "0 queued", not "queue —".
+  backendS1Wait = 0;
+  delete clusterPayload.layout;
+  groupsOverride.S2.state = "drained";
+  groupsOverride.S3.state = "drained";
+  groupsOverride.S4.state = "drained";
+  clusterPayload.switcher.enabled = true;
+  clusterPayload.switcher.formed = [{ group: "T4", members: ["S1", "S2", "S3", "S4"], leader: "S1", N: 4 }];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const reqPillsTp4 = byId.get("overview-req-pills").textContent;
+  assert(reqPillsTp4.includes("0 queued"), "TP4 formed followers must not poison queue pill to unknown, got: " + reqPillsTp4);
+
+  // Grouped switcher waiters (member_waiters=1, prompt_waiters=1) must be counted even when admission.waiters=0.
+  clusterPayload.switcher.member_waiters = 1;
+  clusterPayload.switcher.prompt_waiters = 1;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const reqPillsGrouped = byId.get("overview-req-pills").textContent;
+  assert(reqPillsGrouped.includes("2 queued (hold:2)"), "grouped switcher member+prompt waiters must surface in queue pill, got: " + reqPillsGrouped);
+  clusterPayload.switcher.member_waiters = 0;
+  clusterPayload.switcher.prompt_waiters = 0;
+  clusterPayload.switcher.enabled = false;
+
+  // When /stats.json fails while /backends.json reports waiting=0, admission queue is unknown -> must show "queue —", NOT "0 queued".
+  statsHttpFail = true;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const reqPillsStatsFail = byId.get("overview-req-pills").textContent;
+  assert(reqPillsStatsFail.includes("queue —") && !reqPillsStatsFail.includes("0 queued"), "failed /stats.json must show queue —, not 0 queued, got: " + reqPillsStatsFail);
+  statsHttpFail = false;
+  groupsOverride.S2.state = "serving";
+  groupsOverride.S3.state = "serving";
+  groupsOverride.S4.state = "serving";
+  clusterPayload.switcher.formed = [];
+  backendsHttpFail = prevBHttp;
+  backendsOk = prevBOk;
+  delete clusterPayload.admission;
+
+  // 9) Failed Last KV transfer (e.g. mixed_build, 0 B) must NOT draw cyan RDMA edge or 3-part transfer bar.
+  clusterPayload.rdma_pairs = [["S1", "S2"], ["S2", "S4"], ["S1", "S3"], ["S3", "S4"]];
+  clusterPayload.peer_fetch = {
+    enabled: true, rdma: 0, relay: 0, failed: 24,
+    last: { src: "S4", dst: "S2", transport: "rdma", bytes: 0, stage_ms: { offer: null, transfer: null, attach: null, total: 1.0 }, outcome: "mixed_build" },
+  };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const failSegs = byId.get("overview-cluster-body").querySelectorAll(".seg-part");
+  assert.strictEqual(failSegs.length, 1, "failed Last KV must render 1 failure segment, not 3 transfer segments, got " + failSegs.length);
+  assert(!String(failSegs[0].style || "").includes("#00c8ff"), "failed Last KV bar must not render cyan transfer segment");
+  const meshFail = byId.get("overview-cluster-body").querySelector(".mesh-canvas");
+  assert(!meshFail._drawStats.strokes.includes("#00c8ff"), "failed Last KV must not highlight RDMA mesh edge in cyan");
+
+  // Successful Last KV transfer with stage timings renders all 3 phase segments and cyan mesh highlight.
+  clusterPayload.peer_fetch.last = { src: "S4", dst: "S2", transport: "rdma", bytes: 8192, stage_ms: { offer: 1.0, transfer: 4.0, attach: 1.0, total: 6.0 }, outcome: "imported" };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const okSegs = byId.get("overview-cluster-body").querySelectorAll(".seg-part");
+  assert.strictEqual(okSegs.length, 3, "successful Last KV with stage_ms must render 3 phase segments, got " + okSegs.length);
+  const meshOk = byId.get("overview-cluster-body").querySelector(".mesh-canvas");
+  assert(meshOk._drawStats.strokes.includes("#00c8ff"), "successful RDMA Last KV must highlight mesh edge in cyan");
 })();
 """
         proc = subprocess.run(

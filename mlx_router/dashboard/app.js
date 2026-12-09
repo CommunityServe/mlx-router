@@ -32,6 +32,7 @@
   let lastRequests = null;
   let lastDisplay = null;
   let backendsPollOk = false;
+  let statsPollOk = false;
   let telemetryDirty = false;
   let frameTick = 0;
   let pendingClusterMode = null;
@@ -286,6 +287,102 @@
   function fmtTime(ts) {
     if (ts == null || !Number.isFinite(ts)) return "—";
     return new Date(ts * 1000).toLocaleTimeString();
+  }
+
+  function fmtClock(ts) {
+    if (ts == null || !Number.isFinite(ts)) return "—";
+    const d = new Date(ts * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
+  }
+
+  function computeRequestSpeeds(r) {
+    const prompt = Number.isFinite(r.prompt_tokens) ? Math.max(0, r.prompt_tokens) : null;
+    const comp = Number.isFinite(r.completion_tokens) ? Math.max(0, r.completion_tokens) : null;
+    const cachedKnown = prompt != null && Number.isFinite(r.cached_tokens);
+    const cached = cachedKnown ? Math.min(Math.max(0, r.cached_tokens), prompt) : null;
+    const uncached = cachedKnown ? Math.max(0, prompt - cached) : null;
+    const ttftMs = Number.isFinite(r.ttft_ms) ? r.ttft_ms : null;
+    const ttfbMs = Number.isFinite(r.ttfb_ms) ? r.ttfb_ms : null;
+    const durMs = Number.isFinite(r.dur_ms) ? r.dur_ms : null;
+    const heldMs = Number.isFinite(r.held_ms) && r.held_ms > 0 ? r.held_ms : 0;
+    const wallMs = (Number.isFinite(r.ts_start) && Number.isFinite(r.ts_end) && r.ts_end >= r.ts_start)
+      ? (r.ts_end - r.ts_start) * 1000
+      : null;
+    const totalMs = Number.isFinite(r.total_ms)
+      ? r.total_ms
+      : (wallMs != null && heldMs > 0
+          ? Math.max(wallMs, durMs != null ? durMs : 0)
+          : (durMs != null ? durMs + heldMs : (heldMs > 0 ? heldMs : null)));
+    const prefillTps = (cachedKnown && uncached > 0 && ttftMs != null && ttftMs >= 5)
+      ? (uncached / (ttftMs / 1000))
+      : null;
+    const decMs = (durMs != null && ttftMs != null && durMs >= ttftMs)
+      ? (durMs - ttftMs)
+      : null;
+    const decodeTps = (comp != null && comp >= 2 && decMs != null && decMs >= 10)
+      ? ((comp - 1) / (decMs / 1000))
+      : null;
+    const cachePct = (cachedKnown && prompt > 0) ? Math.round((cached / prompt) * 100) : null;
+    return {
+      prompt, cached, cachedKnown, comp, uncached,
+      ttftMs, ttfbMs, durMs, heldMs, totalMs,
+      prefillTps, decodeTps, cachePct,
+    };
+  }
+
+  function buildTraceMetaGrid(r, sp) {
+    const items = [];
+    const add = (label, val, cls) => {
+      if (val == null || val === "") return;
+      items.push(
+        el("div", { className: "trace-meta-item" + (cls ? " " + cls : "") }, [
+          el("span", { className: "trace-meta-k", textContent: label }),
+          el("span", { className: "trace-meta-v", textContent: String(val) }),
+        ])
+      );
+    };
+    const ts = r.ts_end || r.ts_start;
+    if (ts != null) add("Time", fmtTime(ts));
+    if (sp.totalMs != null || sp.ttftMs != null || sp.ttfbMs != null) {
+      const parts = [];
+      if (sp.totalMs != null) parts.push(fmtMs(sp.totalMs));
+      if (sp.ttftMs != null) parts.push("TTFT " + fmtMs(sp.ttftMs));
+      else if (sp.ttfbMs != null) parts.push("TTFB " + fmtMs(sp.ttfbMs));
+      if (sp.heldMs > 0) parts.push("held " + fmtMs(sp.heldMs));
+      add("Timing", parts.join(" · "));
+    }
+    if (sp.decodeTps != null || sp.prefillTps != null) {
+      const parts = [];
+      if (sp.decodeTps != null) parts.push("dec " + fmtRate(sp.decodeTps, "t/s"));
+      if (sp.prefillTps != null) parts.push("pre " + fmtRate(sp.prefillTps, "t/s"));
+      add("Speed", parts.join(" · "));
+    }
+    if (sp.prompt != null || sp.comp != null) {
+      const pStr = sp.prompt != null ? fmtTokCompact(sp.prompt) : "?";
+      const cStr = sp.cachePct != null ? " (" + sp.cachePct + "% cached)" : "";
+      const gStr = sp.comp != null ? fmtTokCompact(sp.comp) : "?";
+      add("Tokens", pStr + cStr + " → " + gStr);
+    }
+    if (r.bytes_in != null || r.bytes_out != null) {
+      add("Size", fmtBytes(r.bytes_in || 0) + " in / " + fmtBytes(r.bytes_out || 0) + " out");
+    }
+    const routeParts = [(r.method || "POST") + " " + String(r.path || "")];
+    if (r.mode) routeParts.push(String(r.mode).toUpperCase() + (r.N != null ? " N=" + r.N : ""));
+    add("Route", routeParts.join(" · "));
+    if (r.client || r.key) {
+      const cParts = [];
+      if (r.client) cParts.push(String(r.client));
+      if (r.key) cParts.push("key " + String(r.key).slice(0, 8));
+      add("Client", cParts.join(" · "));
+    }
+    if (r.fetch && r.fetch !== "none") {
+      add("KV Fetch", r.fetch + (r.fetch_ms != null ? " (" + fmtMs(r.fetch_ms) + ")" : ""));
+    }
+    if (r.reason) {
+      add("Reason", r.reason, "is-err");
+    }
+    return el("div", { className: "trace-meta-grid" }, items);
   }
 
   function fmtTok(prompt, cached, completion) {
@@ -762,6 +859,15 @@
     }
   }
 
+  function isLastTxSuccess(tx) {
+    if (!tx || typeof tx !== "object") return false;
+    if (tx.outcome != null && tx.outcome !== "") {
+      const out = String(tx.outcome).toLowerCase();
+      if (out !== "imported" && out !== "ok" && out !== "success") return false;
+    }
+    return true;
+  }
+
   function drawMeshCanvas(canvas, nodeNames, leader, lastTx, borrowedSet, drainingSet, tp4Active, rdmaEdges, rdmaLinkCount, formedGroups) {
     const view = setupCanvas(canvas, 0, 170);
     if (!view) return;
@@ -850,9 +956,10 @@
       ctx.stroke();
     }
 
-    // Highlight active/last transfer ONLY along a configured RDMA edge (never draw unconfigured relay links)
-    const txEdgeKey = lastTx && lastTx.src && lastTx.dst ? [lastTx.src, lastTx.dst].sort().join("<>") : null;
-    const isRdmaTx = lastTx && String(lastTx.transport || "rdma").toLowerCase() !== "relay";
+    // Highlight active/last successful transfer ONLY along a configured RDMA edge (never draw failed attempts or unconfigured relay links)
+    const txOk = isLastTxSuccess(lastTx);
+    const txEdgeKey = txOk && lastTx.src && lastTx.dst ? [lastTx.src, lastTx.dst].sort().join("<>") : null;
+    const isRdmaTx = txOk && String(lastTx.transport || "rdma").toLowerCase() !== "relay";
     if (txEdgeKey && isRdmaTx && configuredEdgeSet.has(txEdgeKey)) {
       const a = pos.get(lastTx.src);
       const b = pos.get(lastTx.dst);
@@ -888,7 +995,7 @@
       const [cx, cy] = coords[i];
       const fInfo = formedNodeInfo.get(nm) || null;
       const isLeader = fInfo ? fInfo.isLeader : (leader && String(leader) === nm);
-      const isTx = lastTx && (lastTx.src === nm || lastTx.dst === nm);
+      const isTx = txOk && (lastTx.src === nm || lastTx.dst === nm);
       const isWarn = borrowedSet.has(nm) || drainingSet.has(nm);
 
       ctx.beginPath();
@@ -914,9 +1021,9 @@
           : (fInfo.isLeader ? "TP" + fInfo.size + " LDR" : "TP" + fInfo.size);
       } else if (isLeader) {
         sub = "LEADER";
-      } else if (lastTx && lastTx.src === nm) {
+      } else if (txOk && lastTx.src === nm) {
         sub = "TX";
-      } else if (lastTx && lastTx.dst === nm) {
+      } else if (txOk && lastTx.dst === nm) {
         sub = "RX";
       } else {
         sub = tp4Active ? "TP4" : "OK";
@@ -981,28 +1088,26 @@
     return m.toUpperCase();
   }
 
-  function formatLiveAllocation(modeRaw, formedGroups, nodeCount) {
+  function formatLiveAllocation(modeRaw, formedGroups, liveSoloCount) {
     const counts = new Map();
-    let covered = 0;
     if (Array.isArray(formedGroups)) {
       for (const fg of formedGroups) {
         if (!fg || !Array.isArray(fg.members) || fg.members.length < 2) continue;
         const sz = fg.members.length;
         counts.set(sz, (counts.get(sz) || 0) + 1);
-        covered += sz;
       }
     }
+    const solo = Math.max(0, liveSoloCount);
     if (counts.size > 0) {
       const sizes = Array.from(counts.keys()).sort((a, b) => b - a);
       const parts = sizes.map((sz) => {
         const cnt = counts.get(sz);
         return cnt > 1 ? ("TP" + sz + "×" + cnt) : ("TP" + sz);
       });
-      const solo = Math.max(0, nodeCount - covered);
       if (solo > 0) parts.push("TP1×" + solo);
       return parts.join(" + ");
     }
-    if (modeRaw === "tp1") return "TP1×" + nodeCount;
+    if (modeRaw === "tp1") return "TP1×" + solo;
     return modeRaw.toUpperCase();
   }
 
@@ -1121,7 +1226,7 @@
     for (const name of bNames) {
       const b = backends[name] || {};
       const l = b.latest || {};
-      const liveSampler = Boolean(backendsPollOk && b.ok !== false);
+      const liveSampler = Boolean(backendsPollOk && b.ok === true);
       const hostKey = b.box || name;
       let h = hosts.get(hostKey);
       if (!h) {
@@ -1383,13 +1488,14 @@
 
       const isDown = Boolean(g.down || g.state === "down");
       const samplerDown = Boolean(!isDown && lastBackends && Object.prototype.hasOwnProperty.call(backends, name) && b.ok === false);
-      const liveSampler = Boolean(backendsPollOk && b.ok !== false);
+      const liveSampler = Boolean(backendsPollOk && b.ok === true);
       const dec = dn && dn.dec != null ? dn.dec : (liveSampler ? l.decode_tps : null);
       const pre = dn && dn.pre != null ? dn.pre : (liveSampler ? l.prefill_tps : null);
       const running = liveSampler && l.running != null ? l.running : (g.inflight || 0);
+      const waiting = (liveSampler && Number.isFinite(l.waiting)) ? l.waiting : null;
       const prefilling = liveSampler ? (l.prefilling || 0) : 0;
       const isBurst = !isDown && (prefilling > 0 || (pre != null && pre > 100));
-      const isActive = !isDown && (running > 0 || isBurst || (dec != null && dec > 0.5));
+      const isActive = !isDown && (running > 0 || (waiting != null && waiting > 0) || isBurst || (dec != null && dec > 0.5));
       const mood = isDown ? "down" : isBurst ? "burst" : isActive ? "busy" : "sleep";
 
       const gpuPct = dn && dn.gpu != null ? dn.gpu : (liveSampler ? l.gpu_pct : null);
@@ -1445,13 +1551,16 @@
         clientLabel = g.last_error || b.note || "offline";
       }
 
-      const pipCount = Math.max(4, Math.min(8, Math.max(running + prefilling, stickyCount)));
+      const waitingCount = waiting != null ? waiting : 0;
+      const pipCount = Math.max(4, Math.min(8, Math.max(running + prefilling + waitingCount, stickyCount)));
       const pips = [];
+      let remWait = waitingCount;
       let remPre = prefilling;
       let remDec = Math.max(0, running - prefilling);
       let remWarm = Math.max(0, stickyCount - running);
       for (let p = 0; p < pipCount; p += 1) {
-        if (remPre > 0) { pips.push(el("span", { className: "pip pre", title: "Prefilling" })); remPre -= 1; }
+        if (remWait > 0) { pips.push(el("span", { className: "pip wait", title: "Queued (waiting)" })); remWait -= 1; }
+        else if (remPre > 0) { pips.push(el("span", { className: "pip pre", title: "Prefilling" })); remPre -= 1; }
         else if (remDec > 0) { pips.push(el("span", { className: "pip dec", title: "Decoding" })); remDec -= 1; }
         else if (remWarm > 0) { pips.push(el("span", { className: "pip warm", title: "Warm sticky prefix" })); remWarm -= 1; }
         else { pips.push(el("span", { className: "pip", title: "Free slot" })); }
@@ -1461,6 +1570,15 @@
       const headBadges = [];
       if (leader && String(leader) === name) {
         headBadges.push(el("span", { className: "badge st-ok", textContent: "Leader" }));
+      }
+      if (waiting != null && waiting > 0) {
+        headBadges.push(
+          el("span", {
+            className: "badge " + (waiting >= 3 ? "st-err" : "st-warn"),
+            title: waiting + " queued · " + running + " running · " + prefilling + " prefilling",
+            textContent: "Q " + waiting,
+          })
+        );
       }
       if (isDown) {
         headBadges.push(el("span", { className: "badge st-err", textContent: "DOWN" }));
@@ -1542,7 +1660,16 @@
 
           el("div", { className: "node-chassis-foot" }, [
             el("span", { className: "node-client" + (clientLabel ? "" : " is-empty"), textContent: clientLabel || "—" }),
-            el("div", { className: "slot-pips", title: running + " active · " + stickyCount + " sticky" }, pips),
+            el("div", { className: "node-slots-wrap" }, [
+              (!isDown && (running > 0 || (waiting != null && waiting > 0)))
+                ? el("span", {
+                    className: "node-q-stat" + (waiting != null && waiting >= 3 ? " is-hot" : waiting != null && waiting > 0 ? " is-warm" : ""),
+                    title: running + " running" + (waiting != null ? " · " + waiting + " queued" : ""),
+                    textContent: waiting != null && waiting > 0 ? (running + "r · " + waiting + "q") : (running + "r"),
+                  })
+                : null,
+              el("div", { className: "slot-pips", title: running + " active" + (waiting != null ? " · " + waiting + " queued" : "") + " · " + stickyCount + " sticky" }, pips),
+            ]),
           ]),
         ])
       );
@@ -1668,27 +1795,40 @@
       } else {
         totalMs = numOr(lastTx.stage_ms != null ? lastTx.stage_ms : lastTx.total_ms, null);
       }
+      const txOk = isLastTxSuccess(lastTx);
       const sumStages = (offMs || 0) + (xferMs || 0) + (attMs || 0);
-      const wOff = sumStages > 0 ? Math.max(4, ((offMs || 0) / sumStages) * 100) : 8;
-      const wAtt = sumStages > 0 ? Math.max(4, ((attMs || 0) / sumStages) * 100) : 8;
-      const wXfer = Math.max(10, 100 - wOff - wAtt);
-
       const stageStr = (offMs != null || xferMs != null || attMs != null)
         ? ("off " + fmtMs(offMs) + "/xfer " + fmtMs(xferMs) + "/att " + fmtMs(attMs))
         : "";
       const summaryLine = [route, txBytes, txRate !== "—" ? txRate : null, totalMs != null ? fmtMs(totalMs) : null, lastTx.outcome || null].filter(Boolean).join(" · ");
 
+      let barParts;
+      if (!txOk) {
+        barParts = [
+          el("div", { className: "seg-part", style: "width:100%;background:rgba(255,93,93,0.55)", title: String(lastTx.outcome || "failed") }),
+        ];
+      } else if (sumStages > 0) {
+        const wOff = Math.max(4, ((offMs || 0) / sumStages) * 100);
+        const wAtt = Math.max(4, ((attMs || 0) / sumStages) * 100);
+        const wXfer = Math.max(10, 100 - wOff - wAtt);
+        barParts = [
+          el("div", { className: "seg-part", style: "width:" + wOff.toFixed(1) + "%;background:#ffbe28", title: "offer " + fmtMs(offMs) }),
+          el("div", { className: "seg-part", style: "width:" + wXfer.toFixed(1) + "%;background:#00c8ff", title: "transfer " + fmtMs(xferMs) }),
+          el("div", { className: "seg-part", style: "width:" + wAtt.toFixed(1) + "%;background:#00e178", title: "attach " + fmtMs(attMs) }),
+        ];
+      } else {
+        barParts = [
+          el("div", { className: "seg-part", style: "width:100%;background:#00c8ff", title: "transfer " + fmtMs(totalMs) }),
+        ];
+      }
+
       phaseNodes = [
-        el("div", { className: "phase-block", title: stageStr }, [
+        el("div", { className: "phase-block", title: stageStr || String(lastTx.outcome || "") }, [
           el("div", { className: "micro-head" }, [
             el("span", { textContent: "Last KV" }),
             el("strong", { textContent: summaryLine, title: summaryLine }),
           ]),
-          el("div", { className: "seg-bar" }, [
-            el("div", { className: "seg-part", style: "width:" + wOff.toFixed(1) + "%;background:#ffbe28", title: "offer " + fmtMs(offMs) }),
-            el("div", { className: "seg-part", style: "width:" + wXfer.toFixed(1) + "%;background:#00c8ff", title: "transfer " + fmtMs(xferMs) }),
-            el("div", { className: "seg-part", style: "width:" + wAtt.toFixed(1) + "%;background:#00e178", title: "attach " + fmtMs(attMs) }),
-          ]),
+          el("div", { className: "seg-bar" }, barParts),
           stageStr ? el("div", { className: "cluster-inline-stats" }, [el("span", { textContent: stageStr })]) : null,
         ]),
       ];
@@ -1735,11 +1875,34 @@
     // Interactive TP allocation selector (Auto | TP1 | TP2 | TP4) when switcher supports modes, else read-only rocker
     const selectedMode = pendingClusterMode || manualMode || "auto";
     const nodeCount = nodeNames.length || 4;
+    const coveredMembers = new Set();
+    for (const fg of formedGroups) {
+      if (!fg || !Array.isArray(fg.members) || fg.members.length < 2) continue;
+      for (const m of fg.members) {
+        coveredMembers.add(boxToNode.get(String(m)) || String(m));
+      }
+    }
+    let liveSoloCount = 0;
+    if (nodeNames.length > 0) {
+      for (const nm of nodeNames) {
+        if (coveredMembers.has(nm)) continue;
+        const g = groupsObj[nm] || {};
+        const bx = g.box ? String(g.box) : null;
+        const isDown = Boolean(g.down || g.state === "down");
+        const isBorrowed = Boolean(g.borrowed || g.state === "borrowed" || borrowedSet.has(nm) || (bx && borrowedSet.has(bx)));
+        const isDrained = Boolean(g.drained || g.draining || g.state === "drained" || g.state === "draining" || drainingSet.has(nm) || (bx && drainingSet.has(bx)));
+        if (!isDown && !isBorrowed && !isDrained) {
+          liveSoloCount += 1;
+        }
+      }
+    } else {
+      liveSoloCount = Math.max(0, nodeCount - coveredMembers.size);
+    }
     const pinState = pendingClusterMode
       ? "requesting"
       : evaluatePinState(manualMode, modeRaw, formedGroups, sw);
     const isPendingVisual = pinState === "requesting" || pinState === "switching";
-    const liveLabel = formatLiveAllocation(modeRaw, formedGroups, nodeCount);
+    const liveLabel = formatLiveAllocation(modeRaw, formedGroups, liveSoloCount);
     let modeControlNode;
     if (canControlMode) {
       let statusText;
@@ -1987,6 +2150,84 @@
       if (inflight.length > 0) {
         pills.push(el("span", { className: "badge st-ok", textContent: "● " + inflight.length + " streaming" }));
       }
+      let backendQueued = 0;
+      let knownBackends = 0;
+      let missingBackends = 0;
+      const hotParts = [];
+      const statsLive = Boolean(statsPollOk && lastStats && typeof lastStats === "object");
+      const gMap = (statsLive && lastStats.groups) || {};
+      const clusterObj = statsLive ? lastStats.cluster : null;
+      const layoutObj = (clusterObj && typeof clusterObj.layout === "object" && clusterObj.layout) || {};
+      const formedFollowers = new Set();
+      const formedList = (clusterObj && clusterObj.switcher && Array.isArray(clusterObj.switcher.formed))
+        ? clusterObj.switcher.formed
+        : [];
+      for (const fg of formedList) {
+        if (!fg || !Array.isArray(fg.members)) continue;
+        for (const m of fg.members) {
+          if (m && m !== fg.leader) formedFollowers.add(String(m));
+        }
+      }
+      const bMap = (backendsPollOk && lastBackends && lastBackends.backends) || {};
+      const allNodeNames = Array.from(new Set([...Object.keys(gMap), ...Object.keys(bMap)])).sort();
+      for (const name of allNodeNames) {
+        const g = gMap[name] || {};
+        const lay = layoutObj[name] || {};
+        const b = bMap[name];
+        const w = b && b.ok === true && b.latest && Number.isFinite(b.latest.waiting) ? b.latest.waiting : null;
+        if (w != null) {
+          knownBackends += 1;
+          if (w > 0) {
+            backendQueued += w;
+            hotParts.push(name + ":" + w);
+          }
+        } else if (!(lay.borrowed || g.borrowed || g.state === "borrowed" || formedFollowers.has(name))) {
+          missingBackends += 1;
+        }
+      }
+      const admObj = clusterObj && typeof clusterObj.admission === "object" ? clusterObj.admission : null;
+      const swObj = clusterObj && typeof clusterObj.switcher === "object" ? clusterObj.switcher : null;
+      const swGrouped = Boolean(swObj && swObj.enabled && swObj.groups && Object.keys(swObj.groups).length > 0);
+      const admQueueWaiters = admObj && Number.isFinite(admObj.waiters) ? admObj.waiters : null;
+      const swMemberWaiters = swObj && Number.isFinite(swObj.member_waiters) ? swObj.member_waiters : null;
+      const swPromptWaiters = swObj && Number.isFinite(swObj.prompt_waiters) ? swObj.prompt_waiters : null;
+      const groupedHoldWaiters = swGrouped
+        ? ((swMemberWaiters != null && swPromptWaiters != null) ? (swMemberWaiters + swPromptWaiters) : null)
+        : 0;
+      const groupedKnownPartial = swGrouped
+        ? ((swMemberWaiters != null ? swMemberWaiters : 0) + (swPromptWaiters != null ? swPromptWaiters : 0))
+        : 0;
+      const groupedAnyKnown = swGrouped && (swMemberWaiters != null || swPromptWaiters != null);
+      const holdWaitersKnown = (admQueueWaiters != null ? admQueueWaiters : 0) + groupedKnownPartial;
+      const holdAnyKnown = admQueueWaiters != null || groupedAnyKnown;
+      const admDisabled = Boolean(statsLive && !(clusterObj && clusterObj.enabled));
+      const admComplete = admDisabled || (admQueueWaiters != null && (!swGrouped || groupedHoldWaiters != null));
+      if (holdAnyKnown && holdWaitersKnown > 0) hotParts.push("hold:" + holdWaitersKnown);
+      const anyKnown = knownBackends > 0 || holdAnyKnown;
+      const backendsComplete = statsLive && missingBackends === 0;
+      const allKnown = backendsComplete && admComplete && (anyKnown || admDisabled);
+      const queuedTotal = anyKnown ? (backendQueued + holdWaitersKnown) : (allKnown ? 0 : null);
+      if (queuedTotal != null && queuedTotal > 0) {
+        const qCls = queuedTotal >= 3 ? "badge st-err" : "badge st-warn";
+        const qTxt = queuedTotal + (allKnown ? " queued" : "+ queued") + (hotParts.length ? " (" + hotParts.join(" ") + ")" : "");
+        pills.push(el("span", {
+          className: qCls,
+          title: "Queued: " + hotParts.join(" · ") + (allKnown ? "" : " (partial telemetry)"),
+          textContent: qTxt,
+        }));
+      } else if (allKnown && queuedTotal === 0) {
+        pills.push(el("span", {
+          className: "badge",
+          title: "No requests waiting in backend or admission queues",
+          textContent: "0 queued",
+        }));
+      } else {
+        pills.push(el("span", {
+          className: "badge",
+          title: "Queue telemetry unavailable or partial",
+          textContent: "queue —",
+        }));
+      }
       const routed = lastStats && lastStats.total ? lastStats.total.routed : null;
       if (routed != null) {
         pills.push(el("span", { className: "badge", textContent: routed + " routed" }));
@@ -1996,21 +2237,24 @@
 
     const rows = [];
 
-    // Actively streaming rows keep 1-line prompt snippet (Carbon #1)
-    for (const r of inflight.slice(0, 4)) {
+    // Show every actively streaming row (no 4-row cap) with its 1-line prompt snippet
+    for (const r of inflight) {
       const pathStr = String(r.path || "");
       const isAnth = pathStr.indexOf("messages") !== -1;
       const client = [r.ua, r.client].filter(Boolean)[0] || "client";
       const pct = Math.min(92, 18 + Math.round((r.age_s || 0) * 8));
+      const sizeTxt = Number.isFinite(r.bytes_in) && r.bytes_in > 0 ? fmtBytes(r.bytes_in) : "";
       rows.push(
         el("div", { className: "trace-row is-live" }, [
           el("div", { className: "trace-line" }, [
+            el("span", { className: "trace-time", title: fmtTime(r.ts_start), textContent: fmtClock(r.ts_start) }),
             el("span", { className: "trace-node", textContent: r.group || "…" }),
             el("span", { className: "trace-proto", title: (r.method || "POST") + " " + pathStr, textContent: isAnth ? "A" : "◎" }),
             el("span", { className: "trace-client", title: client, textContent: client }),
             sessionChip(r.key),
             el("div", { className: "trace-bar" }, el("div", { className: "tb-live", style: "width:" + pct + "%" })),
-            el("span", { className: "trace-toks", style: "color:var(--led-decode)", textContent: "◐ " + fmtDur(r.age_s) }),
+            el("span", { className: "trace-toks", textContent: sizeTxt }),
+            el("span", { className: "trace-speed", style: "color:var(--led-decode)", textContent: "◐ " + fmtDur(r.age_s) }),
             el("span", { className: "trace-lat", textContent: "" }),
           ]),
           r.prompt_tail ? el("div", { className: "trace-tail", textContent: String(r.prompt_tail).replace(/\s+/g, " ").trim() }) : null,
@@ -2028,26 +2272,38 @@
       }
     }
 
-    // Completed rows collapsed into 1-line trace strips (Carbon #1 + #7 exception-only badging)
+    // Completed rows collapsed into 1-line trace strips with expandable detail drawer (Carbon #1 + #7)
     const maxRecent = Math.max(5, 10 - inflight.length);
+    const shownRecent = recent.slice(0, maxRecent);
     const seenOvTails = new Set();
-    for (const r of recent.slice(0, maxRecent)) {
+    for (const r of shownRecent) {
       const pathStr = String(r.path || "");
       const rowKey = "rec:" + String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"));
       const rowSig = [
+        r.ts_start || 0,
+        r.ts_end || 0,
         r.group || "",
         r.status || "",
         r.error ? 1 : 0,
-        r.prompt_tokens || 0,
-        r.cached_tokens || 0,
-        r.completion_tokens || 0,
-        r.ttfb_ms || "",
-        r.dur_ms || "",
+        r.prompt_tokens == null ? "" : r.prompt_tokens,
+        r.cached_tokens == null ? "" : r.cached_tokens,
+        r.completion_tokens == null ? "" : r.completion_tokens,
+        r.bytes_in || 0,
+        r.bytes_out || 0,
+        r.ttfb_ms == null ? "" : r.ttfb_ms,
+        r.ttft_ms == null ? "" : r.ttft_ms,
+        r.dur_ms == null ? "" : r.dur_ms,
+        r.total_ms == null ? "" : r.total_ms,
+        r.held_ms || 0,
+        r.mode || "",
+        r.N || "",
+        r.fetch || "",
+        r.reason || "",
         r.moved_from || "",
         r.prompt_tail || "",
       ].join("|");
       const tailKey = "ov:" + String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"));
-      if (r.prompt_tail) seenOvTails.add(tailKey);
+      seenOvTails.add(tailKey);
 
       const prevRow = existingByKey.get(rowKey);
       if (prevRow && prevRow.dataset && prevRow.dataset.rowSig === rowSig) {
@@ -2058,13 +2314,14 @@
 
       const isAnth = pathStr.indexOf("messages") !== -1;
       const client = [r.ua, r.client].filter(Boolean)[0] || "client";
-      const prompt = r.prompt_tokens || 0;
-      const cached = r.cached_tokens || 0;
-      const comp = r.completion_tokens || 0;
-      const total = Math.max(1, prompt + comp);
-      const wHit = (Math.min(cached, prompt) / total) * 100;
-      const wPre = (Math.max(0, prompt - cached) / total) * 100;
-      const wDec = (comp / total) * 100;
+      const sp = computeRequestSpeeds(r);
+      const promptNum = sp.prompt != null ? sp.prompt : 0;
+      const compNum = sp.comp != null ? sp.comp : 0;
+      const total = Math.max(1, promptNum + compNum);
+      const wHit = sp.cachedKnown ? (sp.cached / total) * 100 : 0;
+      const wPre = sp.cachedKnown ? (sp.uncached / total) * 100 : 0;
+      const wPromptUnknown = !sp.cachedKnown && promptNum > 0 ? (promptNum / total) * 100 : 0;
+      const wDec = (compNum / total) * 100;
 
       const badges = [];
       if (r.moved_from) {
@@ -2074,38 +2331,81 @@
         badges.push(el("span", { className: "badge st-err", textContent: r.status != null ? String(r.status) : "err" }));
       }
 
-      const tokTxt = fmtTokCompact(prompt) + " → " + fmtTokCompact(comp);
-      const latTxt = r.ttfb_ms != null ? fmtMs(r.ttfb_ms) : fmtMs(r.dur_ms);
+      const hasTokens = sp.prompt != null || sp.comp != null;
+      const hasBytes = (r.bytes_in || 0) > 0 || (r.bytes_out || 0) > 0;
+      const promptLabel = sp.prompt != null ? fmtTokCompact(sp.prompt) : "?";
+      const compLabel = sp.comp != null ? fmtTokCompact(sp.comp) : "?";
+      const tokTxt = hasTokens
+        ? (promptLabel + " → " + compLabel)
+        : (hasBytes ? fmtBytes(r.bytes_in || r.bytes_out || 0) : "—");
+      const tokTitle = hasTokens
+        ? (
+          "prompt " + (sp.prompt != null ? sp.prompt : "?") +
+          (sp.cachedKnown ? " (cached " + sp.cached + ")" : "") +
+          " → out " + (sp.comp != null ? sp.comp : "?") +
+          (hasBytes ? " · " + fmtBytes(r.bytes_in || 0) + " in / " + fmtBytes(r.bytes_out || 0) + " out" : "")
+        )
+        : (hasBytes ? (fmtBytes(r.bytes_in || 0) + " in / " + fmtBytes(r.bytes_out || 0) + " out") : "");
+
+      let speedTxt = "";
+      let speedCls = "trace-speed";
+      let speedTitle = "";
+      if (sp.decodeTps != null) {
+        speedTxt = fmtRateCompact(sp.decodeTps) + " t/s";
+        speedCls += " is-dec";
+        speedTitle = "Decode " + fmtRate(sp.decodeTps, "t/s") + (sp.prefillTps != null ? " · Prefill " + fmtRate(sp.prefillTps, "t/s") : "");
+      } else if (sp.prefillTps != null) {
+        speedTxt = fmtRateCompact(sp.prefillTps) + " p/s";
+        speedCls += " is-pre";
+        speedTitle = "Prefill " + fmtRate(sp.prefillTps, "t/s");
+      } else if (badges.length && sp.totalMs != null) {
+        speedTxt = fmtMs(sp.totalMs);
+        speedTitle = "Total " + fmtMs(sp.totalMs) + (sp.heldMs > 0 ? " · Held " + fmtMs(sp.heldMs) : "");
+      }
+
+      const latTxt = sp.totalMs != null ? fmtMs(sp.totalMs) : fmtMs(sp.ttfbMs);
+      const latTitle = [
+        sp.totalMs != null ? "Total " + fmtMs(sp.totalMs) : null,
+        sp.heldMs > 0 ? "Held " + fmtMs(sp.heldMs) : null,
+        sp.ttftMs != null ? "TTFT " + fmtMs(sp.ttftMs) : (sp.ttfbMs != null ? "TTFB " + fmtMs(sp.ttfbMs) : null),
+      ].filter(Boolean).join(" · ");
+      const ts = r.ts_end || r.ts_start;
+      const barTitle = sp.cachedKnown
+        ? ("cached " + sp.cached + " · new " + sp.uncached + " · out " + (sp.comp != null ? sp.comp : "?"))
+        : ("prompt " + (sp.prompt != null ? sp.prompt : "?") + " · out " + (sp.comp != null ? sp.comp : "?"));
 
       const line = el("div", { className: "trace-line" }, [
+        el("span", { className: "trace-time", title: fmtTime(ts), textContent: fmtClock(ts) }),
         el("span", { className: "trace-node", textContent: r.group || "—" }),
         el("span", { className: "trace-proto", title: (r.method || "POST") + " " + pathStr, textContent: isAnth ? "A" : "◎" }),
         el("span", { className: "trace-client", title: client, textContent: client }),
         sessionChip(r.key),
-        el("div", { className: "trace-bar", title: "cached " + cached + " · new " + Math.max(0, prompt - cached) + " · out " + comp }, [
+        el("div", { className: "trace-bar", title: barTitle }, [
           wHit > 0.5 ? el("div", { className: "tb-hit", style: "width:" + wHit.toFixed(1) + "%" }) : null,
           wPre > 0.5 ? el("div", { className: "tb-pre", style: "width:" + wPre.toFixed(1) + "%" }) : null,
+          wPromptUnknown > 0.5 ? el("div", { className: "tb-prompt", style: "width:" + wPromptUnknown.toFixed(1) + "%" }) : null,
           wDec > 0.5 ? el("div", { className: "tb-dec", style: "width:" + wDec.toFixed(1) + "%" }) : null,
         ]),
-        el("span", { className: "trace-toks", textContent: tokTxt }),
+        el("span", { className: "trace-toks", title: tokTitle, textContent: tokTxt }),
+        el("span", { className: speedCls, title: speedTitle, textContent: speedTxt }),
         badges.length
           ? el("span", { className: "trace-badges" }, badges)
-          : el("span", { className: "trace-lat", title: "Duration " + fmtMs(r.dur_ms), textContent: latTxt }),
+          : el("span", { className: "trace-lat", title: latTitle, textContent: latTxt }),
       ]);
 
+      const detChildren = [
+        el("summary", null, line),
+        buildTraceMetaGrid(r, sp),
+      ];
       if (r.prompt_tail) {
-        const det = el("details", { className: "trace-details", dataset: { tail: tailKey }, open: openTails.has(tailKey) }, [
-          el("summary", null, line),
-          el("pre", { textContent: String(r.prompt_tail) }),
-        ]);
-        det.addEventListener("toggle", () => {
-          if (det.open) openTails.set(tailKey, true);
-          else openTails.delete(tailKey);
-        });
-        rows.push(el("div", { className: "trace-row is-compact", dataset: { rowKey, rowSig } }, [det]));
-      } else {
-        rows.push(el("div", { className: "trace-row is-compact", dataset: { rowKey, rowSig } }, line));
+        detChildren.push(el("pre", { textContent: String(r.prompt_tail) }));
       }
+      const det = el("details", { className: "trace-details", dataset: { tail: tailKey }, open: openTails.has(tailKey) }, detChildren);
+      det.addEventListener("toggle", () => {
+        if (det.open) openTails.set(tailKey, true);
+        else openTails.delete(tailKey);
+      });
+      rows.push(el("div", { className: "trace-row is-compact", dataset: { rowKey, rowSig } }, [det]));
     }
     for (const k of Array.from(openTails.keys())) {
       if (k.startsWith("ov:") && !seenOvTails.has(k)) openTails.delete(k);
@@ -2121,9 +2421,11 @@
         const p = dr.prompt_tokens || 0;
         const c = dr.cached_tokens || 0;
         const hitW = p > 0 ? (Math.min(c, p) / p) * 100 : 0;
+        const dTs = dr.ts_end || dr.ts_start;
         rows.push(
           el("div", { className: "trace-row is-compact" }, [
             el("div", { className: "trace-line" }, [
+              el("span", { className: "trace-time", title: fmtTime(dTs), textContent: fmtClock(dTs) }),
               el("span", { className: "trace-node", style: "color:var(--led-prefill)", textContent: bName }),
               el("span", { className: "trace-proto", title: dr.path || "direct", textContent: "!" }),
               el("span", { className: "trace-client", textContent: dr.client || dr.peer || "direct" }),
@@ -2133,6 +2435,7 @@
                 el("div", { className: "tb-pre", style: "width:" + Math.max(0, 100 - hitW).toFixed(1) + "%" }),
               ]),
               el("span", { className: "trace-toks", textContent: fmtTokCompact(p) }),
+              el("span", { className: "trace-speed", textContent: "" }),
               el("span", { className: "badge st-warn", textContent: "Direct" }),
             ]),
           ])
@@ -2146,7 +2449,10 @@
 
     reconcileListChildren(wrap, rows);
     if (countEl) {
-      countEl.textContent = (inflight.length + recent.length) + " shown" + (directCount ? " · " + directCount + " direct" : "");
+      countEl.textContent =
+        (inflight.length ? inflight.length + " live · " : "") +
+        shownRecent.length + "/" + recent.length + " recent" +
+        (directCount ? " · " + directCount + " direct" : "");
     }
   }
 
@@ -2418,6 +2724,7 @@
       }
       for (const r of recent) {
         const bad = Boolean(r.error || r.status == null || r.status >= 400);
+        const sp = computeRequestSpeeds(r);
         rows.push(
           el("tr", { className: bad ? "bad" : "" }, [
             el("td", { textContent: fmtTime(r.ts_start) }),
@@ -2426,7 +2733,7 @@
             el("td", { className: "st", textContent: r.status == null ? "none" : String(r.status) }),
             el("td", { textContent: fmtTok(r.prompt_tokens, r.cached_tokens, r.completion_tokens) }),
             el("td", { textContent: fmtMs(r.ttfb_ms) }),
-            el("td", { textContent: fmtMs(r.dur_ms) }),
+            el("td", { textContent: fmtMs(sp.totalMs) }),
             el("td", { className: "sans", textContent: [r.client, r.ua].filter(Boolean).join(" ") || "—" }),
             el("td", { textContent: r.key || "—" }),
             el("td", { className: "sans", textContent: routerNotes(r) }),
@@ -2677,15 +2984,21 @@
     try {
       const res = await fetchJson(ROUTES.stats);
       if (res.status === 401) {
+        statsPollOk = false;
         setBanner("stats", "Router API key required for /stats.json (401)", "warn", "key");
+        if (lastRequests) renderOverviewRequests(lastRequests);
         return;
       }
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
+      statsPollOk = true;
       setBanner("stats", null);
       renderOverview(data);
+      if (lastRequests) renderOverviewRequests(lastRequests);
     } catch (err) {
+      statsPollOk = false;
       setBanner("stats", "Failed to poll /stats.json (" + err.message + ")");
+      if (lastRequests) renderOverviewRequests(lastRequests);
     } finally {
       busy.stats = false;
     }
@@ -2699,6 +3012,7 @@
       if (res.status === 401) {
         backendsPollOk = false;
         setBanner("backends", "Router API key required for /backends.json (401)", "warn", "key");
+        if (lastRequests) renderOverviewRequests(lastRequests);
         return;
       }
       if (!res.ok) throw new Error("HTTP " + res.status);
@@ -2707,9 +3021,11 @@
       telemetryDirty = true;
       setBanner("backends", null);
       renderBackends(data);
+      if (lastRequests) renderOverviewRequests(lastRequests);
     } catch (err) {
       backendsPollOk = false;
       setBanner("backends", "Failed to poll /backends.json (" + err.message + ")");
+      if (lastRequests) renderOverviewRequests(lastRequests);
     } finally {
       busy.backends = false;
     }

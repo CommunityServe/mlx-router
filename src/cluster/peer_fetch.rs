@@ -221,6 +221,7 @@ enum PropsCheckError {
     UnsupportedScheme(String),
     Timeout,
     Unsupported,
+    AuthError { msg: String },
     MixedBuild { msg: String },
 }
 
@@ -338,6 +339,14 @@ async fn check_fresh_props(
 
     if matches!(src_status, 404 | 501) || matches!(dst_status, 404 | 501) {
         return Err(PropsCheckError::Unsupported);
+    }
+    if matches!(src_status, 401 | 403) || matches!(dst_status, 401 | 403) {
+        return Err(PropsCheckError::AuthError {
+            msg: format!(
+                "/props auth rejected ({}: {}, {}: {})",
+                src.name, src_status, dst.name, dst_status
+            ),
+        });
     }
 
     let src_parsed = (src_status == 200)
@@ -1424,6 +1433,23 @@ impl CacheTransport for RdmaTransport {
                     false,
                 );
             }
+            Err(PropsCheckError::AuthError { msg }) => {
+                return make_result(
+                    false,
+                    "rdma",
+                    Some("export"),
+                    "auth_error",
+                    msg,
+                    0,
+                    None,
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
             Err(PropsCheckError::MixedBuild { msg }) => {
                 return make_result(
                     false,
@@ -1815,6 +1841,7 @@ impl CacheTransport for RdmaTransport {
                     "import_timeout",
                     "fetch deadline exceeded".to_string(),
                 ),
+                PropsCheckError::AuthError { msg } => ("import", "auth_error", msg),
                 PropsCheckError::MixedBuild { msg } => ("import", "mixed_build", msg),
                 PropsCheckError::Unsupported => {
                     ("import", "mixed_build", "props endpoint unsupported".to_string())
@@ -2452,6 +2479,23 @@ impl CacheTransport for RelayTransport {
                     false,
                 );
             }
+            Err(PropsCheckError::AuthError { msg }) => {
+                return make_result(
+                    false,
+                    "relay",
+                    Some("export"),
+                    "auth_error",
+                    msg,
+                    0,
+                    None,
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
             Err(PropsCheckError::MixedBuild { msg }) => {
                 return make_result(
                     false,
@@ -2825,6 +2869,23 @@ impl CacheTransport for RelayTransport {
                     Some("import"),
                     "import_timeout",
                     "fetch deadline exceeded".to_string(),
+                    0,
+                    Some(export_ms),
+                    None,
+                    None,
+                    elapsed_ms(t0),
+                    true,
+                    false,
+                    false,
+                );
+            }
+            Err(PropsCheckError::AuthError { msg }) => {
+                return make_result(
+                    false,
+                    "relay",
+                    Some("import"),
+                    "auth_error",
+                    msg,
                     0,
                     Some(export_ms),
                     None,
@@ -6042,7 +6103,7 @@ mod tests {
             )
             .await;
         assert!(!r1.ok);
-        assert_eq!(r1.outcome, "mixed_build");
+        assert_eq!(r1.outcome, "auth_error");
         assert_eq!(*props_auth_seen.lock().unwrap(), vec![None]);
 
         // 2. With serving api_key -> /props gets Bearer serving-secret, /v1/cache/* gets Bearer ct-secret.
@@ -6492,6 +6553,38 @@ mod tests {
             )
             .await;
         assert!(res.ok, "configured backend_api_key must win over router auth header: {res:?}");
+
+        // Without any valid key, /props 401 must report auth_error, NOT mixed_build.
+        let unauth_relay = RelayTransport::new(None, 50_000_000);
+        let res_unauth = unauth_relay
+            .transfer(
+                &backend_spec("S1", src_port, "studio1"),
+                &backend_spec("S2", dst_port, "studio2"),
+                "sess-unauth",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!res_unauth.ok);
+        assert_eq!(res_unauth.outcome, "auth_error", "401 on /props must report auth_error, not mixed_build: {res_unauth:?}");
+
+        // Without backend_api_key, client auth header authenticates /props while unauthenticated
+        // requests stay rejected (no router-key injection inside transport).
+        let mut client_hdrs = HeaderMap::new();
+        client_hdrs.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer backend-serving-key"),
+        );
+        let res_client = unauth_relay
+            .transfer(
+                &backend_spec("S1", src_port, "studio1"),
+                &backend_spec("S2", dst_port, "studio2"),
+                "sess-client-wins",
+                &client_hdrs,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(res_client.ok, "client auth header must authenticate /props when backend_api_key is unset: {res_client:?}");
 
         src_task.abort();
         dst_task.abort();

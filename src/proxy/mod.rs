@@ -772,14 +772,26 @@ async fn handle_node_metrics(
 fn build_fetch_auth_headers(
     req_headers: &HeaderMap,
     rid: &str,
+    client_ip: IpAddr,
+    router_api_key: Option<&str>,
 ) -> HeaderMap {
     let mut out = HeaderMap::new();
+    let mut has_auth = false;
     if let Some(auth) = req_headers.get(http::header::AUTHORIZATION) {
         out.insert(http::header::AUTHORIZATION, auth.clone());
+        has_auth = true;
     }
     if let Some(xk) = req_headers.get("x-api-key") {
         if let Ok(name) = HeaderName::from_bytes(b"x-api-key") {
             out.insert(name, xk.clone());
+            has_auth = true;
+        }
+    }
+    if !has_auth && is_loopback_ip(client_ip) {
+        if let Some(key) = router_api_key.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {key}")) {
+                out.insert(http::header::AUTHORIZATION, hv);
+            }
         }
     }
     if let Ok(hv) = HeaderValue::from_str(rid) {
@@ -933,6 +945,13 @@ async fn handle_request_with_stream(
         return Ok(not_found_reply());
     }
 
+    // Router does not expose Prometheus /metrics (only /metrics.json?node=<name>);
+    // return 404 directly so local scrapers (e.g. mlxtop) do not pollute Live & Recent Requests
+    // or router error counters.
+    if is_under(&raw_uri, "/metrics") {
+        return Ok(not_found_reply());
+    }
+
     // Display routes (/display/*, /layout, /ingest).
     if is_display_path(&raw_uri) {
         return Ok(handle_display_route(req, &path, &params, client_ip, &state).await);
@@ -1043,6 +1062,10 @@ async fn handle_request_with_stream(
         }
     }
 
+    // Capture request entry timestamps before reading the body so total_ms includes upload time.
+    let ts_start = unix_now_s();
+    let t_req_start = state.router.now();
+
     // Read request body (rejecting chunked POST/PUT/PATCH and enforcing size + read timeout bounds).
     let (parts, incoming_body) = req.into_parts();
     if matches!(method, Method::POST | Method::PUT | Method::PATCH)
@@ -1102,7 +1125,6 @@ async fn handle_request_with_stream(
 
     // Start request tracking in feed.
     let rid = next_request_id();
-    let ts_start = unix_now_s();
     let ua: String = parts
         .headers
         .get(http::header::USER_AGENT)
@@ -1122,6 +1144,7 @@ async fn handle_request_with_stream(
             "ts_start": ts_start,
             "method": method.as_str(),
             "path": path,
+            "bytes_in": body_bytes.len() as u64,
             "group": Value::Null,
             "key": Value::Null,
             "client": client_ip_str,
@@ -1175,7 +1198,7 @@ async fn handle_request_with_stream(
     if let Some(ref pg) = pin_group {
         if !state.router.has_backend(pg) {
             let reply_bytes = br#"{"error":"unknown pinned group"}"#;
-            let dur_ms = (unix_now_s() - ts_start) * 1000.0;
+            let dur_ms = (state.router.now() - t_req_start) * 1000.0;
             let key_hash = key.as_deref().map(sha256_prefix16);
             let mut entry = build_log_entry(
                 &rid,
@@ -1185,6 +1208,8 @@ async fn handle_request_with_stream(
                 ts_start,
                 unix_now_s(),
                 None,
+                None,
+                dur_ms,
                 dur_ms,
                 Some(400),
                 true,
@@ -1289,6 +1314,7 @@ async fn handle_request_with_stream(
                 )
                 .unwrap_or_default();
                 let dur_ms = (state.router.now() - t_wait) * 1000.0;
+                let total_ms = (state.router.now() - t_req_start) * 1000.0;
                 let client_gone = reason == "client_gone";
                 state.router.record(
                     None,
@@ -1307,7 +1333,9 @@ async fn handle_request_with_stream(
                     ts_start,
                     unix_now_s(),
                     None,
+                    None,
                     dur_ms,
+                    total_ms,
                     Some(503),
                     true,
                     false,
@@ -1324,7 +1352,7 @@ async fn handle_request_with_stream(
                     None,
                     &mode,
                     n_val,
-                    0,
+                    dur_ms.max(0.0).round() as u64,
                     "none",
                     None,
                 );
@@ -1352,7 +1380,7 @@ async fn handle_request_with_stream(
         0
     };
 
-    let t0 = state.router.now();
+    let mut t0 = state.router.now();
     let mut skip: HashSet<String> = HashSet::new();
     let mut sticky_prev: Option<BackendSpec> = None;
     let mut route_claim = RouteClaimGuard::new(Arc::clone(&state.router), key.clone());
@@ -1423,8 +1451,10 @@ async fn handle_request_with_stream(
                 route_claim.revert_now();
                 state.router.proxied(&rb.name);
                 state.router.status(&rb.name, 400);
-                let ttfb_ms = (state.router.now() - t0) * 1000.0;
+                let now = state.router.now();
+                let ttfb_ms = (now - t0) * 1000.0;
                 let dur_ms = ttfb_ms;
+                let total_ms = (now - t_req_start) * 1000.0;
                 state.router.record(
                     Some(&rb.name),
                     true,
@@ -1445,7 +1475,9 @@ async fn handle_request_with_stream(
                     ts_start,
                     unix_now_s(),
                     Some(ttfb_ms),
+                    None,
                     dur_ms,
+                    total_ms,
                     Some(400),
                     true,
                     false,
@@ -1506,6 +1538,7 @@ async fn handle_request_with_stream(
                             recovery_zero_retries = 0;
                         }
                         if recovery_zero_retries <= 2 && recovery_attempts <= 3 {
+                            t0 = state.router.now();
                             continue;
                         }
                     }
@@ -1524,7 +1557,9 @@ async fn handle_request_with_stream(
                 .unwrap_or_else(|_| br#"{"error":"no backend reachable"}"#.to_vec()),
                 None => br#"{"error":"no backend reachable"}"#.to_vec(),
             };
-            let dur_ms = (state.router.now() - t0) * 1000.0;
+            let now = state.router.now();
+            let dur_ms = (now - t0) * 1000.0;
+            let total_ms = (now - t_req_start) * 1000.0;
             state.router.record(
                 None,
                 true,
@@ -1542,7 +1577,9 @@ async fn handle_request_with_stream(
                 ts_start,
                 unix_now_s(),
                 None,
+                None,
                 dur_ms,
+                total_ms,
                 Some(503),
                 true,
                 false,
@@ -1651,7 +1688,12 @@ async fn handle_request_with_stream(
                         Some(&src.name),
                     );
                     let credit = state.router.prompt_credit(k, &sid, &src.box_name);
-                    let auth_hdrs = build_fetch_auth_headers(&parts.headers, &rid);
+                    let auth_hdrs = build_fetch_auth_headers(
+                        &parts.headers,
+                        &rid,
+                        client_ip,
+                        state.router.api_key(),
+                    );
                     let (mut fetch_cancel_rx, _fetch_monitor_guard) =
                         spawn_client_gone_monitor(peek_stream.as_ref());
                     let fetch_res = tokio::select! {
@@ -1667,7 +1709,9 @@ async fn handle_request_with_stream(
                     };
                     drop(_fetch_monitor_guard);
                     let Some(maybe_res) = fetch_res else {
-                        let dur_ms = (state.router.now() - t0) * 1000.0;
+                        let now = state.router.now();
+                        let dur_ms = (now - t0) * 1000.0;
+                        let total_ms = (now - t_req_start) * 1000.0;
                         state.router.record(
                             Some(&backend.name),
                             true,
@@ -1685,7 +1729,9 @@ async fn handle_request_with_stream(
                             ts_start,
                             unix_now_s(),
                             None,
+                            None,
                             dur_ms,
+                            total_ms,
                             None,
                             true,
                             false,
@@ -1915,7 +1961,9 @@ async fn handle_request_with_stream(
             let bytes_in_len = body_bytes.len() as u64;
             let is_post = method == Method::POST;
             move || {
-                let dur_ms = (router_c.now() - t0) * 1000.0;
+                let now = router_c.now();
+                let dur_ms = (now - t0) * 1000.0;
+                let total_ms = (now - t_req_start) * 1000.0;
                 router_c.record(
                     Some(&backend_name),
                     true,
@@ -1933,7 +1981,9 @@ async fn handle_request_with_stream(
                     ts_start,
                     unix_now_s(),
                     None,
+                    None,
                     dur_ms,
+                    total_ms,
                     None,
                     true,
                     false,
@@ -2005,7 +2055,9 @@ async fn handle_request_with_stream(
                 )
                 .unwrap_or_default();
                 state.router.status(&backend.name, 504);
-                let dur_ms = (state.router.now() - t0) * 1000.0;
+                let now = state.router.now();
+                let dur_ms = (now - t0) * 1000.0;
+                let total_ms = (now - t_req_start) * 1000.0;
                 state.router.record(
                     Some(&backend.name),
                     true,
@@ -2023,7 +2075,9 @@ async fn handle_request_with_stream(
                     ts_start,
                     unix_now_s(),
                     None,
+                    None,
                     dur_ms,
+                    total_ms,
                     Some(504),
                     true,
                     false,
@@ -2065,7 +2119,9 @@ async fn handle_request_with_stream(
                 )
                 .unwrap_or_default();
                 state.router.status(&backend.name, 502);
-                let dur_ms = (state.router.now() - t0) * 1000.0;
+                let now = state.router.now();
+                let dur_ms = (now - t0) * 1000.0;
+                let total_ms = (now - t_req_start) * 1000.0;
                 state.router.record(
                     Some(&backend.name),
                     true,
@@ -2083,7 +2139,9 @@ async fn handle_request_with_stream(
                     ts_start,
                     unix_now_s(),
                     None,
+                    None,
                     dur_ms,
+                    total_ms,
                     Some(502),
                     true,
                     false,
@@ -2130,7 +2188,9 @@ async fn handle_request_with_stream(
                     state.router.proxied(&backend.name);
                     state.router.status(&backend.name, 400);
                     state.router.cut(&backend.name);
-                    let dur_ms = (state.router.now() - t0) * 1000.0;
+                    let now = state.router.now();
+                    let dur_ms = (now - t0) * 1000.0;
+                    let total_ms = (now - t_req_start) * 1000.0;
                     state.router.record(
                         Some(&backend.name),
                         true,
@@ -2148,7 +2208,9 @@ async fn handle_request_with_stream(
                         ts_start,
                         unix_now_s(),
                         None,
+                        None,
                         dur_ms,
+                        total_ms,
                         None,
                         true,
                         true,
@@ -2197,8 +2259,10 @@ async fn handle_request_with_stream(
                     }
                     state.router.proxied(&backend.name);
                     state.router.status(&backend.name, 400);
-                    let ttfb_ms = (state.router.now() - t0) * 1000.0;
+                    let now = state.router.now();
+                    let ttfb_ms = (now - t0) * 1000.0;
                     let dur_ms = ttfb_ms;
+                    let total_ms = (now - t_req_start) * 1000.0;
                     state.router.record(
                         Some(&backend.name),
                         true,
@@ -2219,7 +2283,9 @@ async fn handle_request_with_stream(
                         ts_start,
                         unix_now_s(),
                         Some(ttfb_ms),
+                        None,
                         dur_ms,
+                        total_ms,
                         Some(400),
                         true,
                         false,
@@ -2352,6 +2418,7 @@ async fn handle_request_with_stream(
                 None,
             );
 
+            let total_ms = (router_c.now() - t_req_start) * 1000.0;
             let mut entry = build_log_entry(
                 &rid_c,
                 &method_str,
@@ -2360,7 +2427,9 @@ async fn handle_request_with_stream(
                 ts_start,
                 unix_now_s(),
                 outcome.ttfb_ms,
+                outcome.ttft_ms,
                 outcome.duration_ms,
+                total_ms,
                 Some(status_u16),
                 is_err,
                 outcome.was_cut,
@@ -3365,6 +3434,43 @@ mod tests {
         assert_eq!(stats["groups"]["A"]["refused"], 1);
         assert_eq!(stats["groups"]["A"]["s5xx"], 2);
         assert_eq!(stats["groups"]["A"]["inflight"], 0);
+        let reqs_before = stats["total"]["windows"]["1m"]["requests"].as_u64().unwrap();
+        let errs_before = stats["total"]["windows"]["1m"]["errors"].as_u64().unwrap();
+
+        // 3b. Prometheus /metrics (including trailing slash / case / query variants) returns 404 locally
+        // without polluting /requests.json or error counters.
+        for metrics_path in [
+            "/metrics",
+            "/metrics/",
+            "//metrics",
+            "/METRICS",
+            "/metrics?format=prometheus",
+        ] {
+            let (st, _, _) = http_send(addr, "GET", metrics_path, &[], None)
+                .await
+                .unwrap();
+            assert_eq!(st, 404, "expected 404 for {metrics_path}");
+        }
+        let (st, _, raw) = http_send(addr, "GET", "/requests.json?limit=5", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        let feed_after = serde_json::from_slice::<Value>(&raw).unwrap();
+        assert_eq!(feed_after["recent"][0]["path"], "/metrics.json");
+        assert!(feed_after["recent"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["path"] != "/metrics"));
+        let stats_after = router.stats(&NoopCluster).await;
+        assert_eq!(
+            stats_after["total"]["windows"]["1m"]["requests"].as_u64().unwrap(),
+            reqs_before
+        );
+        assert_eq!(
+            stats_after["total"]["windows"]["1m"]["errors"].as_u64().unwrap(),
+            errs_before
+        );
 
         // 4. Down backend on /metrics.json?node=studio2 returns 503
         sb.stop();
@@ -3865,6 +3971,179 @@ mod tests {
             tail.feed(padding.as_bytes());
         }
         assert!(tail.has_refusal(), "sticky SSE refusal must survive >8KB trailing comments");
+    }
+
+    #[test]
+    fn sse_usage_tail_detects_first_token_past_metadata() {
+        // Anthropic: message_start + content_block_start + ping must NOT count as first token.
+        let mut anth = UsageTail::new(true);
+        anth.feed(b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50}}}\n\n");
+        anth.feed(b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n");
+        anth.feed(b"event: ping\ndata: {\"type\":\"ping\"}\n\n");
+        assert!(!anth.has_first_token());
+        anth.feed(b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n");
+        assert!(anth.has_first_token());
+
+        // OpenAI: role-only / empty-content preamble must NOT count as first token.
+        let mut oai = UsageTail::new(true);
+        oai.feed(b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n");
+        assert!(!oai.has_first_token());
+        oai.feed(b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n");
+        assert!(oai.has_first_token());
+
+        // OpenAI tool_calls metadata-only frame must NOT count; non-empty name/arguments DOES.
+        let mut tc = UsageTail::new(true);
+        tc.feed(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"\",\"arguments\":\"\"}}]}}]}\n\n");
+        assert!(!tc.has_first_token());
+        tc.feed(b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"x\\\":1}\"}}]}}]}\n\n");
+        assert!(tc.has_first_token());
+
+        // Responses API delta counts as first token.
+        let mut resp = UsageTail::new(true);
+        resp.feed(b"data: {\"type\":\"response.created\"}\n\n");
+        assert!(!resp.has_first_token());
+        resp.feed(b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"A\"}\n\n");
+        assert!(resp.has_first_token());
+
+        // Oversized first SSE delta (>64KB) marks first token lost so later small deltas never fake TTFT.
+        let mut big = UsageTail::new(true);
+        let huge = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n", "a".repeat(70_000));
+        big.feed(huge.as_bytes());
+        big.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"later\"}}]}\n\n");
+        assert!(!big.has_first_token());
+
+        // Buffered JSON response never sets first_token_seen.
+        let mut buf = UsageTail::new(false);
+        buf.feed(br#"{"choices":[{"message":{"role":"assistant","content":"hello"}}]}"#);
+        assert!(!buf.has_first_token());
+    }
+
+    #[tokio::test]
+    async fn proxy_logs_inflight_bytes_in_ttft_vs_ttfb_and_admission_total_ms() {
+        use tokio::io::AsyncWriteExt;
+
+        // Custom slow-SSE + buffered-JSON backend.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = listener.local_addr().unwrap();
+        let (hold_tx, mut hold_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let release_rx_srv = release_rx.clone();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hold_tx = hold_tx.clone();
+                let mut rel = release_rx_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("\"stream\":true") {
+                        let _ = sock.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                        ).await;
+                        // Emit metadata-only preamble first (triggers ttfb_ms, NOT ttft_ms).
+                        let pre = b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n";
+                        let chunk1 = format!("{:x}\r\n", pre.len());
+                        let _ = sock.write_all(chunk1.as_bytes()).await;
+                        let _ = sock.write_all(pre).await;
+                        let _ = sock.write_all(b"\r\n").await;
+                        let _ = sock.flush().await;
+                        // Notify test so it can inspect /requests.json inflight bytes_in while streaming.
+                        let _ = hold_tx.try_send(());
+                        while !*rel.borrow() {
+                            if rel.changed().await.is_err() {
+                                break;
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_millis(35)).await;
+                        let tok = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n";
+                        let chunk2 = format!("{:x}\r\n", tok.len());
+                        let _ = sock.write_all(chunk2.as_bytes()).await;
+                        let _ = sock.write_all(tok).await;
+                        let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+                    } else {
+                        let body = br#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":10,"completion_tokens":2}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        struct HeldCluster(u64);
+        #[async_trait]
+        impl ClusterApi for HeldCluster {
+            async fn wait_admission_for(
+                &self,
+                _home: Option<&str>,
+                _prompt_tokens: usize,
+                _uncached_est: usize,
+                _client_key: Option<&str>,
+                _cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+                _timeout: Duration,
+            ) -> Result<u64, String> {
+                if self.0 > 0 {
+                    tokio::time::sleep(Duration::from_millis(self.0)).await;
+                }
+                Ok(self.0)
+            }
+        }
+
+        let router = Router::builder(vec![make_spec("A", backend_addr.port(), "studio1")])
+            .prober(StaticProber::new(&[("A", true)]))
+            .build();
+        let state = Arc::new(ProxyState::new(Arc::clone(&router)).with_cluster(Arc::new(HeldCluster(50))));
+        let (addr, tx, handle) = spawn_test_server(Arc::clone(&state)).await;
+
+        // 1) Streaming request: verify live inflight bytes_in, then ttft_ms > ttfb_ms and total_ms >= dur_ms + 40.
+        let stream_body = br#"{"stream":true,"messages":[{"role":"user","content":"measure ttft"}]}"#;
+        let req_task = tokio::spawn(async move {
+            http_send(addr, "POST", "/v1/chat/completions", &[], Some(stream_body)).await.unwrap()
+        });
+        hold_rx.recv().await.expect("backend received stream request");
+        let (_, _, live_raw) = http_send(addr, "GET", "/requests.json?limit=5", &[], None).await.unwrap();
+        let live_json: Value = serde_json::from_slice(&live_raw).unwrap();
+        let inflight = live_json["inflight"].as_array().unwrap();
+        assert_eq!(inflight.len(), 1);
+        assert_eq!(inflight[0]["bytes_in"].as_u64(), Some(stream_body.len() as u64));
+
+        let _ = release_tx.send(true);
+        let (st, _, _) = req_task.await.unwrap();
+        assert_eq!(st, 200);
+
+        let (_, _, rec_raw) = http_send(addr, "GET", "/requests.json?limit=5", &[], None).await.unwrap();
+        let rec_json: Value = serde_json::from_slice(&rec_raw).unwrap();
+        let stream_row = &rec_json["recent"][0];
+        let ttfb = stream_row["ttfb_ms"].as_f64().expect("stream ttfb_ms");
+        let ttft = stream_row["ttft_ms"].as_f64().expect("stream ttft_ms");
+        let dur = stream_row["dur_ms"].as_f64().expect("stream dur_ms");
+        let total = stream_row["total_ms"].as_f64().expect("stream total_ms");
+        assert!(ttft > ttfb + 20.0, "ttft_ms ({ttft}) must be recorded after metadata ttfb_ms ({ttfb})");
+        assert!(total >= dur + 40.0, "total_ms ({total}) must include 50ms admission hold above dur_ms ({dur})");
+
+        // 2) Buffered JSON request: ttft_ms must be null, total_ms must include admission hold.
+        let buf_body = br#"{"stream":false,"messages":[{"role":"user","content":"buffered"}]}"#;
+        let (st, _, _) = http_send(addr, "POST", "/v1/chat/completions", &[], Some(buf_body)).await.unwrap();
+        assert_eq!(st, 200);
+        let (_, _, rec2_raw) = http_send(addr, "GET", "/requests.json?limit=5", &[], None).await.unwrap();
+        let rec2_json: Value = serde_json::from_slice(&rec2_raw).unwrap();
+        let buf_row = &rec2_json["recent"][0];
+        assert!(buf_row["ttft_ms"].is_null(), "buffered JSON must have null ttft_ms, got {:?}", buf_row["ttft_ms"]);
+        assert!(buf_row["ttfb_ms"].as_f64().is_some());
+        assert!(
+            buf_row["total_ms"].as_f64().unwrap() >= buf_row["dur_ms"].as_f64().unwrap() + 40.0,
+            "buffered total_ms must include admission hold"
+        );
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+        srv.abort();
     }
 
     #[tokio::test]

@@ -118,11 +118,12 @@ fn client_gone(rx: &mut Option<oneshot::Receiver<()>>) -> bool {
         .is_some_and(|rx| !matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)))
 }
 
-/// Widest group the demand table allows: 0-1 sessions any width, 2 sessions pairs, 3+ none.
-fn widest_for(sessions: u64) -> u32 {
-    match sessions {
-        0 | 1 => u32::MAX,
-        2 => 2,
+/// Widest group the live concurrency table allows:
+/// 0-2 concurrent generations prefer TP4, 3-4 fall back to 2xTP2, 5+ fall back to 4xTP1.
+fn widest_for(concurrent: u64) -> u32 {
+    match concurrent {
+        0..=2 => u32::MAX,
+        3..=4 => 2,
         _ => 0,
     }
 }
@@ -922,21 +923,35 @@ impl SwitchController {
             && inner.reports.get(backend_name).is_some_and(|r| !r.quarantined)
     }
 
-    /// Groups the demand table wants now: the widest healthy, disjoint groups the sessions allow.
+    /// Groups the demand table wants now: the widest healthy, disjoint groups live concurrency allows.
     fn demand_target(&self, borrows: &HashSet<String>) -> Vec<String> {
         self.demand_plan_with_epoch(borrows).0
+    }
+
+    fn live_concurrency_locked(inner: &SwitchInner, active_generations: u64) -> u64 {
+        active_generations
+            .saturating_add(inner.member_waiters as u64)
+            .saturating_add(inner.prompt_homes.len() as u64)
     }
 
     /// The demand target, each group demand would pick that cannot form on its members'
     /// latest reports, and the `manual_epoch` observed atomically with `manual_width`.
     fn demand_plan_with_epoch(&self, borrows: &HashSet<String>) -> (Vec<String>, Vec<Unfit>, u64) {
-        let active_sessions = self.host.active_sessions();
+        let active_generations = self.host.active_generations();
+        let now = (self.clock)();
         let mut unfit: Vec<Unfit> = Vec::new();
         let (mut eligible, plan_epoch): (Vec<&SwitchGroup>, u64) = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let widest = inner
-                .manual_width
-                .unwrap_or_else(|| widest_for(active_sessions));
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.demand_step_down.is_some_and(|(_, until)| now >= until) {
+                inner.demand_step_down = None;
+            }
+            let live_concurrency = Self::live_concurrency_locked(&inner, active_generations);
+            let base_widest = widest_for(live_concurrency);
+            let effective_widest = match inner.demand_step_down {
+                Some((cap, until)) if now < until => base_widest.min(cap),
+                _ => base_widest,
+            };
+            let widest = inner.manual_width.unwrap_or(effective_widest);
             let epoch = inner.manual_epoch;
             let healthy = self
                 .groups
@@ -1018,6 +1033,11 @@ impl SwitchController {
         let borrows = read_all_borrows(&self.layout_dir);
         let (target, unfit, plan_epoch) = self.demand_plan_with_epoch(&borrows);
         self.report_unfit(unfit);
+        let target_width = target
+            .iter()
+            .filter_map(|name| self.group(name).map(|g| g.size()))
+            .max()
+            .unwrap_or(0);
         let now = (self.clock)();
         let (due, counter_ok, release_reason) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1026,8 +1046,15 @@ impl SwitchController {
                 inner.desired = target.clone();
                 inner.desired_due_at = Some(now);
             } else if inner.desired != target {
+                let escalating_step_down = inner
+                    .demand_step_down
+                    .is_some_and(|(cap, until)| now < until && target_width <= cap);
                 inner.desired = target.clone();
-                inner.desired_due_at = Some(now + self.config.hold_s);
+                inner.desired_due_at = Some(if escalating_step_down {
+                    now
+                } else {
+                    now + self.config.hold_s
+                });
             }
             let due_at = *inner
                 .desired_due_at
@@ -1047,6 +1074,19 @@ impl SwitchController {
             let demand = (due && counter_ok && !target.contains(&g.name)).then_some(release_reason);
             if let Some(reason) = forced.or(demand) {
                 releases.push((g, n, reason));
+            }
+        }
+        if releases
+            .iter()
+            .any(|(g, _, reason)| *reason == "demand" && target_width < g.size())
+        {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.manual_width.is_none() {
+                let until = now + self.config.down_drain_s + self.config.hold_s;
+                inner.demand_step_down = Some(match inner.demand_step_down {
+                    Some((prev, prev_until)) if now < prev_until => (prev.min(target_width), until.max(prev_until)),
+                    _ => (target_width, until),
+                });
             }
         }
         self.cancel_unwanted_drains(&releases);
@@ -1086,6 +1126,16 @@ impl SwitchController {
                 .map(|(_, budget)| *budget)
                 .min_by_key(HoldBudget::work_until);
             self.run_form_for(g, shared, Some(plan_epoch)).await;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.demand_step_down.is_some() {
+            let settled = inner.formed.len() == target.len()
+                && target.iter().all(|name| inner.formed.contains_key(name));
+            if settled {
+                inner.demand_step_down = None;
+                inner.desired = target;
+                inner.desired_due_at = Some((self.clock)() + self.config.hold_s);
+            }
         }
     }
 
@@ -1324,6 +1374,9 @@ impl SwitchController {
             if since.is_some() {
                 inner.reserved.retain(|_, r| r.group != group);
                 inner.release_retry_at.insert(group.to_string(), now + retry_after);
+                if !inner.reserved.values().any(|r| r.draining_since.is_some()) {
+                    inner.demand_step_down = None;
+                }
             }
             since
         };
@@ -1595,8 +1648,10 @@ impl SwitchController {
         let borrows = read_all_borrows(&self.layout_dir);
         let facts: Vec<GroupFacts> = self.groups.iter().map(|g| self.group_facts(g, &borrows)).collect();
         let active_sessions = self.host.active_sessions();
+        let active_generations = self.host.active_generations();
         let now = (self.clock)();
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let live_concurrency = Self::live_concurrency_locked(&inner, active_generations);
 
         let mut groups = serde_json::Map::new();
         let mut formed = Vec::new();
@@ -1637,7 +1692,10 @@ impl SwitchController {
         obj.insert("groups".to_string(), Value::Object(groups));
         obj.insert("reserved".to_string(), json!(reserved));
         obj.insert("member_waiters".to_string(), json!(inner.member_waiters));
+        obj.insert("prompt_waiters".to_string(), json!(inner.prompt_homes.len()));
         obj.insert("active_sessions".to_string(), json!(active_sessions));
+        obj.insert("active_generations".to_string(), json!(active_generations));
+        obj.insert("live_concurrency".to_string(), json!(live_concurrency));
         for b in &self.backends {
             let Some(rep) = inner.reports.get(&b.name) else {
                 continue;

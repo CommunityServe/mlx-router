@@ -196,6 +196,10 @@ impl SwitchHost for ClusterSwitchHost {
         self.router.active_session_total()
     }
 
+    fn active_generations(&self) -> u64 {
+        self.router.active_generations()
+    }
+
     fn inflight_of(&self, backend_names: &[String]) -> u64 {
         self.router.inflight_of(backend_names)
     }
@@ -247,6 +251,7 @@ struct ClusterMoverHost {
     switcher_enabled: bool,
     switcher: Arc<SwitchController>,
     backend_api_key: Option<String>,
+    fallback_api_key: Option<String>,
 }
 
 impl MoverHost for ClusterMoverHost {
@@ -441,7 +446,7 @@ impl MoverHost for ClusterMoverHost {
 
     fn auth_headers(&self) -> HeaderMap {
         let mut hdrs = HeaderMap::new();
-        if let Some(ref key) = self.backend_api_key {
+        if let Some(ref key) = self.backend_api_key.as_ref().or(self.fallback_api_key.as_ref()) {
             if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {key}")) {
                 hdrs.insert(http::header::AUTHORIZATION, hv);
             }
@@ -616,6 +621,7 @@ impl WiredCluster {
             switcher_enabled: cluster_cfg.switcher.enabled,
             switcher: Arc::clone(&switcher),
             backend_api_key,
+            fallback_api_key: api_key.clone(),
         });
         let move_executor: Arc<dyn MoveTransferExecutor> =
             Arc::new(CoordinatorMoveExecutor::new(Arc::clone(&peer_fetch)));
