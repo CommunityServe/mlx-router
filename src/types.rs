@@ -32,6 +32,25 @@ pub struct AppConfig {
     pub sampler: SamplerConfig,
     pub display: DisplayConfig,
     pub cluster: ClusterConfig,
+    #[serde(default)]
+    pub stats: StatsConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StatsConfig {
+    pub enabled: bool,
+    pub db_path: Option<String>,
+    pub electricity_usd_per_kwh: f64,
+}
+
+impl Default for StatsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            db_path: None,
+            electricity_usd_per_kwh: 0.15,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -562,6 +581,11 @@ pub trait ClusterApi: Send + Sync {
     fn set_cluster_mode(&self, _mode: &str) -> Result<Value, (u16, String)> {
         Err((404, "cluster switcher not enabled".to_string()))
     }
+
+    /// Box names actively serving a request routed to `backend_name` (all formed TP group boxes, or empty for fallback).
+    fn serving_nodes(&self, _backend_name: &str) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// No-op cluster controller used when `cluster.enabled == false` (pure v1 mode).
@@ -604,6 +628,7 @@ pub fn canonical_routes() -> HashMap<&'static str, &'static [&'static str]> {
     m.insert("/health", &["GET"]);
     m.insert("/router.json", &["GET"]);
     m.insert("/stats.json", &["GET"]);
+    m.insert("/stats/history.json", &["GET"]);
     m.insert("/requests.json", &["GET"]);
     m.insert("/backends.json", &["GET"]);
     m.insert("/metrics.json", &["GET"]);

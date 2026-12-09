@@ -454,6 +454,22 @@ impl SwitchController {
         (inner.mode.clone(), inner.n)
     }
 
+    /// Backend names actively participating when a request is routed to `backend_name`
+    /// (e.g., all 4 members in formed TP4, both pair members in formed TP2, or `[backend_name]` in TP1).
+    pub fn serving_members(&self, backend_name: &str) -> Vec<String> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if self.grouped() {
+            if let Some((g, _)) = self.formed_group_of(&inner, backend_name) {
+                return g.members.clone();
+            }
+            return vec![backend_name.to_string()];
+        }
+        if inner.mode == "tp4" && backend_name == self.leader_name {
+            return self.backends.iter().map(|b| b.name.clone()).collect();
+        }
+        vec![backend_name.to_string()]
+    }
+
     /// Supported operator widths for this cluster configuration (`[1, 2, 4]`, `[1, 4]`, etc.).
     fn supported_widths(&self) -> Vec<u32> {
         let mut sizes = vec![1];

@@ -12,7 +12,7 @@ use crate::display::ha_dim::{build_template, parse_ws_url, DEFAULT_STALE_S};
 use crate::types::{
     AppConfig, BackendConfig, BackendSpec, ClusterConfig, DisplayConfig, FeedConfig, HaDimConfig,
     MirrorConfig, MoverConfig, PeerFetchConfig, RdmaLinkConfig, RequestLogConfig, SamplerConfig,
-    StickyConfig, SwitchGroupConfig, SwitcherConfig, TransportMode, WatchdogConfig,
+    StatsConfig, StickyConfig, SwitchGroupConfig, SwitcherConfig, TransportMode, WatchdogConfig,
 };
 use crate::util::{expand_tilde, parse_listen, read_secret_file};
 
@@ -32,6 +32,7 @@ const TOP_KEYS: &[&str] = &[
     "sampler",
     "display",
     "cluster",
+    "stats",
 ];
 
 const BACKEND_KEYS: &[&str] = &[
@@ -45,6 +46,7 @@ const BACKEND_KEYS: &[&str] = &[
 ];
 const STICKY_KEYS: &[&str] = &["table_size", "file"];
 const REQUEST_LOG_KEYS: &[&str] = &["path", "max_mb"];
+const STATS_KEYS: &[&str] = &["enabled", "db_path", "electricity_usd_per_kwh"];
 const FEED_KEYS: &[&str] = &["size", "prompt_tail_chars"];
 const SAMPLER_KEYS: &[&str] = &["interval_s", "history"];
 const DISPLAY_KEYS: &[&str] = &[
@@ -355,6 +357,7 @@ pub fn default_config() -> AppConfig {
                 prefill_stall_s: 300.0,
             },
         },
+        stats: StatsConfig::default(),
     }
 }
 
@@ -641,6 +644,21 @@ pub fn validate_config_value(raw: &Value) -> Result<AppConfig, ConfigError> {
         }
         if let Some(mb) = obj.get("max_mb") {
             cfg.request_log.max_mb = require_positive_f64(mb, "request_log.max_mb")?;
+        }
+    }
+
+    if let Some(v) = root.get("stats") {
+        let obj = require_object(v, "stats")?;
+        reject_unknown_keys(obj, STATS_KEYS, "stats")?;
+        if let Some(en) = obj.get("enabled") {
+            cfg.stats.enabled = require_bool(en, "stats.enabled")?;
+        }
+        if let Some(p) = obj.get("db_path") {
+            cfg.stats.db_path = require_optional_nonempty_str(p, "stats.db_path")?;
+        }
+        if let Some(rate) = obj.get("electricity_usd_per_kwh") {
+            cfg.stats.electricity_usd_per_kwh =
+                require_non_negative_f64(rate, "stats.electricity_usd_per_kwh")?;
         }
     }
 

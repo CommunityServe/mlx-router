@@ -3,6 +3,7 @@
 
   const ROUTES = {
     stats: "/stats.json",
+    statsHistory: "/stats/history.json",
     backends: "/backends.json",
     requests: "/requests.json?limit=200",
     displayState: "/display/state.json",
@@ -16,7 +17,10 @@
   const FETCH_TIMEOUT_MS = 8000;
   const KEY_SLOT = "mlx-router-key";
   const THEME_SLOT = "mlx-router-theme";
+  const STATS_WIN_SLOT = "mlx-router-stats-window";
+  const STATS_RATE_SLOT = "mlx-router-kwh-rate";
   const DEFAULT_LAYOUTS = ["rows", "cols", "quad", "spark", "focus"];
+  const STATS_WINDOWS = ["5m", "15m", "1h", "8h", "1d", "7d", "30d", "90d", "365d", "lifetime"];
 
   const CHIP_PALETTE = [
     "#00c8ff", "#00e178", "#ffbe28", "#c77dff",
@@ -31,6 +35,17 @@
   let lastBackends = null;
   let lastRequests = null;
   let lastDisplay = null;
+  let lastStatsHistory = null;
+  let statsWindow = "7d";
+  const statsFilter = { model: "", swarm: "", member: "", session: "" };
+  let statsEntityTab = "swarms";
+  let statsEntityTabPinned = false;
+  let statsEntitySearch = "";
+  const statsExpandedSwarms = new Set();
+  let statsCustomRate = null;
+  let statsHistorySeq = 0;
+  let statsPollCounter = 0;
+  let statsChartState = null;
   let backendsPollOk = false;
   let statsPollOk = false;
   let telemetryDirty = false;
@@ -50,6 +65,7 @@
   };
   const busy = {
     stats: false,
+    statsHistory: false,
     backends: false,
     requests: false,
     display: false,
@@ -108,6 +124,17 @@
   const storedTheme = safeGetStorage(THEME_SLOT);
   if (storedTheme === "light" || storedTheme === "dark" || storedTheme === "auto") {
     memTheme = storedTheme;
+  }
+  const storedStatsWin = safeGetStorage(STATS_WIN_SLOT);
+  if (storedStatsWin && STATS_WINDOWS.includes(storedStatsWin)) {
+    statsWindow = storedStatsWin;
+  }
+  const storedRateRaw = safeGetStorage(STATS_RATE_SLOT);
+  if (storedRateRaw != null && storedRateRaw !== "") {
+    const parsedRate = Number(storedRateRaw);
+    if (Number.isFinite(parsedRate) && parsedRate >= 0 && parsedRate <= 5) {
+      statsCustomRate = parsedRate;
+    }
   }
 
   function loadKey() {
@@ -264,9 +291,63 @@
 
   function fmtTokCompact(n) {
     if (n == null || !Number.isFinite(n)) return "—";
+    if (n >= 1000000000) return (n / 1000000000).toFixed(2) + "B";
     if (n >= 1000000) return (n / 1000000).toFixed(1) + "M";
     if (n >= 1000) return (n / 1000).toFixed(1) + "K";
     return String(Math.round(n));
+  }
+
+  function fmtInt(n) {
+    if (n == null || !Number.isFinite(n)) return "—";
+    return Math.round(n).toLocaleString();
+  }
+
+  function fmtEnergy(wh) {
+    if (wh == null || !Number.isFinite(wh)) return "—";
+    if (wh >= 1000) return (wh / 1000).toFixed(2) + " kWh";
+    if (wh >= 100) return wh.toFixed(0) + " Wh";
+    if (wh >= 10) return wh.toFixed(1) + " Wh";
+    if (wh >= 0.1) return wh.toFixed(2) + " Wh";
+    if (wh > 0) return (wh * 1000).toFixed(1) + " mWh";
+    return "0 Wh";
+  }
+
+  function fmtUsd(v) {
+    if (v == null || !Number.isFinite(v)) return "—";
+    if (v >= 100) return "$" + v.toFixed(0);
+    if (v >= 1) return "$" + v.toFixed(2);
+    if (v >= 0.01) return "$" + v.toFixed(2);
+    if (v > 0) return "$" + v.toFixed(4);
+    return "$0.00";
+  }
+
+  function fmtRelTs(ts, now) {
+    if (ts == null || !Number.isFinite(ts) || ts <= 0) return "—";
+    const diff = Math.max(0, Math.floor((now || (Date.now() / 1000)) - ts));
+    if (diff < 60) return diff + "s ago";
+    if (diff < 3600) return Math.floor(diff / 60) + "m ago";
+    if (diff < 86400) return Math.floor(diff / 3600) + "h ago";
+    return Math.floor(diff / 86400) + "d ago";
+  }
+
+  function fmtDateShort(ts) {
+    if (ts == null || !Number.isFinite(ts) || ts <= 0) return "—";
+    const d = new Date(ts * 1000);
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    return months[d.getMonth()] + " " + d.getDate();
+  }
+
+  function fmtBucketAxisLabel(ts, win) {
+    const d = new Date(ts * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    if (win === "5m" || win === "15m" || win === "1h" || win === "8h" || win === "1d") {
+      return pad(d.getHours()) + ":" + pad(d.getMinutes());
+    }
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    if (win === "7d") {
+      return months[d.getMonth()] + " " + d.getDate() + " " + pad(d.getHours()) + "h";
+    }
+    return months[d.getMonth()] + " " + d.getDate();
   }
 
   function fmtRate(v, unit) {
@@ -344,6 +425,9 @@
     };
     const ts = r.ts_end || r.ts_start;
     if (ts != null) add("Time", fmtTime(ts));
+    if (r.model) add("Model", String(r.model));
+    if (r.swarm) add("Swarm", String(r.swarm) + (r.member ? " / " + String(r.member) : ""));
+    if (r.active_wh != null && Number.isFinite(r.active_wh)) add("Energy", "~" + fmtEnergy(r.active_wh));
     if (sp.totalMs != null || sp.ttftMs != null || sp.ttfbMs != null) {
       const parts = [];
       if (sp.totalMs != null) parts.push(fmtMs(sp.totalMs));
@@ -3185,6 +3269,690 @@
     }
   }
 
+  function effectiveKwhRate(data) {
+    if (statsCustomRate != null && Number.isFinite(statsCustomRate)) return statsCustomRate;
+    const srv = data && Number.isFinite(data.electricity_usd_per_kwh) ? data.electricity_usd_per_kwh : 0.15;
+    return srv;
+  }
+
+  function setStatsWindow(win) {
+    if (!STATS_WINDOWS.includes(win)) return;
+    statsWindow = win;
+    safeSetStorage(STATS_WIN_SLOT, win);
+    syncStatsWindowButtons();
+    pollStatsHistory(true);
+  }
+
+  function syncStatsWindowButtons() {
+    for (const btn of document.querySelectorAll(".stats-win-btn[data-window]")) {
+      const active = btn.dataset.window === statsWindow;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+  }
+
+  function clearStatsFilters() {
+    statsFilter.model = "";
+    statsFilter.swarm = "";
+    statsFilter.member = "";
+    statsFilter.session = "";
+    pollStatsHistory(true);
+  }
+
+  function buildStatsHistoryUrl() {
+    const qs = new URLSearchParams();
+    qs.set("window", statsWindow);
+    if (statsFilter.model) qs.set("model", statsFilter.model);
+    if (statsFilter.swarm) qs.set("swarm", statsFilter.swarm);
+    if (statsFilter.member) qs.set("member", statsFilter.member);
+    if (statsFilter.session) qs.set("session", statsFilter.session);
+    return ROUTES.statsHistory + "?" + qs.toString();
+  }
+
+  async function pollStatsHistory(force) {
+    if (busy.statsHistory && !force) return;
+    busy.statsHistory = true;
+    const seq = ++statsHistorySeq;
+    try {
+      const res = await fetchJson(buildStatsHistoryUrl());
+      if (seq !== statsHistorySeq) return;
+      if (res.status === 503) {
+        setBanner("statsHistory", null);
+        renderStatsDisabled();
+        return;
+      }
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const data = await res.json();
+      if (seq !== statsHistorySeq) return;
+      lastStatsHistory = data;
+      setBanner("statsHistory", null);
+      renderStatsHistory(data);
+    } catch (err) {
+      if (seq !== statsHistorySeq) return;
+      setBanner("statsHistory", "Failed to load /stats/history.json (" + err.message + ")");
+    } finally {
+      if (seq === statsHistorySeq) busy.statsHistory = false;
+    }
+  }
+
+  function renderStatsDisabled() {
+    const kpis = document.getElementById("stats-kpis");
+    if (kpis) {
+      kpis.replaceChildren(
+        el("div", { className: "stats-kpi-card" }, [
+          el("div", { className: "stats-kpi-label", textContent: "Stats store disabled" }),
+          el("div", { className: "stats-kpi-sub", textContent: "Set stats.enabled = true in router.json to record SQLite usage and electricity history." }),
+        ])
+      );
+    }
+  }
+
+  function populateStatsSelect(selEl, allLabel, items, currentValue) {
+    if (!selEl) return;
+    const opts = [el("option", { value: "", textContent: allLabel })];
+    let found = currentValue === "";
+    for (const item of items) {
+      const val = typeof item === "string" ? item : item.value;
+      const lbl = typeof item === "string" ? item : item.label;
+      if (val === currentValue) found = true;
+      opts.push(el("option", { value: val, textContent: lbl }));
+    }
+    if (!found && currentValue) {
+      opts.push(el("option", { value: currentValue, textContent: currentValue }));
+    }
+    selEl.replaceChildren(...opts);
+    selEl.value = currentValue;
+  }
+
+  function renderStatsHistory(data) {
+    if (!data) return;
+    syncStatsWindowButtons();
+    const sum = data.summary || {};
+    const cov = data.coverage || {};
+    const opts = data.filter_options || {};
+    const rate = effectiveKwhRate(data);
+    const isFiltered = Boolean(data.filtered);
+
+    const rateInp = document.getElementById("stats-rate-input");
+    if (rateInp && document.activeElement !== rateInp) {
+      rateInp.value = rate.toFixed(2);
+    }
+
+    populateStatsSelect(
+      document.getElementById("stats-filter-model"),
+      "All models",
+      Array.isArray(opts.models) ? opts.models : [],
+      statsFilter.model
+    );
+    populateStatsSelect(
+      document.getElementById("stats-filter-swarm"),
+      "All swarms",
+      Array.isArray(opts.swarms) ? opts.swarms : [],
+      statsFilter.swarm
+    );
+    const sessionOpts = (Array.isArray(opts.sessions) ? opts.sessions : []).map((s) => {
+      const sid = String(s.session_id || "");
+      const shortId = sid.length > 14 ? sid.slice(0, 12) + "…" : sid;
+      const parts = [shortId];
+      if (s.member) parts.push(String(s.member));
+      else if (s.ua) parts.push(String(s.ua));
+      parts.push("(" + fmtInt(s.requests || 0) + ")");
+      return { value: sid, label: parts.join(" · ") };
+    });
+    populateStatsSelect(
+      document.getElementById("stats-filter-session"),
+      "All sessions",
+      sessionOpts,
+      statsFilter.session
+    );
+
+    const memberChip = document.getElementById("stats-member-chip");
+    if (memberChip) {
+      if (statsFilter.member) {
+        memberChip.hidden = false;
+        const xBtn = el("button", { type: "button", textContent: "×", title: "Clear member filter" });
+        xBtn.addEventListener("click", () => {
+          statsFilter.member = "";
+          pollStatsHistory(true);
+        });
+        memberChip.replaceChildren(
+          el("span", { textContent: "member: " + statsFilter.member }),
+          xBtn
+        );
+      } else {
+        memberChip.hidden = true;
+      }
+    }
+    const clearBtn = document.getElementById("stats-filter-clear");
+    if (clearBtn) {
+      clearBtn.hidden = !(statsFilter.model || statsFilter.swarm || statsFilter.member || statsFilter.session);
+    }
+
+    const covEl = document.getElementById("stats-coverage-meta");
+    if (covEl) {
+      const parts = [fmtInt(cov.total_requests_in_db || 0) + " reqs in DB"];
+      if (cov.first_request_ts) parts.push("since " + fmtDateShort(cov.first_request_ts));
+      if (cov.first_power_ts) parts.push("power since " + fmtDateShort(cov.first_power_ts));
+      else parts.push("power: awaiting display watts");
+      covEl.textContent = parts.join(" · ");
+    }
+
+    // 1. KPI cards
+    const kpisEl = document.getElementById("stats-kpis");
+    if (kpisEl) {
+      const totalTok = numOr(sum.total_tokens, 0);
+      const promptTok = numOr(sum.prompt_tokens, 0);
+      const cachedTok = numOr(sum.cached_tokens, 0);
+      const uncachedTok = numOr(sum.uncached_tokens, 0);
+      const compTok = numOr(sum.completion_tokens, 0);
+      const hitRate = Number.isFinite(sum.cache_hit_rate) ? sum.cache_hit_rate : null;
+      const decTps = Number.isFinite(sum.decode_tps) ? sum.decode_tps : null;
+      const preTps = Number.isFinite(sum.prefill_tps) ? sum.prefill_tps : null;
+      const reqs = numOr(sum.requests, 0);
+      const errs = numOr(sum.errors, 0);
+      const errRate = reqs > 0 ? (errs / reqs) * 100 : 0;
+
+      const tokDenom = Math.max(1, cachedTok + uncachedTok + compTok);
+      const tokBar = el("div", { className: "stats-prop-bar", title: "Cached / Uncached / Output token share" }, [
+        el("div", { className: "stats-prop-cached", style: "width:" + ((cachedTok / tokDenom) * 100).toFixed(1) + "%" }),
+        el("div", { className: "stats-prop-uncached", style: "width:" + ((uncachedTok / tokDenom) * 100).toFixed(1) + "%" }),
+        el("div", { className: "stats-prop-output", style: "width:" + ((compTok / tokDenom) * 100).toFixed(1) + "%" }),
+      ]);
+
+      const hitCls = hitRate == null ? "" : (hitRate >= 0.8 ? " is-ok" : (hitRate >= 0.5 ? " is-warn" : " is-err"));
+      const knownPrompt = numOr(sum.known_cache_prompt_tokens, 0);
+      const hitSub = hitRate != null
+        ? fmtTokCompact(cachedTok) + " cached · " + fmtTokCompact(uncachedTok) + " uncached" + (knownPrompt < promptTok ? " (partial)" : "")
+        : "No cache usage reported in window";
+
+      const clusterTotalWh = Number.isFinite(sum.cluster_total_wh) ? sum.cluster_total_wh : null;
+      const clusterActiveWh = Number.isFinite(sum.cluster_active_wh) ? sum.cluster_active_wh : null;
+      const clusterIdleWh = Number.isFinite(sum.cluster_idle_wh) ? sum.cluster_idle_wh : null;
+      const attrWh = Number.isFinite(sum.attributed_active_wh) ? sum.attributed_active_wh : null;
+
+      let pwrTitle = isFiltered ? "Attributed Energy" : "Cluster Electricity";
+      let pwrMain = "—";
+      let pwrUsd = "";
+      let pwrSub = "Waiting for node watts telemetry";
+      let pwrBar = null;
+
+      if (isFiltered) {
+        if (attrWh != null) {
+          pwrMain = "~" + fmtEnergy(attrWh);
+          pwrUsd = fmtUsd((attrWh / 1000) * rate);
+          const whPerM = totalTok > 0 ? (attrWh * 1e6 / totalTok) : null;
+          const share = (clusterActiveWh != null && clusterActiveWh > 0)
+            ? " · " + Math.min(100, (attrWh / clusterActiveWh) * 100).toFixed(1) + "% of cluster active"
+            : "";
+          pwrSub = (whPerM != null ? whPerM.toFixed(1) + " Wh/Mtok" : "active slice") + share;
+        } else {
+          pwrSub = "Pre-power or unattributed requests";
+        }
+      } else if (clusterTotalWh != null) {
+        pwrMain = fmtEnergy(clusterTotalWh);
+        pwrUsd = fmtUsd((clusterTotalWh / 1000) * rate);
+        const whPerM = totalTok > 0 ? (clusterTotalWh * 1e6 / totalTok) : null;
+        pwrSub = fmtEnergy(clusterActiveWh || 0) + " active · " + fmtEnergy(clusterIdleWh || 0) + " idle"
+          + (whPerM != null ? " · " + whPerM.toFixed(1) + " Wh/Mtok" : "");
+        const pDenom = Math.max(1e-9, (clusterActiveWh || 0) + (clusterIdleWh || 0));
+        pwrBar = el("div", { className: "stats-prop-bar", title: "Active vs Idle energy" }, [
+          el("div", { className: "stats-prop-active", style: "width:" + (((clusterActiveWh || 0) / pDenom) * 100).toFixed(1) + "%" }),
+          el("div", { className: "stats-prop-idle", style: "width:" + (((clusterIdleWh || 0) / pDenom) * 100).toFixed(1) + "%" }),
+        ]);
+      }
+
+      kpisEl.replaceChildren(
+        el("div", { className: "stats-kpi-card" }, [
+          el("div", { className: "stats-kpi-label" }, [
+            el("span", { textContent: "Tokens" }),
+            el("span", { className: "mono", textContent: fmtInt(reqs) + " reqs" }),
+          ]),
+          el("div", { className: "stats-kpi-val", textContent: fmtTokCompact(totalTok) }),
+          el("div", {
+            className: "stats-kpi-sub",
+            textContent: fmtTokCompact(promptTok) + " in (" + fmtTokCompact(uncachedTok) + " uncached) · " + fmtTokCompact(compTok) + " out",
+          }),
+          tokBar,
+        ]),
+        el("div", { className: "stats-kpi-card" }, [
+          el("div", { className: "stats-kpi-label", textContent: "Prompt Cache Hit" }),
+          el("div", { className: "stats-kpi-val" + hitCls, textContent: hitRate != null ? (hitRate * 100).toFixed(1) + "%" : "—" }),
+          el("div", { className: "stats-kpi-sub", textContent: hitSub }),
+        ]),
+        el("div", { className: "stats-kpi-card" }, [
+          el("div", { className: "stats-kpi-label" }, [
+            el("span", { textContent: "Throughput & TTFT" }),
+            el("span", { className: "mono", textContent: errs > 0 ? errs + " err (" + errRate.toFixed(1) + "%)" : "0 err" }),
+          ]),
+          el("div", { className: "stats-kpi-val" }, [
+            el("span", { textContent: decTps != null ? fmtRate(decTps, "t/s") : "—" }),
+            preTps != null ? el("span", { className: "stats-kpi-aux", textContent: "pre " + fmtRateCompact(preTps) + " t/s" }) : null,
+          ]),
+          el("div", {
+            className: "stats-kpi-sub",
+            textContent: "TTFT p50 " + fmtMs(sum.ttft_p50_ms) + " · p90 " + fmtMs(sum.ttft_p90_ms)
+              + " · " + fmtBytes(sum.bytes_in || 0) + " in",
+          }),
+        ]),
+        el("div", { className: "stats-kpi-card" }, [
+          el("div", { className: "stats-kpi-label" }, [
+            el("span", { textContent: pwrTitle }),
+            el("span", { className: "mono", textContent: "$" + rate.toFixed(2) + " / kWh" }),
+          ]),
+          el("div", { className: "stats-kpi-val is-pwr" }, [
+            el("span", { textContent: pwrMain }),
+            pwrUsd ? el("span", { className: "stats-kpi-aux", textContent: pwrUsd }) : null,
+          ]),
+          el("div", { className: "stats-kpi-sub", textContent: pwrSub }),
+          pwrBar,
+        ])
+      );
+    }
+
+    // 2. Time series chart
+    const pwrLbl = document.getElementById("stats-series-pwr-lbl");
+    if (pwrLbl) pwrLbl.textContent = isFiltered ? "~Wh / bucket" : "cluster W";
+    const seriesSub = document.getElementById("stats-series-sub");
+    if (seriesSub) {
+      const bktS = numOr(data.bucket_s, 60);
+      const bktStr = bktS >= 86400 ? (bktS / 86400) + "d" : (bktS >= 3600 ? (bktS / 3600) + "h" : (bktS >= 60 ? (bktS / 60) + "m" : bktS + "s"));
+      seriesSub.textContent = "Window " + String(data.window || statsWindow) + " · " + bktStr + " buckets · " + fmtInt(sum.requests || 0) + " requests";
+    }
+    drawStatsSeriesChart(data);
+
+    // 3. By Model table
+    renderStatsModelsTable(data, rate);
+
+    // 4. Swarms & Sessions table
+    const swarms = Array.isArray(data.by_swarm) ? data.by_swarm : [];
+    const sessions = Array.isArray(data.by_session) ? data.by_session : [];
+    if (!statsEntityTabPinned) {
+      statsEntityTab = swarms.length > 0 ? "swarms" : "sessions";
+    }
+    const swTabBtn = document.getElementById("stats-tab-swarms");
+    const seTabBtn = document.getElementById("stats-tab-sessions");
+    if (swTabBtn) {
+      swTabBtn.textContent = "Swarms (" + swarms.length + ")";
+      swTabBtn.classList.toggle("is-active", statsEntityTab === "swarms");
+    }
+    if (seTabBtn) {
+      seTabBtn.textContent = "Sessions (" + sessions.length + ")";
+      seTabBtn.classList.toggle("is-active", statsEntityTab === "sessions");
+    }
+    renderStatsEntitiesTable(data, rate);
+  }
+
+  function drawStatsSeriesChart(data) {
+    const canvas = document.getElementById("stats-series-canvas");
+    if (!canvas || !data) return;
+    const series = Array.isArray(data.series) ? data.series : [];
+    const isFiltered = Boolean(data.filtered);
+    const w = canvas.clientWidth || 720;
+    const h = 200;
+    const dpr = window.devicePixelRatio || 1;
+    canvas.width = Math.max(1, Math.round(w * dpr));
+    canvas.height = Math.round(h * dpr);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const padL = 46;
+    const padR = 46;
+    const padT = 14;
+    const padB = 10;
+    const plotW = Math.max(10, w - padL - padR);
+    const plotH = Math.max(10, h - padT - padB);
+
+    const styles = getComputedStyle(document.documentElement);
+    const gridC = styles.getPropertyValue("--border").trim() || "#282e2a";
+    const mutedC = styles.getPropertyValue("--muted").trim() || "#929c96";
+    const cCached = "#00c8ff";
+    const cUncached = "#ffbe28";
+    const cOut = "#00e178";
+    const cPwr = "#c77dff";
+
+    // Horizontal grid lines
+    ctx.strokeStyle = gridC;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i = 0; i <= 3; i++) {
+      const y = Math.round(padT + (plotH * i) / 3) + 0.5;
+      ctx.moveTo(padL, y);
+      ctx.lineTo(w - padR, y);
+    }
+    ctx.stroke();
+
+    if (!series.length) {
+      ctx.fillStyle = mutedC;
+      ctx.font = "12px var(--mono), monospace";
+      ctx.fillText("No data in selected window", padL + 8, padT + plotH / 2);
+      statsChartState = null;
+      return;
+    }
+
+    let maxTok = 1;
+    let maxPwr = 0;
+    for (const b of series) {
+      const tot = numOr(b.cached_tokens, 0) + numOr(b.uncached_tokens, 0) + numOr(b.completion_tokens, 0);
+      if (tot > maxTok) maxTok = tot;
+      const pv = isFiltered ? b.attributed_active_wh : b.avg_watts;
+      if (pv != null && Number.isFinite(pv) && pv > maxPwr) maxPwr = pv;
+    }
+
+    // Left Y-axis labels (tokens)
+    ctx.fillStyle = mutedC;
+    ctx.font = "10.5px ui-monospace, Menlo, monospace";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    ctx.fillText(fmtTokCompact(maxTok), padL - 6, padT + 2);
+    ctx.fillText(fmtTokCompact(maxTok / 2), padL - 6, padT + plotH / 2);
+    ctx.fillText("0", padL - 6, padT + plotH);
+
+    // Right Y-axis labels (power)
+    if (maxPwr > 0) {
+      ctx.fillStyle = cPwr;
+      ctx.textAlign = "left";
+      const fmtP = (v) => isFiltered ? fmtEnergy(v) : (Math.round(v) + "W");
+      ctx.fillText(fmtP(maxPwr), w - padR + 6, padT + 2);
+      ctx.fillText(fmtP(maxPwr / 2), w - padR + 6, padT + plotH / 2);
+    }
+
+    const n = series.length;
+    const step = plotW / n;
+    const barW = Math.max(2, Math.min(24, step * 0.72));
+
+    for (let i = 0; i < n; i++) {
+      const b = series[i];
+      const x = padL + i * step + (step - barW) / 2;
+      const cached = numOr(b.cached_tokens, 0);
+      const uncached = numOr(b.uncached_tokens, 0);
+      const out = numOr(b.completion_tokens, 0);
+      let yBottom = padT + plotH;
+
+      const drawSeg = (val, color) => {
+        if (val <= 0) return;
+        const segH = Math.max(1, (val / maxTok) * plotH);
+        const yTop = Math.max(padT, yBottom - segH);
+        ctx.fillStyle = color;
+        ctx.fillRect(x, yTop, barW, yBottom - yTop);
+        yBottom = yTop;
+      };
+      drawSeg(cached, cCached);
+      drawSeg(uncached, cUncached);
+      drawSeg(out, cOut);
+    }
+
+    // Power overlay line
+    if (maxPwr > 0) {
+      ctx.strokeStyle = cPwr;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      let started = false;
+      for (let i = 0; i < n; i++) {
+        const b = series[i];
+        const pv = isFiltered ? b.attributed_active_wh : b.avg_watts;
+        if (pv == null || !Number.isFinite(pv)) {
+          started = false;
+          continue;
+        }
+        const cx = padL + i * step + step / 2;
+        const cy = padT + plotH - (pv / maxPwr) * plotH;
+        if (!started) {
+          ctx.moveTo(cx, cy);
+          started = true;
+        } else {
+          ctx.lineTo(cx, cy);
+        }
+      }
+      ctx.stroke();
+    }
+
+    // X-axis labels
+    const axisEl = document.getElementById("stats-series-axis");
+    if (axisEl) {
+      const idxs = [0, Math.floor((n - 1) * 0.25), Math.floor((n - 1) * 0.5), Math.floor((n - 1) * 0.75), n - 1];
+      const uniq = [...new Set(idxs.filter((i) => i >= 0 && i < n))];
+      axisEl.replaceChildren(
+        ...uniq.map((i) => el("span", { textContent: fmtBucketAxisLabel(series[i].ts, data.window || statsWindow) }))
+      );
+    }
+
+    statsChartState = { padL, plotW, step, series, isFiltered, window: data.window || statsWindow };
+  }
+
+  function renderStatsModelsTable(data, rate) {
+    const tbl = document.getElementById("stats-models-table");
+    if (!tbl) return;
+    const rows = Array.isArray(data.by_model) ? data.by_model : [];
+    const thead = el("thead", null, [
+      el("tr", null, [
+        el("th", { textContent: "Model" }),
+        el("th", { className: "num", textContent: "Reqs" }),
+        el("th", { className: "num", textContent: "Input" }),
+        el("th", { className: "num", textContent: "Uncached" }),
+        el("th", { className: "num", textContent: "Cached" }),
+        el("th", { className: "num", textContent: "Hit %" }),
+        el("th", { className: "num", textContent: "Output" }),
+        el("th", { className: "num", textContent: "Decode" }),
+        el("th", { className: "num", textContent: "~Energy" }),
+        el("th", { className: "num", textContent: "Est $" }),
+      ]),
+    ]);
+    const bodyRows = [];
+    if (!rows.length) {
+      bodyRows.push(el("tr", null, [
+        el("td", { colSpan: "10", className: "meta", textContent: "No requests in this window / filter." }),
+      ]));
+    } else {
+      for (const r of rows) {
+        const mdl = String(r.model || "(unrecorded)");
+        const selected = statsFilter.model === mdl;
+        const wh = Number.isFinite(r.attributed_active_wh) ? r.attributed_active_wh : null;
+        const usd = wh != null ? (wh / 1000) * rate : null;
+        const tr = el("tr", {
+          className: "is-clickable" + (selected ? " is-selected" : ""),
+          title: selected ? "Click to clear model filter" : "Click to filter by " + mdl,
+        }, [
+          el("td", { className: "mono", textContent: mdl }),
+          el("td", { className: "num mono", textContent: fmtInt(r.requests) }),
+          el("td", { className: "num mono", textContent: fmtTokCompact(r.prompt_tokens) }),
+          el("td", { className: "num mono", textContent: fmtTokCompact(r.uncached_tokens) }),
+          el("td", { className: "num mono", textContent: fmtTokCompact(r.cached_tokens) }),
+          el("td", { className: "num mono", textContent: fmtRatioPct(r.cache_hit_rate) }),
+          el("td", { className: "num mono", textContent: fmtTokCompact(r.completion_tokens) }),
+          el("td", { className: "num mono", textContent: r.decode_tps != null ? fmtRate(r.decode_tps, "t/s") : "—" }),
+          el("td", { className: "num mono", textContent: wh != null ? "~" + fmtEnergy(wh) : "—" }),
+          el("td", { className: "num mono", textContent: usd != null ? fmtUsd(usd) : "—" }),
+        ]);
+        tr.addEventListener("click", () => {
+          statsFilter.model = statsFilter.model === mdl ? "" : mdl;
+          pollStatsHistory(true);
+        });
+        bodyRows.push(tr);
+      }
+    }
+    tbl.replaceChildren(thead, el("tbody", null, bodyRows));
+  }
+
+  function renderStatsEntitiesTable(data, rate) {
+    const tbl = document.getElementById("stats-entities-table");
+    if (!tbl) return;
+    const now = data.now || (Date.now() / 1000);
+    const q = (statsEntitySearch || "").trim().toLowerCase();
+
+    const thead = el("thead", null, [
+      el("tr", null, [
+        el("th", { textContent: statsEntityTab === "swarms" ? "Swarm / Member" : "Session" }),
+        el("th", { textContent: "Model" }),
+        el("th", { className: "num", textContent: "Reqs" }),
+        el("th", { className: "num", textContent: "Input (Uncached)" }),
+        el("th", { className: "num", textContent: "Hit %" }),
+        el("th", { className: "num", textContent: "Output" }),
+        el("th", { className: "num", textContent: "Decode" }),
+        el("th", { className: "num", textContent: "~Energy" }),
+        el("th", { className: "num", textContent: "Est $" }),
+        el("th", { className: "num", textContent: "Last" }),
+      ]),
+    ]);
+
+    const bodyRows = [];
+    if (statsEntityTab === "swarms") {
+      const swarms = (Array.isArray(data.by_swarm) ? data.by_swarm : []).filter((sw) => {
+        if (!q) return true;
+        if (String(sw.swarm || "").toLowerCase().includes(q)) return true;
+        return Array.isArray(sw.members) && sw.members.some((m) => String(m.member || "").toLowerCase().includes(q));
+      });
+      if (!swarms.length) {
+        bodyRows.push(el("tr", null, [
+          el("td", {
+            colSpan: "10",
+            className: "meta",
+            textContent: q
+              ? "No swarms match \"" + statsEntitySearch + "\"."
+              : "No swarm-tagged traffic in this window yet (requests carrying X-Swarm-Room / X-Swarm-Member appear here).",
+          }),
+        ]));
+      } else {
+        for (const sw of swarms) {
+          const swName = String(sw.swarm || "");
+          const members = Array.isArray(sw.members) ? sw.members : [];
+          const expanded = statsExpandedSwarms.has(swName) || (q !== "" && members.some((m) => String(m.member || "").toLowerCase().includes(q)));
+          const selected = statsFilter.swarm === swName && !statsFilter.member;
+          const wh = Number.isFinite(sw.attributed_active_wh) ? sw.attributed_active_wh : null;
+          const usd = wh != null ? (wh / 1000) * rate : null;
+
+          const expBtn = el("button", {
+            type: "button",
+            className: "stats-expand-btn",
+            textContent: members.length ? (expanded ? "▾" : "▸") : "·",
+            title: expanded ? "Collapse members" : "Expand members",
+          });
+          expBtn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            if (statsExpandedSwarms.has(swName)) statsExpandedSwarms.delete(swName);
+            else statsExpandedSwarms.add(swName);
+            if (lastStatsHistory) renderStatsEntitiesTable(lastStatsHistory, effectiveKwhRate(lastStatsHistory));
+          });
+
+          const tr = el("tr", {
+            className: "is-clickable" + (selected ? " is-selected" : ""),
+            title: selected ? "Click to clear swarm filter" : "Click to filter by swarm " + swName,
+          }, [
+            el("td", { className: "mono" }, [
+              expBtn,
+              el("span", { textContent: swName }),
+              el("span", { className: "stats-tag is-swarm", textContent: fmtInt(sw.members_count || members.length) + " seats" }),
+            ]),
+            el("td", { className: "mono", textContent: Array.isArray(sw.models) && sw.models.length ? sw.models.join(", ") : "—" }),
+            el("td", { className: "num mono", textContent: fmtInt(sw.requests) }),
+            el("td", { className: "num mono", textContent: fmtTokCompact(sw.prompt_tokens) + " (" + fmtTokCompact(sw.uncached_tokens) + ")" }),
+            el("td", { className: "num mono", textContent: fmtRatioPct(sw.cache_hit_rate) }),
+            el("td", { className: "num mono", textContent: fmtTokCompact(sw.completion_tokens) }),
+            el("td", { className: "num mono", textContent: sw.decode_tps != null ? fmtRate(sw.decode_tps, "t/s") : "—" }),
+            el("td", { className: "num mono", textContent: wh != null ? "~" + fmtEnergy(wh) : "—" }),
+            el("td", { className: "num mono", textContent: usd != null ? fmtUsd(usd) : "—" }),
+            el("td", { className: "num mono", textContent: fmtRelTs(sw.last_ts, now) }),
+          ]);
+          tr.addEventListener("click", () => {
+            if (statsFilter.swarm === swName && !statsFilter.member) {
+              statsFilter.swarm = "";
+            } else {
+              statsFilter.swarm = swName;
+              statsFilter.member = "";
+            }
+            pollStatsHistory(true);
+          });
+          bodyRows.push(tr);
+
+          if (expanded) {
+            for (const m of members) {
+              const mName = String(m.member || "(unnamed)");
+              const mSelected = statsFilter.swarm === swName && statsFilter.member === mName;
+              const mWh = Number.isFinite(m.attributed_active_wh) ? m.attributed_active_wh : null;
+              const mUsd = mWh != null ? (mWh / 1000) * rate : null;
+              const mTr = el("tr", {
+                className: "is-clickable is-member-row" + (mSelected ? " is-selected" : ""),
+                title: "Click to filter by " + swName + " / " + mName,
+              }, [
+                el("td", { className: "mono stats-member-indent", textContent: "↳ " + mName }),
+                el("td", { className: "mono meta", textContent: fmtInt(m.sessions_count || 0) + " sess" }),
+                el("td", { className: "num mono", textContent: fmtInt(m.requests) }),
+                el("td", { className: "num mono", textContent: fmtTokCompact(m.prompt_tokens) + " (" + fmtTokCompact(m.uncached_tokens) + ")" }),
+                el("td", { className: "num mono", textContent: fmtRatioPct(m.cache_hit_rate) }),
+                el("td", { className: "num mono", textContent: fmtTokCompact(m.completion_tokens) }),
+                el("td", { className: "num mono", textContent: m.decode_tps != null ? fmtRate(m.decode_tps, "t/s") : "—" }),
+                el("td", { className: "num mono", textContent: mWh != null ? "~" + fmtEnergy(mWh) : "—" }),
+                el("td", { className: "num mono", textContent: mUsd != null ? fmtUsd(mUsd) : "—" }),
+                el("td", { className: "num mono", textContent: fmtRelTs(m.last_ts, now) }),
+              ]);
+              mTr.addEventListener("click", () => {
+                if (statsFilter.swarm === swName && statsFilter.member === mName) {
+                  statsFilter.member = "";
+                } else {
+                  statsFilter.swarm = swName;
+                  statsFilter.member = mName;
+                }
+                pollStatsHistory(true);
+              });
+              bodyRows.push(mTr);
+            }
+          }
+        }
+      }
+    } else {
+      const sessions = (Array.isArray(data.by_session) ? data.by_session : []).filter((s) => {
+        if (!q) return true;
+        const hay = [s.session_id, s.swarm, s.member, s.model, s.ua].filter(Boolean).join(" ").toLowerCase();
+        return hay.includes(q);
+      });
+      if (!sessions.length) {
+        bodyRows.push(el("tr", null, [
+          el("td", { colSpan: "10", className: "meta", textContent: "No sessions in this window / filter." }),
+        ]));
+      } else {
+        for (const s of sessions) {
+          const sid = String(s.session_id || "");
+          const shortId = sid.length > 18 ? sid.slice(0, 16) + "…" : sid;
+          const selected = statsFilter.session === sid;
+          const wh = Number.isFinite(s.attributed_active_wh) ? s.attributed_active_wh : null;
+          const usd = wh != null ? (wh / 1000) * rate : null;
+          const nameChildren = [el("span", { textContent: shortId, title: sid })];
+          if (s.swarm) {
+            nameChildren.push(el("span", {
+              className: "stats-tag is-swarm",
+              textContent: s.swarm + (s.member ? "/" + s.member : ""),
+            }));
+          } else if (s.ua) {
+            nameChildren.push(el("span", { className: "stats-tag", textContent: String(s.ua) }));
+          }
+          const tr = el("tr", {
+            className: "is-clickable" + (selected ? " is-selected" : ""),
+            title: selected ? "Click to clear session filter" : "Click to filter by session " + sid,
+          }, [
+            el("td", { className: "mono" }, nameChildren),
+            el("td", { className: "mono", textContent: String(s.model || "—") }),
+            el("td", { className: "num mono", textContent: fmtInt(s.requests) }),
+            el("td", { className: "num mono", textContent: fmtTokCompact(s.prompt_tokens) + " (" + fmtTokCompact(s.uncached_tokens) + ")" }),
+            el("td", { className: "num mono", textContent: fmtRatioPct(s.cache_hit_rate) }),
+            el("td", { className: "num mono", textContent: fmtTokCompact(s.completion_tokens) }),
+            el("td", { className: "num mono", textContent: s.decode_tps != null ? fmtRate(s.decode_tps, "t/s") : "—" }),
+            el("td", { className: "num mono", textContent: wh != null ? "~" + fmtEnergy(wh) : "—" }),
+            el("td", { className: "num mono", textContent: usd != null ? fmtUsd(usd) : "—" }),
+            el("td", { className: "num mono", textContent: fmtRelTs(s.last_ts, now) }),
+          ]);
+          tr.addEventListener("click", () => {
+            statsFilter.session = statsFilter.session === sid ? "" : sid;
+            pollStatsHistory(true);
+          });
+          bodyRows.push(tr);
+        }
+      }
+    }
+
+    tbl.replaceChildren(thead, el("tbody", null, bodyRows));
+  }
+
   function redrawVisibleCanvases() {
     if (activeTab === "overview") {
       if (lastStats) {
@@ -3211,6 +3979,9 @@
         }
       }
     }
+    if (activeTab === "stats" && lastStatsHistory) {
+      drawStatsSeriesChart(lastStatsHistory);
+    }
   }
 
   function switchTab(tab) {
@@ -3234,6 +4005,9 @@
     }
     requestAnimationFrame(() => {
       redrawVisibleCanvases();
+      if (tab === "stats") {
+        pollStatsHistory(true);
+      }
       if (tab === "display" && lastDisplay) {
         const layouts = Array.isArray(lastDisplay.layouts) && lastDisplay.layouts.length ? lastDisplay.layouts : DEFAULT_LAYOUTS;
         renderDisplayGallery(layouts, lastDisplay.layout || "auto", lastDisplay.current || layouts[0]);
@@ -3317,6 +4091,108 @@
       });
     }
 
+    const winGroup = document.getElementById("stats-window-group");
+    if (winGroup) {
+      winGroup.addEventListener("click", (ev) => {
+        const btn = ev.target.closest(".stats-win-btn[data-window]");
+        if (btn && btn.dataset.window) setStatsWindow(btn.dataset.window);
+      });
+    }
+    const mdlSel = document.getElementById("stats-filter-model");
+    if (mdlSel) {
+      mdlSel.addEventListener("change", () => {
+        statsFilter.model = mdlSel.value;
+        pollStatsHistory(true);
+      });
+    }
+    const swSel = document.getElementById("stats-filter-swarm");
+    if (swSel) {
+      swSel.addEventListener("change", () => {
+        statsFilter.swarm = swSel.value;
+        if (!statsFilter.swarm) statsFilter.member = "";
+        pollStatsHistory(true);
+      });
+    }
+    const seSel = document.getElementById("stats-filter-session");
+    if (seSel) {
+      seSel.addEventListener("change", () => {
+        statsFilter.session = seSel.value;
+        pollStatsHistory(true);
+      });
+    }
+    const clrBtn = document.getElementById("stats-filter-clear");
+    if (clrBtn) clrBtn.addEventListener("click", clearStatsFilters);
+
+    const rateInp = document.getElementById("stats-rate-input");
+    if (rateInp) {
+      rateInp.addEventListener("change", () => {
+        const raw = rateInp.value.trim();
+        if (raw === "") {
+          statsCustomRate = null;
+          safeSetStorage(STATS_RATE_SLOT, null);
+        } else {
+          const val = Number(raw);
+          if (Number.isFinite(val) && val >= 0 && val <= 5) {
+            statsCustomRate = val;
+            safeSetStorage(STATS_RATE_SLOT, String(val));
+          }
+        }
+        if (lastStatsHistory) renderStatsHistory(lastStatsHistory);
+      });
+    }
+
+    for (const btn of document.querySelectorAll(".stats-subtab[data-entity-tab]")) {
+      btn.addEventListener("click", () => {
+        statsEntityTab = btn.dataset.entityTab;
+        statsEntityTabPinned = true;
+        if (lastStatsHistory) renderStatsHistory(lastStatsHistory);
+      });
+    }
+
+    const searchInp = document.getElementById("stats-entity-search");
+    if (searchInp) {
+      searchInp.addEventListener("input", () => {
+        statsEntitySearch = searchInp.value;
+        if (lastStatsHistory) renderStatsEntitiesTable(lastStatsHistory, effectiveKwhRate(lastStatsHistory));
+      });
+    }
+
+    const statsCanvas = document.getElementById("stats-series-canvas");
+    const statsHover = document.getElementById("stats-chart-hover");
+    if (statsCanvas && statsHover) {
+      statsCanvas.addEventListener("mousemove", (ev) => {
+        if (!statsChartState || !statsChartState.series.length) {
+          statsHover.hidden = true;
+          return;
+        }
+        const rect = statsCanvas.getBoundingClientRect();
+        const x = ev.clientX - rect.left;
+        const idx = Math.floor((x - statsChartState.padL) / statsChartState.step);
+        if (idx < 0 || idx >= statsChartState.series.length) {
+          statsHover.hidden = true;
+          return;
+        }
+        const b = statsChartState.series[idx];
+        const parts = [
+          fmtBucketAxisLabel(b.ts, statsChartState.window),
+          fmtInt(b.requests || 0) + " reqs",
+          "cached " + fmtTokCompact(b.cached_tokens || 0),
+          "uncached " + fmtTokCompact(b.uncached_tokens || 0),
+          "out " + fmtTokCompact(b.completion_tokens || 0),
+        ];
+        if (statsChartState.isFiltered && b.attributed_active_wh != null) {
+          parts.push("~" + fmtEnergy(b.attributed_active_wh));
+        } else if (!statsChartState.isFiltered && b.avg_watts != null) {
+          parts.push(Math.round(b.avg_watts) + "W");
+        }
+        statsHover.textContent = parts.join(" · ");
+        statsHover.hidden = false;
+      });
+      statsCanvas.addEventListener("mouseleave", () => {
+        statsHover.hidden = true;
+      });
+    }
+
     window.addEventListener("resize", redrawVisibleCanvases);
   }
 
@@ -3325,6 +4201,9 @@
     pollBackends();
     pollRequests();
     pollDisplay();
+    if (activeTab === "stats") {
+      pollStatsHistory(false);
+    }
   }
 
   function onPollTick() {
@@ -3332,7 +4211,14 @@
       telemetryDirty = false;
       renderTelemetryStrip(true);
     }
-    pollAll();
+    pollStats();
+    pollBackends();
+    pollRequests();
+    pollDisplay();
+    statsPollCounter += 1;
+    if (activeTab === "stats" && statsPollCounter % 3 === 0) {
+      pollStatsHistory(false);
+    }
   }
 
   applyTheme(memTheme);
@@ -3340,7 +4226,7 @@
   initEvents();
 
   const initialHash = (window.location.hash || "").replace(/^#/, "");
-  if (["overview", "backends", "requests", "display"].includes(initialHash)) {
+  if (["overview", "backends", "requests", "stats", "display"].includes(initialHash)) {
     switchTab(initialHash);
   } else {
     switchTab("overview");

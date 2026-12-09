@@ -14,6 +14,7 @@ CANONICAL_ROUTES = {
     "/",
     "/health",
     "/stats.json",
+    "/stats/history.json",
     "/requests.json",
     "/backends.json",
     "/metrics.json",
@@ -129,8 +130,18 @@ class TestDashboardStatic(unittest.TestCase):
 
     def test_four_tabs_present(self):
         index_html = self._read_text(INDEX_PATH)
-        for tab in ("Overview", "Backends", "Requests", "Display"):
+        for tab in ("Overview", "Backends", "Requests", "Stats", "Display"):
             self.assertIn(tab, index_html, f"missing tab {tab!r} in index.html")
+
+    def test_stats_tab_windows_and_filters(self):
+        index_html = self._read_text(INDEX_PATH)
+        app_js = self._read_text(APP_PATH)
+        self.assertIn("/stats/history.json", app_js)
+        for win in ("5m", "15m", "1h", "8h", "1d", "7d", "30d", "90d", "365d", "lifetime"):
+            self.assertIn(f'data-window="{win}"', index_html)
+        for control in ("stats-filter-model", "stats-filter-swarm", "stats-filter-session", "stats-series-canvas"):
+            self.assertIn(control, index_html)
+            self.assertIn(control, app_js)
 
     def test_backends_charts_tiles_and_sessions(self):
         app_js = self._read_text(APP_PATH)

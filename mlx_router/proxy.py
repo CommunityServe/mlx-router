@@ -146,6 +146,7 @@ ROUTES = {
     "/": ("GET",),
     "/health": ("GET",),
     "/stats.json": ("GET",),
+    "/stats/history.json": ("GET",),
     "/requests.json": ("GET",),
     "/backends.json": ("GET",),
     "/metrics.json": ("GET",),

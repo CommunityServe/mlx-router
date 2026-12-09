@@ -28,6 +28,9 @@ pub const REQUEST_ID_HEADER: &str = "X-DS41-Request-Id";
 pub const GROUP_HEADER: &str = "X-DS41-Group";
 pub const PIN_GROUP_HEADER: &str = "X-DS41-Pin-Group";
 pub const SESSION_KEY_HEADER: &str = "X-Session-Key";
+pub const SESSION_ID_HEADER: &str = "X-Session-Id";
+pub const SWARM_ROOM_HEADER: &str = "X-Swarm-Room";
+pub const SWARM_MEMBER_HEADER: &str = "X-Swarm-Member";
 
 /// Hop-by-hop and internal router headers stripped before forwarding.
 pub const HOP_HEADERS: &[&str] = &[
@@ -43,6 +46,11 @@ pub const HOP_HEADERS: &[&str] = &[
     "content-length",
     "x-cache-export",
     "x-session-key",
+    "x-session-id",
+    "x-swarm-room",
+    "x-swarm",
+    "x-swarm-member",
+    "x-swarm-agent",
     "x-ds41-pin-group",
 ];
 
@@ -109,6 +117,7 @@ pub struct UsageTail {
     stream_input_tokens: Option<u64>,
     stream_cached_tokens: Option<u64>,
     stream_output_tokens: Option<u64>,
+    stream_model: Option<String>,
     stream_refused: bool,
     first_token_seen: bool,
     first_token_lost: bool,
@@ -182,6 +191,7 @@ impl UsageTail {
             stream_input_tokens: None,
             stream_cached_tokens: None,
             stream_output_tokens: None,
+            stream_model: None,
             stream_refused: false,
             first_token_seen: false,
             first_token_lost: false,
@@ -219,13 +229,30 @@ impl UsageTail {
         }
         // Only JSON-parse SSE lines before the first token is seen (and not lost) or when usage is present.
         let need_token = !self.first_token_seen && !self.first_token_lost;
+        let need_model = self.stream_model.is_none() && payload.contains("\"model\"");
         let has_usage = payload.contains("\"usage\"");
-        if !need_token && !has_usage {
+        if !need_token && !need_model && !has_usage {
             return;
         }
         let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(payload) else {
             return;
         };
+        if need_model {
+            let mdl = obj
+                .get("model")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    obj.get("message")
+                        .and_then(Value::as_object)
+                        .and_then(|m| m.get("model"))
+                        .and_then(Value::as_str)
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(m) = mdl {
+                self.stream_model = Some(m.chars().take(128).collect());
+            }
+        }
         if need_token && sse_has_token_delta(&obj) {
             self.first_token_seen = true;
         }
@@ -336,6 +363,7 @@ impl UsageTail {
                 stream_input_tokens: input,
                 stream_cached_tokens: cached,
                 stream_output_tokens: output,
+                stream_model: self.stream_model.clone(),
                 stream_refused: self.stream_refused,
                 first_token_seen: self.first_token_seen,
                 first_token_lost: self.first_token_lost,
@@ -380,6 +408,27 @@ impl UsageTail {
         } else {
             Some(Value::Object(merged))
         }
+    }
+
+    pub fn response_model(&self) -> Option<String> {
+        if let Some(ref m) = self.stream_model {
+            return Some(m.clone());
+        }
+        if !self.is_stream {
+            if let Some(buf) = self.data.as_deref() {
+                if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(buf) {
+                    if let Some(m) = obj
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        return Some(m.chars().take(128).collect());
+                    }
+                }
+            }
+        }
+        None
     }
 
     pub fn has_refusal(&self) -> bool {
@@ -944,4 +993,126 @@ pub fn build_log_entry(
         );
     }
     Value::Object(map)
+}
+
+/// Optional request identity metadata extracted from headers and JSON body for stats attribution.
+#[derive(Debug, Clone, Default)]
+pub struct RequestMeta {
+    pub model: Option<String>,
+    pub swarm: Option<String>,
+    pub member: Option<String>,
+    pub session_id: Option<String>,
+}
+
+fn clean_meta_str(raw: Option<&str>, max_chars: usize) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let cleaned: String = s
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, names: &[&str]) -> Option<&'a str> {
+    for &name in names {
+        if let Some(v) = headers.get(name).and_then(|h| h.to_str().ok()) {
+            if !v.trim().is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Extract `(model, swarm, member, session_id)` from request headers and decoded JSON body.
+pub fn extract_request_meta(
+    headers: &HeaderMap,
+    decoded_req: Option<&Value>,
+    key_hash: Option<&str>,
+) -> RequestMeta {
+    let obj = decoded_req.and_then(Value::as_object);
+    let meta_obj = obj
+        .and_then(|o| o.get("metadata"))
+        .and_then(Value::as_object);
+
+    let model = clean_meta_str(
+        obj.and_then(|o| o.get("model")).and_then(Value::as_str),
+        128,
+    );
+    let swarm = clean_meta_str(
+        header_str(headers, &[SWARM_ROOM_HEADER, "x-swarm"]).or_else(|| {
+            meta_obj.and_then(|m| {
+                m.get("swarm")
+                    .or_else(|| m.get("swarm_room"))
+                    .and_then(Value::as_str)
+            })
+        }),
+        128,
+    );
+    let member = clean_meta_str(
+        header_str(headers, &[SWARM_MEMBER_HEADER, "x-swarm-agent"]).or_else(|| {
+            meta_obj.and_then(|m| {
+                m.get("swarm_member")
+                    .or_else(|| m.get("member"))
+                    .and_then(Value::as_str)
+            })
+        }),
+        64,
+    );
+    let session_id = clean_meta_str(
+        header_str(headers, &[SESSION_ID_HEADER, SESSION_KEY_HEADER])
+            .or_else(|| {
+                meta_obj.and_then(|m| {
+                    m.get("session_id")
+                        .or_else(|| m.get("user_id"))
+                        .and_then(Value::as_str)
+                })
+            })
+            .or_else(|| {
+                obj.and_then(|o| {
+                    o.get("prompt_cache_key")
+                        .or_else(|| o.get("user"))
+                        .and_then(Value::as_str)
+                })
+            })
+            .or(key_hash),
+        128,
+    );
+
+    RequestMeta {
+        model,
+        swarm,
+        member,
+        session_id,
+    }
+}
+
+/// Attach non-empty request metadata and optional `active_wh` onto a structured log entry.
+pub fn attach_request_meta(entry: &mut Value, meta: &RequestMeta, active_wh: Option<f64>) {
+    let Some(obj) = entry.as_object_mut() else {
+        return;
+    };
+    if let Some(ref m) = meta.model {
+        obj.insert("model".into(), Value::from(m.as_str()));
+    }
+    if let Some(ref sw) = meta.swarm {
+        obj.insert("swarm".into(), Value::from(sw.as_str()));
+    }
+    if let Some(ref mb) = meta.member {
+        obj.insert("member".into(), Value::from(mb.as_str()));
+    }
+    if let Some(ref sid) = meta.session_id {
+        obj.insert("session_id".into(), Value::from(sid.as_str()));
+    }
+    if let Some(wh) = active_wh {
+        obj.insert("active_wh".into(), Value::from(wh));
+    }
 }

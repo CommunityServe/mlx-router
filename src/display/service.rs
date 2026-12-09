@@ -1,7 +1,7 @@
 //! DisplayService implementing the DisplayApi contract (docs/plan.md §6 + docs/plan-v2.md).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -14,9 +14,10 @@ use crate::display::board::{
 };
 use crate::display::canvas::{H, W};
 use crate::display::ha_dim::HaDimmer;
-use crate::display::layouts::{self, LAYOUTS};
+use crate::display::layouts::{self, NodeState, LAYOUTS};
 use crate::display::png;
 use crate::display::sink::FrameSink;
+use crate::stats::{NodePowerSample, StatsStore};
 use crate::types::{DisplayApi, DisplayConfig, NodeMetrics, SamplerApi};
 
 const NUMERIC_INGEST_FIELDS: [&str; 13] = [
@@ -73,6 +74,7 @@ pub struct DisplayService {
     state_file: Option<String>,
     dimmer: Option<ActiveDimmer>,
     sink: Option<Arc<FrameSink>>,
+    stats_store: OnceLock<Arc<StatsStore>>,
     inner: Mutex<DisplayInner>,
 }
 
@@ -168,6 +170,7 @@ impl DisplayService {
             state_file: cfg.state_file,
             dimmer,
             sink,
+            stats_store: OnceLock::new(),
             inner: Mutex::new(DisplayInner {
                 board,
                 mirror_enabled: cfg.mirror.enabled,
@@ -180,6 +183,11 @@ impl DisplayService {
 
         svc.load_state();
         Ok(svc)
+    }
+
+    /// Attach a `StatsStore` to receive 1 Hz per-node power samples for Wh/kWh accounting.
+    pub fn set_stats_store(&self, store: Arc<StatsStore>) {
+        let _ = self.stats_store.set(store);
     }
 
     fn load_state(&self) {
@@ -293,7 +301,7 @@ impl DisplayService {
     pub async fn tick(&self) {
         let updates = self.poll_sampler_updates();
 
-        let (mirror_enabled, dim_factor, dim_floor, rgb) = {
+        let (mirror_enabled, dim_factor, dim_floor, rgb, tick_now, power_samples) = {
             let mut inner = self.inner.lock().expect("display mutex poisoned");
             if !updates.is_empty() {
                 inner.board.apply_sampler_updates(updates);
@@ -308,6 +316,30 @@ impl DisplayService {
                 .expect("current layout must be valid");
 
             let now = (self.clock)();
+            let power_samples: Vec<NodePowerSample> = if self.stats_store.get().is_some() {
+                inner
+                    .board
+                    .nodes()
+                    .into_iter()
+                    .filter_map(|v| {
+                        if !v.fresh() {
+                            return None;
+                        }
+                        let watts = v.watts?;
+                        if !watts.is_finite() || watts < 0.0 {
+                            return None;
+                        }
+                        Some(NodePowerSample {
+                            node: v.name,
+                            watts,
+                            active: v.state == NodeState::Live,
+                        })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
             if self.state_file.is_some()
                 && inner.board.peaks.dirty
                 && (now - inner.state_saved_at >= SAVE_EVERY_S)
@@ -321,8 +353,21 @@ impl DisplayService {
                 .map(|d| d.factor_and_floor(now))
                 .unwrap_or((1.0, NIGHT_FLOOR));
 
-            (inner.mirror_enabled, dim_factor, dim_floor, rgb)
+            (
+                inner.mirror_enabled,
+                dim_factor,
+                dim_floor,
+                rgb,
+                now,
+                power_samples,
+            )
         };
+
+        if let Some(store) = self.stats_store.get() {
+            if !power_samples.is_empty() {
+                store.record_power_tick(tick_now, &power_samples);
+            }
+        }
 
         if mirror_enabled {
             if let Some(ref sink) = self.sink {

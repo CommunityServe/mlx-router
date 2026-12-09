@@ -27,6 +27,7 @@
           <button type="button" class="tab is-active" role="tab" aria-selected="true" aria-controls="panel-overview" data-tab="overview">Overview</button>
           <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-backends" data-tab="backends">Backends</button>
           <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-requests" data-tab="requests">Requests</button>
+          <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-stats" data-tab="stats">Stats</button>
           <button type="button" class="tab" role="tab" aria-selected="false" aria-controls="panel-display" data-tab="display">Display</button>
         </nav>
       </div>
@@ -184,6 +185,106 @@
             </div>
           </div>
           <div class="panel-body" id="req-direct-container"></div>
+        </section>
+      </section>
+
+      <section id="panel-stats" class="tab-panel" role="tabpanel" hidden>
+        <section class="panel stats-toolbar-panel">
+          <div class="stats-toolbar-row">
+            <div class="stats-window-group" id="stats-window-group" role="group" aria-label="Trailing time window">
+              <button type="button" class="stats-win-btn" data-window="5m">5m</button>
+              <button type="button" class="stats-win-btn" data-window="15m">15m</button>
+              <button type="button" class="stats-win-btn" data-window="1h">1h</button>
+              <button type="button" class="stats-win-btn" data-window="8h">8h</button>
+              <button type="button" class="stats-win-btn" data-window="1d">1d</button>
+              <button type="button" class="stats-win-btn is-active" data-window="7d">7d</button>
+              <button type="button" class="stats-win-btn" data-window="30d">30d</button>
+              <button type="button" class="stats-win-btn" data-window="90d">90d</button>
+              <button type="button" class="stats-win-btn" data-window="365d">365d</button>
+              <button type="button" class="stats-win-btn" data-window="lifetime">Lifetime</button>
+            </div>
+            <div class="stats-rate-wrap mono">
+              <label for="stats-rate-input" title="Electricity rate in USD per kWh">$/kWh</label>
+              <input id="stats-rate-input" class="stats-rate-input mono" type="number" min="0" max="5" step="0.01" placeholder="0.15" aria-label="Electricity rate in USD per kWh">
+            </div>
+          </div>
+          <div class="stats-filter-row">
+            <div class="stats-filters">
+              <label class="stats-select-wrap">
+                <span class="stats-select-lbl">Model</span>
+                <select id="stats-filter-model" class="stats-select mono">
+                  <option value="">All models</option>
+                </select>
+              </label>
+              <label class="stats-select-wrap">
+                <span class="stats-select-lbl">Swarm</span>
+                <select id="stats-filter-swarm" class="stats-select mono">
+                  <option value="">All swarms</option>
+                </select>
+              </label>
+              <label class="stats-select-wrap">
+                <span class="stats-select-lbl">Session</span>
+                <select id="stats-filter-session" class="stats-select mono">
+                  <option value="">All sessions</option>
+                </select>
+              </label>
+              <span class="stats-member-chip mono" id="stats-member-chip" hidden></span>
+              <button type="button" class="btn btn-ghost stats-clear-btn" id="stats-filter-clear" hidden>Clear filters</button>
+            </div>
+            <div class="stats-coverage mono" id="stats-coverage-meta">Loading /stats/history.json…</div>
+          </div>
+        </section>
+
+        <section class="stats-kpi-grid" id="stats-kpis" aria-label="Usage Summary KPIs"></section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">Tokens &amp; Power Over Time</h2>
+              <div class="panel-sub mono" id="stats-series-sub">Waiting for /stats/history.json…</div>
+            </div>
+            <div class="hist-legend mono" id="stats-series-legend">
+              <span class="hist-lg-item"><i class="lg-sq lg-hit"></i>cached</span>
+              <span class="hist-lg-item"><i class="lg-sq lg-pre"></i>uncached</span>
+              <span class="hist-lg-item"><i class="lg-sq lg-dec"></i>output</span>
+              <span class="hist-lg-item"><i class="lg-line lg-pwr"></i><span id="stats-series-pwr-lbl">watts</span></span>
+            </div>
+          </div>
+          <div class="panel-body">
+            <div class="stats-chart-wrap">
+              <div class="stats-chart-hover mono" id="stats-chart-hover" hidden></div>
+              <canvas id="stats-series-canvas" class="spark-canvas stats-canvas" height="200"></canvas>
+              <div class="hist-axis mono" id="stats-series-axis"></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">By Model</h2>
+              <div class="panel-sub mono" id="stats-models-meta">Click any model row to filter the view</div>
+            </div>
+          </div>
+          <div class="tbl-wrap">
+            <table class="data-table stats-table" id="stats-models-table"></table>
+          </div>
+        </section>
+
+        <section class="panel">
+          <div class="panel-head">
+            <div class="stats-entity-head">
+              <div class="stats-subtabs" role="tablist" aria-label="Swarms and Sessions">
+                <button type="button" class="stats-subtab is-active" id="stats-tab-swarms" data-entity-tab="swarms">Swarms</button>
+                <button type="button" class="stats-subtab" id="stats-tab-sessions" data-entity-tab="sessions">Sessions</button>
+              </div>
+              <span class="panel-sub mono" id="stats-entities-meta">Click any swarm, member, or session to filter</span>
+            </div>
+            <input type="search" id="stats-entity-search" class="stats-search mono" placeholder="Search swarm / member / session…" aria-label="Search swarms or sessions">
+          </div>
+          <div class="tbl-wrap">
+            <table class="data-table stats-table" id="stats-entities-table"></table>
+          </div>
         </section>
       </section>
 

@@ -25,11 +25,13 @@ use crate::router::{
     chat_cache_variant, fetch_metrics, is_memory_refusal, parse_request,
     GenerationGuard, InflightGuard, Router, CONNECT_S, GENERATION_PATHS,
 };
+use crate::stats::{HistoryQuery, StatsStore, StatsWindow};
 use crate::types::{unix_now_s, BackendSpec, ClusterApi, DisplayApi, NoopCluster, SamplerApi};
 use relay::{
-    build_buffered_response, build_log_entry, connection_hop_headers, empty_body, full_body,
-    is_hop_header, peek_client_gone, read_buffered_400, start_streaming_relay, Buffered400,
-    ProxyBody, RelayOutcome, UsageTail, PIN_GROUP_HEADER, REQUEST_ID_HEADER, SESSION_KEY_HEADER,
+    attach_request_meta, build_buffered_response, build_log_entry, connection_hop_headers,
+    empty_body, extract_request_meta, full_body, is_hop_header, peek_client_gone,
+    read_buffered_400, start_streaming_relay, Buffered400, ProxyBody, RelayOutcome, RequestMeta,
+    UsageTail, PIN_GROUP_HEADER, REQUEST_ID_HEADER, SESSION_KEY_HEADER,
 };
 
 pub const FEED_MAX: usize = 1000;
@@ -197,6 +199,7 @@ pub struct ProxyState {
     pub display: Option<Arc<dyn DisplayApi>>,
     pub cluster: Arc<dyn ClusterApi>,
     pub feed: Arc<dyn FeedApi>,
+    pub stats_store: Option<Arc<StatsStore>>,
     pub read_timeout: Duration,
     pub prompt_tail_chars: usize,
 }
@@ -209,9 +212,15 @@ impl ProxyState {
             display: None,
             cluster: Arc::new(NoopCluster),
             feed: Arc::new(InMemoryFeed::default()),
+            stats_store: None,
             read_timeout: Duration::from_secs(3600),
             prompt_tail_chars: PROMPT_TAIL_CHARS_DEFAULT,
         }
+    }
+
+    pub fn with_stats_store(mut self, stats_store: Arc<StatsStore>) -> Self {
+        self.stats_store = Some(stats_store);
+        self
     }
 
     pub fn with_sampler(mut self, sampler: Arc<dyn SamplerApi>) -> Self {
@@ -483,9 +492,9 @@ fn method_not_allowed_reply(allowed: &[&str]) -> Response<ProxyBody> {
 
 fn route_allowed_methods(path: &str) -> Option<&'static [&'static str]> {
     match path {
-        "/" | "/health" | "/router.json" | "/stats.json" | "/requests.json" | "/backends.json"
-        | "/metrics.json" | "/dashboard" | "/display/state.json" | "/display/frame.png"
-        | "/display/frame.rgb" => Some(&["GET"]),
+        "/" | "/health" | "/router.json" | "/stats.json" | "/stats/history.json"
+        | "/requests.json" | "/backends.json" | "/metrics.json" | "/dashboard"
+        | "/display/state.json" | "/display/frame.png" | "/display/frame.rgb" => Some(&["GET"]),
         "/display/select" | "/display/mirror" | "/layout" | "/ingest" | "/cluster/mode" => {
             Some(&["POST"])
         }
@@ -926,6 +935,31 @@ fn verify_control_post_origin(headers: &HeaderMap) -> Result<(), (StatusCode, &'
     Ok(())
 }
 
+fn finalize_request_record(
+    feed: &dyn FeedApi,
+    stats_store: Option<&StatsStore>,
+    rid: &str,
+    mut entry: Value,
+    meta: &RequestMeta,
+    is_post: bool,
+) {
+    let ts_end = entry
+        .get("ts_end")
+        .and_then(Value::as_f64)
+        .unwrap_or_else(unix_now_s);
+    let active_wh = stats_store.and_then(|st| st.finish_request_energy(rid, ts_end));
+    attach_request_meta(&mut entry, meta, active_wh);
+    feed.finish(rid, entry.clone());
+    if is_post {
+        feed.write_log(&entry);
+        if let Some(st) = stats_store {
+            if let Some(row) = crate::stats::row_from_log_entry(&entry, active_wh) {
+                st.record_request(row);
+            }
+        }
+    }
+}
+
 async fn handle_request_with_stream(
     req: Request<Incoming>,
     client_ip: IpAddr,
@@ -985,6 +1019,42 @@ async fn handle_request_with_stream(
             "/stats.json" => {
                 let stats = state.router.stats(state.cluster.as_ref()).await;
                 return Ok(json_value_reply(StatusCode::OK, &stats));
+            }
+            "/stats/history.json" => {
+                let Some(store) = state.stats_store.as_ref() else {
+                    return Ok(json_reply(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        br#"{"error":"stats store disabled"}"#,
+                    ));
+                };
+                let window_raw = query_param(&params, "window").unwrap_or("7d");
+                let Some(window) = StatsWindow::parse(window_raw) else {
+                    return Ok(json_reply(
+                        StatusCode::BAD_REQUEST,
+                        br#"{"error":"invalid window; expected one of 5m, 15m, 1h, 8h, 1d, 7d, 30d, 90d, 365d, lifetime"}"#,
+                    ));
+                };
+                let opt_param = |k: &str| {
+                    query_param(&params, k)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                };
+                let query = HistoryQuery {
+                    window,
+                    model: opt_param("model"),
+                    swarm: opt_param("swarm"),
+                    member: opt_param("member"),
+                    session: opt_param("session"),
+                    now: unix_now_s(),
+                };
+                return Ok(match store.query_history(query).await {
+                    Ok(report) => json_value_reply(StatusCode::OK, &report),
+                    Err(err) => json_value_reply(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &serde_json::json!({"error": err}),
+                    ),
+                });
             }
             "/requests.json" => {
                 if !feed_allowed(client_ip, req.headers(), state.router.api_key()) {
@@ -1154,6 +1224,7 @@ async fn handle_request_with_stream(
 
     struct FeedCleanupGuard {
         feed: Arc<dyn FeedApi>,
+        stats_store: Option<Arc<StatsStore>>,
         rid: String,
         active: bool,
     }
@@ -1161,11 +1232,15 @@ async fn handle_request_with_stream(
         fn drop(&mut self) {
             if self.active {
                 self.feed.end(&self.rid);
+                if let Some(ref st) = self.stats_store {
+                    st.cancel_request(&self.rid);
+                }
             }
         }
     }
     let mut feed_guard = FeedCleanupGuard {
         feed: Arc::clone(&state.feed),
+        stats_store: state.stats_store.clone(),
         rid: rid.clone(),
         active: true,
     };
@@ -1175,13 +1250,25 @@ async fn handle_request_with_stream(
     } else {
         (None, None, None)
     };
+    let key_hash = key.as_deref().map(sha256_prefix16);
+    let req_meta = extract_request_meta(&parts.headers, decoded_req.as_ref(), key_hash.as_deref());
     let tail_str = if method == Method::POST {
         let t = state
             .feed
             .extract_prompt_tail(decoded_req.as_ref(), state.prompt_tail_chars);
-        state
-            .feed
-            .update(&rid, serde_json::json!({"prompt_tail": t}));
+        let mut patch = serde_json::json!({"prompt_tail": t});
+        if let Some(obj) = patch.as_object_mut() {
+            if let Some(ref m) = req_meta.model {
+                obj.insert("model".into(), Value::from(m.as_str()));
+            }
+            if let Some(ref sw) = req_meta.swarm {
+                obj.insert("swarm".into(), Value::from(sw.as_str()));
+            }
+            if let Some(ref mb) = req_meta.member {
+                obj.insert("member".into(), Value::from(mb.as_str()));
+            }
+        }
+        state.feed.update(&rid, patch);
         t
     } else {
         None
@@ -1199,7 +1286,6 @@ async fn handle_request_with_stream(
         if !state.router.has_backend(pg) {
             let reply_bytes = br#"{"error":"unknown pinned group"}"#;
             let dur_ms = (state.router.now() - t_req_start) * 1000.0;
-            let key_hash = key.as_deref().map(sha256_prefix16);
             let mut entry = build_log_entry(
                 &rid,
                 method.as_str(),
@@ -1237,16 +1323,19 @@ async fn handle_request_with_stream(
                     tail_str.clone().map(Value::from).unwrap_or(Value::Null),
                 );
             }
-            state.feed.finish(&rid, entry.clone());
-            if method == Method::POST {
-                state.feed.write_log(&entry);
-            }
+            finalize_request_record(
+                state.feed.as_ref(),
+                state.stats_store.as_deref(),
+                &rid,
+                entry,
+                &req_meta,
+                method == Method::POST,
+            );
             feed_guard.active = false;
             return Ok(json_reply(StatusCode::BAD_REQUEST, reply_bytes));
         }
     }
 
-    let key_hash = key.as_deref().map(sha256_prefix16);
     if let Some(ref kh) = key_hash {
         state.feed.update(&rid, serde_json::json!({"key": kh}));
     }
@@ -1362,10 +1451,14 @@ async fn handle_request_with_stream(
                         tail_str.clone().map(Value::from).unwrap_or(Value::Null),
                     );
                 }
-                state.feed.finish(&rid, entry.clone());
-                if method == Method::POST {
-                    state.feed.write_log(&entry);
-                }
+                finalize_request_record(
+                    state.feed.as_ref(),
+                    state.stats_store.as_deref(),
+                    &rid,
+                    entry,
+                    &req_meta,
+                    method == Method::POST,
+                );
                 feed_guard.active = false;
                 return Ok(Response::builder()
                     .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -1504,10 +1597,14 @@ async fn handle_request_with_stream(
                         tail_str.clone().map(Value::from).unwrap_or(Value::Null),
                     );
                 }
-                state.feed.finish(&rid, entry.clone());
-                if method == Method::POST {
-                    state.feed.write_log(&entry);
-                }
+                finalize_request_record(
+                    state.feed.as_ref(),
+                    state.stats_store.as_deref(),
+                    &rid,
+                    entry,
+                    &req_meta,
+                    method == Method::POST,
+                );
                 feed_guard.active = false;
                 return Ok(build_buffered_response(
                     StatusCode::BAD_REQUEST,
@@ -1606,10 +1703,14 @@ async fn handle_request_with_stream(
                     tail_str.clone().map(Value::from).unwrap_or(Value::Null),
                 );
             }
-            state.feed.finish(&rid, entry.clone());
-            if method == Method::POST {
-                state.feed.write_log(&entry);
-            }
+            finalize_request_record(
+                state.feed.as_ref(),
+                state.stats_store.as_deref(),
+                &rid,
+                entry,
+                &req_meta,
+                method == Method::POST,
+            );
             feed_guard.active = false;
 
             let mut rb = Response::builder()
@@ -1630,6 +1731,13 @@ async fn handle_request_with_stream(
             Arc::clone(&state.router),
             backend.name.clone(),
         );
+        if let Some(ref st) = state.stats_store {
+            let mut nodes = state.cluster.serving_nodes(&backend.name);
+            if nodes.is_empty() && !backend.box_name.is_empty() {
+                nodes.push(backend.box_name.clone());
+            }
+            st.update_request_nodes(&rid, nodes, unix_now_s());
+        }
         // After admission and route pick, resolve/allocate the branch ID and hold an RAII
         // in-flight branch guard that releases automatically on retry, refusal, error, or EOF.
         let (session_id, mut branch_guard): (Option<String>, Option<crate::router::InflightBranchGuard>) = match (
@@ -1758,10 +1866,14 @@ async fn handle_request_with_stream(
                                 tail_str.clone().map(Value::from).unwrap_or(Value::Null),
                             );
                         }
-                        state.feed.finish(&rid, entry.clone());
-                        if method == Method::POST {
-                            state.feed.write_log(&entry);
-                        }
+                        finalize_request_record(
+                            state.feed.as_ref(),
+                            state.stats_store.as_deref(),
+                            &rid,
+                            entry,
+                            &req_meta,
+                            method == Method::POST,
+                        );
                         feed_guard.active = false;
                         drop(inflight_guard);
                         return Err(std::io::Error::new(
@@ -1946,6 +2058,8 @@ async fn handle_request_with_stream(
         let record_prefill_client_gone = {
             let router_c = Arc::clone(&state.router);
             let feed_c = Arc::clone(&state.feed);
+            let stats_store_c = state.stats_store.clone();
+            let req_meta_c = req_meta.clone();
             let rid_c = rid.clone();
             let method_str = method.as_str().to_string();
             let client_ip_c = client_ip_str.clone();
@@ -2010,10 +2124,14 @@ async fn handle_request_with_stream(
                         tail_str_c.map(Value::from).unwrap_or(Value::Null),
                     );
                 }
-                feed_c.finish(&rid_c, entry.clone());
-                if is_post {
-                    feed_c.write_log(&entry);
-                }
+                finalize_request_record(
+                    feed_c.as_ref(),
+                    stats_store_c.as_deref(),
+                    &rid_c,
+                    entry,
+                    &req_meta_c,
+                    is_post,
+                );
             }
         };
         let mut prefill_cancel_guard = PrefillCancelGuard {
@@ -2104,10 +2222,14 @@ async fn handle_request_with_stream(
                         tail_str.clone().map(Value::from).unwrap_or(Value::Null),
                     );
                 }
-                state.feed.finish(&rid, entry.clone());
-                if method == Method::POST {
-                    state.feed.write_log(&entry);
-                }
+                finalize_request_record(
+                    state.feed.as_ref(),
+                    state.stats_store.as_deref(),
+                    &rid,
+                    entry,
+                    &req_meta,
+                    method == Method::POST,
+                );
                 feed_guard.active = false;
                 drop(inflight_guard);
                 return Ok(json_reply(StatusCode::GATEWAY_TIMEOUT, &err_bytes));
@@ -2168,10 +2290,14 @@ async fn handle_request_with_stream(
                         tail_str.clone().map(Value::from).unwrap_or(Value::Null),
                     );
                 }
-                state.feed.finish(&rid, entry.clone());
-                if method == Method::POST {
-                    state.feed.write_log(&entry);
-                }
+                finalize_request_record(
+                    state.feed.as_ref(),
+                    state.stats_store.as_deref(),
+                    &rid,
+                    entry,
+                    &req_meta,
+                    method == Method::POST,
+                );
                 feed_guard.active = false;
                 drop(inflight_guard);
                 return Ok(json_reply(StatusCode::BAD_GATEWAY, &err_bytes));
@@ -2237,10 +2363,14 @@ async fn handle_request_with_stream(
                             tail_str.clone().map(Value::from).unwrap_or(Value::Null),
                         );
                     }
-                    state.feed.finish(&rid, entry.clone());
-                    if method == Method::POST {
-                        state.feed.write_log(&entry);
-                    }
+                    finalize_request_record(
+                        state.feed.as_ref(),
+                        state.stats_store.as_deref(),
+                        &rid,
+                        entry,
+                        &req_meta,
+                        method == Method::POST,
+                    );
                     feed_guard.active = false;
                     drop(inflight_guard);
                     // Return Err BEFORE headers commit so hyper aborts the TCP socket immediately.
@@ -2312,10 +2442,14 @@ async fn handle_request_with_stream(
                             tail_str.clone().map(Value::from).unwrap_or(Value::Null),
                         );
                     }
-                    state.feed.finish(&rid, entry.clone());
-                    if method == Method::POST {
-                        state.feed.write_log(&entry);
-                    }
+                    finalize_request_record(
+                        state.feed.as_ref(),
+                        state.stats_store.as_deref(),
+                        &rid,
+                        entry,
+                        &req_meta,
+                        method == Method::POST,
+                    );
                     feed_guard.active = false;
                     drop(inflight_guard);
                     return Ok(build_buffered_response(
@@ -2336,6 +2470,8 @@ async fn handle_request_with_stream(
         let router_c = Arc::clone(&state.router);
         let cluster_c = Arc::clone(&state.cluster);
         let feed_c = Arc::clone(&state.feed);
+        let stats_store_c = state.stats_store.clone();
+        let mut req_meta_c = req_meta.clone();
         let backend_c = backend.clone();
         let key_c = key.clone();
         let key_hash_c = key_hash.clone();
@@ -2456,10 +2592,17 @@ async fn handle_request_with_stream(
                     tail_str_c.map(Value::from).unwrap_or(Value::Null),
                 );
             }
-            feed_c.finish(&rid_c, entry.clone());
-            if is_post {
-                feed_c.write_log(&entry);
+            if req_meta_c.model.is_none() {
+                req_meta_c.model = outcome.tail.response_model();
             }
+            finalize_request_record(
+                feed_c.as_ref(),
+                stats_store_c.as_deref(),
+                &rid_c,
+                entry,
+                &req_meta_c,
+                is_post,
+            );
             drop(held_branch);
             drop(held_route_claim);
             drop(held_inflight);
@@ -4321,5 +4464,126 @@ mod tests {
         let _ = tx2.send(true);
         let _ = handle2.await;
         sa.stop();
+    }
+
+    #[tokio::test]
+    async fn proxy_records_stats_history_strips_swarm_headers_and_filters() {
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let leaked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let leaked_c = Arc::clone(&leaked);
+        let up_task = tokio::spawn(async move {
+            let (sock, _) = up_listener.accept().await.unwrap();
+            let svc = service_fn(move |req: Request<Incoming>| {
+                let leaked_c = Arc::clone(&leaked_c);
+                async move {
+                    for h in ["x-swarm-room", "x-swarm-member", "x-session-id"] {
+                        if req.headers().contains_key(h) {
+                            leaked_c.lock().unwrap().push(h.to_string());
+                        }
+                    }
+                    let sse = concat!(
+                        "data: {\"id\":\"c1\",\"model\":\"ds4.1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                        "data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"prompt_tokens_details\":{\"cached_tokens\":800},\"completion_tokens\":40}}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    Ok::<_, std::convert::Infallible>(
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("Content-Type", "text/event-stream")
+                            .body(Full::new(Bytes::from_static(sse.as_bytes())))
+                            .unwrap(),
+                    )
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(sock), svc)
+                .await;
+        });
+
+        let router = Router::builder(vec![make_spec("S1", up_addr.port(), "studio1")])
+            .prober(StaticProber::new(&[("S1", true)]))
+            .build();
+        let store = StatsStore::open(None, 0.20).unwrap();
+        let now = unix_now_s();
+        store.record_power_tick(
+            now,
+            &[crate::stats::NodePowerSample {
+                node: "studio1".to_string(),
+                watts: 240.0,
+                active: true,
+            }],
+        );
+        let state = Arc::new(
+            ProxyState::new(Arc::clone(&router)).with_stats_store(Arc::clone(&store)),
+        );
+        let (addr, tx, handle) = spawn_test_server(state).await;
+
+        let req_body = br#"{"model":"ds4.1","stream":true,"messages":[{"role":"user","content":"hello"}]}"#;
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[
+                ("Content-Type", "application/json"),
+                ("User-Agent", "omp/19.4.9"),
+                ("X-Swarm-Room", "heeler-test"),
+                ("X-Swarm-Member", "sushi-1"),
+                ("X-Session-Id", "sess-xyz"),
+            ],
+            Some(req_body),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+        assert!(
+            leaked.lock().unwrap().is_empty(),
+            "internal swarm/session headers must not leak upstream: {:?}",
+            leaked.lock().unwrap()
+        );
+
+        // Invalid window returns 400
+        let (st, _, _) = http_send(addr, "GET", "/stats/history.json?window=bogus", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(st, 400);
+
+        // Filtered query matches model, swarm, member, and session
+        let (st, _, body) = http_send(
+            addr,
+            "GET",
+            "/stats/history.json?window=5m&swarm=heeler-test&member=sushi-1&session=sess-xyz",
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+        let rep: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(rep["summary"]["requests"], 1);
+        assert_eq!(rep["summary"]["prompt_tokens"], 1000);
+        assert_eq!(rep["summary"]["cached_tokens"], 800);
+        assert_eq!(rep["summary"]["uncached_tokens"], 200);
+        assert_eq!(rep["summary"]["completion_tokens"], 40);
+        assert_eq!(rep["by_model"][0]["model"], "ds4.1");
+        assert_eq!(rep["by_swarm"][0]["swarm"], "heeler-test");
+        assert_eq!(rep["by_swarm"][0]["members"][0]["member"], "sushi-1");
+        assert_eq!(rep["by_session"][0]["session_id"], "sess-xyz");
+        assert!(rep["summary"]["attributed_active_wh"].as_f64().is_some());
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+        let _ = up_task.await;
+        store.shutdown();
+
+        // Disabled stats store returns 503
+        let state_off = Arc::new(ProxyState::new(Arc::clone(&router)));
+        let (addr2, tx2, handle2) = spawn_test_server(state_off).await;
+        let (st, _, _) = http_send(addr2, "GET", "/stats/history.json?window=7d", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(st, 503);
+        let _ = tx2.send(true);
+        let _ = handle2.await;
     }
 }
