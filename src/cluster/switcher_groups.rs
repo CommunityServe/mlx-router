@@ -1033,6 +1033,11 @@ impl SwitchController {
         let borrows = read_all_borrows(&self.layout_dir);
         let (target, unfit, plan_epoch) = self.demand_plan_with_epoch(&borrows);
         self.report_unfit(unfit);
+        let target_width = target
+            .iter()
+            .filter_map(|name| self.group(name).map(|g| g.size()))
+            .max()
+            .unwrap_or(0);
         let now = (self.clock)();
         let (due, counter_ok, release_reason) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1041,8 +1046,15 @@ impl SwitchController {
                 inner.desired = target.clone();
                 inner.desired_due_at = Some(now);
             } else if inner.desired != target {
+                let escalating_step_down = inner
+                    .demand_step_down
+                    .is_some_and(|(cap, until)| now < until && target_width <= cap);
                 inner.desired = target.clone();
-                inner.desired_due_at = Some(now + self.config.hold_s);
+                inner.desired_due_at = Some(if escalating_step_down {
+                    now
+                } else {
+                    now + self.config.hold_s
+                });
             }
             let due_at = *inner
                 .desired_due_at
@@ -1064,11 +1076,6 @@ impl SwitchController {
                 releases.push((g, n, reason));
             }
         }
-        let target_width = target
-            .iter()
-            .filter_map(|name| self.group(name).map(|g| g.size()))
-            .max()
-            .unwrap_or(0);
         if releases
             .iter()
             .any(|(g, _, reason)| *reason == "demand" && target_width < g.size())
@@ -1367,7 +1374,7 @@ impl SwitchController {
             if since.is_some() {
                 inner.reserved.retain(|_, r| r.group != group);
                 inner.release_retry_at.insert(group.to_string(), now + retry_after);
-                if outcome == "timeout" {
+                if !inner.reserved.values().any(|r| r.draining_since.is_some()) {
                     inner.demand_step_down = None;
                 }
             }

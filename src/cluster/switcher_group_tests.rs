@@ -687,22 +687,19 @@ async fn queued_admission_waiters_and_step_down_drain_complete_without_self_canc
     rig.tick().await;
     assert_eq!(rig.formed(), only("T4", 1), "T4 is draining while S1 still has work");
 
-    // Repro 1B: As in-flight requests finish on S1 (3 -> 2 -> 1), live concurrency drops below 3,
-    // yet the latched demand step-down MUST NOT self-cancel the active T4 drain.
+    // As in-flight requests finish on S1 (3 -> 2 -> 1), live concurrency drops below 3,
+    // yet the latched demand step-down must not self-cancel the active T4 drain.
     rig.host.inflight.lock().unwrap().insert("S1".to_string(), 2);
     rig.host.active.store(2, Ordering::Relaxed);
     rig.tick().await;
     assert_eq!(rig.stat("/desired"), json!(["P12", "P34"]), "drain must stay targeted at 2xTP2");
 
-    // Also verify queued admission waiters count toward live_concurrency while T4 drains.
+    // Queued admission waiters also count toward live_concurrency; neither waiter increments
+    // `active` on wake, exercising the async handoff gap before generation_guard is acquired.
     rig.host.inflight.lock().unwrap().insert("S1".to_string(), 1);
     rig.host.active.store(1, Ordering::Relaxed);
-    let ctl1 = Arc::clone(&rig.ctl);
-    let ctl2 = Arc::clone(&rig.ctl);
-    // Repro 1C: Waiters do NOT increment `active` immediately on wake (simulating async handoff gap
-    // between wait_admission_for returning and generation_guard); P12 and P34 must BOTH still form.
-    let w1 = tokio::spawn(async move { ctl1.wait_admission_for(Some("S1"), None, None).await });
-    let w2 = tokio::spawn(async move { ctl2.wait_admission_for(Some("S1"), None, None).await });
+    let w1 = rig.spawn_wait(Some("S1"), None, None);
+    let w2 = rig.spawn_wait(Some("S1"), None, None);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     while rig.stat("/member_waiters") != json!(2) && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -710,8 +707,7 @@ async fn queued_admission_waiters_and_step_down_drain_complete_without_self_canc
     assert_eq!(rig.stat("/member_waiters"), json!(2));
     assert_eq!(rig.stat("/live_concurrency"), json!(3));
 
-    // Repro 1A: S1 finishes its last in-flight request (both inflight=0 AND active=0, matching production).
-    // T4 releases and forms BOTH P12 and P34 cleanly without superseded:demand even if waiters drop before generation_guard.
+    // S1 finishes its last in-flight request (inflight=0 and active=0); T4 releases and forms both pairs.
     rig.host.inflight.lock().unwrap().clear();
     rig.host.active.store(0, Ordering::Relaxed);
     rig.tick().await;
@@ -734,6 +730,52 @@ async fn queued_admission_waiters_and_step_down_drain_complete_without_self_canc
     rig.advance(HOLD_S + 1.0);
     rig.tick().await;
     assert_eq!(rig.formed(), only("T4", 4));
+}
+
+#[tokio::test]
+async fn escalating_concurrency_during_step_down_drain_tightens_without_cancelling() {
+    let rig = Rig::new();
+    rig.settle(1).await;
+    assert_eq!(rig.formed(), only("T4", 1));
+
+    // Begin draining T4 for 2xTP2 under 3 concurrent in-flight generations.
+    rig.host.inflight.lock().unwrap().insert("S1".to_string(), 3);
+    rig.host.active.store(3, Ordering::Relaxed);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("T4", 1));
+    assert_eq!(rig.stat("/desired"), json!(["P12", "P34"]));
+
+    // Two additional requests queue behind T4's drain -> live_concurrency escalates 3 -> 5 (4xTP1).
+    let w1 = rig.spawn_wait(Some("S1"), None, None);
+    let w2 = rig.spawn_wait(Some("S1"), None, None);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while rig.stat("/member_waiters") != json!(2) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(rig.stat("/live_concurrency"), json!(5));
+
+    // Next tick tightens desired to [] (4xTP1) while keeping T4 draining (never cleared).
+    rig.tick().await;
+    assert_eq!(rig.stat("/desired"), json!([]));
+    assert!(
+        rig.host
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|e| !(e["event"] == "down_drain" && e["outcome"] == "cleared")),
+        "escalating 3 -> 5 must tighten T4 drain rather than cancel it"
+    );
+
+    // Once S1 drains to 0, T4 releases straight into 4xTP1 and unblocks queued waiters.
+    rig.host.inflight.lock().unwrap().clear();
+    rig.host.active.store(0, Ordering::Relaxed);
+    rig.tick().await;
+    assert!(rig.formed().is_empty(), "T4 should release straight into 4xTP1");
+    assert!(within(w1).await.unwrap().is_ok());
+    assert!(within(w2).await.unwrap().is_ok());
 }
 
 #[tokio::test]

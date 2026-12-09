@@ -1086,13 +1086,21 @@ sandbox.window.document = sandbox.document;
   delete clusterPayload.layout;
 
   // 5) Four serving nodes with a sampler-only failure (metrics off, !g.down) must still read Live TP1×4.
+  const prevBackendsHttpFail = backendsHttpFail;
   const prevBackendsOk = backendsOk;
+  backendsHttpFail = false;
   backendsOk = false;
   intervalCb();
   await new Promise(r => setTimeout(r, 25));
+  // Run a second tick so the stats render sees the updated lastBackends with ok:false.
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const nodeCardsTxt = byId.get("overview-nodes").textContent;
+  assert(nodeCardsTxt.includes("metrics off"), "expected sampler-only failure to surface as metrics off, got: " + nodeCardsTxt);
   const samplerFailTp1Txt = byId.get("overview-cluster-body").querySelector(".tp-mode-live").textContent;
   assert.strictEqual(samplerFailTp1Txt, "Live TP1×4", "sampler-only failure must not drop a serving TP1 node, got: " + samplerFailTp1Txt);
   backendsOk = prevBackendsOk;
+  backendsHttpFail = prevBackendsHttpFail;
 
   // When switcher is disabled, fall back to read-only rocker with 0 interactive buttons.
   clusterPayload.switcher.enabled = false;
