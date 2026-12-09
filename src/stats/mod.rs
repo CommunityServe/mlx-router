@@ -1,10 +1,10 @@
 //! Persistent SQLite stats store for trailing 5m..365d/lifetime token, cache, latency,
 //! model, swarm/session, and electricity (Wh/kWh) analytics.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
@@ -13,20 +13,27 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, ToSql};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::types::unix_now_s;
 use crate::util::emit_structured_log;
 
-const POWER_FLUSH_INTERVAL_S: f64 = 15.0;
 const POWER_MAX_TICK_DT_S: f64 = 5.0;
 const POWER_LAST_WATTS_FRESH_S: f64 = 15.0;
 const DB_CHANNEL_CAP: usize = 2048;
-const MAX_PENDING_REQS: usize = 2048;
-const MAX_PENDING_POWER_BUCKETS: usize = 4096;
-const SHUTDOWN_FLUSH_ATTEMPTS: usize = 5;
+const MAX_TX_BATCH_MSGS: usize = 64;
+
+/// Shared SQL expression for `(cached_tokens, uncached_tokens, unknown_cache_tokens)` across
+/// summary, time-series, and every breakdown query so incomplete rows never drift out of sync.
+const TOKEN_BUCKETS_SQL: &str = "
+    COALESCE(SUM(CASE WHEN prompt_tokens_incomplete = 0 AND prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN MIN(cached_tokens, prompt_tokens) ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN prompt_tokens_incomplete = 0 AND prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN MAX(prompt_tokens - cached_tokens, 0) ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN prompt_tokens IS NOT NULL AND (cached_tokens IS NULL OR prompt_tokens_incomplete != 0) THEN prompt_tokens ELSE 0 END), 0)";
+
+/// Shared SQL expression for total prompt tokens with complete, known cache split (hit-rate denominator).
+const KNOWN_CACHE_PROMPT_SQL: &str =
+    "COALESCE(SUM(CASE WHEN prompt_tokens_incomplete = 0 AND prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN prompt_tokens ELSE 0 END), 0)";
 
 /// Supported trailing windows for `/stats/history.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,8 +138,24 @@ pub struct HistoryQuery {
     pub now: f64,
 }
 
+/// Provenance of a row stored in `requests`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowProvenance {
+    Live,
+    Backfill,
+}
+
+impl RowProvenance {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Live => "live",
+            Self::Backfill => "backfill",
+        }
+    }
+}
+
 /// One finished request row persisted in SQLite.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct RequestStatsRow {
     pub id: String,
     pub ts_start: f64,
@@ -159,10 +182,8 @@ pub struct RequestStatsRow {
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub active_wh: Option<f64>,
-    #[serde(default)]
     pub prompt_tokens_incomplete: bool,
-    #[serde(default)]
-    pub from_backfill: bool,
+    pub provenance: RowProvenance,
 }
 
 /// One live per-node power reading fed at ~1 Hz from `DisplayService`.
@@ -173,7 +194,7 @@ pub struct NodePowerSample {
     pub active: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 struct PowerMinuteDelta {
     minute_ts: i64,
     node: String,
@@ -184,18 +205,10 @@ struct PowerMinuteDelta {
     total_wh: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 struct CoverageMinuteDelta {
     minute_ts: i64,
     measured_s: f64,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum SpoolRecord {
-    Request(Box<RequestStatsRow>),
-    Power(PowerMinuteDelta),
-    Coverage(CoverageMinuteDelta),
 }
 
 #[derive(Debug, Clone)]
@@ -213,9 +226,6 @@ struct LivePowerState {
     last_watts: HashMap<String, (f64, f64)>,
     active_dt_since_tick: HashMap<String, f64>,
     inflight: HashMap<String, InflightEnergy>,
-    pending_minutes: HashMap<(i64, String), PowerMinuteDelta>,
-    pending_coverage: HashMap<i64, f64>,
-    last_flush_ts: f64,
 }
 
 enum DbMsg {
@@ -231,84 +241,83 @@ struct PendingQuery {
     reply: mpsc::SyncSender<Result<Value, String>>,
 }
 
-struct SpoolState {
-    path: Option<PathBuf>,
-    lock: Mutex<()>,
-    has_pending: AtomicBool,
+#[derive(Debug, Default)]
+struct GapTelemetry {
+    write_errors: AtomicU64,
+    unpersisted_gap_requests: AtomicU64,
+    unpersisted_gap_power_deltas: AtomicU64,
+    last_gap_ts: AtomicU64,
+    last_write_error: Mutex<Option<String>>,
 }
 
-impl SpoolState {
-    fn new(db_path: Option<&Path>) -> Arc<Self> {
-        let path = db_path.map(spool_path_for);
-        let has_pending = path
-            .as_ref()
-            .map(|p| p.exists() || replaying_path_for(p).exists())
-            .unwrap_or(false);
-        Arc::new(Self {
-            path,
-            lock: Mutex::new(()),
-            has_pending: AtomicBool::new(has_pending),
-        })
+impl GapTelemetry {
+    fn set_last_error(&self, err: &str) {
+        let mut guard = self
+            .last_write_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(err.chars().take(240).collect());
     }
 
-    fn persist_records(&self, records: &[SpoolRecord]) -> Result<(), String> {
-        if records.is_empty() {
-            return Ok(());
+    fn record_write_error(&self, err: &str) {
+        self.write_errors.fetch_add(1, Ordering::Relaxed);
+        self.set_last_error(err);
+    }
+
+    fn record_dropped_requests(&self, count: u64, err: &str) {
+        if count > 0 {
+            self.unpersisted_gap_requests
+                .fetch_add(count, Ordering::AcqRel);
+            let ts = unix_now_s().max(0.0) as u64;
+            self.last_gap_ts.fetch_max(ts, Ordering::AcqRel);
         }
-        let Some(ref path) = self.path else {
-            return Err("in-memory stats db has no spool file".to_string());
-        };
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .map_err(|e| format!("open spool {}: {e}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        self.record_write_error(err);
+    }
+
+    fn record_dropped_power(&self, count: u64, err: &str) {
+        if count > 0 {
+            self.unpersisted_gap_power_deltas
+                .fetch_add(count, Ordering::AcqRel);
+            let ts = unix_now_s().max(0.0) as u64;
+            self.last_gap_ts.fetch_max(ts, Ordering::AcqRel);
         }
-        for rec in records {
-            let line = serde_json::to_string(rec)
-                .map_err(|e| format!("serialize spool record: {e}"))?;
-            f.write_all(line.as_bytes())
-                .and_then(|_| f.write_all(b"\n"))
-                .map_err(|e| format!("write spool {}: {e}", path.display()))?;
+        self.record_write_error(err);
+    }
+
+    fn snapshot_unpersisted(&self) -> (u64, u64, u64) {
+        let reqs = self.unpersisted_gap_requests.load(Ordering::Acquire);
+        let pwr = self.unpersisted_gap_power_deltas.load(Ordering::Acquire);
+        let ts = self.last_gap_ts.load(Ordering::Acquire);
+        (reqs, pwr, ts)
+    }
+
+    fn mark_persisted(&self, reqs: u64, pwr: u64) {
+        if reqs > 0 {
+            self.unpersisted_gap_requests
+                .fetch_sub(reqs, Ordering::AcqRel);
         }
-        f.flush()
-            .and_then(|_| f.sync_data())
-            .map_err(|e| format!("sync spool {}: {e}", path.display()))?;
-        self.has_pending.store(true, Ordering::Release);
-        Ok(())
+        if pwr > 0 {
+            self.unpersisted_gap_power_deltas
+                .fetch_sub(pwr, Ordering::AcqRel);
+        }
+    }
+
+    fn last_error(&self) -> Option<String> {
+        self.last_write_error
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 }
 
-fn cleanup_replayed_spool(path: &Path) {
-    let _ = std::fs::remove_file(path);
-}
-
-fn spool_path_for(db_path: &Path) -> PathBuf {
-    let mut os = OsString::from(db_path.as_os_str());
-    os.push(".spool.jsonl");
-    PathBuf::from(os)
-}
-
-fn replaying_path_for(spool_path: &Path) -> PathBuf {
-    let mut os = OsString::from(spool_path.as_os_str());
-    os.push(".replaying");
-    PathBuf::from(os)
-}
-
-/// Thread-safe, non-blocking SQLite stats store backed by a dedicated writer/reader actor thread.
+/// Thread-safe, bounded-memory SQLite WAL stats store backed by a dedicated writer/reader actor.
 pub struct StatsStore {
     tx: Mutex<Option<SyncSender<DbMsg>>>,
     live: Mutex<LivePowerState>,
     worker: Mutex<Option<JoinHandle<Result<(), String>>>>,
     electricity_usd_per_kwh: f64,
-    write_errors: Arc<AtomicU64>,
-    dropped_writes: Arc<AtomicU64>,
-    spool: Arc<SpoolState>,
+    telemetry: Arc<GapTelemetry>,
+    shutting_down: Arc<AtomicBool>,
     db_path: Option<PathBuf>,
 }
 
@@ -317,8 +326,24 @@ impl std::fmt::Debug for StatsStore {
         f.debug_struct("StatsStore")
             .field("db_path", &self.db_path)
             .field("electricity_usd_per_kwh", &self.electricity_usd_per_kwh)
-            .field("write_errors", &self.write_errors.load(Ordering::Relaxed))
-            .field("dropped_writes", &self.dropped_writes.load(Ordering::Relaxed))
+            .field(
+                "write_errors",
+                &self.telemetry.write_errors.load(Ordering::Relaxed),
+            )
+            .field(
+                "unpersisted_gap_requests",
+                &self
+                    .telemetry
+                    .unpersisted_gap_requests
+                    .load(Ordering::Relaxed),
+            )
+            .field(
+                "unpersisted_gap_power_deltas",
+                &self
+                    .telemetry
+                    .unpersisted_gap_power_deltas
+                    .load(Ordering::Relaxed),
+            )
             .finish()
     }
 }
@@ -328,16 +353,14 @@ impl StatsStore {
     pub fn open(path: Option<&Path>, electricity_usd_per_kwh: f64) -> Result<Arc<Self>, String> {
         let conn = open_and_init_db(path)?;
         let db_path = path.map(PathBuf::from);
-        let write_errors = Arc::new(AtomicU64::new(0));
-        let dropped_writes = Arc::new(AtomicU64::new(0));
-        let spool = SpoolState::new(path);
-        let we_c = Arc::clone(&write_errors);
-        let dw_c = Arc::clone(&dropped_writes);
-        let sp_c = Arc::clone(&spool);
+        let telemetry = Arc::new(GapTelemetry::default());
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let tel_c = Arc::clone(&telemetry);
+        let sd_c = Arc::clone(&shutting_down);
         let (tx, rx) = mpsc::sync_channel::<DbMsg>(DB_CHANNEL_CAP);
         let handle = thread::Builder::new()
             .name("mlx-router-stats-db".to_string())
-            .spawn(move || run_db_actor(conn, rx, we_c, dw_c, sp_c))
+            .spawn(move || run_db_actor(conn, rx, tel_c, sd_c))
             .map_err(|e| format!("failed spawning stats db thread: {e}"))?;
 
         Ok(Arc::new(Self {
@@ -345,43 +368,28 @@ impl StatsStore {
             live: Mutex::new(LivePowerState::default()),
             worker: Mutex::new(Some(handle)),
             electricity_usd_per_kwh,
-            write_errors,
-            dropped_writes,
-            spool,
+            telemetry,
+            shutting_down,
             db_path,
         }))
     }
 
     fn send_msg(&self, msg: DbMsg) -> Result<(), TrySendError<DbMsg>> {
-        let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
-        match guard.as_ref() {
+        // Clone the SyncSender and release self.tx BEFORE send/try_send so a blocked
+        // :memory: producer can never hold self.tx and stall shutdown_checked().
+        let tx_opt = {
+            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        match tx_opt {
             Some(tx) => {
                 if self.db_path.is_none() {
-                    // In-memory DB has no disk spool: apply backpressure via bounded sync_channel
-                    // so writes are never discarded while keeping memory strictly bounded.
                     tx.send(msg).map_err(|e| TrySendError::Disconnected(e.0))
                 } else {
                     tx.try_send(msg)
                 }
             }
             None => Err(TrySendError::Disconnected(msg)),
-        }
-    }
-
-    fn persist_backpressure_records(&self, records: Vec<SpoolRecord>, context: &str) {
-        let total = records.len();
-        if total == 0 {
-            return;
-        }
-        if let Err(err) = self.spool.persist_records(&records) {
-            self.write_errors.fetch_add(1, Ordering::Relaxed);
-            self.dropped_writes.fetch_add(total as u64, Ordering::Relaxed);
-            emit_structured_log(&json!({
-                "event": "stats_db_write_dropped",
-                "context": context,
-                "dropped": total,
-                "error": err,
-            }));
         }
     }
 
@@ -483,13 +491,15 @@ impl StatsStore {
     }
 
     /// Feed a 1 Hz batch of per-node power samples from `DisplayService`.
+    /// Each tick is flushed immediately to the bounded SQLite WAL actor (zero 15s volatile buffer).
     pub fn record_power_tick(&self, now: f64, samples: &[NodePowerSample]) {
         if samples.is_empty() || !now.is_finite() {
             return;
         }
         let (to_flush, cov_flush): (Vec<PowerMinuteDelta>, Vec<CoverageMinuteDelta>) = {
             let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
-            let cur_minute = (now.floor() as i64).div_euclid(60) * 60;
+            let mut tick_power: HashMap<(i64, String), PowerMinuteDelta> = HashMap::new();
+            let mut tick_coverage: HashMap<i64, f64> = HashMap::new();
             let mut any_valid_sample = false;
 
             for sample in samples {
@@ -502,10 +512,18 @@ impl StatsStore {
                 live.last_watts
                     .insert(sample.node.clone(), (now, sample.watts));
 
-                let p_prev = live.last_power_tick_ts.insert(sample.node.clone(), now);
-                let dt = match p_prev {
-                    Some(prev) => (now - prev).clamp(0.0, POWER_MAX_TICK_DT_S),
-                    None => 1.0,
+                // Advance last_power_tick_ts strictly monotonically so out-of-order timestamps
+                // never move the cursor backwards and double-count energy.
+                let dt = match live.last_power_tick_ts.get(&sample.node).copied() {
+                    Some(prev) if now > prev => {
+                        live.last_power_tick_ts.insert(sample.node.clone(), now);
+                        (now - prev).clamp(0.0, POWER_MAX_TICK_DT_S)
+                    }
+                    Some(_) => continue,
+                    None => {
+                        live.last_power_tick_ts.insert(sample.node.clone(), now);
+                        1.0
+                    }
                 };
                 if dt <= 0.0 {
                     continue;
@@ -540,8 +558,7 @@ impl StatsStore {
                     let total_wh = sample.watts * seg_dt / 3600.0;
                     let active_wh = total_wh * active_frac;
                     let idle_wh = total_wh - active_wh;
-                    let entry = live
-                        .pending_minutes
+                    let entry = tick_power
                         .entry((m_ts, sample.node.clone()))
                         .or_insert_with(|| PowerMinuteDelta {
                             minute_ts: m_ts,
@@ -583,80 +600,16 @@ impl StatsStore {
                         if seg_dt <= 0.0 {
                             break;
                         }
-                        let slot = live.pending_coverage.entry(m_ts).or_insert(0.0);
+                        let slot = tick_coverage.entry(m_ts).or_insert(0.0);
                         *slot = (*slot + seg_dt).min(60.0);
                         seg_start = seg_end;
                     }
                 }
             }
 
-            let flush_all = (now - live.last_flush_ts) >= POWER_FLUSH_INTERVAL_S;
-            if flush_all {
-                live.last_flush_ts = now;
-                let pm = live.pending_minutes.drain().map(|(_, v)| v).collect();
-                let cov = live
-                    .pending_coverage
-                    .drain()
-                    .map(|(minute_ts, measured_s)| CoverageMinuteDelta {
-                        minute_ts,
-                        measured_s,
-                    })
-                    .collect();
-                (pm, cov)
-            } else {
-                let old_keys: Vec<(i64, String)> = live
-                    .pending_minutes
-                    .keys()
-                    .filter(|(m, _)| *m < cur_minute)
-                    .cloned()
-                    .collect();
-                let mut out = Vec::with_capacity(old_keys.len());
-                for k in old_keys {
-                    if let Some(v) = live.pending_minutes.remove(&k) {
-                        out.push(v);
-                    }
-                }
-                let old_cov_keys: Vec<i64> = live
-                    .pending_coverage
-                    .keys()
-                    .filter(|m| **m < cur_minute)
-                    .copied()
-                    .collect();
-                let mut cov_out = Vec::with_capacity(old_cov_keys.len());
-                for m in old_cov_keys {
-                    if let Some(ms) = live.pending_coverage.remove(&m) {
-                        cov_out.push(CoverageMinuteDelta {
-                            minute_ts: m,
-                            measured_s: ms,
-                        });
-                    }
-                }
-                (out, cov_out)
-            }
-        };
-
-        if !to_flush.is_empty() || !cov_flush.is_empty() {
-            if let Err(TrySendError::Full(DbMsg::UpsertPower(pm, cov)))
-            | Err(TrySendError::Disconnected(DbMsg::UpsertPower(pm, cov))) =
-                self.send_msg(DbMsg::UpsertPower(to_flush, cov_flush))
-            {
-                let mut recs = Vec::with_capacity(pm.len() + cov.len());
-                recs.extend(pm.into_iter().map(SpoolRecord::Power));
-                recs.extend(cov.into_iter().map(SpoolRecord::Coverage));
-                self.persist_backpressure_records(recs, "power_channel_backpressure");
-            }
-        }
-    }
-
-    /// Flush any buffered in-memory power minute deltas to the DB actor.
-    pub fn flush_power(&self) {
-        let (to_flush, cov_flush): (Vec<PowerMinuteDelta>, Vec<CoverageMinuteDelta>) = {
-            let mut live = self.live.lock().unwrap_or_else(|e| e.into_inner());
-            live.last_flush_ts = unix_now_s();
-            let pm = live.pending_minutes.drain().map(|(_, v)| v).collect();
-            let cov = live
-                .pending_coverage
-                .drain()
+            let pm: Vec<PowerMinuteDelta> = tick_power.into_values().collect();
+            let cov: Vec<CoverageMinuteDelta> = tick_coverage
+                .into_iter()
                 .map(|(minute_ts, measured_s)| CoverageMinuteDelta {
                     minute_ts,
                     measured_s,
@@ -664,35 +617,41 @@ impl StatsStore {
                 .collect();
             (pm, cov)
         };
+
         if !to_flush.is_empty() || !cov_flush.is_empty() {
-            if let Err(TrySendError::Full(DbMsg::UpsertPower(pm, cov)))
-            | Err(TrySendError::Disconnected(DbMsg::UpsertPower(pm, cov))) =
-                self.send_msg(DbMsg::UpsertPower(to_flush, cov_flush))
-            {
-                let mut recs = Vec::with_capacity(pm.len() + cov.len());
-                recs.extend(pm.into_iter().map(SpoolRecord::Power));
-                recs.extend(cov.into_iter().map(SpoolRecord::Coverage));
-                self.persist_backpressure_records(recs, "power_flush_backpressure");
+            let delta_count = to_flush.len() as u64;
+            if let Err(err) = self.send_msg(DbMsg::UpsertPower(to_flush, cov_flush)) {
+                let reason = match err {
+                    TrySendError::Full(_) => "stats db queue full",
+                    TrySendError::Disconnected(_) => "stats db worker closed",
+                };
+                self.telemetry.record_dropped_power(delta_count, reason);
+                emit_structured_log(&json!({
+                    "event": "stats_db_power_dropped",
+                    "dropped_power_deltas": delta_count,
+                    "reason": reason,
+                }));
             }
         }
     }
 
     /// Enqueue a finished request row without blocking the proxy hot path.
     pub fn record_request(&self, row: RequestStatsRow) {
-        if let Err(TrySendError::Full(DbMsg::InsertRequest(r)))
-        | Err(TrySendError::Disconnected(DbMsg::InsertRequest(r))) =
-            self.send_msg(DbMsg::InsertRequest(Box::new(row)))
-        {
-            self.persist_backpressure_records(
-                vec![SpoolRecord::Request(r)],
-                "request_channel_backpressure",
-            );
+        if let Err(err) = self.send_msg(DbMsg::InsertRequest(Box::new(row))) {
+            let reason = match err {
+                TrySendError::Full(_) => "stats db queue full",
+                TrySendError::Disconnected(_) => "stats db worker closed",
+            };
+            self.telemetry.record_dropped_requests(1, reason);
+            emit_structured_log(&json!({
+                "event": "stats_db_request_dropped",
+                "reason": reason,
+            }));
         }
     }
 
     /// Query historical stats synchronously (intended to be called inside `spawn_blocking`).
     pub fn query_history_blocking(&self, query: HistoryQuery) -> Result<Value, String> {
-        self.flush_power();
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         match self.send_msg(DbMsg::Query(Box::new(PendingQuery {
             query,
@@ -720,11 +679,11 @@ impl StatsStore {
             .map_err(|e| format!("stats query join error: {e}"))?
     }
 
-    /// Flush all buffered power deltas, close the channel, and join the DB worker,
-    /// returning an error if neither SQLite nor the sibling spool could persist pending records.
+    /// Signal bounded shutdown, close the channel, and join the DB worker,
+    /// returning an error if SQLite could not commit remaining queued writes or gap metadata.
     pub fn shutdown_checked(&self) -> Result<(), String> {
-        self.flush_power();
-        // Closing the sender signals EOF after all queued writes drain, so join can never deadlock.
+        self.shutting_down.store(true, Ordering::Release);
+        // Closing the sender signals EOF after queued writes drain, so join can never deadlock.
         let _ = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             match handle.join() {
@@ -735,9 +694,16 @@ impl StatsStore {
         Ok(())
     }
 
-    /// Flush all buffered power deltas, close the channel, and join the DB worker cleanly.
+    /// Close the channel and join the DB worker cleanly, logging any terminal flush failure.
     pub fn shutdown(&self) {
-        let _ = self.shutdown_checked();
+        if let Err(err) = self.shutdown_checked() {
+            emit_structured_log(&json!({
+                "event": "stats_db_shutdown_error",
+                "error": err,
+                "unpersisted_gap_requests": self.telemetry.unpersisted_gap_requests.load(Ordering::Acquire),
+                "unpersisted_gap_power_deltas": self.telemetry.unpersisted_gap_power_deltas.load(Ordering::Acquire),
+            }));
+        }
     }
 }
 
@@ -753,9 +719,18 @@ fn settle_node_attribution(
     now: f64,
     watts_override: Option<f64>,
 ) {
-    let prev = live.last_attr_ts.insert(node.to_string(), now);
-    let Some(prev_ts) = prev else {
-        return;
+    // Advance last_attr_ts strictly monotonically so an earlier ts_end passed to
+    // finish_request_energy after a 1 Hz power tick never moves settlement backwards.
+    let prev_ts = match live.last_attr_ts.get(node).copied() {
+        Some(prev) if now > prev => {
+            live.last_attr_ts.insert(node.to_string(), now);
+            prev
+        }
+        Some(_) => return,
+        None => {
+            live.last_attr_ts.insert(node.to_string(), now);
+            return;
+        }
     };
     let dt = (now - prev_ts).clamp(0.0, POWER_MAX_TICK_DT_S);
     if dt <= 0.0 {
@@ -861,7 +836,7 @@ fn open_and_init_db(path: Option<&Path>) -> Result<Connection, String> {
              bytes_out INTEGER NOT NULL DEFAULT 0,
              active_wh REAL,
              prompt_tokens_incomplete INTEGER NOT NULL DEFAULT 0,
-             from_backfill INTEGER NOT NULL DEFAULT 0
+             provenance TEXT NOT NULL DEFAULT 'unknown'
          );
          CREATE INDEX IF NOT EXISTS idx_requests_ts_end ON requests(ts_end);
          CREATE INDEX IF NOT EXISTS idx_requests_model_ts ON requests(model, ts_end);
@@ -881,25 +856,16 @@ fn open_and_init_db(path: Option<&Path>) -> Result<Connection, String> {
          CREATE TABLE IF NOT EXISTS power_minute_coverage (
              minute_ts INTEGER PRIMARY KEY,
              measured_s REAL NOT NULL
-         );
-         CREATE TABLE IF NOT EXISTS applied_spools (
-             batch_id TEXT PRIMARY KEY,
-             applied_at REAL NOT NULL
          );",
     )
     .map_err(|e| format!("failed initializing stats db schema: {e}"))?;
 
-    ensure_request_column(
-        &conn,
-        "prompt_tokens_incomplete",
-        "INTEGER NOT NULL DEFAULT 0",
-    )?;
-    ensure_request_column(&conn, "from_backfill", "INTEGER NOT NULL DEFAULT 0")?;
+    migrate_requests_schema(&conn)?;
 
     Ok(conn)
 }
 
-fn ensure_request_column(conn: &Connection, col_name: &str, col_def: &str) -> Result<(), String> {
+fn migrate_requests_schema(conn: &Connection) -> Result<(), String> {
     let mut stmt = conn
         .prepare("PRAGMA table_info(requests)")
         .map_err(|e| format!("table_info prepare error: {e}"))?;
@@ -908,12 +874,28 @@ fn ensure_request_column(conn: &Connection, col_name: &str, col_def: &str) -> Re
         .map_err(|e| format!("table_info query error: {e}"))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("table_info row error: {e}"))?;
-    if !cols.iter().any(|c| c == col_name) {
+    drop(stmt);
+
+    if !cols.iter().any(|c| c == "prompt_tokens_incomplete") {
         conn.execute(
-            &format!("ALTER TABLE requests ADD COLUMN {col_name} {col_def}"),
+            "ALTER TABLE requests ADD COLUMN prompt_tokens_incomplete INTEGER NOT NULL DEFAULT 0",
             [],
         )
-        .map_err(|e| format!("migrate requests.{col_name} error: {e}"))?;
+        .map_err(|e| format!("migrate requests.prompt_tokens_incomplete error: {e}"))?;
+    }
+    if !cols.iter().any(|c| c == "provenance") {
+        conn.execute(
+            "ALTER TABLE requests ADD COLUMN provenance TEXT NOT NULL DEFAULT 'unknown'",
+            [],
+        )
+        .map_err(|e| format!("migrate requests.provenance error: {e}"))?;
+        if cols.iter().any(|c| c == "from_backfill") {
+            conn.execute(
+                "UPDATE requests SET provenance = 'backfill' WHERE from_backfill != 0",
+                [],
+            )
+            .map_err(|e| format!("migrate requests.from_backfill -> provenance error: {e}"))?;
+        }
     }
     Ok(())
 }
@@ -944,229 +926,98 @@ fn merge_coverage_delta(pending_coverage: &mut HashMap<i64, f64>, c: CoverageMin
     *slot = (*slot + c.measured_s).min(60.0);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spill_buffers_to_disk(
-    buffered_reqs: &mut VecDeque<RequestStatsRow>,
-    pending_power: &mut HashMap<(i64, String), PowerMinuteDelta>,
-    pending_coverage: &mut HashMap<i64, f64>,
-    spool: &SpoolState,
-    write_errors: &AtomicU64,
-    dropped_writes: &AtomicU64,
-    context: &str,
-    evict_on_error: bool,
-) -> Result<(), String> {
-    let mut records =
-        Vec::with_capacity(buffered_reqs.len() + pending_power.len() + pending_coverage.len());
-    for r in buffered_reqs.iter() {
-        records.push(SpoolRecord::Request(Box::new(r.clone())));
+fn read_meta_u64(conn: &Connection, key: &str) -> Result<u64, String> {
+    let val: Option<String> = conn
+        .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(|e| format!("meta read {key} error: {e}"))?;
+    Ok(val.and_then(|s| s.parse::<u64>().ok()).unwrap_or(0))
+}
+
+fn write_gap_meta_tx(
+    tx: &rusqlite::Transaction<'_>,
+    add_reqs: u64,
+    add_pwr: u64,
+    last_gap_ts: u64,
+) -> rusqlite::Result<()> {
+    if add_reqs > 0 {
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('gap_requests', CAST(?1 AS TEXT))
+             ON CONFLICT(key) DO UPDATE SET
+                 value = CAST(CAST(meta.value AS INTEGER) + ?1 AS TEXT)",
+            params![add_reqs as i64],
+        )?;
     }
-    for p in pending_power.values() {
-        records.push(SpoolRecord::Power(p.clone()));
+    if add_pwr > 0 {
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('gap_power_deltas', CAST(?1 AS TEXT))
+             ON CONFLICT(key) DO UPDATE SET
+                 value = CAST(CAST(meta.value AS INTEGER) + ?1 AS TEXT)",
+            params![add_pwr as i64],
+        )?;
     }
-    for (&minute_ts, &measured_s) in pending_coverage.iter() {
-        records.push(SpoolRecord::Coverage(CoverageMinuteDelta {
-            minute_ts,
-            measured_s,
-        }));
+    if (add_reqs > 0 || add_pwr > 0) && last_gap_ts > 0 {
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('last_gap_ts', CAST(?1 AS TEXT))
+             ON CONFLICT(key) DO UPDATE SET
+                 value = CAST(MAX(CAST(meta.value AS INTEGER), ?1) AS TEXT)",
+            params![last_gap_ts as i64],
+        )?;
     }
-    if records.is_empty() {
-        return Ok(());
-    }
-    let total = records.len();
-    if let Err(err) = spool.persist_records(&records) {
-        write_errors.fetch_add(1, Ordering::Relaxed);
-        if evict_on_error {
-            // Only evict oldest excess strictly above the RAM cap so newest records stay
-            // buffered and can still flush if the DB/disk recovers before shutdown.
-            let mut dropped = 0u64;
-            while buffered_reqs.len() > MAX_PENDING_REQS {
-                buffered_reqs.pop_front();
-                dropped += 1;
-            }
-            if pending_power.len() > MAX_PENDING_POWER_BUCKETS {
-                let mut keys: Vec<(i64, String)> = pending_power.keys().cloned().collect();
-                keys.sort_by_key(|(m, _)| *m);
-                let excess = pending_power.len() - MAX_PENDING_POWER_BUCKETS;
-                for k in keys.into_iter().take(excess) {
-                    if pending_power.remove(&k).is_some() {
-                        dropped += 1;
-                    }
-                }
-            }
-            if pending_coverage.len() > MAX_PENDING_POWER_BUCKETS {
-                let mut keys: Vec<i64> = pending_coverage.keys().copied().collect();
-                keys.sort_unstable();
-                let excess = pending_coverage.len() - MAX_PENDING_POWER_BUCKETS;
-                for k in keys.into_iter().take(excess) {
-                    if pending_coverage.remove(&k).is_some() {
-                        dropped += 1;
-                    }
-                }
-            }
-            if dropped > 0 {
-                dropped_writes.fetch_add(dropped, Ordering::Relaxed);
-            }
-            emit_structured_log(&json!({
-                "event": "stats_db_write_dropped",
-                "context": context,
-                "dropped_records": dropped,
-                "retained_requests": buffered_reqs.len(),
-                "error": err,
-            }));
-        } else {
-            dropped_writes.fetch_add(total as u64, Ordering::Relaxed);
-            emit_structured_log(&json!({
-                "event": "stats_db_shutdown_spool_error",
-                "context": context,
-                "lost_records": total,
-                "error": err,
-            }));
-        }
-        return Err(err);
-    }
-    buffered_reqs.clear();
-    pending_power.clear();
-    pending_coverage.clear();
-    emit_structured_log(&json!({
-        "event": "stats_db_spilled_to_disk",
-        "context": context,
-        "spilled_records": total,
-    }));
     Ok(())
 }
 
-fn replay_spool_if_present(
+fn persist_unpersisted_gaps(
     conn: &mut Connection,
-    spool: &SpoolState,
-    write_errors: &AtomicU64,
-) {
-    let Some(ref spool_path) = spool.path else {
-        return;
-    };
-    if !spool.has_pending.load(Ordering::Acquire) {
-        return;
+    telemetry: &GapTelemetry,
+) -> rusqlite::Result<()> {
+    let (snap_r, snap_p, snap_ts) = telemetry.snapshot_unpersisted();
+    if snap_r == 0 && snap_p == 0 {
+        return Ok(());
     }
-    let replaying_path = replaying_path_for(spool_path);
-    for _ in 0..2 {
-        if !replaying_path.exists() {
-            let _guard = spool.lock.lock().unwrap_or_else(|e| e.into_inner());
-            if spool_path.exists() {
-                if let Err(err) = std::fs::rename(spool_path, &replaying_path) {
-                    write_errors.fetch_add(1, Ordering::Relaxed);
-                    emit_structured_log(&json!({
-                        "event": "stats_db_spool_rename_error",
-                        "error": err.to_string(),
-                    }));
-                    return;
-                }
-            } else {
-                spool.has_pending.store(false, Ordering::Release);
-                return;
-            }
-        }
-        let raw_bytes = match std::fs::read(&replaying_path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                spool.has_pending.store(false, Ordering::Release);
-                return;
-            }
-            Err(err) => {
-                write_errors.fetch_add(1, Ordering::Relaxed);
-                emit_structured_log(&json!({
-                    "event": "stats_db_spool_read_error",
-                    "error": err.to_string(),
-                }));
-                return;
-            }
-        };
-        let mut hasher = Sha256::new();
-        hasher.update(&raw_bytes);
-        let batch_id = hex::encode(hasher.finalize());
-
-        let mut reqs: VecDeque<RequestStatsRow> = VecDeque::new();
-        let mut power: HashMap<(i64, String), PowerMinuteDelta> = HashMap::new();
-        let mut cov: HashMap<i64, f64> = HashMap::new();
-        for line in std::str::from_utf8(&raw_bytes).unwrap_or("").lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<SpoolRecord>(line) {
-                Ok(SpoolRecord::Request(r)) => reqs.push_back(*r),
-                Ok(SpoolRecord::Power(p)) => merge_power_delta(&mut power, p),
-                Ok(SpoolRecord::Coverage(c)) => merge_coverage_delta(&mut cov, c),
-                Err(_) => continue,
-            }
-        }
-        let power_slice: Vec<PowerMinuteDelta> = power.into_values().collect();
-        let cov_slice: Vec<CoverageMinuteDelta> = cov
-            .into_iter()
-            .map(|(minute_ts, measured_s)| CoverageMinuteDelta {
-                minute_ts,
-                measured_s,
-            })
-            .collect();
-        match flush_write_batch_with_spool_id(
-            conn,
-            &reqs,
-            &power_slice,
-            &cov_slice,
-            Some(&batch_id),
-        ) {
-            Ok(()) => {
-                cleanup_replayed_spool(&replaying_path);
-                let more = {
-                    let _guard = spool.lock.lock().unwrap_or_else(|e| e.into_inner());
-                    let exists = spool_path.exists();
-                    if !exists {
-                        spool.has_pending.store(false, Ordering::Release);
-                    }
-                    exists
-                };
-                if !more {
-                    return;
-                }
-            }
-            Err(err) => {
-                write_errors.fetch_add(1, Ordering::Relaxed);
-                emit_structured_log(&json!({
-                    "event": "stats_db_spool_replay_error",
-                    "error": err.to_string(),
-                }));
-                return;
-            }
-        }
-    }
+    let tx = conn.transaction()?;
+    write_gap_meta_tx(&tx, snap_r, snap_p, snap_ts)?;
+    tx.commit()?;
+    telemetry.mark_persisted(snap_r, snap_p);
+    Ok(())
 }
 
 fn run_db_actor(
     mut conn: Connection,
     rx: mpsc::Receiver<DbMsg>,
-    write_errors: Arc<AtomicU64>,
-    dropped_writes: Arc<AtomicU64>,
-    spool: Arc<SpoolState>,
+    telemetry: Arc<GapTelemetry>,
+    shutting_down: Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let mut buffered_reqs: VecDeque<RequestStatsRow> = VecDeque::new();
-    let mut pending_power: HashMap<(i64, String), PowerMinuteDelta> = HashMap::new();
-    let mut pending_coverage: HashMap<i64, f64> = HashMap::new();
-
-    // Recover any records spilled by a prior run before handling queries.
-    replay_spool_if_present(&mut conn, &spool, &write_errors);
+    let mut shutdown_busy_lowered = false;
+    let mut shutdown_failed_err: Option<String> = None;
 
     while let Ok(mut msg) = rx.recv() {
+        if shutting_down.load(Ordering::Acquire) && !shutdown_busy_lowered {
+            let _ = conn.busy_timeout(Duration::from_millis(100));
+            shutdown_busy_lowered = true;
+        }
+
+        let mut reqs: Vec<RequestStatsRow> = Vec::new();
+        let mut power_map: HashMap<(i64, String), PowerMinuteDelta> = HashMap::new();
+        let mut power_delta_count: u64 = 0;
+        let mut cov_map: HashMap<i64, f64> = HashMap::new();
         let mut query_opt: Option<PendingQuery> = None;
         let mut backfill_paths: Vec<PathBuf> = Vec::new();
+        let mut batch_msgs = 0usize;
 
         loop {
+            batch_msgs += 1;
             match msg {
-                DbMsg::InsertRequest(r) => {
-                    buffered_reqs.push_back(*r);
-                }
+                DbMsg::InsertRequest(r) => reqs.push(*r),
                 DbMsg::UpsertPower(deltas, cov_deltas) => {
+                    power_delta_count += deltas.len() as u64;
                     for p in deltas {
-                        merge_power_delta(&mut pending_power, p);
+                        merge_power_delta(&mut power_map, p);
                     }
                     for c in cov_deltas {
-                        merge_coverage_delta(&mut pending_coverage, c);
+                        merge_coverage_delta(&mut cov_map, c);
                     }
                 }
                 DbMsg::BackfillJsonl(p) => backfill_paths.push(p),
@@ -1174,7 +1025,7 @@ fn run_db_actor(
                     query_opt = Some(*q);
                 }
             }
-            if query_opt.is_some() || buffered_reqs.len() >= 128 {
+            if query_opt.is_some() || batch_msgs >= MAX_TX_BATCH_MSGS {
                 break;
             }
             match rx.try_recv() {
@@ -1183,55 +1034,70 @@ fn run_db_actor(
             }
         }
 
-        if !buffered_reqs.is_empty() || !pending_power.is_empty() || !pending_coverage.is_empty() {
-            let power_slice: Vec<PowerMinuteDelta> = pending_power.values().cloned().collect();
-            let cov_slice: Vec<CoverageMinuteDelta> = pending_coverage
-                .iter()
-                .map(|(&minute_ts, &measured_s)| CoverageMinuteDelta {
+        // Once a write fails during shutdown, stop blocking on SQLite and tally all remaining
+        // queued messages into the gap counters so shutdown finishes promptly.
+        if let Some(ref err_msg) = shutdown_failed_err {
+            if !reqs.is_empty() {
+                telemetry.record_dropped_requests(reqs.len() as u64, err_msg);
+            }
+            if power_delta_count > 0 {
+                telemetry.record_dropped_power(power_delta_count, err_msg);
+            }
+            if let Some(pq) = query_opt {
+                let _ = pq.reply.send(Err(format!("stats db shutting down: {err_msg}")));
+            }
+            continue;
+        }
+
+        if !reqs.is_empty() || !power_map.is_empty() || !cov_map.is_empty() {
+            let power_slice: Vec<PowerMinuteDelta> = power_map.into_values().collect();
+            let cov_slice: Vec<CoverageMinuteDelta> = cov_map
+                .into_iter()
+                .map(|(minute_ts, measured_s)| CoverageMinuteDelta {
                     minute_ts,
                     measured_s,
                 })
                 .collect();
-            match flush_write_batch(&mut conn, &buffered_reqs, &power_slice, &cov_slice) {
+            let (snap_r, snap_p, snap_ts) = telemetry.snapshot_unpersisted();
+            match commit_write_batch(
+                &mut conn,
+                &reqs,
+                &power_slice,
+                &cov_slice,
+                snap_r,
+                snap_p,
+                snap_ts,
+            ) {
                 Ok(()) => {
-                    buffered_reqs.clear();
-                    pending_power.clear();
-                    pending_coverage.clear();
-                    replay_spool_if_present(&mut conn, &spool, &write_errors);
+                    telemetry.mark_persisted(snap_r, snap_p);
                 }
                 Err(err) => {
-                    write_errors.fetch_add(1, Ordering::Relaxed);
+                    let err_s = err.to_string();
+                    if !reqs.is_empty() {
+                        telemetry.record_dropped_requests(reqs.len() as u64, &err_s);
+                    }
+                    if power_delta_count > 0 {
+                        telemetry.record_dropped_power(power_delta_count, &err_s);
+                    }
+                    if reqs.is_empty() && power_delta_count == 0 {
+                        telemetry.record_write_error(&err_s);
+                    }
                     emit_structured_log(&json!({
                         "event": "stats_db_write_error",
-                        "error": err.to_string(),
-                        "pending_requests": buffered_reqs.len(),
-                        "pending_power": pending_power.len(),
+                        "error": err_s,
+                        "dropped_requests": reqs.len(),
+                        "dropped_power_deltas": power_delta_count,
                     }));
-                    // Enforce strict memory caps under sustained DB failures by spilling to disk.
-                    if buffered_reqs.len() >= MAX_PENDING_REQS
-                        || pending_power.len() >= MAX_PENDING_POWER_BUCKETS
-                        || pending_coverage.len() >= MAX_PENDING_POWER_BUCKETS
-                    {
-                        let _ = spill_buffers_to_disk(
-                            &mut buffered_reqs,
-                            &mut pending_power,
-                            &mut pending_coverage,
-                            &spool,
-                            &write_errors,
-                            &dropped_writes,
-                            "worker_buffer_cap",
-                            true,
-                        );
+                    if shutting_down.load(Ordering::Acquire) {
+                        shutdown_failed_err = Some(err_s);
                     }
                 }
             }
-        } else if spool.has_pending.load(Ordering::Acquire) {
-            replay_spool_if_present(&mut conn, &spool, &write_errors);
         }
 
         for path in backfill_paths {
             if let Err(err) = run_jsonl_backfill(&mut conn, &path) {
-                write_errors.fetch_add(1, Ordering::Relaxed);
+                telemetry.record_write_error(&err);
                 emit_structured_log(&json!({
                     "event": "stats_db_backfill_error",
                     "path": path.to_string_lossy(),
@@ -1241,108 +1107,48 @@ fn run_db_actor(
         }
 
         if let Some(pq) = query_opt {
-            let res = execute_history_query(
-                &conn,
-                &pq.query,
-                pq.electricity_usd_per_kwh,
-                write_errors.load(Ordering::Relaxed),
-                dropped_writes.load(Ordering::Relaxed),
-            );
+            // Opportunistically persist any unpersisted gap counters before serving a query
+            // so recovered outages survive restarts even when traffic goes idle.
+            if let Err(err) = persist_unpersisted_gaps(&mut conn, &telemetry) {
+                telemetry.record_write_error(&err.to_string());
+            }
+            let res = execute_history_query(&conn, &pq.query, pq.electricity_usd_per_kwh, &telemetry);
             let _ = pq.reply.send(res);
         }
     }
 
-    // Final flush on channel close: use a bounded busy_timeout so shutdown never exceeds a
-    // supervisor SIGTERM grace period, retry briefly against transient lock contention, and
-    // spill any remaining records to the sibling spool file so shutdown never loses history.
-    if !buffered_reqs.is_empty() || !pending_power.is_empty() || !pending_coverage.is_empty() {
+    if shutdown_failed_err.is_none() {
         let _ = conn.busy_timeout(Duration::from_millis(100));
-        let power_slice: Vec<PowerMinuteDelta> = pending_power.values().cloned().collect();
-        let cov_slice: Vec<CoverageMinuteDelta> = pending_coverage
-            .iter()
-            .map(|(&minute_ts, &measured_s)| CoverageMinuteDelta {
-                minute_ts,
-                measured_s,
-            })
-            .collect();
-        let mut flushed = false;
-        for attempt in 0..SHUTDOWN_FLUSH_ATTEMPTS {
-            match flush_write_batch(&mut conn, &buffered_reqs, &power_slice, &cov_slice) {
-                Ok(()) => {
-                    buffered_reqs.clear();
-                    pending_power.clear();
-                    pending_coverage.clear();
-                    flushed = true;
-                    break;
-                }
-                Err(err) => {
-                    if attempt + 1 < SHUTDOWN_FLUSH_ATTEMPTS {
-                        thread::sleep(Duration::from_millis(20u64 << attempt));
-                    } else {
-                        write_errors.fetch_add(1, Ordering::Relaxed);
-                        emit_structured_log(&json!({
-                            "event": "stats_db_shutdown_flush_error",
-                            "error": err.to_string(),
-                            "pending_requests": buffered_reqs.len(),
-                            "pending_power": pending_power.len(),
-                        }));
-                    }
-                }
-            }
-        }
-        if !flushed {
-            return spill_buffers_to_disk(
-                &mut buffered_reqs,
-                &mut pending_power,
-                &mut pending_coverage,
-                &spool,
-                &write_errors,
-                &dropped_writes,
-                "shutdown_final_flush",
-                false,
-            );
+        if let Err(err) = persist_unpersisted_gaps(&mut conn, &telemetry) {
+            let err_s = err.to_string();
+            telemetry.record_write_error(&err_s);
+            shutdown_failed_err = Some(err_s);
         }
     }
-    Ok(())
+
+    match shutdown_failed_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
-fn flush_write_batch(
+fn commit_write_batch(
     conn: &mut Connection,
-    reqs: &VecDeque<RequestStatsRow>,
+    reqs: &[RequestStatsRow],
     power: &[PowerMinuteDelta],
     coverage: &[CoverageMinuteDelta],
-) -> rusqlite::Result<()> {
-    flush_write_batch_with_spool_id(conn, reqs, power, coverage, None)
-}
-
-fn flush_write_batch_with_spool_id(
-    conn: &mut Connection,
-    reqs: &VecDeque<RequestStatsRow>,
-    power: &[PowerMinuteDelta],
-    coverage: &[CoverageMinuteDelta],
-    spool_batch_id: Option<&str>,
+    gap_reqs: u64,
+    gap_pwr: u64,
+    last_gap_ts: u64,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    if let Some(batch_id) = spool_batch_id {
-        let already: Option<i64> = tx
-            .query_row(
-                "SELECT 1 FROM applied_spools WHERE batch_id = ?1",
-                params![batch_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if already.is_some() {
-            tx.commit()?;
-            return Ok(());
-        }
-    }
     if !reqs.is_empty() {
         let mut stmt = tx.prepare_cached(
             "INSERT OR REPLACE INTO requests (
                 id, ts_start, ts_end, method, path, model, swarm, member, session_id, sticky_key,
                 ua, group_name, mode, status, is_error, prompt_tokens, cached_tokens,
                 completion_tokens, ttfb_ms, ttft_ms, dur_ms, total_ms, bytes_in, bytes_out,
-                active_wh, prompt_tokens_incomplete, from_backfill
+                active_wh, prompt_tokens_incomplete, provenance
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                 ?11, ?12, ?13, ?14, ?15, ?16, ?17,
@@ -1378,7 +1184,7 @@ fn flush_write_batch_with_spool_id(
                 r.bytes_out as i64,
                 r.active_wh,
                 if r.prompt_tokens_incomplete { 1i64 } else { 0i64 },
-                if r.from_backfill { 1i64 } else { 0i64 },
+                r.provenance.as_str(),
             ])?;
         }
     }
@@ -1420,12 +1226,7 @@ fn flush_write_batch_with_spool_id(
         }
     }
 
-    if let Some(batch_id) = spool_batch_id {
-        tx.execute(
-            "INSERT INTO applied_spools (batch_id, applied_at) VALUES (?1, ?2)",
-            params![batch_id, unix_now_s()],
-        )?;
-    }
+    write_gap_meta_tx(&tx, gap_reqs, gap_pwr, last_gap_ts)?;
 
     tx.commit()
 }
@@ -1453,7 +1254,7 @@ fn run_jsonl_backfill(conn: &mut Connection, path: &Path) -> Result<(), String> 
             Err(e) => return Err(format!("stat {} failed: {e}", src.display())),
         };
         let canon = std::fs::canonicalize(src).unwrap_or_else(|_| src.clone());
-        let sig_key = format!("backfill_v3_sig:{}", canon.to_string_lossy());
+        let sig_key = format!("backfill_v4_sig:{}", canon.to_string_lossy());
         let cur_sig = file_backfill_sig(&meta);
         let prev_sig: Option<String> = conn
             .query_row(
@@ -1483,12 +1284,12 @@ fn run_jsonl_backfill(conn: &mut Connection, path: &Path) -> Result<(), String> 
                     id, ts_start, ts_end, method, path, model, swarm, member, session_id, sticky_key,
                     ua, group_name, mode, status, is_error, prompt_tokens, cached_tokens,
                     completion_tokens, ttfb_ms, ttft_ms, dur_ms, total_ms, bytes_in, bytes_out,
-                    active_wh, prompt_tokens_incomplete, from_backfill
+                    active_wh, prompt_tokens_incomplete, provenance
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
                     ?11, ?12, ?13, ?14, ?15, ?16, ?17,
                     ?18, ?19, ?20, ?21, ?22, ?23, ?24,
-                    ?25, ?26, 1
+                    ?25, ?26, 'backfill'
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     model = COALESCE(requests.model, excluded.model),
@@ -1497,21 +1298,46 @@ fn run_jsonl_backfill(conn: &mut Connection, path: &Path) -> Result<(), String> 
                     session_id = COALESCE(requests.session_id, excluded.session_id),
                     prompt_tokens = CASE
                         WHEN excluded.prompt_tokens_incomplete = 0 AND excluded.prompt_tokens IS NOT NULL THEN excluded.prompt_tokens
-                        WHEN requests.from_backfill != 0 AND excluded.prompt_tokens IS NOT NULL THEN excluded.prompt_tokens
-                        WHEN requests.prompt_tokens IS NULL THEN excluded.prompt_tokens
+                        WHEN requests.provenance = 'live' THEN requests.prompt_tokens
+                        WHEN requests.provenance = 'backfill' AND excluded.prompt_tokens IS NOT NULL THEN excluded.prompt_tokens
+                        WHEN requests.provenance = 'unknown' AND excluded.prompt_tokens IS NOT NULL AND (
+                            requests.prompt_tokens IS NULL
+                            OR requests.prompt_tokens < excluded.prompt_tokens
+                            OR (requests.prompt_tokens = excluded.prompt_tokens AND requests.active_wh IS NULL AND COALESCE(excluded.cached_tokens, 0) > 0)
+                        ) THEN excluded.prompt_tokens
                         ELSE requests.prompt_tokens
                     END,
                     cached_tokens = CASE
-                        WHEN excluded.prompt_tokens_incomplete = 0 AND excluded.prompt_tokens IS NOT NULL THEN excluded.cached_tokens
-                        WHEN requests.from_backfill != 0 AND excluded.prompt_tokens IS NOT NULL THEN excluded.cached_tokens
-                        WHEN requests.cached_tokens IS NULL THEN excluded.cached_tokens
+                        WHEN excluded.prompt_tokens_incomplete = 0 AND excluded.prompt_tokens IS NOT NULL THEN COALESCE(excluded.cached_tokens, requests.cached_tokens)
+                        WHEN requests.provenance = 'live' THEN requests.cached_tokens
+                        WHEN requests.provenance = 'backfill' AND excluded.prompt_tokens IS NOT NULL THEN COALESCE(excluded.cached_tokens, requests.cached_tokens)
+                        WHEN requests.provenance = 'unknown' AND excluded.prompt_tokens IS NOT NULL AND (
+                            requests.prompt_tokens IS NULL
+                            OR requests.prompt_tokens < excluded.prompt_tokens
+                            OR (requests.prompt_tokens = excluded.prompt_tokens AND requests.active_wh IS NULL AND COALESCE(excluded.cached_tokens, 0) > 0)
+                        ) THEN COALESCE(excluded.cached_tokens, requests.cached_tokens)
                         ELSE requests.cached_tokens
                     END,
                     prompt_tokens_incomplete = CASE
                         WHEN excluded.prompt_tokens_incomplete = 0 AND excluded.prompt_tokens IS NOT NULL THEN 0
-                        WHEN requests.from_backfill != 0 THEN excluded.prompt_tokens_incomplete
-                        WHEN requests.prompt_tokens IS NULL THEN excluded.prompt_tokens_incomplete
+                        WHEN requests.provenance = 'live' THEN requests.prompt_tokens_incomplete
+                        WHEN requests.provenance = 'backfill' AND excluded.prompt_tokens IS NOT NULL THEN excluded.prompt_tokens_incomplete
+                        WHEN requests.provenance = 'unknown' AND excluded.prompt_tokens IS NOT NULL AND (
+                            requests.prompt_tokens IS NULL
+                            OR requests.prompt_tokens < excluded.prompt_tokens
+                            OR (requests.prompt_tokens = excluded.prompt_tokens AND requests.active_wh IS NULL AND COALESCE(excluded.cached_tokens, 0) > 0)
+                        ) THEN excluded.prompt_tokens_incomplete
                         ELSE requests.prompt_tokens_incomplete
+                    END,
+                    provenance = CASE
+                        WHEN requests.provenance = 'live' THEN 'live'
+                        WHEN requests.provenance = 'unknown' AND excluded.prompt_tokens IS NOT NULL AND (
+                            excluded.prompt_tokens_incomplete = 0
+                            OR requests.prompt_tokens IS NULL
+                            OR requests.prompt_tokens < excluded.prompt_tokens
+                            OR (requests.prompt_tokens = excluded.prompt_tokens AND requests.active_wh IS NULL AND COALESCE(excluded.cached_tokens, 0) > 0)
+                        ) THEN 'backfill'
+                        ELSE requests.provenance
                     END,
                     completion_tokens = COALESCE(excluded.completion_tokens, requests.completion_tokens),
                     active_wh = COALESCE(requests.active_wh, excluded.active_wh)",
@@ -1580,7 +1406,7 @@ fn run_jsonl_backfill(conn: &mut Connection, path: &Path) -> Result<(), String> 
 pub fn row_from_log_entry(entry: &Value, active_wh: Option<f64>) -> Option<RequestStatsRow> {
     let obj = entry.as_object()?;
     let mut row = parse_jsonl_row(obj)?;
-    row.from_backfill = false;
+    row.provenance = RowProvenance::Live;
     row.prompt_tokens_incomplete = false;
     if active_wh.is_some() {
         row.active_wh = active_wh;
@@ -1685,7 +1511,7 @@ fn parse_jsonl_row(obj: &serde_json::Map<String, Value>) -> Option<RequestStatsR
             .and_then(|v| v.as_f64())
             .filter(|v| v.is_finite() && *v >= 0.0),
         prompt_tokens_incomplete,
-        from_backfill: true,
+        provenance: RowProvenance::Backfill,
     })
 }
 
@@ -1759,8 +1585,7 @@ fn execute_history_query(
     conn: &Connection,
     q: &HistoryQuery,
     electricity_usd_per_kwh: f64,
-    write_errors: u64,
-    dropped_writes: u64,
+    telemetry: &GapTelemetry,
 ) -> Result<Value, String> {
     let now = q.now;
     let first_request_ts: Option<f64> = conn
@@ -1776,6 +1601,19 @@ fn execute_history_query(
             |row| row.get::<_, Option<i64>>(0).map(|opt| opt.map(|v| v as f64)),
         )
         .map_err(|e| format!("stats query error: {e}"))?;
+
+    let (unpersisted_r, unpersisted_p, unpersisted_ts) = telemetry.snapshot_unpersisted();
+    let gap_requests = read_meta_u64(conn, "gap_requests")?.saturating_add(unpersisted_r);
+    let gap_power_deltas = read_meta_u64(conn, "gap_power_deltas")?.saturating_add(unpersisted_p);
+    let last_gap_ts_raw = read_meta_u64(conn, "last_gap_ts")?.max(unpersisted_ts);
+    let last_gap_ts = if last_gap_ts_raw > 0 {
+        Some(last_gap_ts_raw as f64)
+    } else {
+        None
+    };
+    let write_errors = telemetry.write_errors.load(Ordering::Relaxed);
+    let last_write_error = telemetry.last_error();
+    let persistence_complete = gap_requests == 0 && gap_power_deltas == 0 && write_errors == 0;
 
     let since: Option<f64> = q.window.duration_s().map(|d| now - d);
     let span_s = match since {
@@ -1808,10 +1646,8 @@ fn execute_history_query(
             COUNT(*),
             SUM(CASE WHEN is_error != 0 THEN 1 ELSE 0 END),
             SUM(COALESCE(prompt_tokens, 0)),
-            SUM(CASE WHEN prompt_tokens_incomplete = 0 AND prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN MIN(cached_tokens, prompt_tokens) ELSE 0 END),
-            SUM(CASE WHEN prompt_tokens_incomplete = 0 AND prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN MAX(prompt_tokens - cached_tokens, 0) ELSE 0 END),
-            SUM(CASE WHEN prompt_tokens IS NOT NULL AND (cached_tokens IS NULL OR prompt_tokens_incomplete != 0) THEN prompt_tokens ELSE 0 END),
-            SUM(CASE WHEN prompt_tokens_incomplete = 0 AND prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN prompt_tokens ELSE 0 END),
+            {TOKEN_BUCKETS_SQL},
+            {KNOWN_CACHE_PROMPT_SQL},
             SUM(COALESCE(completion_tokens, 0)),
             SUM(CASE WHEN completion_tokens > 0 AND ttft_ms IS NOT NULL AND dur_ms IS NOT NULL AND dur_ms > ttft_ms THEN completion_tokens ELSE 0 END),
             SUM(CASE WHEN completion_tokens > 0 AND ttft_ms IS NOT NULL AND dur_ms IS NOT NULL AND dur_ms > ttft_ms THEN (dur_ms - ttft_ms) / 1000.0 ELSE 0.0 END),
@@ -2036,7 +1872,11 @@ fn execute_history_query(
             "power_nodes": power_nodes_count,
             "total_requests_in_db": total_requests_in_db,
             "write_errors": write_errors,
-            "dropped_writes": dropped_writes,
+            "gap_requests": gap_requests,
+            "gap_power_deltas": gap_power_deltas,
+            "last_gap_ts": last_gap_ts,
+            "last_write_error": last_write_error,
+            "persistence_complete": persistence_complete,
         },
         "summary": {
             "requests": requests,
@@ -2144,9 +1984,7 @@ fn query_time_series(
             CAST(ts_end / {bucket_s} AS INTEGER) * {bucket_s} AS bkt,
             COUNT(*),
             SUM(CASE WHEN is_error != 0 THEN 1 ELSE 0 END),
-            SUM(CASE WHEN prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN MIN(cached_tokens, prompt_tokens) ELSE 0 END),
-            SUM(CASE WHEN prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN MAX(prompt_tokens - cached_tokens, 0) ELSE 0 END),
-            SUM(CASE WHEN prompt_tokens IS NOT NULL AND cached_tokens IS NULL THEN prompt_tokens ELSE 0 END),
+            {TOKEN_BUCKETS_SQL},
             SUM(COALESCE(completion_tokens, 0)),
             SUM(COALESCE(active_wh, 0.0)),
             SUM(CASE WHEN active_wh IS NOT NULL THEN 1 ELSE 0 END)
@@ -2340,10 +2178,8 @@ fn query_by_model(
             COUNT(*),
             SUM(CASE WHEN is_error != 0 THEN 1 ELSE 0 END),
             SUM(COALESCE(prompt_tokens, 0)),
-            SUM(CASE WHEN prompt_tokens_incomplete = 0 AND prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN MIN(cached_tokens, prompt_tokens) ELSE 0 END),
-            SUM(CASE WHEN prompt_tokens_incomplete = 0 AND prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN MAX(prompt_tokens - cached_tokens, 0) ELSE 0 END),
-            SUM(CASE WHEN prompt_tokens IS NOT NULL AND (cached_tokens IS NULL OR prompt_tokens_incomplete != 0) THEN prompt_tokens ELSE 0 END),
-            SUM(CASE WHEN prompt_tokens_incomplete = 0 AND prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN prompt_tokens ELSE 0 END),
+            {TOKEN_BUCKETS_SQL},
+            {KNOWN_CACHE_PROMPT_SQL},
             SUM(COALESCE(completion_tokens, 0)),
             SUM(CASE WHEN completion_tokens > 0 AND ttft_ms IS NOT NULL AND dur_ms IS NOT NULL AND dur_ms > ttft_ms THEN completion_tokens ELSE 0 END),
             SUM(CASE WHEN completion_tokens > 0 AND ttft_ms IS NOT NULL AND dur_ms IS NOT NULL AND dur_ms > ttft_ms THEN (dur_ms - ttft_ms) / 1000.0 ELSE 0.0 END),
@@ -2411,10 +2247,8 @@ fn query_by_swarm(
             COUNT(*),
             SUM(CASE WHEN is_error != 0 THEN 1 ELSE 0 END),
             SUM(COALESCE(prompt_tokens, 0)),
-            SUM(CASE WHEN prompt_tokens_incomplete = 0 AND prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN MIN(cached_tokens, prompt_tokens) ELSE 0 END),
-            SUM(CASE WHEN prompt_tokens_incomplete = 0 AND prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN MAX(prompt_tokens - cached_tokens, 0) ELSE 0 END),
-            SUM(CASE WHEN prompt_tokens IS NOT NULL AND (cached_tokens IS NULL OR prompt_tokens_incomplete != 0) THEN prompt_tokens ELSE 0 END),
-            SUM(CASE WHEN prompt_tokens_incomplete = 0 AND prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN prompt_tokens ELSE 0 END),
+            {TOKEN_BUCKETS_SQL},
+            {KNOWN_CACHE_PROMPT_SQL},
             SUM(COALESCE(completion_tokens, 0)),
             SUM(CASE WHEN completion_tokens > 0 AND ttft_ms IS NOT NULL AND dur_ms IS NOT NULL AND dur_ms > ttft_ms THEN completion_tokens ELSE 0 END),
             SUM(CASE WHEN completion_tokens > 0 AND ttft_ms IS NOT NULL AND dur_ms IS NOT NULL AND dur_ms > ttft_ms THEN (dur_ms - ttft_ms) / 1000.0 ELSE 0.0 END),
@@ -2492,10 +2326,8 @@ fn query_by_swarm(
             COUNT(*),
             SUM(CASE WHEN is_error != 0 THEN 1 ELSE 0 END),
             SUM(COALESCE(prompt_tokens, 0)),
-            SUM(CASE WHEN prompt_tokens_incomplete = 0 AND prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN MIN(cached_tokens, prompt_tokens) ELSE 0 END),
-            SUM(CASE WHEN prompt_tokens_incomplete = 0 AND prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN MAX(prompt_tokens - cached_tokens, 0) ELSE 0 END),
-            SUM(CASE WHEN prompt_tokens IS NOT NULL AND (cached_tokens IS NULL OR prompt_tokens_incomplete != 0) THEN prompt_tokens ELSE 0 END),
-            SUM(CASE WHEN prompt_tokens_incomplete = 0 AND prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN prompt_tokens ELSE 0 END),
+            {TOKEN_BUCKETS_SQL},
+            {KNOWN_CACHE_PROMPT_SQL},
             SUM(COALESCE(completion_tokens, 0)),
             SUM(CASE WHEN completion_tokens > 0 AND ttft_ms IS NOT NULL AND dur_ms IS NOT NULL AND dur_ms > ttft_ms THEN completion_tokens ELSE 0 END),
             SUM(CASE WHEN completion_tokens > 0 AND ttft_ms IS NOT NULL AND dur_ms IS NOT NULL AND dur_ms > ttft_ms THEN (dur_ms - ttft_ms) / 1000.0 ELSE 0.0 END),
@@ -2583,10 +2415,8 @@ fn query_by_session(
             COUNT(*),
             SUM(CASE WHEN is_error != 0 THEN 1 ELSE 0 END),
             SUM(COALESCE(prompt_tokens, 0)),
-            SUM(CASE WHEN prompt_tokens_incomplete = 0 AND prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN MIN(cached_tokens, prompt_tokens) ELSE 0 END),
-            SUM(CASE WHEN prompt_tokens_incomplete = 0 AND prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN MAX(prompt_tokens - cached_tokens, 0) ELSE 0 END),
-            SUM(CASE WHEN prompt_tokens IS NOT NULL AND (cached_tokens IS NULL OR prompt_tokens_incomplete != 0) THEN prompt_tokens ELSE 0 END),
-            SUM(CASE WHEN prompt_tokens_incomplete = 0 AND prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN prompt_tokens ELSE 0 END),
+            {TOKEN_BUCKETS_SQL},
+            {KNOWN_CACHE_PROMPT_SQL},
             SUM(COALESCE(completion_tokens, 0)),
             SUM(CASE WHEN completion_tokens > 0 AND ttft_ms IS NOT NULL AND dur_ms IS NOT NULL AND dur_ms > ttft_ms THEN completion_tokens ELSE 0 END),
             SUM(CASE WHEN completion_tokens > 0 AND ttft_ms IS NOT NULL AND dur_ms IS NOT NULL AND dur_ms > ttft_ms THEN (dur_ms - ttft_ms) / 1000.0 ELSE 0.0 END),
@@ -2762,7 +2592,7 @@ mod tests {
             bytes_out: 2048,
             active_wh,
             prompt_tokens_incomplete: false,
-            from_backfill: false,
+            provenance: RowProvenance::Live,
         }
     }
 
@@ -3370,38 +3200,41 @@ mod tests {
     }
 
     #[test]
-    fn legacy_anthropic_backfill_flags_incomplete_and_preserves_live_rows() {
+    fn legacy_anthropic_backfill_handles_live_backfill_and_migrated_unknown_provenance() {
         let dir = TempDir::new().unwrap();
         let log_path = dir.path().join("legacy.jsonl");
         let db_path = dir.path().join("stats.db");
 
-        // Pre-populate DB with:
-        // 1) A valid LIVE /v1/messages row ("anth-live", from_backfill=0) with exact prompt_tokens=1000
-        //    whose JSONL line omitted stats_prompt_tokens & cache_creation_tokens.
-        // 2) A stale v1-backfilled /v1/messages row ("anth-old", from_backfill=1) with wrong prompt_tokens=1000.
+        // Pre-populate DB with all 4 provenance / migration shapes:
+        // 1) "anth-live": provenance='live', exact prompt=1000, cached=0 -> must remain exact & complete
+        // 2) "anth-unk-null": provenance='unknown', prompt=NULL (Round-3 DB) -> must upgrade to 1500 incomplete
+        // 3) "anth-unk-v1": provenance='unknown', prompt=1000 (Round-1 DB) -> must upgrade to 1500 incomplete
+        // 4) "anth-unk-live": provenance='unknown', prompt=1500, active_wh=0.05 (Round-1 live) -> preserved complete
         {
             let conn = open_and_init_db(Some(&db_path)).unwrap();
             conn.execute(
-                "INSERT INTO requests (id, ts_start, ts_end, method, path, model, status, is_error, prompt_tokens, cached_tokens, completion_tokens, bytes_in, bytes_out, active_wh, prompt_tokens_incomplete, from_backfill)
-                 VALUES ('anth-live', 1794593800.0, 1794593802.0, 'POST', '/v1/messages', 'claude-x', 200, 0, 1000, 0, 20, 100, 200, 0.08, 0, 0)",
-                [],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO requests (id, ts_start, ts_end, method, path, model, status, is_error, prompt_tokens, cached_tokens, completion_tokens, bytes_in, bytes_out, active_wh, prompt_tokens_incomplete, from_backfill)
-                 VALUES ('anth-old', 1794593900.0, 1794593902.0, 'POST', '/v1/messages', 'claude-x', 200, 0, 1000, 500, 30, 100, 200, 0.12, 0, 1)",
+                "INSERT INTO requests (id, ts_start, ts_end, method, path, model, status, is_error, prompt_tokens, cached_tokens, completion_tokens, bytes_in, bytes_out, active_wh, prompt_tokens_incomplete, provenance)
+                 VALUES
+                   ('anth-live',     1794593800.0, 1794593802.0, 'POST', '/v1/messages', 'claude-x', 200, 0, 1000, 0,    20, 100, 200, 0.08, 0, 'live'),
+                   ('anth-unk-null', 1794593810.0, 1794593812.0, 'POST', '/v1/messages', 'claude-x', 200, 0, NULL, NULL, 25, 100, 200, NULL, 0, 'unknown'),
+                   ('anth-unk-v1',   1794593820.0, 1794593822.0, 'POST', '/v1/messages', 'claude-x', 200, 0, 1000, 500,  30, 100, 200, NULL, 0, 'unknown'),
+                   ('anth-unk-live', 1794593830.0, 1794593832.0, 'POST', '/v1/messages', 'claude-x', 200, 0, 1500, 500,  35, 100, 200, 0.05, 0, 'unknown')",
                 [],
             )
             .unwrap();
         }
 
-        // JSONL contains both rows without cache_creation_tokens or stats_prompt_tokens
+        // JSONL contains all 4 rows without cache_creation_tokens or stats_prompt_tokens
         std::fs::write(
             &log_path,
             concat!(
                 r#"{"id":"anth-live","ts_start":1794593800.0,"ts_end":1794593802.0,"model":"claude-x","status":200,"error":false,"bytes_in":100,"bytes_out":200,"path":"/v1/messages","key":"k1","prompt_tokens":1000,"cached_tokens":0,"completion_tokens":20}"#,
                 "\n",
-                r#"{"id":"anth-old","ts_start":1794593900.0,"ts_end":1794593902.0,"model":"claude-x","status":200,"error":false,"bytes_in":100,"bytes_out":200,"path":"/v1/messages","key":"k2","prompt_tokens":1000,"cached_tokens":500,"completion_tokens":30}"#,
+                r#"{"id":"anth-unk-null","ts_start":1794593810.0,"ts_end":1794593812.0,"model":"claude-x","status":200,"error":false,"bytes_in":100,"bytes_out":200,"path":"/v1/messages","key":"k2","prompt_tokens":1000,"cached_tokens":500,"completion_tokens":25}"#,
+                "\n",
+                r#"{"id":"anth-unk-v1","ts_start":1794593820.0,"ts_end":1794593822.0,"model":"claude-x","status":200,"error":false,"bytes_in":100,"bytes_out":200,"path":"/v1/messages","key":"k3","prompt_tokens":1000,"cached_tokens":500,"completion_tokens":30}"#,
+                "\n",
+                r#"{"id":"anth-unk-live","ts_start":1794593830.0,"ts_end":1794593832.0,"model":"claude-x","status":200,"error":false,"bytes_in":100,"bytes_out":200,"path":"/v1/messages","key":"k4","prompt_tokens":1000,"cached_tokens":500,"completion_tokens":35}"#,
                 "\n"
             ),
         )
@@ -3418,88 +3251,78 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
-                now: 1_795_000_000.0,
+                now: 1_794_595_000.0,
             })
             .unwrap();
-        assert_eq!(rep["summary"]["requests"], 2);
-        // anth-live stays exact (1000, complete); anth-old upgrades to 1500 lower bound (incomplete)
-        assert_eq!(rep["summary"]["prompt_tokens"], 2500);
-        assert_eq!(rep["summary"]["incomplete_prompt_requests"], 1);
+        assert_eq!(rep["summary"]["requests"], 4);
+        // 1000 + 1500 + 1500 + 1500 = 5500
+        assert_eq!(rep["summary"]["prompt_tokens"], 5500);
+        // Only anth-unk-null and anth-unk-v1 are incomplete (2); anth-live and anth-unk-live stay complete!
+        assert_eq!(rep["summary"]["incomplete_prompt_requests"], 2);
         assert_eq!(rep["summary"]["prompt_tokens_complete"], false);
-        // cache_hit_rate uses ONLY complete rows (anth-live: 0/1000 = 0.0), excluding anth-old!
-        assert!((rep["summary"]["cache_hit_rate"].as_f64().unwrap() - 0.0).abs() < 1e-6);
+        // Complete rows: anth-live (0 cached / 1000) + anth-unk-live (500 cached / 1500) -> 500/2500 = 0.2
+        assert_eq!(rep["summary"]["cached_tokens"], 500);
+        assert_eq!(rep["summary"]["uncached_tokens"], 2000);
+        assert_eq!(rep["summary"]["unknown_cache_tokens"], 3000);
+        assert!((rep["summary"]["cache_hit_rate"].as_f64().unwrap() - 0.2).abs() < 1e-6);
         assert!(
-            (rep["summary"]["attributed_active_wh"].as_f64().unwrap() - 0.20).abs() < 1e-6,
-            "re-backfill must preserve existing active_wh on both rows"
+            (rep["summary"]["attributed_active_wh"].as_f64().unwrap() - 0.13).abs() < 1e-6,
+            "re-backfill must preserve existing active_wh"
         );
+
+        // Verify time-series chart agrees 100% with summary on incomplete rows!
+        let series = rep["series"].as_array().unwrap();
+        let chart_cached: i64 = series.iter().map(|b| b["cached_tokens"].as_i64().unwrap_or(0)).sum();
+        let chart_uncached: i64 = series.iter().map(|b| b["uncached_tokens"].as_i64().unwrap_or(0)).sum();
+        let chart_unknown: i64 = series.iter().map(|b| b["unknown_cache_tokens"].as_i64().unwrap_or(0)).sum();
+        assert_eq!(chart_cached, 500, "chart must match summary cached_tokens");
+        assert_eq!(chart_uncached, 2000, "chart must match summary uncached_tokens");
+        assert_eq!(chart_unknown, 3000, "chart must classify incomplete rows as unknown_cache_tokens");
         store.shutdown();
     }
 
     #[test]
-    fn spool_replay_is_idempotent_when_replay_file_survives_after_commit() {
-        let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("stats.db");
-        let now = 1_800_000_000.0;
-        let m0 = (now as i64).div_euclid(60) * 60;
-
-        // Pre-initialize DB
-        {
-            let store = StatsStore::open(Some(&db_path), 0.15).unwrap();
-            store.shutdown();
-        }
-
-        // Write a .replaying spool file containing a 100 Wh power delta
-        let replaying = replaying_path_for(&spool_path_for(&db_path));
-        let rec = SpoolRecord::Power(PowerMinuteDelta {
-            minute_ts: m0,
-            node: "studio1".to_string(),
-            watts_ws: 360_000.0,
-            measured_s: 60.0,
-            active_wh: 100.0,
-            idle_wh: 0.0,
-            total_wh: 100.0,
-        });
-        let payload = format!("{}\n", serde_json::to_string(&rec).unwrap());
-        std::fs::write(&replaying, &payload).unwrap();
-
-        // First open applies the spool and removes .replaying
-        let store1 = StatsStore::open(Some(&db_path), 0.15).unwrap();
-        let rep1 = store1
-            .query_history_blocking(HistoryQuery {
-                window: StatsWindow::M5,
-                model: None,
-                model_missing: false,
-                swarm: None,
-                member: None,
-                member_missing: false,
-                session: None,
-                now: m0 as f64 + 65.0,
-            })
-            .unwrap();
-        assert!((rep1["summary"]["cluster_total_wh"].as_f64().unwrap() - 100.0).abs() < 1e-6);
-        store1.shutdown();
-
-        // Simulate crash/unlink failure: put the exact same .replaying file back on disk
-        std::fs::write(&replaying, &payload).unwrap();
-        let store2 = StatsStore::open(Some(&db_path), 0.15).unwrap();
-        let rep2 = store2
-            .query_history_blocking(HistoryQuery {
-                window: StatsWindow::M5,
-                model: None,
-                model_missing: false,
-                swarm: None,
-                member: None,
-                member_missing: false,
-                session: None,
-                now: m0 as f64 + 65.0,
-            })
-            .unwrap();
-        assert!(
-            (rep2["summary"]["cluster_total_wh"].as_f64().unwrap() - 100.0).abs() < 1e-6,
-            "replaying an already-committed spool file must NOT double-count power"
+    fn out_of_order_finish_after_power_tick_never_rolls_settlement_backwards() {
+        let store = StatsStore::open(None, 0.15).unwrap();
+        let t0 = 1_800_000_000.0;
+        store.record_power_tick(
+            t0,
+            &[NodePowerSample {
+                node: "studio1".to_string(),
+                watts: 360.0, // 0.1 Wh/s
+                active: false,
+            }],
         );
-        assert!(!replaying.exists(), "already-applied replay file must be cleaned up");
-        store2.shutdown();
+        store.begin_request("r1", vec!["studio1".to_string()], t0);
+        store.begin_request("r2", vec!["studio1".to_string()], t0);
+        // 1 Hz tick settles [t0, t0 + 1.0]: r1 = 0.05 Wh, r2 = 0.05 Wh
+        store.record_power_tick(
+            t0 + 1.0,
+            &[NodePowerSample {
+                node: "studio1".to_string(),
+                watts: 360.0,
+                active: true,
+            }],
+        );
+        // Delayed finish_request_energy with earlier ts_end (t0 + 0.8 < t0 + 1.0) must NOT roll last_attr_ts backwards
+        let wh1 = store.finish_request_energy("r1", t0 + 0.8).unwrap();
+        assert!((wh1 - 0.05).abs() < 1e-6, "got {wh1}");
+
+        // Next tick at t0 + 2.0 must settle exactly 1.0s (0.10 Wh) to r2, NOT 1.2s (0.12 Wh)!
+        store.record_power_tick(
+            t0 + 2.0,
+            &[NodePowerSample {
+                node: "studio1".to_string(),
+                watts: 360.0,
+                active: true,
+            }],
+        );
+        let wh2 = store.finish_request_energy("r2", t0 + 2.0).unwrap();
+        assert!(
+            (wh2 - 0.15).abs() < 1e-6,
+            "r2 must receive 0.05 + 0.10 = 0.15 Wh (never 0.17 Wh), got {wh2}"
+        );
+        store.shutdown();
     }
 
     #[test]
@@ -3547,71 +3370,88 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_lock_spills_pending_records_and_replays_on_reopen() {
+    fn outage_gap_counters_persist_across_restart_and_bounded_shutdown_returns_err() {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("stats.db");
         let now = 1_800_000_000.0;
 
-        let store1 = StatsStore::open(Some(&db_path), 0.15).unwrap();
-        // Hold an EXCLUSIVE lock on the SQLite DB so store1's flush + shutdown cannot write to DB
-        let locker = Connection::open(&db_path).unwrap();
-        locker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        // Part 1: locked DB during shutdown finishes promptly (bounded 100ms busy_timeout) and returns Err
+        {
+            let store1 = StatsStore::open(Some(&db_path), 0.15).unwrap();
+            let locker = Connection::open(&db_path).unwrap();
+            locker.execute_batch("BEGIN EXCLUSIVE;").unwrap();
 
-        store1.record_power_tick(
-            now - 2.0,
-            &[NodePowerSample {
-                node: "studio1".to_string(),
-                watts: 360.0,
-                active: true,
-            }],
-        );
-        store1.record_request(sample_row(
-            "spilled-1",
-            now - 1.0,
-            Some("ds4.1"),
-            Some("room-spill"),
-            Some("w1"),
-            Some("sess-spill"),
-            5_000,
-            Some(4_000),
-            100,
-            Some(0.05),
-        ));
+            for i in 0..10 {
+                store1.record_request(sample_row(
+                    &format!("locked-{i}"),
+                    now - 1.0,
+                    Some("ds4.1"),
+                    None,
+                    None,
+                    Some("sess-1"),
+                    1_000,
+                    Some(500),
+                    50,
+                    None,
+                ));
+            }
+            let t_start = std::time::Instant::now();
+            let res = store1.shutdown_checked();
+            assert!(res.is_err(), "shutdown_checked must return Err when DB is locked");
+            assert!(
+                t_start.elapsed() < Duration::from_secs(6),
+                "shutdown must remain bounded and not multiply 5s busy_timeout across batches"
+            );
+            locker.execute_batch("ROLLBACK;").unwrap();
+        }
 
-        // Shut down while DB is locked: worker retries, fails, and spills to stats.db.spool.jsonl
-        store1.shutdown();
-        assert!(
-            spool_path_for(&db_path).exists(),
-            "spool file must be written when shutdown flush fails"
-        );
+        // Part 2: simulate an outage while running, then recover with only a read query -> gap persists in meta across restart
+        {
+            let store2 = StatsStore::open(Some(&db_path), 0.15).unwrap();
+            // Simulate a dropped request recorded during an outage
+            store2.telemetry.record_dropped_requests(3, "simulated disk full");
+            store2.telemetry.record_dropped_power(2, "simulated disk full");
 
-        // Release DB lock and open a new StatsStore -> must replay spool automatically
-        locker.execute_batch("ROLLBACK;").unwrap();
-        drop(locker);
+            // Opportunistic gap persistence on read query (even with zero new writes)
+            let rep2 = store2
+                .query_history_blocking(HistoryQuery {
+                    window: StatsWindow::M5,
+                    model: None,
+                    model_missing: false,
+                    swarm: None,
+                    member: None,
+                    member_missing: false,
+                    session: None,
+                    now,
+                })
+                .unwrap();
+            assert_eq!(rep2["coverage"]["persistence_complete"], false);
+            assert_eq!(rep2["coverage"]["gap_requests"], 3);
+            assert_eq!(rep2["coverage"]["gap_power_deltas"], 2);
+            assert!(rep2["coverage"]["last_gap_ts"].as_f64().is_some());
+            store2.shutdown_checked().unwrap();
+        }
 
-        let store2 = StatsStore::open(Some(&db_path), 0.15).unwrap();
-        let rep = store2
-            .query_history_blocking(HistoryQuery {
-                window: StatsWindow::M5,
-                model: None,
-                model_missing: false,
-                swarm: None,
-                member: None,
-                member_missing: false,
-                session: None,
-                now,
-            })
-            .unwrap();
-        assert_eq!(rep["summary"]["requests"], 1, "spilled request must be recovered on reopen");
-        assert_eq!(rep["summary"]["prompt_tokens"], 5_000);
-        assert!(
-            rep["summary"]["cluster_total_wh"].as_f64().unwrap() > 0.0,
-            "spilled power bucket must be recovered on reopen"
-        );
-        assert!(
-            !spool_path_for(&db_path).exists(),
-            "spool file must be removed after successful replay"
-        );
-        store2.shutdown();
+        // Part 3: Reopen a fresh StatsStore -> persisted meta gap counters survive restart!
+        {
+            let store3 = StatsStore::open(Some(&db_path), 0.15).unwrap();
+            let rep3 = store3
+                .query_history_blocking(HistoryQuery {
+                    window: StatsWindow::M5,
+                    model: None,
+                    model_missing: false,
+                    swarm: None,
+                    member: None,
+                    member_missing: false,
+                    session: None,
+                    now,
+                })
+                .unwrap();
+            assert_eq!(rep3["coverage"]["persistence_complete"], false);
+            assert_eq!(rep3["coverage"]["gap_requests"], 3);
+            assert_eq!(rep3["coverage"]["gap_power_deltas"], 2);
+            assert!(rep3["coverage"]["last_gap_ts"].as_f64().is_some());
+            store3.shutdown_checked().unwrap();
+        }
     }
 }

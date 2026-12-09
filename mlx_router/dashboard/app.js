@@ -3613,8 +3613,15 @@
       if (numOr(sum.incomplete_prompt_requests, 0) > 0) {
         parts.push(fmtInt(sum.incomplete_prompt_requests) + " legacy /v1/messages (prompt lower bound)");
       }
-      if (numOr(cov.dropped_writes, 0) > 0) {
-        parts.push(fmtInt(cov.dropped_writes) + " writes dropped (disk/DB error)");
+      if (cov.persistence_complete === false) {
+        const gapReqs = numOr(cov.gap_requests, 0);
+        const gapPwr = numOr(cov.gap_power_deltas, 0);
+        const gapBits = [];
+        if (gapReqs > 0) gapBits.push(fmtInt(gapReqs) + " reqs");
+        if (gapPwr > 0) gapBits.push(fmtInt(gapPwr) + " power ticks");
+        const detail = gapBits.length ? gapBits.join(", ") + " dropped" : "write error";
+        const errHint = cov.last_write_error ? " (" + String(cov.last_write_error) + ")" : "";
+        parts.push("storage degraded: " + detail + errHint);
       }
       covEl.textContent = parts.join(" · ");
     }

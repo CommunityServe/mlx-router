@@ -1221,7 +1221,21 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
         disp.save_state();
     }
     if let Some(st) = stats_store {
-        let _ = tokio::task::spawn_blocking(move || st.shutdown()).await;
+        match tokio::task::spawn_blocking(move || st.shutdown_checked()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                emit_structured_log(&json!({
+                    "event": "stats_db_shutdown_error",
+                    "error": err,
+                }));
+            }
+            Err(err) => {
+                emit_structured_log(&json!({
+                    "event": "stats_db_shutdown_error",
+                    "error": format!("join error: {err}"),
+                }));
+            }
+        }
     }
     if let Some(store) = sticky_store {
         let _ = tokio::task::spawn_blocking(move || store.stop()).await;
