@@ -1221,18 +1221,27 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
         disp.save_state();
     }
     if let Some(st) = stats_store {
+        let st_ref = Arc::clone(&st);
         match tokio::task::spawn_blocking(move || st.shutdown_checked()).await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
+                let (gap_reqs, gap_pwr, write_errs) = st_ref.gap_snapshot();
                 emit_structured_log(&json!({
                     "event": "stats_db_shutdown_error",
                     "error": err,
+                    "unpersisted_gap_requests": gap_reqs,
+                    "unpersisted_gap_power_deltas": gap_pwr,
+                    "write_errors": write_errs,
                 }));
             }
             Err(err) => {
+                let (gap_reqs, gap_pwr, write_errs) = st_ref.gap_snapshot();
                 emit_structured_log(&json!({
                     "event": "stats_db_shutdown_error",
                     "error": format!("join error: {err}"),
+                    "unpersisted_gap_requests": gap_reqs,
+                    "unpersisted_gap_power_deltas": gap_pwr,
+                    "write_errors": write_errs,
                 }));
             }
         }

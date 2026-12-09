@@ -2194,7 +2194,7 @@ async fn handle_request_with_stream(
             fn drop(&mut self) {
                 if self.armed {
                     if let Some(ref st) = self.store {
-                        st.update_request_nodes(&self.rid, Vec::new(), unix_now_s());
+                        st.discard_request_attempt(&self.rid);
                     }
                 }
             }
@@ -2209,7 +2209,7 @@ async fn handle_request_with_stream(
             if nodes.is_empty() && !backend.box_name.is_empty() {
                 nodes.push(backend.box_name.clone());
             }
-            st.update_request_nodes(&rid, nodes, unix_now_s());
+            st.attach_request_nodes(&rid, nodes, unix_now_s());
             stats_nodes_guard.armed = true;
         }
 

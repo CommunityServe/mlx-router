@@ -251,6 +251,12 @@ impl UsageTail {
                         .and_then(|m| m.get("model"))
                         .and_then(Value::as_str)
                 })
+                .or_else(|| {
+                    obj.get("response")
+                        .and_then(Value::as_object)
+                        .and_then(|r| r.get("model"))
+                        .and_then(Value::as_str)
+                })
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             if let Some(m) = mdl {
@@ -1253,5 +1259,14 @@ mod tests {
         assert_eq!(pt, Some(1100), "Anthropic total input = 100 + 800 + 200");
         assert_eq!(ct, Some(800));
         assert_eq!(ctok, Some(45));
+    }
+
+    #[test]
+    fn streamed_openai_responses_extracts_response_model() {
+        let mut tail = UsageTail::new(true);
+        tail.feed(
+            b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-test-1\",\"usage\":{\"input_tokens\":50}}}\n\n",
+        );
+        assert_eq!(tail.response_model().as_deref(), Some("gpt-test-1"));
     }
 }
