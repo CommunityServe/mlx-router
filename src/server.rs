@@ -38,6 +38,7 @@ use crate::proxy::{serve_listener, FeedApi, ProxyState};
 use crate::router::sticky::StickyStore;
 use crate::router::{Router, ACTIVE_S};
 use crate::sampler::BackendSampler;
+use crate::stats::StatsStore;
 use crate::types::{
     unix_now_s, AppConfig, BackendSpec, ClusterApi, DisplayApi, NoopCluster, PeerFetchResult,
     PromptCredit, SamplerApi, TransportMode,
@@ -294,6 +295,11 @@ impl MoverHost for ClusterMoverHost {
                     .unwrap_or(false);
                 let drained = is_drained(&self.layout_dir, &spec.name);
                 let admits = !self.switcher_enabled || self.switcher.admits(&spec.name);
+                let tp_width = if self.switcher_enabled {
+                    self.switcher.serving_width(&spec.name)
+                } else {
+                    1
+                };
                 let active_sessions = meta_map
                     .values()
                     .filter(|m| m.group == spec.name && now - m.last <= ACTIVE_S)
@@ -303,6 +309,7 @@ impl MoverHost for ClusterMoverHost {
                     down,
                     drained,
                     admits,
+                    tp_width,
                     inflight,
                     routed,
                     active_sessions,
@@ -822,6 +829,14 @@ impl ClusterApi for WiredCluster {
         !self.switcher_enabled || self.switcher.admits(backend_name)
     }
 
+    fn serving_width(&self, backend_name: &str) -> u32 {
+        if self.switcher_enabled {
+            self.switcher.serving_width(backend_name)
+        } else {
+            1
+        }
+    }
+
     fn barred_backends(
         &self,
         home: Option<&str>,
@@ -1003,6 +1018,23 @@ impl ClusterApi for WiredCluster {
             .set_manual_mode(mode)
             .map_err(|err| (400, err))
     }
+
+    fn serving_nodes(&self, backend_name: &str) -> Vec<String> {
+        let members = if self.switcher_enabled {
+            self.switcher.serving_members(backend_name)
+        } else {
+            vec![backend_name.to_string()]
+        };
+        let mut boxes = Vec::with_capacity(members.len());
+        for m in members {
+            if let Some(spec) = self.router.backend_by_name(&m) {
+                if !spec.box_name.is_empty() {
+                    boxes.push(spec.box_name);
+                }
+            }
+        }
+        boxes
+    }
 }
 
 async fn wait_for_shutdown_signal() {
@@ -1079,6 +1111,32 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
         None
     };
 
+    let stats_store: Option<Arc<StatsStore>> = if cfg.stats.enabled {
+        let resolved_db: Option<PathBuf> = cfg.stats.db_path.as_deref().map(expand_tilde);
+        match StatsStore::open(resolved_db.as_deref(), cfg.stats.electricity_usd_per_kwh) {
+            Ok(store) => {
+                if let Some(raw_log) = cfg.request_log.path.as_deref() {
+                    let expanded = expand_tilde(raw_log);
+                    store.schedule_backfill(&expanded);
+                }
+                if let Some(ref disp) = display {
+                    disp.set_stats_store(Arc::clone(&store));
+                }
+                Some(store)
+            }
+            Err(err) => {
+                emit_structured_log(&json!({
+                    "event": "stats_db_open_failed",
+                    "path": resolved_db.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    "error": err,
+                }));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let wired_cluster: Option<Arc<WiredCluster>> = if cfg.cluster.enabled {
         Some(WiredCluster::new(
             &cfg,
@@ -1129,6 +1187,9 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
     if let Some(ref disp) = display {
         state = state.with_display(Arc::clone(disp) as Arc<dyn DisplayApi>);
     }
+    if let Some(ref st) = stats_store {
+        state = state.with_stats_store(Arc::clone(st));
+    }
     let state = Arc::new(state);
 
     println!(
@@ -1172,6 +1233,32 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
 
     if let Some(disp) = display {
         disp.save_state();
+    }
+    if let Some(st) = stats_store {
+        let st_ref = Arc::clone(&st);
+        match tokio::task::spawn_blocking(move || st.shutdown_checked()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                let (gap_reqs, gap_pwr, write_errs) = st_ref.gap_snapshot();
+                emit_structured_log(&json!({
+                    "event": "stats_db_shutdown_error",
+                    "error": err,
+                    "unpersisted_gap_requests": gap_reqs,
+                    "unpersisted_gap_power_deltas": gap_pwr,
+                    "write_errors": write_errs,
+                }));
+            }
+            Err(err) => {
+                let (gap_reqs, gap_pwr, write_errs) = st_ref.gap_snapshot();
+                emit_structured_log(&json!({
+                    "event": "stats_db_shutdown_error",
+                    "error": format!("join error: {err}"),
+                    "unpersisted_gap_requests": gap_reqs,
+                    "unpersisted_gap_power_deltas": gap_pwr,
+                    "write_errors": write_errs,
+                }));
+            }
+        }
     }
     if let Some(store) = sticky_store {
         let _ = tokio::task::spawn_blocking(move || store.stop()).await;
@@ -1295,6 +1382,11 @@ mod tests {
                     stall_s: 10.0,
                     prefill_stall_s: 20.0,
                 },
+            },
+            stats: crate::types::StatsConfig {
+                enabled: false,
+                db_path: None,
+                electricity_usd_per_kwh: 0.15,
             },
         }
     }

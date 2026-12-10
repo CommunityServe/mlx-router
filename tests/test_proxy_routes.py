@@ -143,6 +143,7 @@ class ProxyRouteTests(unittest.TestCase):
             "/": ("GET",),
             "/health": ("GET",),
             "/stats.json": ("GET",),
+            "/stats/history.json": ("GET",),
             "/requests.json": ("GET",),
             "/backends.json": ("GET",),
             "/metrics.json": ("GET",),
@@ -250,6 +251,17 @@ class ProxyRouteTests(unittest.TestCase):
                         headers={"X-Api-Key": "ingest-secret"},
                     )
                     self.assertEqual(st, 404, (method, path))
+
+                # /stats/history.json: 405 on POST, 401 for unauth remote GET, 503 on loopback
+                st, hdrs, _ = http_req(port, "POST", "/stats/history.json", body={})
+                self.assertEqual(st, 405)
+                self.assertEqual(hdrs.get("allow"), "GET")
+                client_ip[0] = "10.0.0.5"
+                st, _, _ = http_req(port, "GET", "/stats/history.json")
+                self.assertEqual(st, 401)
+                client_ip[0] = "127.0.0.1"
+                st, _, _ = http_req(port, "GET", "/stats/history.json")
+                self.assertEqual(st, 503)
 
                 # /cluster/mode: 405 on GET, 401 for unauth remote POST, 404 on loopback without keep-alive desync
                 st, hdrs, _ = http_req(port, "GET", "/cluster/mode")

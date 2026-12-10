@@ -21,6 +21,7 @@ hyper-util = { version = "0.1", features = ["tokio", "http1"] }
 indexmap = { version = "2", features = ["serde"] }
 jiff = "0.2"
 miniz_oxide = "0.8"
+rusqlite = { version = "0.32", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 rustls-pki-types = "1"

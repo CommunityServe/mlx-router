@@ -172,9 +172,30 @@ pub struct BackendMoverSnapshot {
     pub down: bool,
     pub drained: bool,
     pub admits: bool,
+    pub tp_width: u32,
     pub inflight: usize,
     pub routed: u64,
     pub active_sessions: usize,
+}
+
+fn is_width_promotion(
+    src: &BackendMoverSnapshot,
+    dst: &BackendMoverSnapshot,
+    dst_reserved_by_self: usize,
+) -> bool {
+    dst.tp_width > src.tp_width
+        && src.active_sessions >= 1
+        && dst.active_sessions == 0
+        && dst.inflight.saturating_sub(dst_reserved_by_self) == 0
+}
+
+fn should_rebalance_pair(
+    src: &BackendMoverSnapshot,
+    dst: &BackendMoverSnapshot,
+    dst_reserved_by_self: usize,
+) -> bool {
+    src.active_sessions >= dst.active_sessions + 2
+        || is_width_promotion(src, dst, dst_reserved_by_self)
 }
 
 /// Result returned by `Mover::preimport`.
@@ -581,8 +602,8 @@ impl Mover {
         let Some(target) = self.best_rebalance_target(
             state,
             &snapshots,
-            &home_name,
-            home.active_sessions,
+            home,
+            None,
             now,
         ) else {
             return false;
@@ -602,18 +623,19 @@ impl Mover {
         &self,
         state: &MoverState,
         snapshots: &'a [BackendMoverSnapshot],
-        src_name: &str,
-        src_active: usize,
+        src: &BackendMoverSnapshot,
+        reserved_dst: Option<&str>,
         now: Instant,
     ) -> Option<&'a BackendMoverSnapshot> {
-        Self::ranked_targets(snapshots, src_name, &HashSet::new())
+        Self::ranked_targets(snapshots, &src.spec.name, &HashSet::new())
             .into_iter()
             .find(|b| {
+                let reserved = usize::from(reserved_dst == Some(b.spec.name.as_str()));
                 self.host.transfer_open(&b.spec.name)
-                    && src_active >= b.active_sessions + 2
+                    && should_rebalance_pair(src, b, reserved)
                     && state
                         .pair_block
-                        .get(&(src_name.to_string(), b.spec.name.clone()))
+                        .get(&(src.spec.name.clone(), b.spec.name.clone()))
                         .is_none_or(|&exp| exp <= now)
             })
     }
@@ -633,7 +655,14 @@ impl Mover {
                     && !tried.contains(&b.spec.name)
             })
             .collect();
-        cands.sort_by_key(|b| (b.active_sessions, b.inflight, b.routed));
+        cands.sort_by_key(|b| {
+            (
+                b.active_sessions,
+                b.inflight,
+                std::cmp::Reverse(b.tp_width.max(1)),
+                b.routed,
+            )
+        });
         cands
     }
 
@@ -732,13 +761,28 @@ impl Mover {
         let mut woke = false;
         let candidates: Vec<(String, usize, Vec<String>)> = eligible
             .iter()
-            .filter(|src| src.active_sessions >= min_active + 2)
-            .map(|src| {
-                let budget = (src.active_sessions - min_active) / 2;
+            .filter_map(|src| {
+                let load_budget = if src.active_sessions >= min_active + 2 {
+                    (src.active_sessions - min_active) / 2
+                } else {
+                    0
+                };
+                let promo_budget = if eligible
+                    .iter()
+                    .any(|dst| dst.spec.name != src.spec.name && is_width_promotion(src, dst, 0))
+                {
+                    1
+                } else {
+                    0
+                };
+                let budget = load_budget.max(promo_budget);
+                if budget == 0 {
+                    return None;
+                }
                 let keys = self
                     .host
                     .active_session_keys(&src.spec.name, self.tuning.evac_active_s);
-                (src.spec.name.clone(), budget, keys)
+                Some((src.spec.name.clone(), budget, keys))
             })
             .collect();
         if candidates.is_empty() {
@@ -927,7 +971,9 @@ impl Mover {
         if mv.kind != MoveKind::Rebalance {
             return None;
         }
-        if src_snap.active_sessions < dst_snap.active_sessions + 2 {
+        let dst_reserved_by_self =
+            usize::from(mv.dst.as_deref() == Some(dst_snap.spec.name.as_str()));
+        if !should_rebalance_pair(src_snap, dst_snap, dst_reserved_by_self) {
             return Some("balanced");
         }
         if state
@@ -1129,8 +1175,8 @@ impl Mover {
                                     self.best_rebalance_target(
                                         &state,
                                         &snapshots,
-                                        &mv.src,
-                                        src_snap.active_sessions,
+                                        src_snap,
+                                        mv.dst.as_deref(),
                                         now,
                                     )
                                 })
@@ -1472,6 +1518,7 @@ mod tests {
                     down: false,
                     drained: false,
                     admits: true,
+                    tp_width: 1,
                     inflight: 0,
                     routed: 0,
                     active_sessions: 0,
@@ -2129,5 +2176,52 @@ mod tests {
         assert!(mover.consider_key("k2"));
         assert!(mover.process_next().await);
         assert_eq!(host.table_home("k2").as_deref(), Some("S3"), "rebalance must skip pair-blocked S2 and transfer to S3");
+    }
+
+    #[tokio::test]
+    async fn scan_rebalance_promotes_tp1_session_to_idle_tp2_leader_without_oscillating() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("fetch.on"), "").unwrap();
+        let host = Arc::new(MockHost::new(dir.path().to_path_buf(), &["S2", "S3"]));
+        {
+            let mut snaps = host.backends.lock().unwrap();
+            snaps[0].tp_width = 1; // S2 (TP1)
+            snaps[0].active_sessions = 1;
+            snaps[1].tp_width = 2; // S3 (TP2 leader)
+            snaps[1].active_sessions = 0;
+        }
+        host.table.lock().unwrap().insert("k1".into(), "S2".into());
+        host.sids.lock().unwrap().insert("k1".into(), "sid-1".into());
+        host.active_keys
+            .lock()
+            .unwrap()
+            .insert("k1".into(), (100.0, "S2".into()));
+
+        let exec = Arc::new(ScriptedExecutor::new(|_k, _src, _dst| ok_res()));
+        let mover = Arc::new(Mover::new(
+            MoverConfig {
+                enabled: true,
+                interval_s: 0.1,
+                max_concurrent: 1,
+            },
+            Arc::clone(&host) as Arc<dyn MoverHost>,
+            Arc::clone(&exec) as Arc<dyn MoveTransferExecutor>,
+        ));
+
+        mover.scan_rebalance();
+        assert!(mover.process_next().await);
+        assert_eq!(
+            host.table_home("k1").as_deref(),
+            Some("S3"),
+            "idle TP1 session must promote onto idle TP2 leader S3"
+        );
+
+        // Now S3 holds the lone session and S2 is idle -> must never demote back to S2.
+        mover.scan_rebalance();
+        assert!(
+            !mover.process_next().await,
+            "TP2 session must not oscillate back to idle TP1 backend"
+        );
+        assert_eq!(host.table_home("k1").as_deref(), Some("S3"));
     }
 }

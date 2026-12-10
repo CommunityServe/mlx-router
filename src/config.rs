@@ -12,7 +12,7 @@ use crate::display::ha_dim::{build_template, parse_ws_url, DEFAULT_STALE_S};
 use crate::types::{
     AppConfig, BackendConfig, BackendSpec, ClusterConfig, DisplayConfig, FeedConfig, HaDimConfig,
     MirrorConfig, MoverConfig, PeerFetchConfig, RdmaLinkConfig, RequestLogConfig, SamplerConfig,
-    StickyConfig, SwitchGroupConfig, SwitcherConfig, TransportMode, WatchdogConfig,
+    StatsConfig, StickyConfig, SwitchGroupConfig, SwitcherConfig, TransportMode, WatchdogConfig,
 };
 use crate::util::{expand_tilde, parse_listen, read_secret_file};
 
@@ -32,6 +32,7 @@ const TOP_KEYS: &[&str] = &[
     "sampler",
     "display",
     "cluster",
+    "stats",
 ];
 
 const BACKEND_KEYS: &[&str] = &[
@@ -45,6 +46,7 @@ const BACKEND_KEYS: &[&str] = &[
 ];
 const STICKY_KEYS: &[&str] = &["table_size", "file"];
 const REQUEST_LOG_KEYS: &[&str] = &["path", "max_mb"];
+const STATS_KEYS: &[&str] = &["enabled", "db_path", "electricity_usd_per_kwh"];
 const FEED_KEYS: &[&str] = &["size", "prompt_tail_chars"];
 const SAMPLER_KEYS: &[&str] = &["interval_s", "history"];
 const DISPLAY_KEYS: &[&str] = &[
@@ -138,7 +140,7 @@ pub struct CliArgs {
 }
 
 impl CliArgs {
-    const USAGE: &'static str = "Usage: mlx-router [-c|--config PATH] [--check] [--version] [-h|--help]";
+    const USAGE: &'static str = "Usage: mlx-router [-c|--config PATH] [--check] [--version] [-h|--help]\n       mlx-router agent --router URL [--name NODE] [--key-file PATH] [--metrics URL|none] [--interval S] [--once] [--dry-run]";
 
     /// Parse CLI arguments from `std::env::args_os()`, exiting with code 0 on `--help`
     /// or code 2 on invalid arguments.
@@ -203,8 +205,8 @@ pub fn default_config() -> AppConfig {
     let default_backends = vec![BackendConfig {
         name: "S1".to_string(),
         url: "http://127.0.0.1:11311".to_string(),
-        box_name: "studio1".to_string(),
-        mem_total_gb: Some(256.0),
+        box_name: String::new(),
+        mem_total_gb: None,
         chip: None,
         cpu_cores: None,
         gpu_cores: None,
@@ -355,6 +357,7 @@ pub fn default_config() -> AppConfig {
                 prefill_stall_s: 300.0,
             },
         },
+        stats: StatsConfig::default(),
     }
 }
 
@@ -641,6 +644,21 @@ pub fn validate_config_value(raw: &Value) -> Result<AppConfig, ConfigError> {
         }
         if let Some(mb) = obj.get("max_mb") {
             cfg.request_log.max_mb = require_positive_f64(mb, "request_log.max_mb")?;
+        }
+    }
+
+    if let Some(v) = root.get("stats") {
+        let obj = require_object(v, "stats")?;
+        reject_unknown_keys(obj, STATS_KEYS, "stats")?;
+        if let Some(en) = obj.get("enabled") {
+            cfg.stats.enabled = require_bool(en, "stats.enabled")?;
+        }
+        if let Some(p) = obj.get("db_path") {
+            cfg.stats.db_path = require_optional_nonempty_str(p, "stats.db_path")?;
+        }
+        if let Some(rate) = obj.get("electricity_usd_per_kwh") {
+            cfg.stats.electricity_usd_per_kwh =
+                require_non_negative_f64(rate, "stats.electricity_usd_per_kwh")?;
         }
     }
 
@@ -1457,8 +1475,8 @@ mod tests {
         assert_eq!(cfg.backends.len(), 1);
         assert_eq!(cfg.backends[0].name, "S1");
         assert_eq!(cfg.backends[0].url, "http://127.0.0.1:11311");
-        assert_eq!(cfg.backends[0].box_name, "studio1");
-        assert_eq!(cfg.backends[0].mem_total_gb, Some(256.0));
+        assert_eq!(cfg.backends[0].box_name, "");
+        assert_eq!(cfg.backends[0].mem_total_gb, None);
         assert_eq!(cfg.sticky.table_size, 4096);
         assert_eq!(cfg.sticky.file, None);
         assert_eq!(cfg.request_log.path, None);
@@ -1479,10 +1497,7 @@ mod tests {
         assert_eq!(cfg.cluster.layout_dir, "~/bench/layout");
         assert_eq!(cfg.cluster.internal_key_file, None);
         assert_eq!(cfg.cluster.cache_transfer_key_file, None);
-        assert_eq!(
-            cfg.cluster.members.get("S1"),
-            Some(&vec!["studio1".to_string()])
-        );
+        assert!(cfg.cluster.members.is_empty());
         assert_eq!(cfg.cluster.rdma_links.len(), 6);
         assert_eq!(cfg.cluster.window_ports, vec![11321, 11322, 11323, 11324]);
         assert!(cfg.cluster.peer_fetch.enabled);
@@ -1518,22 +1533,24 @@ mod tests {
     #[test]
     fn test_load_example_router_json() {
         let cfg = load_config(&repo_example_config_path()).unwrap();
-        assert_eq!(cfg.title, "Studio cluster");
+        assert_eq!(cfg.title, "MLX Cluster");
         assert_eq!(cfg.backends.len(), 2);
-        assert_eq!(cfg.backends[0].name, "S1");
-        assert_eq!(cfg.backends[0].box_name, "studio1");
-        assert_eq!(cfg.backends[1].name, "S2");
-        assert_eq!(cfg.backends[1].box_name, "studio2");
+        assert_eq!(cfg.backends[0].name, "N1");
+        assert_eq!(cfg.backends[0].box_name, "node1");
+        assert_eq!(cfg.backends[0].mem_total_gb, None);
+        assert_eq!(cfg.backends[0].chip, None);
+        assert_eq!(cfg.backends[1].name, "N2");
+        assert_eq!(cfg.backends[1].box_name, "node2");
         assert!(cfg.display.enabled);
         assert_eq!(cfg.display.dim.as_deref(), Some("20:00-07:30@0.25"));
         assert_eq!(cfg.display.tz, "America/New_York");
         assert_eq!(
-            cfg.cluster.members.get("S1"),
-            Some(&vec!["studio1".to_string()])
+            cfg.cluster.members.get("N1"),
+            Some(&vec!["node1".to_string()])
         );
         assert_eq!(
-            cfg.cluster.members.get("S2"),
-            Some(&vec!["studio2".to_string()])
+            cfg.cluster.members.get("N2"),
+            Some(&vec!["node2".to_string()])
         );
     }
 

@@ -135,7 +135,7 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(DEFAULTS["probe_ttl_s"], 3)
         self.assertEqual(
             DEFAULTS["backends"],
-            [{"name": "S1", "url": "http://127.0.0.1:11311", "box": "studio1", "mem_total_gb": 256}],
+            [{"name": "S1", "url": "http://127.0.0.1:11311", "box": "", "mem_total_gb": None}],
         )
         self.assertEqual(DEFAULTS["sticky"], {"table_size": 4096, "file": None})
         self.assertEqual(DEFAULTS["request_log"], {"path": None, "max_mb": 256})
@@ -179,7 +179,7 @@ class TestConfig(unittest.TestCase):
 
     def test_load_example_config(self):
         cfg = load_config(EXAMPLE_CONFIG)
-        self.assertEqual(cfg["title"], "Studio cluster")
+        self.assertEqual(cfg["title"], "MLX Cluster")
         self.assertEqual(len(cfg["backends"]), 2)
         self.assertTrue(cfg["display"]["enabled"])
         self.assertEqual(cfg["display"]["dim"], "20:00-07:30@0.25")

@@ -56,7 +56,17 @@ impl RouterProc {
             .map(|(name, at)| json!({"name": name, "url": format!("http://{at}"), "box": name}))
             .collect();
         let cfg = dir.path().join("router.json");
-        std::fs::write(&cfg, json!({"listen": addr.to_string(), "backends": specs}).to_string()).unwrap();
+        let stats_db = dir.path().join("stats.db");
+        std::fs::write(
+            &cfg,
+            json!({
+                "listen": addr.to_string(),
+                "backends": specs,
+                "stats": {"db_path": stats_db.to_string_lossy()},
+            })
+            .to_string(),
+        )
+        .unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_mlx-router"))
             .arg("-c")
             .arg(&cfg)

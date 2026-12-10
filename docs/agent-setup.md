@@ -3,7 +3,7 @@
 This guide covers three workflows for working with `mlx-router` and agents:
 
 1. **Connecting AI coding agents & LLM SDKs** (Claude Code, OpenAI SDK, Anthropic SDK, `curl`) to get sticky KV prefix-cache hits across multi-turn agent loops.
-2. **Setting up `pixostat` node telemetry agents (`board/agent.py`)** on each Mac Studio so the 128×64 display shows live GPU, memory, temperature, power (watts), CPU, and tensor-parallel worker state.
+2. **Running the built-in node telemetry agent (`mlx-router agent`)** on each machine so the dashboard and 128×64 display show live GPU %, CPU %, memory %, GPU temperature, whole-board power (watts), hardware specs (`chip`, `cpu_cores`, `gpu_cores`, `mem_total_gb`), Latch leases, and tensor-parallel worker state.
 3. **Automated / AI-agent setup runbook** — a deterministic, copy-pasteable checklist an agent or operator can run to install, configure, launch, and verify `mlx-router` end-to-end.
 
 ---
@@ -65,13 +65,14 @@ curl -s -H "X-Api-Key: $(cat ~/.mlx-router/api_key)" \
 
 ---
 
-## 2. `pixostat` Node Telemetry Agents (`board/agent.py`)
+## 2. Node Telemetry Agent (`mlx-router agent`)
 
-Without node agents, `mlx-router`'s display renders GPU %, memory %, and live decode/prefill tok/s from its own `/metrics.json` sampler. Adding `pixoticker`'s `board/agent.py` (`pixostat`) on each Mac Studio upgrades the display with:
+Without node agents, `mlx-router` renders GPU %, memory usage, and live decode/prefill tok/s from `/metrics.json` and `/props`. Running the built-in **`mlx-router agent`** subcommand on each host (same compiled binary, zero Python or extra repos required) upgrades the dashboard and display with:
 
-- **Live machine telemetry**: whole-machine power (`watts` via IOKit/SMC `PD0R`), CPU busy % (`host_statistics`), and GPU temperature (`temp` via `~/.local/bin/latch sensors`, optional).
-- **Tensor-parallel (TP) worker mirroring**: TP workers do not run an HTTP server; `agent.py` detects `mlx-serve worker` processes, sets `worker: true` and `follows: studio<N>`, and `mlx-router` mirrors rank 0's token rates onto each worker without double-counting cluster totals.
-- **No sudo required** for metrics collection; pure Python 3.9 standard library (runs on stock macOS `/usr/bin/python3`).
+- **Live machine telemetry**: whole-machine power (`watts` via AppleSMC `PD0R` on Mac Studio / `PSTR` on MacBook Pro, or `nvidia-smi` on Linux), GPU temperature (AppleSMC `Tg*` sensors with `latch sensors` fallback, or Linux thermal/NVIDIA), CPU busy % (`host_statistics` / `/proc/stat`), GPU utilization %, and Activity-Monitor-matched unified memory %.
+- **Automatic hardware specs**: reports `chip`, `cpu_cores`, `gpu_cores`, and `mem_total_gb` on every heartbeat for heterogeneous clusters (M3/M4/M5 Base/Pro/Max/Ultra + Linux).
+- **Tensor-parallel (TP) worker mirroring & Latch leases**: detects `mlx-serve worker` processes and optional `latch view --json` leases without double-counting cluster totals.
+- **No sudo required**; single native binary with ~2 MB RSS.
 
 ### Step 1: Enable display & ingest key on the router
 
@@ -82,12 +83,12 @@ openssl rand -hex 24 > ~/.pxt_ingest_key
 chmod 600 ~/.pxt_ingest_key
 ```
 
-Ensure `router.json` enables the display, lists your Studio box names in panel order (up to 4 shown), and points `ingest_key_file` at that file:
+Ensure `router.json` enables the display, lists your node names in panel order (up to 4 shown on the LED display), and points `ingest_key_file` at that file:
 
 ```json
 "display": {
   "enabled": true,
-  "nodes": ["studio1", "studio2", "studio3", "studio4"],
+  "nodes": ["node1", "node2", "node3", "node4"],
   "layout": "auto",
   "rotate_s": 15,
   "ttl_s": 10,
@@ -101,51 +102,52 @@ Ensure `router.json` enables the display, lists your Studio box names in panel o
 > [!IMPORTANT]
 > `POST /ingest` and `POST /layout` require `X-Api-Key` to match `display.ingest_key_file` even from `127.0.0.1`. If `ingest_key_file` is `null` or unreadable, `mlx-router` refuses all ingest/layout requests with `401`.
 
-### Step 2: Copy the agent and ingest key to each Studio
+### Step 2: Copy `mlx-router` and the ingest key to each node
 
-Copy `board/agent.py` from [pixoticker](https://github.com/STRML/pixoticker) and the same `~/.pxt_ingest_key` to every Mac in `display.nodes`:
+Copy the `mlx-router` binary and the same `~/.pxt_ingest_key` to every host in `display.nodes` (and lock permissions with `chmod 600 ~/.pxt_ingest_key`).
 
-```bash
-# On each Studio (example target: ~/opt/pixoticker/agent.py)
-mkdir -p ~/opt/pixoticker ~/.mlx-serve/logs
-# Copy agent.py and ~/.pxt_ingest_key, then lock permissions:
-chmod 600 ~/.pxt_ingest_key
-```
+### Step 3: Run and test `mlx-router agent` interactively
 
-### Step 3: Run and test `agent.py` interactively
-
-`agent.py` accepts four flags:
-- `--name <box>` — must match an entry in `display.nodes` (1–16 chars of `a-z 0-9 . _ -`).
-- `--board <base-url>` — base URL of `mlx-router` (do **not** append `/ingest`; `agent.py` appends `/ingest` automatically).
-- `--key-file <path>` — path to the ingest key file (defaults to `~/.pxt_ingest_key`).
-- `--metrics <url>` — per-node metrics URL on `mlx-router`, e.g. `http://<router>:11234/metrics.json?node=<box>`.
+`mlx-router agent` flags:
+- `--router <base-url>` (alias `--board`) — base URL of `mlx-router` (appends `/ingest` automatically).
+- `--name <node>` — optional; defaults to the local short hostname (1–16 chars of `a-z 0-9 . _ -`), matching `display.nodes` / `backends[].box`.
+- `--key-file <path>` — optional; path to the ingest key file (falls back to `MLX_ROUTER_INGEST_KEY` env var or `~/.pxt_ingest_key`).
+- `--metrics <url|none>` — optional per-node metrics URL on `mlx-router`, e.g. `http://<router>:11234/metrics.json?node=<node>` (pass `none` to skip).
+- `--interval <seconds>` — polling interval (default `1.0`).
+- `--once` / `--dry-run` — collect one sample and POST once, or print the JSON payload to stdout without POSTing.
 
 > [!TIP]
-> **Always use `?node=<box>`** when reading metrics through `mlx-router` (never bare `/metrics.json`). Bare `/metrics.json` forwards to whichever backend is least-loaded, causing rates to flicker between nodes. With `?node=<box>`, `mlx-router` answers `200` for that box's backend, `404` for unknown/worker boxes (which `agent.py` handles silently via `ps`), and strips `recent_requests` automatically for unauthenticated callers.
+> **Always use `?node=<box>`** when reading metrics through `mlx-router` (never bare `/metrics.json`). Bare `/metrics.json` forwards to whichever backend is least-loaded, causing rates to flicker between nodes.
 
-On `studio1` (same host as `mlx-router`):
+Quick local check (prints one full telemetry payload without posting):
 
 ```bash
-/usr/bin/python3 ~/opt/pixoticker/agent.py \
-  --name studio1 \
-  --board http://127.0.0.1:11234 \
-  --key-file ~/.pxt_ingest_key \
-  --metrics http://127.0.0.1:11234/metrics.json?node=studio1
+mlx-router agent --dry-run
 ```
 
-On `studio2` (pointing across the LAN / Thunderbolt mesh to `studio1`):
+On the router host (`node1`):
 
 ```bash
-/usr/bin/python3 ~/opt/pixoticker/agent.py \
-  --name studio2 \
-  --board http://<studio1-ip>:11234 \
+mlx-router agent \
+  --router http://127.0.0.1:11234 \
+  --name node1 \
   --key-file ~/.pxt_ingest_key \
-  --metrics http://<studio1-ip>:11234/metrics.json?node=studio2
+  --metrics http://127.0.0.1:11234/metrics.json?node=node1
+```
+
+On a remote node (`node2`):
+
+```bash
+mlx-router agent \
+  --router http://<router-ip>:11234 \
+  --name node2 \
+  --key-file ~/.pxt_ingest_key \
+  --metrics http://<router-ip>:11234/metrics.json?node=node2
 ```
 
 ### Step 4: Install as a macOS `LaunchDaemon` (starts at boot without GUI login)
 
-Use a system **LaunchDaemon** (`/Library/LaunchDaemons/local.pixostat.plist` with `UserName` set to your user) rather than a `LaunchAgent`, so the agent boots and reports even after a headless reboot unlocked over SSH:
+Use a system **LaunchDaemon** (`/Library/LaunchDaemons/local.mlx-router-agent.plist` with `UserName` set to your user) rather than a `LaunchAgent`, so the agent boots and reports even after a headless reboot unlocked over SSH:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -153,18 +155,18 @@ Use a system **LaunchDaemon** (`/Library/LaunchDaemons/local.pixostat.plist` wit
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>local.pixostat</string>
+  <string>local.mlx-router-agent</string>
 
   <key>UserName</key>
   <string>YOUR_USER</string>
 
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/bin/python3</string>
-    <string>/Users/YOUR_USER/opt/pixoticker/agent.py</string>
+    <string>/Users/YOUR_USER/opt/mlx-router/mlx-router</string>
+    <string>agent</string>
     <string>--name</string>
-    <string>studio1</string>
-    <string>--board</string>
+    <string>node1</string>
+    <string>--router</string>
     <string>http://127.0.0.1:11234</string>
     <string>--key-file</string>
     <string>/Users/YOUR_USER/.pxt_ingest_key</string>

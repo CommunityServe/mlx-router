@@ -12,7 +12,9 @@ use jiff::Timestamp;
 use serde_json::{json, Map, Value};
 
 use crate::display::canvas::Canvas;
-use crate::display::layouts::{self, Node, NodeState, HIST, LAYOUTS};
+use crate::display::layouts::{
+    self, LatchJob, LatchStatus, Node, NodeState, HIST, LAYOUTS,
+};
 use crate::types::{unix_now_s, NodeMetrics};
 
 pub const TTL_S: f64 = 10.0;
@@ -323,8 +325,95 @@ struct AgentReport {
     temp: Option<f64>,
     watts: Option<f64>,
     cpu: Option<f64>,
+    chip: Option<String>,
+    cpu_cores: Option<u32>,
+    gpu_cores: Option<u32>,
     worker: bool,
     follows: Option<String>,
+    latch: Option<LatchStatus>,
+}
+
+fn trunc_str(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    let mut out = String::new();
+    for (i, ch) in trimmed.chars().enumerate() {
+        if i >= max_chars {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn parse_latch_status(val: Option<&Value>) -> Option<LatchStatus> {
+    let obj = val?.as_object()?;
+    let process_latch = obj
+        .get("process_latch")
+        .or_else(|| obj.get("processLatch"))
+        .and_then(|v| v.as_str())
+        .map(|s| trunc_str(s, 32))
+        .filter(|s| !s.is_empty());
+    let isolated = obj
+        .get("isolated")
+        .or_else(|| obj.get("isolatedTaskRunning"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut jobs = Vec::new();
+    if let Some(arr) = obj.get("jobs").and_then(|v| v.as_array()) {
+        for item in arr.iter().take(8) {
+            let Some(j) = item.as_object() else {
+                continue;
+            };
+            let Some(name) = j
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| trunc_str(s, 120))
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let state = j
+                .get("state")
+                .and_then(|v| v.as_str())
+                .map(|s| trunc_str(s, 32))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "running".to_string());
+            let classification = j
+                .get("classification")
+                .and_then(|v| v.as_str())
+                .map(|s| trunc_str(s, 32))
+                .filter(|s| !s.is_empty());
+            let pid = j
+                .get("pid")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok());
+            let elapsed_s = j
+                .get("elapsed_s")
+                .or_else(|| j.get("elapsedSeconds"))
+                .and_then(|v| v.as_f64())
+                .filter(|x| x.is_finite() && *x >= 0.0 && *x <= 1e9);
+            let owner = j
+                .get("owner")
+                .or_else(|| j.get("who"))
+                .and_then(|v| v.as_str())
+                .map(|s| trunc_str(s, 80))
+                .filter(|s| !s.is_empty());
+            jobs.push(LatchJob {
+                name,
+                state,
+                classification,
+                pid,
+                elapsed_s,
+                owner,
+            });
+        }
+    }
+    Some(LatchStatus {
+        process_latch,
+        isolated,
+        jobs,
+    })
 }
 
 /// Cluster display state machine supporting agent reports and backend sampler fallback.
@@ -436,8 +525,23 @@ impl Board {
             temp,
             watts,
             cpu,
+            chip: body
+                .get("chip")
+                .and_then(|v| v.as_str())
+                .and_then(crate::hw::normalize_chip_name),
+            cpu_cores: body
+                .get("cpu_cores")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0),
+            gpu_cores: body
+                .get("gpu_cores")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0),
             worker: body.get("worker").and_then(|v| v.as_bool()) == Some(true),
             follows,
+            latch: parse_latch_status(body.get("latch")),
         };
 
         self.reports.insert(name.to_string(), report);
@@ -601,6 +705,11 @@ impl Board {
         node.cpu = r.cpu;
         node.dec_last = r.dec_last;
         node.pre_last = r.pre_last;
+        node.mem_total_gb = r.mem_total_gb.filter(|v| v.is_finite() && *v > 0.0);
+        node.chip = r.chip.clone();
+        node.cpu_cores = r.cpu_cores;
+        node.gpu_cores = r.gpu_cores;
+        node.latch = r.latch.clone();
         if let (Some(mem_gb), Some(mem_total)) = (r.mem_gb, r.mem_total_gb) {
             if mem_total != 0.0 {
                 node.mem = Some((100.0 * mem_gb / mem_total).min(100.0));
@@ -638,6 +747,7 @@ impl Board {
         node.pre_last = clamp_finite(r.prefill_last, 0.0, 1e9);
         let mem_gb = clamp_finite(r.mem_gb, 0.0, 1e9);
         let mem_total = clamp_finite(r.mem_total_gb, 0.0, 1e9);
+        node.mem_total_gb = mem_total.filter(|v| *v > 0.0);
         if let (Some(mgb), Some(mtot)) = (mem_gb, mem_total) {
             if mtot != 0.0 {
                 node.mem = Some((100.0 * mgb / mtot).min(100.0));

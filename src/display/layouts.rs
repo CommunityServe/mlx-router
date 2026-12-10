@@ -60,6 +60,30 @@ impl NodeState {
     }
 }
 
+/// Single active or queued Latch job reported by a node agent.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LatchJob {
+    pub name: String,
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub classification: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+}
+
+/// Optional Latch scheduler lease snapshot reported by a node agent on `/ingest`.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LatchStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_latch: Option<String>,
+    pub isolated: bool,
+    pub jobs: Vec<LatchJob>,
+}
+
 /// Display view of a single cluster node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node {
@@ -79,6 +103,11 @@ pub struct Node {
     pub cpu: Option<f64>,
     pub dec_peak: Option<f64>,
     pub pre_peak: Option<f64>,
+    pub mem_total_gb: Option<f64>,
+    pub chip: Option<String>,
+    pub cpu_cores: Option<u32>,
+    pub gpu_cores: Option<u32>,
+    pub latch: Option<LatchStatus>,
 }
 
 impl Node {
@@ -100,13 +129,26 @@ impl Node {
             cpu: None,
             dec_peak: None,
             pre_peak: None,
+            mem_total_gb: None,
+            chip: None,
+            cpu_cores: None,
+            gpu_cores: None,
+            latch: None,
         }
     }
 
     pub fn tag(&self) -> String {
         let digits: String = self.name.chars().filter(|c| c.is_ascii_digit()).collect();
+        let first_alpha = self
+            .name
+            .chars()
+            .find(|c| c.is_ascii_alphabetic())
+            .map(|c| c.to_ascii_uppercase());
         if !digits.is_empty() {
-            format!("S{}", digits)
+            match first_alpha {
+                Some(ch) => format!("{ch}{digits}"),
+                None => digits,
+            }
         } else {
             self.name.chars().take(2).collect::<String>().to_uppercase()
         }
@@ -1155,5 +1197,14 @@ mod tests {
             }
         }
         assert_eq!(verified, 60);
+    }
+
+    #[test]
+    fn node_tag_uses_first_letter_instead_of_hardcoding_s() {
+        assert_eq!(Node::new("studio1").tag(), "S1");
+        assert_eq!(Node::new("max1").tag(), "M1");
+        assert_eq!(Node::new("mlx2").tag(), "M2");
+        assert_eq!(Node::new("m4max").tag(), "M4");
+        assert_eq!(Node::new("studio").tag(), "ST");
     }
 }

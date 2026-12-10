@@ -14,6 +14,7 @@ CANONICAL_ROUTES = {
     "/",
     "/health",
     "/stats.json",
+    "/stats/history.json",
     "/requests.json",
     "/backends.json",
     "/metrics.json",
@@ -129,8 +130,18 @@ class TestDashboardStatic(unittest.TestCase):
 
     def test_four_tabs_present(self):
         index_html = self._read_text(INDEX_PATH)
-        for tab in ("Overview", "Backends", "Requests", "Display"):
+        for tab in ("Overview", "Backends", "Requests", "Stats", "Display"):
             self.assertIn(tab, index_html, f"missing tab {tab!r} in index.html")
+
+    def test_stats_tab_windows_and_filters(self):
+        index_html = self._read_text(INDEX_PATH)
+        app_js = self._read_text(APP_PATH)
+        self.assertIn("/stats/history.json", app_js)
+        for win in ("5m", "15m", "1h", "8h", "1d", "7d", "30d", "90d", "365d", "lifetime"):
+            self.assertIn(f'data-window="{win}"', index_html)
+        for control in ("stats-filter-model", "stats-filter-swarm", "stats-filter-session", "stats-series-canvas"):
+            self.assertIn(control, index_html)
+            self.assertIn(control, app_js)
 
     def test_backends_charts_tiles_and_sessions(self):
         app_js = self._read_text(APP_PATH)
@@ -1248,6 +1259,24 @@ sandbox.window.document = sandbox.document;
   assert.strictEqual(okSegs.length, 3, "successful Last KV with stage_ms must render 3 phase segments, got " + okSegs.length);
   const meshOk = byId.get("overview-cluster-body").querySelector(".mesh-canvas");
   assert(meshOk._drawStats.strokes.includes("#00c8ff"), "successful RDMA Last KV must highlight mesh edge in cyan");
+
+  // 10) Leased/borrowed offline Studio renders amber LEASED card with lessee instead of red DOWN/OFF.
+  groupsOverride.S4.state = "down";
+  groupsOverride.S4.down = true;
+  groupsOverride.S4.last_error = "connect: Connection refused";
+  clusterPayload.layout = {
+    S4: { borrowed: true, drained: true, phase: "stopped", start: Math.floor(Date.now() / 1000) - 600, max_s: 3600, holder: 13049, hold: "borrow-studio4", lessee: "sprint-lease" },
+  };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const nodesTxt = byId.get("overview-nodes").textContent;
+  assert(nodesTxt.includes("LEASED"), "borrowed offline studio must render LEASED badge, got: " + nodesTxt);
+  assert(nodesTxt.includes("sprint-lease"), "borrowed studio must show lessee name, got: " + nodesTxt);
+  assert(!nodesTxt.includes("Connection refused"), "borrowed studio must not show raw connection refused error, got: " + nodesTxt);
+  delete clusterPayload.layout;
+  groupsOverride.S4.state = "serving";
+  groupsOverride.S4.down = false;
+  delete groupsOverride.S4.last_error;
 })();
 """
         proc = subprocess.run(

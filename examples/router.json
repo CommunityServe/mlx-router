@@ -1,25 +1,17 @@
 {
   "listen": "0.0.0.0:11234",
-  "title": "Studio cluster",
+  "title": "MLX Cluster",
   "api_key_env": "MLX_ROUTER_API_KEY",
   "backends": [
     {
-      "name": "S1",
+      "name": "N1",
       "url": "http://127.0.0.1:11311",
-      "box": "studio1",
-      "mem_total_gb": 256,
-      "chip": "M5 Ultra",
-      "cpu_cores": 30,
-      "gpu_cores": 64
+      "box": "node1"
     },
     {
-      "name": "S2",
+      "name": "N2",
       "url": "http://10.254.12.2:11312",
-      "box": "studio2",
-      "mem_total_gb": 256,
-      "chip": "M5 Ultra",
-      "cpu_cores": 30,
-      "gpu_cores": 64
+      "box": "node2"
     }
   ],
   "request_log": {
@@ -29,8 +21,8 @@
   "display": {
     "enabled": true,
     "nodes": [
-      "studio1",
-      "studio2"
+      "node1",
+      "node2"
     ],
     "ingest_key_file": "~/.pxt_ingest_key",
     "state_file": "~/.mlx-router/display.json",
