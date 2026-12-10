@@ -1338,14 +1338,16 @@
         h.memUsed += l.memory_gb;
         h.hasMemUsed = true;
       }
-      if (h.memCap == null && b.mem_total_gb != null && Number.isFinite(b.mem_total_gb) && b.mem_total_gb > 0) {
-        h.memCap = b.mem_total_gb;
-      }
-      if (h.cpuCores == null && b.cpu_cores) h.cpuCores = b.cpu_cores;
-      if (h.gpuCores == null && b.gpu_cores) h.gpuCores = b.gpu_cores;
-      if (h.chip == null && b.chip) h.chip = b.chip;
-
       const dn = h.dn;
+      const bMemTotal = (b.mem_total_gb != null && Number.isFinite(b.mem_total_gb) && b.mem_total_gb > 0)
+        ? b.mem_total_gb
+        : (dn && dn.mem_total_gb != null && Number.isFinite(dn.mem_total_gb) && dn.mem_total_gb > 0 ? dn.mem_total_gb : null);
+      if (h.memCap == null && bMemTotal != null) {
+        h.memCap = bMemTotal;
+      }
+      if (h.cpuCores == null) h.cpuCores = b.cpu_cores || (dn && dn.cpu_cores) || null;
+      if (h.gpuCores == null) h.gpuCores = b.gpu_cores || (dn && dn.gpu_cores) || null;
+      if (h.chip == null) h.chip = b.chip || (dn && dn.chip) || null;
       const isTpFollower = dn && dn.tp != null;
       let decRate = liveSampler && l.decode_tps != null && Number.isFinite(l.decode_tps) ? l.decode_tps : null;
       let preRate = liveSampler && l.prefill_tps != null && Number.isFinite(l.prefill_tps) ? l.prefill_tps : null;
@@ -1370,7 +1372,7 @@
     let dispMemPctSum = 0, dispMemPctN = 0;
     let wattsSum = 0, wattsN = 0, tempSum = 0, tempN = 0;
     let cpuCoresTot = 0, gpuCoresTot = 0;
-    const chips = new Set();
+    const chipCounts = new Map();
 
     if (hosts.size > 0) {
       for (const h of hosts.values()) {
@@ -1380,7 +1382,7 @@
         if (h.temp != null) { tempSum += h.temp; tempN += 1; }
         if (h.cpuCores) cpuCoresTot += h.cpuCores;
         if (h.gpuCores) gpuCoresTot += h.gpuCores;
-        if (h.chip) chips.add(h.chip);
+        if (h.chip) chipCounts.set(h.chip, (chipCounts.get(h.chip) || 0) + 1);
         if (h.hasMemUsed) memAnyUsed += h.memUsed;
         if (h.hasMemUsed && h.memCap != null) {
           memMatchedUsed += h.memUsed;
@@ -1394,6 +1396,9 @@
         if (dn.mem != null) { dispMemPctSum += dn.mem; dispMemPctN += 1; }
         if (dn.watts != null) { wattsSum += dn.watts; wattsN += 1; }
         if (dn.temp != null) { tempSum += dn.temp; tempN += 1; }
+        if (dn.cpu_cores) cpuCoresTot += dn.cpu_cores;
+        if (dn.gpu_cores) gpuCoresTot += dn.gpu_cores;
+        if (dn.chip) chipCounts.set(dn.chip, (chipCounts.get(dn.chip) || 0) + 1);
         if (!dn.tp && dn.dec != null && Number.isFinite(dn.dec)) { decSum += dn.dec; decN += 1; }
         if (!dn.tp && dn.pre != null && Number.isFinite(dn.pre)) { preSum += dn.pre; preN += 1; }
       }
@@ -1419,7 +1424,8 @@
     }
 
     const hostCount = hosts.size || dispNodes.length;
-    const chipSub = chips.size === 1 ? hostCount + "× " + Array.from(chips)[0] : (hostCount ? hostCount + " nodes" : "—");
+    const chipParts = Array.from(chipCounts.entries()).map(([ch, cnt]) => cnt + "× " + ch);
+    const chipSub = chipParts.length ? chipParts.join(" + ") : (hostCount ? hostCount + " nodes" : "—");
     const coreSub = cpuCoresTot || gpuCoresTot ? (cpuCoresTot + "c / " + gpuCoresTot + "g") : (cpuN ? "host avg" : "agent off");
     const memSub = memMatchedCap > 0
       ? (Math.round(memMatchedUsed) + " / " + Math.round(memMatchedCap) + " GB")
@@ -1550,9 +1556,14 @@
     let maxMemGb = 0;
     for (const n of names) {
       const b = backends[n] || {};
-      if (b.gpu_cores && b.gpu_cores > maxGpuCores) maxGpuCores = b.gpu_cores;
-      if (b.cpu_cores && b.cpu_cores > maxCpuCores) maxCpuCores = b.cpu_cores;
-      if (b.mem_total_gb && b.mem_total_gb > maxMemGb) maxMemGb = b.mem_total_gb;
+      const g = groups[n] || {};
+      const dn = findDisplayNode(n, b.box || g.box || n);
+      const gc = b.gpu_cores || (dn && dn.gpu_cores) || 0;
+      const cc = b.cpu_cores || (dn && dn.cpu_cores) || 0;
+      const mt = b.mem_total_gb || (dn && dn.mem_total_gb) || 0;
+      if (gc > maxGpuCores) maxGpuCores = gc;
+      if (cc > maxCpuCores) maxCpuCores = cc;
+      if (mt > maxMemGb) maxMemGb = mt;
     }
 
     const cl = (lastStats && lastStats.cluster) || {};
@@ -1670,7 +1681,10 @@
       const gpuPct = dn && dn.gpu != null ? dn.gpu : (liveSampler ? l.gpu_pct : null);
       const cpuPct = dn && dn.cpu != null ? dn.cpu : null;
       const memGb = liveSampler ? l.memory_gb : null;
-      const memTotal = b.mem_total_gb;
+      const memTotal = b.mem_total_gb || (dn && dn.mem_total_gb) || null;
+      const nodeChip = b.chip || (dn && dn.chip) || null;
+      const nodeCpuCores = b.cpu_cores || (dn && dn.cpu_cores) || null;
+      const nodeGpuCores = b.gpu_cores || (dn && dn.gpu_cores) || null;
       const memPct = dn && dn.mem != null ? dn.mem : (memGb != null && memTotal ? Math.min(100, (100 * memGb) / memTotal) : null);
       const temp = dn && dn.temp != null ? dn.temp : null;
       const watts = dn && dn.watts != null ? dn.watts : null;
@@ -1683,7 +1697,7 @@
         isDown, isHardDown, isLeased, isLeasedOffline, leaseWho, leaseDurText, leaseTooltip, lay,
         samplerDown, liveSampler,
         dec, pre, running, waiting, prefilling, isBurst, isActive, mood,
-        gpuPct, cpuPct, memGb, memTotal, memPct, temp, watts, hitRate,
+        gpuPct, cpuPct, memGb, memTotal, memPct, nodeChip, nodeCpuCores, nodeGpuCores, temp, watts, hitRate,
         sessions, stickyCount,
       });
     }
@@ -1700,7 +1714,7 @@
       const {
         g, b, s, boxName, isDown, isHardDown, isLeased, isLeasedOffline,
         leaseWho, leaseDurText, leaseTooltip, lay,
-        gpuPct, cpuPct, memGb, memTotal, memPct, temp, watts,
+        gpuPct, cpuPct, memGb, memTotal, memPct, nodeChip, nodeCpuCores, nodeGpuCores, temp, watts,
       } = rm;
       const samplerDown = isTpFollower ? false : rm.samplerDown;
       const dec = isTpFollower && leadRm ? leadRm.dec : rm.dec;
@@ -1717,22 +1731,22 @@
 
       // Compact silicon spec line (honoring user's explicit CPU/GPU core spec request!)
       const specParts = [];
-      if (b.chip) specParts.push(b.chip);
-      if (b.cpu_cores || b.gpu_cores) {
-        specParts.push((b.cpu_cores ? b.cpu_cores + "c" : "?") + "/" + (b.gpu_cores ? b.gpu_cores + "g" : "?"));
+      if (nodeChip) specParts.push(nodeChip);
+      if (nodeCpuCores || nodeGpuCores) {
+        specParts.push((nodeCpuCores ? nodeCpuCores + "c" : "?") + "/" + (nodeGpuCores ? nodeGpuCores + "g" : "?"));
       }
       if (memTotal) specParts.push(Math.round(memTotal) + "G");
       const fullSpecTitle = [
-        b.chip || null,
-        b.cpu_cores ? b.cpu_cores + " CPU cores" : null,
-        b.gpu_cores ? b.gpu_cores + " GPU cores" : null,
+        nodeChip || null,
+        nodeCpuCores ? nodeCpuCores + " CPU cores" : null,
+        nodeGpuCores ? nodeGpuCores + " GPU cores" : null,
         memTotal ? Math.round(memTotal) + " GB unified" : null,
         b.at || g.at || null,
       ].filter(Boolean).join(" · ");
 
       const segMax = 8;
-      const gpuSegs = maxGpuCores && b.gpu_cores ? Math.max(2, Math.round((b.gpu_cores / maxGpuCores) * segMax)) : segMax;
-      const cpuSegs = maxCpuCores && b.cpu_cores ? Math.max(2, Math.round((b.cpu_cores / maxCpuCores) * segMax)) : segMax;
+      const gpuSegs = maxGpuCores && nodeGpuCores ? Math.max(2, Math.round((nodeGpuCores / maxGpuCores) * segMax)) : segMax;
+      const cpuSegs = maxCpuCores && nodeCpuCores ? Math.max(2, Math.round((nodeCpuCores / maxCpuCores) * segMax)) : segMax;
       const memSegs = maxMemGb && memTotal ? Math.max(2, Math.round((memTotal / maxMemGb) * segMax)) : segMax;
 
       const faceCanvas = el("canvas", { className: "pixel-face-canvas", width: "38", height: "26" });
@@ -1806,7 +1820,7 @@
       if (isLeasedOffline) {
         headBadges.push(el("span", {
           className: "badge st-lease",
-          title: leaseTooltip || "Studio leased via Latch",
+          title: leaseTooltip || "Node leased via Latch",
           textContent: "LEASED",
         }));
       } else if (isHardDown) {
@@ -1815,7 +1829,7 @@
         if (isLeased) {
           headBadges.push(el("span", {
             className: "badge st-lease",
-            title: leaseTooltip || "Active Latch job on this Studio",
+            title: leaseTooltip || "Active Latch job on this node",
             textContent: shortWho ? ("LATCH · " + shortWho) : "LATCH",
           }));
         }
@@ -1846,7 +1860,7 @@
           el("div", { className: "node-oled" }, [
             el("div", { className: "oled-hero" }, [
               el("div", { className: "oled-rates" }, isLeasedOffline ? [
-                el("div", { className: "rate-block", title: leaseTooltip || "Studio leased via Latch" }, [
+                el("div", { className: "rate-block", title: leaseTooltip || "Node leased via Latch" }, [
                   el("span", { className: "rate-label pre", textContent: "Latch Lease" }),
                   el("span", { className: "rate-num is-lease", textContent: shortWho || "held" }),
                 ]),
@@ -2816,7 +2830,12 @@
       cMem.dataset.backendChart = name + ":mem";
 
       const ageText = b.fetched_at && d.now ? fmtAge(Math.max(0, d.now - b.fetched_at)) + " ago" : "never";
-      const specBits = [b.chip, b.cpu_cores && b.gpu_cores ? b.cpu_cores + "c/" + b.gpu_cores + "g" : null, b.mem_total_gb ? Math.round(b.mem_total_gb) + "GB" : null].filter(Boolean);
+      const bDn = findDisplayNode(name, b.box || name);
+      const bChip = b.chip || (bDn && bDn.chip) || null;
+      const bCpu = b.cpu_cores || (bDn && bDn.cpu_cores) || null;
+      const bGpu = b.gpu_cores || (bDn && bDn.gpu_cores) || null;
+      const bMem = b.mem_total_gb || (bDn && bDn.mem_total_gb) || null;
+      const specBits = [bChip, bCpu && bGpu ? bCpu + "c/" + bGpu + "g" : null, bMem ? Math.round(bMem) + "GB" : null].filter(Boolean);
       const card = el("section", { className: "panel" }, [
         el("div", { className: "panel-head" }, [
           el("div", null, [

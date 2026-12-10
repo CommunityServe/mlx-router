@@ -103,6 +103,10 @@ pub struct Node {
     pub cpu: Option<f64>,
     pub dec_peak: Option<f64>,
     pub pre_peak: Option<f64>,
+    pub mem_total_gb: Option<f64>,
+    pub chip: Option<String>,
+    pub cpu_cores: Option<u32>,
+    pub gpu_cores: Option<u32>,
     pub latch: Option<LatchStatus>,
 }
 
@@ -125,6 +129,10 @@ impl Node {
             cpu: None,
             dec_peak: None,
             pre_peak: None,
+            mem_total_gb: None,
+            chip: None,
+            cpu_cores: None,
+            gpu_cores: None,
             latch: None,
         }
     }

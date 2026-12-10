@@ -205,8 +205,8 @@ pub fn default_config() -> AppConfig {
     let default_backends = vec![BackendConfig {
         name: "S1".to_string(),
         url: "http://127.0.0.1:11311".to_string(),
-        box_name: "studio1".to_string(),
-        mem_total_gb: Some(256.0),
+        box_name: String::new(),
+        mem_total_gb: None,
         chip: None,
         cpu_cores: None,
         gpu_cores: None,
@@ -1475,8 +1475,8 @@ mod tests {
         assert_eq!(cfg.backends.len(), 1);
         assert_eq!(cfg.backends[0].name, "S1");
         assert_eq!(cfg.backends[0].url, "http://127.0.0.1:11311");
-        assert_eq!(cfg.backends[0].box_name, "studio1");
-        assert_eq!(cfg.backends[0].mem_total_gb, Some(256.0));
+        assert_eq!(cfg.backends[0].box_name, "");
+        assert_eq!(cfg.backends[0].mem_total_gb, None);
         assert_eq!(cfg.sticky.table_size, 4096);
         assert_eq!(cfg.sticky.file, None);
         assert_eq!(cfg.request_log.path, None);
@@ -1497,10 +1497,7 @@ mod tests {
         assert_eq!(cfg.cluster.layout_dir, "~/bench/layout");
         assert_eq!(cfg.cluster.internal_key_file, None);
         assert_eq!(cfg.cluster.cache_transfer_key_file, None);
-        assert_eq!(
-            cfg.cluster.members.get("S1"),
-            Some(&vec!["studio1".to_string()])
-        );
+        assert!(cfg.cluster.members.is_empty());
         assert_eq!(cfg.cluster.rdma_links.len(), 6);
         assert_eq!(cfg.cluster.window_ports, vec![11321, 11322, 11323, 11324]);
         assert!(cfg.cluster.peer_fetch.enabled);
@@ -1536,22 +1533,24 @@ mod tests {
     #[test]
     fn test_load_example_router_json() {
         let cfg = load_config(&repo_example_config_path()).unwrap();
-        assert_eq!(cfg.title, "Studio cluster");
+        assert_eq!(cfg.title, "MLX Cluster");
         assert_eq!(cfg.backends.len(), 2);
-        assert_eq!(cfg.backends[0].name, "S1");
-        assert_eq!(cfg.backends[0].box_name, "studio1");
-        assert_eq!(cfg.backends[1].name, "S2");
-        assert_eq!(cfg.backends[1].box_name, "studio2");
+        assert_eq!(cfg.backends[0].name, "N1");
+        assert_eq!(cfg.backends[0].box_name, "node1");
+        assert_eq!(cfg.backends[0].mem_total_gb, None);
+        assert_eq!(cfg.backends[0].chip, None);
+        assert_eq!(cfg.backends[1].name, "N2");
+        assert_eq!(cfg.backends[1].box_name, "node2");
         assert!(cfg.display.enabled);
         assert_eq!(cfg.display.dim.as_deref(), Some("20:00-07:30@0.25"));
         assert_eq!(cfg.display.tz, "America/New_York");
         assert_eq!(
-            cfg.cluster.members.get("S1"),
-            Some(&vec!["studio1".to_string()])
+            cfg.cluster.members.get("N1"),
+            Some(&vec!["node1".to_string()])
         );
         assert_eq!(
-            cfg.cluster.members.get("S2"),
-            Some(&vec!["studio2".to_string()])
+            cfg.cluster.members.get("N2"),
+            Some(&vec!["node2".to_string()])
         );
     }
 

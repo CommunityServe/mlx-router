@@ -288,6 +288,7 @@ Full configuration schema with defaults (from [`src/config.rs`](src/config.rs)):
 }
 ```
 
+- **Hardware auto-detection**: `backends[].mem_total_gb`, `chip`, `cpu_cores`, and `gpu_cores` are optional overrides. When omitted, `mlx-router` auto-detects local hosts via OS probes (`sysctl`/`ioreg` on macOS, `/proc` on Linux), probes remote backends via `/props` and `/metrics.json`, and merges hardware telemetry reported by node agents on `/ingest`.
 - **3-state adaptive TP2/TP4 groups**: When all four backends `S1`..`S4` are configured, set `cluster.switcher.groups` to map group names (`P12`, `P34`, `T4`) to `{"members": [...], "coordinator": "<ip>:<port>"}`.
 
 - **Router API key precedence**: Non-empty env var named by `api_key_env` → stripped contents of `api_key_file` → `None`. Secrets (`api_key`, `internal_key`, `ingest_key`, `mirror.key_file`) are never printed to logs, URLs, `/stats.json`, or unauthenticated `/display/state.json`.

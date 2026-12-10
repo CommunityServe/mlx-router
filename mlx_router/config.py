@@ -25,8 +25,8 @@ DEFAULTS: dict[str, Any] = {
         {
             "name": "S1",
             "url": "http://127.0.0.1:11311",
-            "box": "studio1",
-            "mem_total_gb": 256,
+            "box": "",
+            "mem_total_gb": None,
         }
     ],
     "sticky": {"table_size": 4096, "file": None},

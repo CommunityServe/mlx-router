@@ -325,6 +325,9 @@ struct AgentReport {
     temp: Option<f64>,
     watts: Option<f64>,
     cpu: Option<f64>,
+    chip: Option<String>,
+    cpu_cores: Option<u32>,
+    gpu_cores: Option<u32>,
     worker: bool,
     follows: Option<String>,
     latch: Option<LatchStatus>,
@@ -522,6 +525,20 @@ impl Board {
             temp,
             watts,
             cpu,
+            chip: body
+                .get("chip")
+                .and_then(|v| v.as_str())
+                .and_then(crate::hw::normalize_chip_name),
+            cpu_cores: body
+                .get("cpu_cores")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0),
+            gpu_cores: body
+                .get("gpu_cores")
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0),
             worker: body.get("worker").and_then(|v| v.as_bool()) == Some(true),
             follows,
             latch: parse_latch_status(body.get("latch")),
@@ -688,6 +705,10 @@ impl Board {
         node.cpu = r.cpu;
         node.dec_last = r.dec_last;
         node.pre_last = r.pre_last;
+        node.mem_total_gb = r.mem_total_gb.filter(|v| v.is_finite() && *v > 0.0);
+        node.chip = r.chip.clone();
+        node.cpu_cores = r.cpu_cores;
+        node.gpu_cores = r.gpu_cores;
         node.latch = r.latch.clone();
         if let (Some(mem_gb), Some(mem_total)) = (r.mem_gb, r.mem_total_gb) {
             if mem_total != 0.0 {
@@ -726,6 +747,7 @@ impl Board {
         node.pre_last = clamp_finite(r.prefill_last, 0.0, 1e9);
         let mem_gb = clamp_finite(r.mem_gb, 0.0, 1e9);
         let mem_total = clamp_finite(r.mem_total_gb, 0.0, 1e9);
+        node.mem_total_gb = mem_total.filter(|v| *v > 0.0);
         if let (Some(mgb), Some(mtot)) = (mem_gb, mem_total) {
             if mtot != 0.0 {
                 node.mem = Some((100.0 * mgb / mtot).min(100.0));

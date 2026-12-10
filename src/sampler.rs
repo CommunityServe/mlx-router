@@ -39,6 +39,10 @@ type FetchFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = (bool, Option<Value>, String)> + Send + 'a>,
 >;
 type FetcherFn = Arc<dyn for<'a> Fn(&'a BackendSpec, Option<&'a str>) -> FetchFuture<'a> + Send + Sync>;
+type PropsFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<Value>> + Send + 'a>>;
+type PropsFetcherFn =
+    Arc<dyn for<'a> Fn(&'a BackendSpec, Option<&'a str>) -> PropsFuture<'a> + Send + Sync>;
 
 #[inline]
 fn json_num(val: Option<&Value>) -> Option<f64> {
@@ -604,6 +608,7 @@ struct BackendState {
     chip: Option<String>,
     cpu_cores: Option<u32>,
     gpu_cores: Option<u32>,
+    props_fetched: bool,
     rates: Rates,
     ok: bool,
     note: String,
@@ -632,6 +637,7 @@ impl BackendState {
             chip: spec.chip.clone(),
             cpu_cores: spec.cpu_cores,
             gpu_cores: spec.gpu_cores,
+            props_fetched: false,
             rates: Rates::new(),
             ok: false,
             note: String::new(),
@@ -731,6 +737,7 @@ impl BackendState {
         self.prev_cumulative = Some(cur_cum);
         if restarted {
             self.win_samples.clear();
+            self.props_fetched = false;
         }
 
         let req_total = counters_num.get("requests_total").copied().or(ttft_count);
@@ -803,11 +810,47 @@ impl BackendState {
         };
     }
 
+    fn has_missing_hardware(&self) -> bool {
+        self.mem_total_gb.is_none()
+            || self.chip.is_none()
+            || self.cpu_cores.is_none()
+            || self.gpu_cores.is_none()
+    }
+
+    fn merge_hardware(&mut self, hw: &crate::hw::HardwareInfo) {
+        if self.mem_total_gb.is_none() {
+            if let Some(gb) = hw.mem_total_gb.filter(|v| v.is_finite() && *v > 0.0) {
+                self.mem_total_gb = Some(gb);
+            }
+        }
+        if self.chip.is_none() {
+            if let Some(ref c) = hw.chip {
+                self.chip = Some(c.clone());
+            }
+        }
+        if self.cpu_cores.is_none() {
+            if let Some(c) = hw.cpu_cores.filter(|&n| n > 0) {
+                self.cpu_cores = Some(c);
+            }
+        }
+        if self.gpu_cores.is_none() {
+            if let Some(g) = hw.gpu_cores.filter(|&n| n > 0) {
+                self.gpu_cores = Some(g);
+            }
+        }
+    }
+
     fn apply_success(&mut self, m: &Value, now: f64) {
+        let was_ok = self.ok;
         let g = m.get("gauges").and_then(Value::as_object);
         let c = m.get("counters").and_then(Value::as_object);
         let rates_res = self.rates.update(Some(m), now);
         self.check_restart_and_update_5m(m, now);
+        if !was_ok {
+            self.props_fetched = false;
+        }
+        let metrics_hw = crate::hw::extract_hardware_from_json(m);
+        self.merge_hardware(&metrics_hw);
 
         let running = json_int_or_zero(g.and_then(|o| o.get("requests_running")));
         let waiting = json_int_or_zero(g.and_then(|o| o.get("requests_waiting")));
@@ -1001,10 +1044,14 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-async fn http_fetch_metrics_io<IO>(
+const MAX_PROPS_BODY_BYTES: usize = 512 * 1024;
+
+async fn http_fetch_json_path_io<IO>(
     stream: IO,
+    path: &str,
     host_header: &str,
     api_key: Option<&str>,
+    max_bytes: usize,
 ) -> (bool, Option<Value>, String)
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -1020,7 +1067,7 @@ where
 
     let mut builder = Request::builder()
         .method("GET")
-        .uri("/metrics.json")
+        .uri(path)
         .header(header::HOST, host_header)
         .header(header::CONNECTION, "close");
     if let Some(key) = api_key {
@@ -1050,15 +1097,12 @@ where
         let note = if status == 502 {
             "server unreachable".to_string()
         } else {
-            format!("/metrics.json answered {status}")
+            format!("{path} answered {status}")
         };
         return (false, None, note);
     }
 
-    let body = match Limited::new(resp.into_body(), MAX_METRICS_BODY_BYTES)
-        .collect()
-        .await
-    {
+    let body = match Limited::new(resp.into_body(), max_bytes).collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(_) => {
             conn_task.abort();
@@ -1074,6 +1118,25 @@ where
     }
 }
 
+#[cfg(test)]
+async fn http_fetch_metrics_io<IO>(
+    stream: IO,
+    host_header: &str,
+    api_key: Option<&str>,
+) -> (bool, Option<Value>, String)
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    http_fetch_json_path_io(
+        stream,
+        "/metrics.json",
+        host_header,
+        api_key,
+        MAX_METRICS_BODY_BYTES,
+    )
+    .await
+}
+
 async fn http_fetch_metrics(
     backend: &BackendSpec,
     api_key: Option<&str>,
@@ -1086,7 +1149,18 @@ async fn http_fetch_metrics(
         Ok(s) => s,
         Err(_) => return (false, None, "server unreachable".to_string()),
     };
-    http_fetch_metrics_io(stream, &addr, api_key).await
+    http_fetch_json_path_io(stream, "/metrics.json", &addr, api_key, MAX_METRICS_BODY_BYTES).await
+}
+
+async fn http_fetch_props(backend: &BackendSpec, api_key: Option<&str>) -> Option<Value> {
+    if backend.scheme != "http" {
+        return None;
+    }
+    let addr = backend.addr();
+    let stream = TcpStream::connect(&addr).await.ok()?;
+    let (ok, val, _) =
+        http_fetch_json_path_io(stream, "/props", &addr, api_key, MAX_PROPS_BODY_BYTES).await;
+    if ok { val } else { None }
 }
 
 /// Polls backend `/metrics.json` endpoints and computes live rates, 5m windows, and watchdog progress.
@@ -1097,6 +1171,7 @@ pub struct BackendSampler {
     by_name: HashMap<String, usize>,
     by_box: HashMap<String, Vec<usize>>,
     fetcher: FetcherFn,
+    props_fetcher: Option<PropsFetcherFn>,
     clock: ClockFn,
 }
 
@@ -1109,10 +1184,22 @@ impl BackendSampler {
     ) -> Arc<Self> {
         let fetcher: FetcherFn =
             Arc::new(|spec, key| Box::pin(http_fetch_metrics(spec, key)));
+        let props_fetcher: PropsFetcherFn =
+            Arc::new(|spec, key| Box::pin(http_fetch_props(spec, key)));
         let clock: ClockFn = Arc::new(unix_now_s);
-        Self::new_with_hooks(backends, api_key, interval_s, history, fetcher, clock)
+        Self::new_with_all_hooks(
+            backends,
+            api_key,
+            interval_s,
+            history,
+            fetcher,
+            Some(props_fetcher),
+            clock,
+            true,
+        )
     }
 
+    #[cfg(test)]
     fn new_with_hooks(
         backends: Vec<BackendSpec>,
         api_key: Option<String>,
@@ -1120,6 +1207,20 @@ impl BackendSampler {
         history: usize,
         fetcher: FetcherFn,
         clock: ClockFn,
+    ) -> Arc<Self> {
+        Self::new_with_all_hooks(backends, api_key, interval_s, history, fetcher, None, clock, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_all_hooks(
+        backends: Vec<BackendSpec>,
+        api_key: Option<String>,
+        interval_s: f64,
+        history: usize,
+        fetcher: FetcherFn,
+        props_fetcher: Option<PropsFetcherFn>,
+        clock: ClockFn,
+        seed_local_hw: bool,
     ) -> Arc<Self> {
         let interval_s = if interval_s.is_finite() && interval_s > 0.0 {
             interval_s
@@ -1136,7 +1237,13 @@ impl BackendSampler {
             if !spec.box_name.is_empty() {
                 by_box.entry(spec.box_name.clone()).or_default().push(idx);
             }
-            let state = BackendState::new(&spec, history);
+            let mut state = BackendState::new(&spec, history);
+            if seed_local_hw
+                && (crate::hw::is_local_host(&spec.host)
+                    || (!spec.box_name.is_empty() && crate::hw::is_local_host(&spec.box_name)))
+            {
+                state.merge_hardware(crate::hw::local_hardware());
+            }
             slots.push(BackendSlot {
                 spec,
                 in_flight: AtomicBool::new(false),
@@ -1151,6 +1258,7 @@ impl BackendSampler {
             by_name,
             by_box,
             fetcher,
+            props_fetcher,
             clock,
         })
     }
@@ -1232,11 +1340,41 @@ impl BackendSampler {
             )
             .await;
 
-            let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-            match res {
-                Ok((true, Some(payload), _)) => st.apply_success(&payload, sample_now),
-                Ok((_, _, note)) => st.apply_failure(note, sample_now),
-                Err(_) => st.apply_failure("timeout".to_string(), sample_now),
+            let need_props = {
+                let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                match res {
+                    Ok((true, Some(payload), _)) => {
+                        st.apply_success(&payload, sample_now);
+                        !st.props_fetched && st.has_missing_hardware()
+                    }
+                    Ok((_, _, note)) => {
+                        st.apply_failure(note, sample_now);
+                        false
+                    }
+                    Err(_) => {
+                        st.apply_failure("timeout".to_string(), sample_now);
+                        false
+                    }
+                }
+            };
+
+            if need_props {
+                if let Some(ref pf) = self.props_fetcher {
+                    let props_timeout = timeout_dur.min(std::time::Duration::from_secs(2));
+                    let props_val = tokio::time::timeout(
+                        props_timeout,
+                        pf(&slot.spec, self.api_key.as_deref()),
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                    let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(val) = props_val {
+                        let hw = crate::hw::extract_hardware_from_json(&val);
+                        st.merge_hardware(&hw);
+                    }
+                    st.props_fetched = true;
+                }
             }
         });
 
@@ -2091,5 +2229,61 @@ mod tests {
 
         let _ = tx.send(true);
         handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn props_auto_detects_missing_hardware_without_overwriting_explicit_config() {
+        let fetcher: FetcherFn = Arc::new(|_b, _key| {
+            Box::pin(async move {
+                (
+                    true,
+                    Some(json!({"gauges": {"requests_running": 0}, "counters": {}})),
+                    String::new(),
+                )
+            })
+        });
+        let props_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pc_cl = Arc::clone(&props_calls);
+        let props_fetcher: PropsFetcherFn = Arc::new(move |_b, _key| {
+            pc_cl.fetch_add(1, AtomicOrdering::SeqCst);
+            Box::pin(async move {
+                Some(json!({
+                    "memory": {"total_bytes": 137_438_953_472_u64},
+                    "hardware": {"chip": "Apple M5 Max", "cpu_cores": 18, "gpu_cores": 40}
+                }))
+            })
+        });
+        let auto_spec = spec("N1", "10.0.0.10", 11311, "mac1", None);
+        let mut pinned_spec = spec("N2", "10.0.0.11", 11312, "mac2", Some(512.0));
+        pinned_spec.chip = Some("M5 Ultra".to_string());
+        pinned_spec.cpu_cores = Some(30);
+        pinned_spec.gpu_cores = Some(64);
+
+        let sampler = BackendSampler::new_with_all_hooks(
+            vec![auto_spec, pinned_spec],
+            None,
+            1.0,
+            10,
+            fetcher,
+            Some(props_fetcher),
+            Arc::new(|| 1000.0),
+            false,
+        );
+        sampler.sample_once().await;
+        // Second sample must NOT re-fetch /props once cached.
+        sampler.sample_once().await;
+        assert_eq!(props_calls.load(AtomicOrdering::SeqCst), 1);
+
+        let snap = sampler.snapshot();
+        assert_eq!(snap["backends"]["N1"]["mem_total_gb"], json!(128.0));
+        assert_eq!(snap["backends"]["N1"]["chip"], json!("M5 Max"));
+        assert_eq!(snap["backends"]["N1"]["cpu_cores"], json!(18));
+        assert_eq!(snap["backends"]["N1"]["gpu_cores"], json!(40));
+
+        // Explicit config stays untouched.
+        assert_eq!(snap["backends"]["N2"]["mem_total_gb"], json!(512.0));
+        assert_eq!(snap["backends"]["N2"]["chip"], json!("M5 Ultra"));
+        assert_eq!(snap["backends"]["N2"]["cpu_cores"], json!(30));
+        assert_eq!(snap["backends"]["N2"]["gpu_cores"], json!(64));
     }
 }

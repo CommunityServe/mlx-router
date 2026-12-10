@@ -493,6 +493,10 @@ impl DisplayApi for DisplayService {
                     "watts": v.watts,
                     "cpu": v.cpu,
                     "tp": v.tp,
+                    "mem_total_gb": v.mem_total_gb,
+                    "chip": v.chip,
+                    "cpu_cores": v.cpu_cores,
+                    "gpu_cores": v.gpu_cores,
                     "latch": v.latch,
                 })
             })
@@ -588,6 +592,21 @@ impl DisplayApi for DisplayService {
         if let Some(val) = obj.get("follows") {
             if !val.is_null() && !val.is_string() {
                 return Err("ingest field 'follows' must be a string or null".to_string());
+            }
+        }
+        if let Some(val) = obj.get("chip") {
+            if !val.is_null() && !val.is_string() {
+                return Err("ingest field 'chip' must be a string or null".to_string());
+            }
+        }
+        for field_name in ["cpu_cores", "gpu_cores"] {
+            if let Some(val) = obj.get(field_name) {
+                if !val.is_null() && !val.is_number() {
+                    return Err(format!(
+                        "ingest field {:?} must be a number or null",
+                        field_name
+                    ));
+                }
             }
         }
         if let Some(val) = obj.get("latch") {
