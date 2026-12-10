@@ -158,7 +158,7 @@ Open **`http://127.0.0.1:11234/dashboard`** to watch your cluster live.
 When `"display": {"enabled": true}` is configured, `mlx-router` drives a pure-Rust 128×64 cluster status board (byte-for-byte identical across all 60 golden `.rgb` fixtures) and can mirror live frames to a [pixoticker](https://github.com/STRML/pixoticker) LED matrix relay or any ESP32 driver accepting raw RGB888 over HTTP (`POST <url>/frame?fmt=888`).
 
 - **Five layouts**: `rows`, `cols`, `quad`, `spark`, and `focus` (click any tile to pin, or toggle **Auto** to rotate every `rotate_s` seconds).
-- **Sampler + agent telemetry**: Works out of the box from `/metrics.json` sampling, and upgrades when [`pixostat` (`board/agent.py`)](docs/agent-setup.md#2-pixostat-node-telemetry-agents-boardagentpy) posts GPU temp, system watts, CPU %, and TP worker `follows` state to `POST /ingest`.
+- **Sampler + built-in node agent (`mlx-router agent`)**: Works out of the box from `/metrics.json` sampling, and upgrades when [`mlx-router agent`](docs/agent-setup.md#2-node-telemetry-agent-mlx-router-agent) runs on each node to post GPU %, CPU %, memory %, whole-board watts (`PD0R`/`PSTR` SMC), GPU temperature (SMC `Tg*` / `latch sensors`), hardware specs (`chip`, `cpu_cores`, `gpu_cores`, `mem_total_gb`), Latch leases, and TP worker `follows` state to `POST /ingest`.
 - **Night dimming and learned peaks**: Supports static schedules (`display.dim`, `"HH:MM-HH:MM@LEVEL[:FLOOR]"` with IANA timezone `display.tz`) and optional live Home Assistant WebSocket night-mode dimming (`display.ha_dim`, subscribing to room lights + `sun_entity` with automatic fallback to `display.dim` when stale). Learned rate peaks, pinned layout, and mirror state persist atomically (`0600`) in `display.state_file`.
 
 ---
@@ -321,7 +321,7 @@ Protected inspection and control routes use **feed auth**:
 | `POST /display/select` | feed auth or ingest key | Pin layout (`"auto"` or `"rows"`/`"cols"`/`"quad"`/`"spark"`/`"focus"`). |
 | `POST /display/mirror` | feed auth | Toggle hardware frame mirroring (`{"enabled": true \| false}`). |
 | `POST /layout` | `X-Api-Key` == ingest key | Alias of `/display/select` for pixoticker scripts (refused if no ingest key configured). |
-| `POST /ingest` | `X-Api-Key` == ingest key | Accepts `pixostat` agent telemetry JSON (refused if no ingest key configured). |
+| `POST /ingest` | `X-Api-Key` == ingest key | Accepts `mlx-router agent` telemetry JSON (refused if no ingest key configured). |
 | `/display/*`, `/ingest`, `/layout` (display off) | — | Always `404`, **never forwarded** to backends. |
 | `/v1/cache*`, `/v1/internal*` | — | Always `404`, **never forwarded** to backends (used only by router ↔ `mlx-serve` with `cache_transfer_key` / `internal_key`). |
 | Any other path | backend auth | Forwarded to selected backend with `X-DS41-Request-Id` and response `X-DS41-Group`. |
@@ -331,7 +331,7 @@ Protected inspection and control routes use **feed auth**:
 ## Guides & Documentation
 
 - **[v2 Architecture & Direct TB5 RDMA Spec](docs/plan-v2.md)** — Full Rust crate architecture, direct TB5 RDMA control protocol (`offer` / `pull` / `DELETE` unpin / `quiesce`), 3-tier admission hold budgets, and `mlx-serve` hardware kill tests.
-- **[Agent Setup Guide](docs/agent-setup.md)** — Connecting Claude Code, Cursor, OpenAI/Anthropic SDKs, setting up `pixostat` (`board/agent.py`) Mac LaunchDaemons, and a complete automated setup runbook.
+- **[Agent Setup Guide](docs/agent-setup.md)** — Connecting Claude Code, Cursor, OpenAI/Anthropic SDKs, setting up `mlx-router agent` node telemetry daemons, and a complete automated setup runbook.
 - **[Production Deployment Guide](docs/deploy.md)** — `0600` secret files (`api_key`, `internal_key`, `ingest_key`, `relay_key`), macOS `launchd` service plist, reverse-proxy security rules, shadow deployment alongside `ds41-router.py`, and ESP32/pixoticker relay mirroring.
 - **[Example Configuration](examples/router.json)** — Two-Studio starter config with request logging, night dimming, and relay mirroring.
 - **[v1 Design & HTTP Contracts](docs/plan.md)** — Original module boundaries, schemas, and golden display specs.

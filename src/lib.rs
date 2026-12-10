@@ -1,5 +1,6 @@
 //! mlx-router v2 library crate: shared contracts, proxy, sticky router, telemetry, display, and cluster control.
 
+pub mod agent;
 pub mod cluster;
 pub mod config;
 pub mod display;

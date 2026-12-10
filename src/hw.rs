@@ -108,6 +108,20 @@ pub fn parse_proc_cpuinfo(text: &str) -> Option<String> {
     None
 }
 
+/// Return the first DNS label of a hostname (e.g. `"studio1.lan."` -> `"studio1"`).
+pub fn short_hostname(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let first = trimmed.split('.').next().unwrap_or(trimmed).trim();
+    if first.is_empty() {
+        None
+    } else {
+        Some(first.to_string())
+    }
+}
+
 /// Normalize a hostname by trimming whitespace and stripping any trailing `.local`.
 pub fn normalize_hostname(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('.');
@@ -133,6 +147,17 @@ pub fn is_local_host(host: &str) -> bool {
         if let Some(norm) = normalize_hostname(h) {
             if norm.eq_ignore_ascii_case(local_name) {
                 return true;
+            }
+        }
+        // Also match short hostnames across local domains (e.g. `studio.lan` vs `studio` or `studio.local`),
+        // skipping IP literals.
+        if h.parse::<std::net::IpAddr>().is_err() {
+            if let (Some(local_short), Some(host_short)) =
+                (short_hostname(local_name), short_hostname(h))
+            {
+                if host_short.eq_ignore_ascii_case(&local_short) {
+                    return true;
+                }
             }
         }
     }
@@ -315,6 +340,8 @@ mod tests {
         assert_eq!(bytes_to_gb(274_877_906_944.0), Some(256.0));
         assert_eq!(normalize_chip_name("Apple M5 Ultra"), Some("M5 Ultra".to_string()));
         assert_eq!(normalize_hostname("macbook.local."), Some("macbook".to_string()));
+        assert_eq!(short_hostname("studio1.lan."), Some("studio1".to_string()));
+        assert_eq!(short_hostname("m4max.home.arpa"), Some("m4max".to_string()));
     }
 
     #[test]

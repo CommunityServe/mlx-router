@@ -139,8 +139,16 @@ impl Node {
 
     pub fn tag(&self) -> String {
         let digits: String = self.name.chars().filter(|c| c.is_ascii_digit()).collect();
+        let first_alpha = self
+            .name
+            .chars()
+            .find(|c| c.is_ascii_alphabetic())
+            .map(|c| c.to_ascii_uppercase());
         if !digits.is_empty() {
-            format!("S{}", digits)
+            match first_alpha {
+                Some(ch) => format!("{ch}{digits}"),
+                None => digits,
+            }
         } else {
             self.name.chars().take(2).collect::<String>().to_uppercase()
         }
@@ -1189,5 +1197,14 @@ mod tests {
             }
         }
         assert_eq!(verified, 60);
+    }
+
+    #[test]
+    fn node_tag_uses_first_letter_instead_of_hardcoding_s() {
+        assert_eq!(Node::new("studio1").tag(), "S1");
+        assert_eq!(Node::new("max1").tag(), "M1");
+        assert_eq!(Node::new("mlx2").tag(), "M2");
+        assert_eq!(Node::new("m4max").tag(), "M4");
+        assert_eq!(Node::new("studio").tag(), "ST");
     }
 }

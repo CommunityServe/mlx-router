@@ -140,7 +140,7 @@ pub struct CliArgs {
 }
 
 impl CliArgs {
-    const USAGE: &'static str = "Usage: mlx-router [-c|--config PATH] [--check] [--version] [-h|--help]";
+    const USAGE: &'static str = "Usage: mlx-router [-c|--config PATH] [--check] [--version] [-h|--help]\n       mlx-router agent --router URL [--name NODE] [--key-file PATH] [--metrics URL|none] [--interval S] [--once] [--dry-run]";
 
     /// Parse CLI arguments from `std::env::args_os()`, exiting with code 0 on `--help`
     /// or code 2 on invalid arguments.
