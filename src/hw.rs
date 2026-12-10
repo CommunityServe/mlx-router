@@ -4,6 +4,7 @@
 //! fields so heterogeneous Apple Silicon (M3/M4/M5 Base/Pro/Max/Ultra) and Linux hosts display
 //! accurate hardware specs without manual configuration or hardcoded defaults.
 
+#[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::OnceLock;
 
