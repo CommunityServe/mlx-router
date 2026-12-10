@@ -435,6 +435,15 @@ impl RouterCore {
         candidate_indices: &[usize],
         now: f64,
     ) -> Option<usize> {
+        self.lightest_with_widths_locked(candidate_indices, &[], now)
+    }
+
+    fn lightest_with_widths_locked(
+        &self,
+        candidate_indices: &[usize],
+        serving_widths: &[u32],
+        now: f64,
+    ) -> Option<usize> {
         let active = self.active_sessions_locked(now);
         candidate_indices
             .iter()
@@ -442,7 +451,8 @@ impl RouterCore {
             .min_by_key(|&idx| {
                 let b = &self.backends[idx];
                 let act = active.get(&b.spec.name).copied().unwrap_or(0);
-                (act, b.inflight, b.routed)
+                let width = serving_widths.get(idx).copied().unwrap_or(1).max(1);
+                (act, b.inflight, std::cmp::Reverse(width), b.routed)
             })
     }
 
@@ -518,7 +528,8 @@ impl RouterCore {
         live_indices: &[usize],
         now: f64,
     ) -> (Option<BackendSpec>, Option<BackendSpec>) {
-        let (chosen, prev, _, _) = self.pick_locked_with_claim(key, live_indices, now, true, false);
+        let (chosen, prev, _, _) =
+            self.pick_locked_with_claim(key, live_indices, &[], now, true, false);
         if chosen.is_some() {
             if let Some(k) = key {
                 if let Some(rec) = self.sessions.get_mut(k) {
@@ -533,6 +544,7 @@ impl RouterCore {
         &mut self,
         key: Option<&str>,
         live_indices: &[usize],
+        serving_widths: &[u32],
         now: f64,
         count_as_single: bool,
         allow_rebalance_spill: bool,
@@ -568,9 +580,11 @@ impl RouterCore {
                     .filter(|&i| i != home_idx)
                     .min_by_key(|&i| {
                         let b = &self.backends[i];
+                        let width = serving_widths.get(i).copied().unwrap_or(1).max(1);
                         (
                             b.inflight,
                             active.get(&b.spec.name).copied().unwrap_or(0),
+                            std::cmp::Reverse(width),
                             b.routed,
                         )
                     });
@@ -590,12 +604,16 @@ impl RouterCore {
             Some(home_idx) => Some(home_idx),
             None => {
                 if key.is_some() {
-                    self.lightest_locked(live_indices, now)
+                    self.lightest_with_widths_locked(live_indices, serving_widths, now)
                 } else {
-                    live_indices
-                        .iter()
-                        .copied()
-                        .min_by_key(|&i| (self.backends[i].inflight, self.backends[i].routed))
+                    live_indices.iter().copied().min_by_key(|&i| {
+                        let width = serving_widths.get(i).copied().unwrap_or(1).max(1);
+                        (
+                            self.backends[i].inflight,
+                            std::cmp::Reverse(width),
+                            self.backends[i].routed,
+                        )
+                    })
                 }
             }
         };
@@ -1210,6 +1228,7 @@ impl Router {
     ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, Option<u64>) {
         let drained: HashSet<String> = self.collect_drained_from(cluster).into_iter().collect();
         let non_admitting = self.collect_non_admitting_from(cluster);
+        let serving_widths = self.collect_serving_widths_from(cluster);
         let strict = strict_live || cluster.switcher_active();
         let allow_rebalance_spill =
             !count_as_single && pin_group.is_none() && cluster.fetch_enabled();
@@ -1223,7 +1242,26 @@ impl Router {
             &non_admitting,
             now,
         );
-        core.pick_locked_with_claim(key, &live, now, count_as_single, allow_rebalance_spill)
+        core.pick_locked_with_claim(
+            key,
+            &live,
+            &serving_widths,
+            now,
+            count_as_single,
+            allow_rebalance_spill,
+        )
+    }
+
+    /// Collect formed TP serving widths per backend index from `ClusterApi` without holding `RouterCore`.
+    fn collect_serving_widths_from(&self, cluster: &dyn ClusterApi) -> Vec<u32> {
+        let names: Vec<String> = {
+            let core = self.core.lock().expect("router core poisoned");
+            core.backends.iter().map(|b| b.spec.name.clone()).collect()
+        };
+        names
+            .into_iter()
+            .map(|n| cluster.serving_width(&n).max(1))
+            .collect()
     }
 
     /// Collect non-admitting backend names from `ClusterApi` without holding `RouterCore`.
@@ -4182,5 +4220,77 @@ mod tests {
         assert_eq!(c2.unwrap().name, "S1", "balanced 2-per-node steady state must not ping-pong");
         r.release_inflight("S1");
         r.release_inflight("S1");
+    }
+
+    #[test]
+    fn prefers_wider_formed_tp_leader_over_narrower_tp1_peer_when_tied() {
+        struct MixedWidthCluster;
+        impl ClusterApi for MixedWidthCluster {
+            fn is_drained(&self, name: &str) -> bool {
+                matches!(name, "S1" | "S4")
+            }
+            fn admits(&self, name: &str) -> bool {
+                matches!(name, "S2" | "S3")
+            }
+            fn serving_width(&self, name: &str) -> u32 {
+                if name == "S3" { 2 } else { 1 }
+            }
+            fn switcher_active(&self) -> bool {
+                true
+            }
+        }
+
+        let r = Router::builder(vec![
+            make_spec("S1", 11311, "studio1"),
+            make_spec("S2", 11312, "studio2"),
+            make_spec("S3", 11313, "studio3"),
+            make_spec("S4", 11314, "studio4"),
+        ])
+        .sticky_size(16)
+        .build();
+        let cluster = MixedWidthCluster;
+        let skip = HashSet::new();
+        let no_barred = || Vec::<String>::new();
+
+        // Keyed session: idle S3 (TP2) beats idle S2 (TP1) despite S2 appearing earlier in config.
+        let (c1, _, _, _) = r.pick_route_for_request(
+            Some("sess-a"),
+            &skip,
+            false,
+            None,
+            &cluster,
+            &no_barred,
+            true,
+        );
+        assert_eq!(c1.unwrap().name, "S3");
+        r.confirm_route_claim(Some("sess-a"), "S3");
+
+        // Second concurrent session spreads onto idle S2 rather than queueing behind S3.
+        let (c2, _, _, _) = r.pick_route_for_request(
+            Some("sess-b"),
+            &skip,
+            false,
+            None,
+            &cluster,
+            &no_barred,
+            true,
+        );
+        assert_eq!(c2.unwrap().name, "S2");
+        r.confirm_route_claim(Some("sess-b"), "S2");
+        r.release_inflight("S3");
+        r.release_inflight("S2");
+
+        // Keyless request when both are idle (inflight=0) still prefers wider S3 over S2.
+        let (c3, _, _, _) = r.pick_route_for_request(
+            None,
+            &skip,
+            false,
+            None,
+            &cluster,
+            &no_barred,
+            false,
+        );
+        assert_eq!(c3.unwrap().name, "S3");
+        r.release_inflight("S3");
     }
 }

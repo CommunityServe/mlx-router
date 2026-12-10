@@ -295,6 +295,11 @@ impl MoverHost for ClusterMoverHost {
                     .unwrap_or(false);
                 let drained = is_drained(&self.layout_dir, &spec.name);
                 let admits = !self.switcher_enabled || self.switcher.admits(&spec.name);
+                let tp_width = if self.switcher_enabled {
+                    self.switcher.serving_width(&spec.name)
+                } else {
+                    1
+                };
                 let active_sessions = meta_map
                     .values()
                     .filter(|m| m.group == spec.name && now - m.last <= ACTIVE_S)
@@ -304,6 +309,7 @@ impl MoverHost for ClusterMoverHost {
                     down,
                     drained,
                     admits,
+                    tp_width,
                     inflight,
                     routed,
                     active_sessions,
@@ -821,6 +827,14 @@ impl ClusterApi for WiredCluster {
 
     fn admits(&self, backend_name: &str) -> bool {
         !self.switcher_enabled || self.switcher.admits(backend_name)
+    }
+
+    fn serving_width(&self, backend_name: &str) -> u32 {
+        if self.switcher_enabled {
+            self.switcher.serving_width(backend_name)
+        } else {
+            1
+        }
     }
 
     fn barred_backends(

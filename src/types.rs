@@ -479,6 +479,11 @@ pub trait ClusterApi: Send + Sync {
         true
     }
 
+    /// Formed TP width served by `backend_name` (e.g. `2` for a formed TP2 leader, `4` for TP4, `1` for TP1).
+    fn serving_width(&self, _backend_name: &str) -> u32 {
+        1
+    }
+
     /// Admitting backends this one request must still not reach: leaders of formed groups
     /// whose prompt cap it exceeds. Applies to every pick, so a retry cannot bypass the cap.
     fn barred_backends(

@@ -751,6 +751,21 @@ impl SwitchController {
         !inner.reserved.contains_key(backend_name) && self.mode_open_locked(&inner, backend_name)
     }
 
+    /// Formed TP width served by `backend_name` (`2` for a formed TP2 leader, `4` for TP4, `1` otherwise).
+    pub fn serving_width(&self, backend_name: &str) -> u32 {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if self.grouped() {
+            match self.formed_group_of(&inner, backend_name) {
+                Some((g, _)) if g.leader() == backend_name => g.size().max(1),
+                _ => 1,
+            }
+        } else if inner.mode == "tp4" && backend_name == self.leader_name {
+            self.backends.len().max(1) as u32
+        } else {
+            1
+        }
+    }
+
     /// True if `backend_name` is open for recovery traffic.
     pub fn recovery_open(&self, backend_name: &str, check_cooldown: bool) -> bool {
         let (mode_open, polled) = {

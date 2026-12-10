@@ -958,6 +958,7 @@ impl MoverHost for FastMoverHost {
                 down: false,
                 drained: false,
                 admits: true,
+                tp_width: 1,
                 inflight: inf.get(&spec.name).copied().unwrap_or(0),
                 routed: 0,
                 active_sessions: 0,
