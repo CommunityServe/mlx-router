@@ -419,6 +419,9 @@ let backendS1MemGb = 64.5;
 let backendS1Dec = 44.2;
 let backendS1Pre = 310.5;
 let backendS1Wait = 0;
+let backendS1Model = "DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw";
+let backendS1Sessions = [{ model: "DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw", phase: "decode", context_tokens: 2048, cached_tokens: 1500, generated_tokens: 120, client: "127.0.0.1" }];
+let inflightOverride = null;
 let backendsDelayMs = 0;
 let backendsHttpFail = false;
 let statsHttpFail = false;
@@ -479,11 +482,11 @@ async function fakeFetch(url, opts) {
           now: 1000.0, interval_s: 1,
           backends: {
             S1: {
-              at: "127.0.0.1:11311", box: "studio1", mem_total_gb: 128, ok: backendsOk, note: backendsOk ? "" : "http 401", fetched_at: backendS1FetchedAt,
+              at: "127.0.0.1:11311", box: "studio1", mem_total_gb: 128, model: backendS1Model, ok: backendsOk, note: backendsOk ? "" : "http 401", fetched_at: backendS1FetchedAt,
               latest: { decode_tps: backendS1Dec, prefill_tps: backendS1Pre, running: 1, waiting: backendS1Wait, prefilling: 0, memory_gb: backendS1MemGb, gpu_pct: 78.0 },
               series: { t: [998, 999, 1000], decode_tps: [40, 42, backendS1Dec], prefill_tps: [300, 305, backendS1Pre], running: [1, 1, 1], waiting: [0, 0, 0], memory_gb: [64, 64.2, backendS1MemGb], gpu_pct: [70, 75, 78] },
               window_5m: { ttft_p50_ms: 42.0, ttft_p90_ms: 88.0, cache_hit_rate: 0.75, requests: 12 },
-              sessions: [{ phase: "decode", context_tokens: 2048, cached_tokens: 1500, generated_tokens: 120, client: "127.0.0.1" }],
+              sessions: backendS1Sessions,
             },
           },
         };
@@ -500,9 +503,9 @@ async function fakeFetch(url, opts) {
       async json() {
         return {
           now: 1000.0, seeded: 1,
-          inflight: [{ id: "live-1", ts_start: 999, age_s: 1.0, method: "POST", path: "/v1/chat/completions", bytes_in: 8192, group: "S1", client: "127.0.0.1", ua: "<img src=x onerror=alert(1)>", key: "abc", prompt_tail: "<script>alert(1)</script> hello" }],
+          inflight: inflightOverride !== null ? inflightOverride : [{ id: "live-1", ts_start: 999, age_s: 1.0, method: "POST", path: "/v1/chat/completions", model: "claude-opus-4-6", bytes_in: 8192, group: "S1", client: "127.0.0.1", ua: "<img src=x onerror=alert(1)>", key: "abc", prompt_tail: "<script>alert(1)</script> hello" }],
           recent: [
-            { id: "done-1", ts_start: 990, ts_end: 990.12, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 15, ttft_ms: 20, dur_ms: 120, total_ms: 120, prompt_tokens: 10, cached_tokens: 4, completion_tokens: 8, bytes_in: 4096, bytes_out: 1024, mode: "tp4", N: 4, client: "127.0.0.1", ua: "curl", key: "abc", prompt_tail: "tail text 1" },
+            { id: "done-1", ts_start: 990, ts_end: 990.12, status: 200, error: false, method: "POST", path: "/v1/chat/completions", model: "ds4.1", group: "S1", ttfb_ms: 15, ttft_ms: 20, dur_ms: 120, total_ms: 120, prompt_tokens: 10, cached_tokens: 4, completion_tokens: 8, bytes_in: 4096, bytes_out: 1024, mode: "tp4", N: 4, client: "127.0.0.1", ua: "curl", key: "abc", prompt_tail: "tail text 1" },
             { id: "err-503", ts_start: 985, ts_end: 985.003, status: 503, error: true, method: "POST", path: "/v1/chat/completions", group: null, ttfb_ms: null, ttft_ms: null, dur_ms: 3.0, total_ms: 3.0, bytes_in: 65536, bytes_out: 32, reason: "no backend reachable", client: "127.0.0.1", ua: "omp/19.4.9", key: "def" },
             { id: "buf-json", ts_start: 970, ts_end: 980, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 10000, ttft_ms: null, dur_ms: 10000, total_ms: 10000, prompt_tokens: 100, cached_tokens: null, completion_tokens: 50, bytes_in: 2048, bytes_out: 512, client: "127.0.0.1", ua: "curl" },
             { id: "held-1", ts_start: 900, ts_end: 961, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 100, ttft_ms: 120, dur_ms: 1000, total_ms: 61000, held_ms: 60000, prompt_tokens: 100, cached_tokens: null, completion_tokens: 11, bytes_in: 1024, bytes_out: 256, client: "127.0.0.1", ua: "curl" },
@@ -512,7 +515,7 @@ async function fakeFetch(url, opts) {
           direct: {
             S1: {
               at: "127.0.0.1:11311", available: true, note: "", via_router: 1, total: 2,
-              rows: [{ id: "d1", ts_end: 995, path: "/v1/chat/completions", stream: true, outcome: "success", prompt_tokens: 5, cached_tokens: 0, generation_tokens: 3, ttft_ms: 10, dur_ms: 50, client: "10.0.0.2", peer: "p1", prompt_tail: "direct tail" }],
+              rows: [{ id: "d1", ts_end: 995, path: "/v1/chat/completions", model: "direct-model-1", stream: true, outcome: "success", prompt_tokens: 5, cached_tokens: 0, generation_tokens: 3, ttft_ms: 10, dur_ms: 50, client: "10.0.0.2", peer: "p1", prompt_tail: "direct tail" }],
             },
           },
         };
@@ -1277,6 +1280,57 @@ sandbox.window.document = sandbox.document;
   groupsOverride.S4.state = "serving";
   groupsOverride.S4.down = false;
   delete groupsOverride.S4.last_error;
+
+  // 11) Requested and active models appear in Overview Live & Recent Requests, Requests tab tables, Backends tab, and Overview Studio node cards (including TP follower inheritance and client fallback).
+  backendsHttpFail = false;
+  backendsOk = true;
+  backendS1Sessions = [{ model: "DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw", phase: "decode", context_tokens: 2048, cached_tokens: 1500, generated_tokens: 120, client: "" }];
+  inflightOverride = [
+    { id: "live-1", ts_start: 999, age_s: 1.0, method: "POST", path: "/v1/messages", model: "claude-opus-4-6", bytes_in: 8192, group: "S1", client: "10.0.0.9", ua: "claude-cli", key: "abc" },
+    { id: "live-2", ts_start: 999, age_s: 0.5, method: "POST", path: "/v1/chat/completions", model: "claude-opus-4-6", bytes_in: 4096, group: "S1", client: "10.0.0.9", ua: "claude-cli", key: "def" },
+  ];
+  clusterPayload.switcher.enabled = true;
+  clusterPayload.switcher.formed = [{ group: "P12", members: ["S1", "S2"], leader: "S1", N: 2 }];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+
+  // Overview Live & Recent Requests rows display requested models directly on the trace line.
+  const ovLiveModels = byId.get("overview-req-stream").querySelectorAll(".is-live").map(r => r.querySelector(".trace-model").textContent);
+  assert.strictEqual(ovLiveModels[0], "claude-opus-4-6", "overview live row must show requested model, got: " + ovLiveModels);
+  const ovDoneModels = byId.get("overview-req-stream").querySelectorAll("details.trace-details").map(r => r.querySelector(".trace-model").textContent);
+  assert.strictEqual(ovDoneModels[0], "ds4.1", "overview completed row must show requested model on summary line, got: " + ovDoneModels);
+
+  // Requests tab router & direct tables include Model column with requested models.
+  const reqHeaders = byId.get("req-router-table").querySelectorAll("th").map(n => n.textContent);
+  assert(reqHeaders.includes("Model"), "Requests table must include Model column, got: " + reqHeaders.join(", "));
+  const reqModels = byId.get("req-router-table").querySelectorAll("td.req-model").map(n => n.textContent);
+  assert(reqModels.includes("claude-opus-4-6") && reqModels.includes("ds4.1"), "Requests table must render requested models, got: " + reqModels.join(", "));
+  const directModels = byId.get("req-direct-container").querySelectorAll("td.req-model").map(n => n.textContent);
+  assert(directModels.includes("direct-model-1"), "Direct requests table must render model column, got: " + directModels.join(", "));
+
+  // Backends tab shows backend model and session model column.
+  const sessHeaders = byId.get("backends-sessions-table").querySelectorAll("th").map(n => n.textContent);
+  assert(sessHeaders.includes("Model"), "Backends active sessions table must include Model column, got: " + sessHeaders.join(", "));
+  assert(byId.get("backends-cards").textContent.includes("DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw"), "Backends card must show backend model");
+
+  // Overview node cards show requested model on leader (and tooltip includes loaded model), inherit onto TP follower S2, and fall back to inflight client when session.client is empty.
+  const nodeCards = byId.get("overview-nodes").querySelectorAll("article.node-card");
+  assert(nodeCards.length >= 2, "expected S1 and S2 node cards");
+  const s1Card = nodeCards[0];
+  const s2Card = nodeCards[1];
+  const s1ModelEl = s1Card.querySelector(".node-model");
+  assert.strictEqual(s1ModelEl.textContent, "claude-opus-4-6", "S1 card must show requested inflight model, got: " + s1ModelEl.textContent);
+  assert((s1ModelEl.getAttribute("title") || "").includes("Loaded: DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw"), "S1 model tooltip must include loaded backend model when different");
+  assert.strictEqual(s1Card.querySelector(".node-client").textContent, "claude-cli ×2", "S1 footer must fall back to inflight request client when session.client is empty");
+  assert.strictEqual(s2Card.querySelector(".node-model").textContent, "claude-opus-4-6", "TP follower S2 must inherit leader requested model");
+
+  // When inflight is empty, S1 node card falls back to active session / loaded backend model.
+  inflightOverride = [];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  const s1AfterIdleReq = byId.get("overview-nodes").querySelectorAll("article.node-card")[0].querySelector(".node-model");
+  assert.strictEqual(s1AfterIdleReq.textContent, "DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw", "S1 card must fall back to active session / loaded backend model when inflight is empty, got: " + s1AfterIdleReq.textContent);
+  inflightOverride = null;
 })();
 """
         proc = subprocess.run(

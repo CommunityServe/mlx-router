@@ -529,6 +529,48 @@ class TestBackendSamplerSnapshot(unittest.TestCase):
         self.assertAlmostEqual(sampler.node_metrics("studio1")["mem_gb"], 32.5)
         self.assertIsNone(sampler.node_metrics("studio2")["mem_gb"])
 
+    def test_session_and_backend_model_tracking(self):
+        now = [100.0]
+        b1 = _backend("S1", "127.0.0.1", 11311, "studio1", 256)
+        payloads = [
+            _payload(
+                start=500.0,
+                running=1,
+                sessions=[
+                    {
+                        "model": "DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw",
+                        "phase": "decode",
+                        "context_tokens": 4096,
+                        "cached_tokens": 3000,
+                        "generated_tokens": 128,
+                    }
+                ],
+            ),
+            _payload(start=500.0, running=0, sessions=[]),
+            _payload(start=600.0, running=0, sessions=[]),
+        ]
+        idx = [0]
+        sampler = BackendSampler([b1], fetcher=lambda _b: payloads[idx[0]], clock=lambda: now[0])
+
+        sampler.sample_once()
+        s1 = sampler.snapshot()["backends"]["S1"]
+        self.assertEqual(s1["model"], "DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw")
+        self.assertEqual(s1["sessions"][0]["model"], "DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw")
+
+        # Idle poll preserves last known model on same process_start_time_seconds.
+        idx[0] = 1
+        now[0] = 101.0
+        sampler.sample_once()
+        s1 = sampler.snapshot()["backends"]["S1"]
+        self.assertEqual(s1["model"], "DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw")
+
+        # Process restart clears cached model until observed again.
+        idx[0] = 2
+        now[0] = 102.0
+        sampler.sample_once()
+        s1 = sampler.snapshot()["backends"]["S1"]
+        self.assertNotIn("model", s1)
+
 
 if __name__ == "__main__":
     unittest.main()

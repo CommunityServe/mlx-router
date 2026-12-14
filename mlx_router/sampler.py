@@ -305,6 +305,7 @@ class _BackendState:
         self.chip = getattr(backend, "chip", None)
         self.cpu_cores = getattr(backend, "cpu_cores", None)
         self.gpu_cores = getattr(backend, "gpu_cores", None)
+        self.model: Optional[str] = None
         self.rates = Rates()
         self.ok = False
         self.note = ""
@@ -419,6 +420,7 @@ class _BackendState:
         self.prev_cumulative = cur_cum
         if restarted:
             self.win_samples.clear()
+            self.model = None
 
         req_total = counters_num.get("requests_total")
         if req_total is None:
@@ -527,19 +529,28 @@ class _BackendState:
 
         raw_sessions = m.get("sessions")
         sessions: List[Dict[str, Any]] = []
+        raw_top_model = m.get("model")
+        live_model = raw_top_model.strip()[:128] if isinstance(raw_top_model, str) and raw_top_model.strip() else None
         if isinstance(raw_sessions, list):
             for s in raw_sessions:
                 if not isinstance(s, dict):
                     continue
-                sessions.append(
-                    {
-                        "phase": str(s.get("phase") or ""),
-                        "context_tokens": _int_or_zero(s.get("context_tokens")),
-                        "cached_tokens": _int_or_zero(s.get("cached_tokens")),
-                        "generated_tokens": _int_or_zero(s.get("generated_tokens")),
-                        "client": str(s.get("client") or ""),
-                    }
-                )
+                raw_sm = s.get("model")
+                sm = raw_sm.strip()[:128] if isinstance(raw_sm, str) and raw_sm.strip() else None
+                if live_model is None and sm is not None:
+                    live_model = sm
+                row: Dict[str, Any] = {
+                    "phase": str(s.get("phase") or ""),
+                    "context_tokens": _int_or_zero(s.get("context_tokens")),
+                    "cached_tokens": _int_or_zero(s.get("cached_tokens")),
+                    "generated_tokens": _int_or_zero(s.get("generated_tokens")),
+                    "client": str(s.get("client") or ""),
+                }
+                if sm is not None:
+                    row["model"] = sm
+                sessions.append(row)
+        if live_model is not None:
+            self.model = live_model
         self.sessions = sessions
 
     def apply_failure(self, note: str, now: float) -> None:
@@ -585,6 +596,8 @@ class _BackendState:
             out["cpu_cores"] = self.cpu_cores
         if self.gpu_cores is not None:
             out["gpu_cores"] = self.gpu_cores
+        if self.model is not None:
+            out["model"] = self.model
         return out
 
     def to_node_metrics(self, now: float) -> Dict[str, Any]:

@@ -696,6 +696,27 @@ h1 {
   font-weight: 500;
 }
 
+.node-model {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--accent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-height: 16px;
+}
+
+.node-model.is-idle {
+  color: var(--fg-sec);
+  font-weight: 400;
+}
+
+.node-model.is-empty {
+  color: var(--muted);
+  font-weight: 400;
+}
+
 /* Recessed Black OLED Display Face */
 .node-oled {
   background: var(--bg-oled);
@@ -1631,9 +1652,9 @@ h2.panel-title {
 
 .trace-line {
   display: grid;
-  grid-template-columns: auto auto auto minmax(64px, 114px) auto 1fr auto auto auto;
+  grid-template-columns: auto auto auto minmax(56px, 126px) minmax(44px, 84px) auto minmax(28px, 1fr) auto auto auto;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   font-family: var(--mono);
   font-size: 11px;
 }
@@ -1667,8 +1688,22 @@ h2.panel-title {
   place-items: center;
 }
 
+.trace-model {
+  color: var(--accent);
+  font-size: 10.5px;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.trace-model.is-empty {
+  color: var(--muted);
+  font-weight: 400;
+}
+
 .trace-client {
-  color: var(--fg);
+  color: var(--fg-sec);
   font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1939,6 +1974,17 @@ table.data-table td {
 
 table.data-table td.sans {
   font-family: var(--sans);
+}
+
+table.data-table td.req-model {
+  color: var(--accent);
+  max-width: 240px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+table.data-table td.req-model.is-empty {
+  color: var(--muted);
 }
 
 table.data-table tr.live td {
@@ -2731,5 +2777,12 @@ td.tail pre {
   }
   .mesh-split {
     grid-template-columns: 1fr;
+  }
+  .trace-line {
+    grid-template-columns: auto auto auto minmax(56px, 1fr) auto auto auto auto;
+  }
+  .trace-client,
+  .trace-bar {
+    display: none;
   }
 }

@@ -1522,6 +1522,45 @@
     }
   }
 
+  function formatModelCounts(countsMap, limit) {
+    const entries = Array.from(countsMap.entries()).sort((a, b) => b[1] - a[1]);
+    if (!entries.length) return "";
+    if (entries.length === 1) return entries[0][0];
+    const shown = limit ? entries.slice(0, limit) : entries;
+    const text = shown.map(([m, n]) => (n > 1 ? m + " ×" + n : m)).join(", ");
+    return limit && entries.length > limit ? text + ", …" : text;
+  }
+
+  function collectNodeRequestActivity(targetNode) {
+    const reqModels = new Map();
+    const reqClients = new Map();
+    let recentModel = null;
+    if (!lastRequests || typeof lastRequests !== "object") {
+      return { reqModels, reqClients, recentModel };
+    }
+    const inflight = Array.isArray(lastRequests.inflight) ? lastRequests.inflight : [];
+    for (const r of inflight) {
+      if (!r || r.group !== targetNode) continue;
+      if (r.model) {
+        const m = String(r.model);
+        reqModels.set(m, (reqModels.get(m) || 0) + 1);
+      }
+      const cl = [r.ua, r.client].filter(Boolean)[0];
+      if (cl) {
+        const cs = String(cl);
+        reqClients.set(cs, (reqClients.get(cs) || 0) + 1);
+      }
+    }
+    const recent = Array.isArray(lastRequests.recent) ? lastRequests.recent : [];
+    for (const r of recent) {
+      if (r && r.group === targetNode && r.model) {
+        recentModel = String(r.model);
+        break;
+      }
+    }
+    return { reqModels, reqClients, recentModel };
+  }
+
   function renderOverviewNodes() {
     const wrap = document.getElementById("overview-nodes");
     if (!wrap) return;
@@ -1754,14 +1793,51 @@
       const ringCanvas = el("canvas", { className: "ring-canvas", width: "14", height: "14" });
       draws.push({ faceCanvas, mood, sparkCanvas, s: sparkSeries, ringCanvas, hitRate });
 
-      // Client summary + state-encoded slot pips (Carbon #2)
+      // Model summary (requested inflight > active session > loaded backend > recent requested) + client summary
+      const targetNode = isTpFollower && tpInfo ? tpInfo.leaderName : name;
+      const reqAct = collectNodeRequestActivity(targetNode);
       const sessions = isTpFollower && leadRm ? leadRm.sessions : rm.sessions;
       const stickyCount = isTpFollower && leadRm ? leadRm.stickyCount : rm.stickyCount;
+      const sessModels = new Map();
       const clientCounts = new Map();
       for (const sess of sessions) {
+        if (sess.model) {
+          const sm = String(sess.model);
+          sessModels.set(sm, (sessModels.get(sm) || 0) + 1);
+        }
         const cn = sess.client || "";
         if (cn) clientCounts.set(cn, (clientCounts.get(cn) || 0) + 1);
       }
+      const loadedModel = (isTpFollower && leadRm ? leadRm.b.model : null) || b.model || null;
+
+      let modelLabel = "";
+      let modelTitle = "";
+      let modelState = "empty";
+      if (!isDown && reqAct.reqModels.size > 0) {
+        modelLabel = formatModelCounts(reqAct.reqModels, 2);
+        modelState = "active";
+        modelTitle = "Requested: " + formatModelCounts(reqAct.reqModels, 0)
+          + (loadedModel && (reqAct.reqModels.size > 1 || !reqAct.reqModels.has(String(loadedModel)))
+            ? " · Loaded: " + String(loadedModel)
+            : "");
+      } else if (!isDown && sessModels.size > 0) {
+        modelLabel = formatModelCounts(sessModels, 2);
+        modelState = "active";
+        modelTitle = "Active: " + formatModelCounts(sessModels, 0);
+      } else if (loadedModel) {
+        modelLabel = String(loadedModel);
+        modelState = (!isDown && isActive) ? "active" : "idle";
+        modelTitle = "Loaded: " + String(loadedModel)
+          + (reqAct.recentModel && reqAct.recentModel !== String(loadedModel)
+            ? " · Last requested: " + reqAct.recentModel
+            : "");
+      } else if (reqAct.recentModel) {
+        modelLabel = reqAct.recentModel;
+        modelState = "idle";
+        modelTitle = "Last requested: " + reqAct.recentModel;
+      }
+
+      const activeClients = clientCounts.size > 0 ? clientCounts : reqAct.reqClients;
       let clientLabel = "";
       if (isLeasedOffline) {
         const whoText = leaseWho || "latch";
@@ -1770,8 +1846,8 @@
         clientLabel = g.last_error || b.note || "offline";
       } else if (isTpFollower && tpInfo) {
         clientLabel = "TP" + tpInfo.width + " linked → " + tpInfo.leaderName;
-      } else if (clientCounts.size > 0) {
-        clientLabel = Array.from(clientCounts.entries())
+      } else if (activeClients.size > 0) {
+        clientLabel = Array.from(activeClients.entries())
           .map(([c, n]) => (n > 1 ? c + " ×" + n : c))
           .slice(0, 2)
           .join(", ");
@@ -1855,6 +1931,11 @@
             specParts.length
               ? el("div", { className: "node-spec", textContent: specParts.join(" · ") })
               : el("div", { className: "node-spec", textContent: b.at || g.at || "—" }),
+            el("div", {
+              className: "node-model" + (modelState === "empty" ? " is-empty" : modelState === "idle" ? " is-idle" : ""),
+              title: modelTitle || modelLabel || "",
+              textContent: modelLabel || "—",
+            }),
           ]),
 
           el("div", { className: "node-oled" }, [
@@ -2563,6 +2644,7 @@
     for (const r of inflight) {
       const pathStr = String(r.path || "");
       const isAnth = pathStr.indexOf("messages") !== -1;
+      const modelStr = r.model ? String(r.model) : "";
       const client = [r.ua, r.client].filter(Boolean)[0] || "client";
       const pct = Math.min(92, 18 + Math.round((r.age_s || 0) * 8));
       const sizeTxt = Number.isFinite(r.bytes_in) && r.bytes_in > 0 ? fmtBytes(r.bytes_in) : "";
@@ -2572,6 +2654,11 @@
             el("span", { className: "trace-time", title: fmtTime(r.ts_start), textContent: fmtClock(r.ts_start) }),
             el("span", { className: "trace-node", textContent: r.group || "…" }),
             el("span", { className: "trace-proto", title: (r.method || "POST") + " " + pathStr, textContent: isAnth ? "A" : "◎" }),
+            el("span", {
+              className: "trace-model" + (modelStr ? "" : " is-empty"),
+              title: modelStr ? ("Model: " + modelStr) : "",
+              textContent: modelStr || "—",
+            }),
             el("span", { className: "trace-client", title: client, textContent: client }),
             sessionChip(r.key),
             el("div", { className: "trace-bar" }, el("div", { className: "tb-live", style: "width:" + pct + "%" })),
@@ -2605,6 +2692,7 @@
         r.ts_start || 0,
         r.ts_end || 0,
         r.group || "",
+        r.model || "",
         r.status || "",
         r.error ? 1 : 0,
         r.prompt_tokens == null ? "" : r.prompt_tokens,
@@ -2696,10 +2784,16 @@
         ? ("cached " + sp.cached + " · new " + sp.uncached + " · out " + (sp.comp != null ? sp.comp : "?"))
         : ("prompt " + (sp.prompt != null ? sp.prompt : "?") + " · out " + (sp.comp != null ? sp.comp : "?"));
 
+      const modelStr = r.model ? String(r.model) : "";
       const line = el("div", { className: "trace-line" }, [
         el("span", { className: "trace-time", title: fmtTime(ts), textContent: fmtClock(ts) }),
         el("span", { className: "trace-node", textContent: r.group || "—" }),
         el("span", { className: "trace-proto", title: (r.method || "POST") + " " + pathStr, textContent: isAnth ? "A" : "◎" }),
+        el("span", {
+          className: "trace-model" + (modelStr ? "" : " is-empty"),
+          title: modelStr ? ("Model: " + modelStr) : "",
+          textContent: modelStr || "—",
+        }),
         el("span", { className: "trace-client", title: client, textContent: client }),
         sessionChip(r.key),
         el("div", { className: "trace-bar", title: barTitle }, [
@@ -2744,12 +2838,18 @@
         const c = dr.cached_tokens || 0;
         const hitW = p > 0 ? (Math.min(c, p) / p) * 100 : 0;
         const dTs = dr.ts_end || dr.ts_start;
+        const dModelStr = dr.model ? String(dr.model) : "";
         rows.push(
           el("div", { className: "trace-row is-compact" }, [
             el("div", { className: "trace-line" }, [
               el("span", { className: "trace-time", title: fmtTime(dTs), textContent: fmtClock(dTs) }),
               el("span", { className: "trace-node", style: "color:var(--led-prefill)", textContent: bName }),
               el("span", { className: "trace-proto", title: dr.path || "direct", textContent: "!" }),
+              el("span", {
+                className: "trace-model" + (dModelStr ? "" : " is-empty"),
+                title: dModelStr ? ("Model: " + dModelStr) : "",
+                textContent: dModelStr || "—",
+              }),
               el("span", { className: "trace-client", textContent: dr.client || dr.peer || "direct" }),
               el("span", { className: "sess-chip" }),
               el("div", { className: "trace-bar" }, [
@@ -2840,7 +2940,7 @@
         el("div", { className: "panel-head" }, [
           el("div", null, [
             el("h2", { className: "panel-title", textContent: name + (b.box ? " · " + b.box : "") + (specBits.length ? " (" + specBits.join(" · ") + ")" : "") }),
-            el("div", { className: "panel-sub mono", textContent: (b.at || "—") + " · fetched " + ageText + (b.note ? " · " + b.note : "") }),
+            el("div", { className: "panel-sub mono", textContent: (b.model ? b.model + " · " : "") + (b.at || "—") + " · fetched " + ageText + (b.note ? " · " + b.note : "") }),
           ]),
           el("span", { className: "badge " + (ok ? "st-ok" : "st-err"), textContent: ok ? "OK" : "DOWN" }),
         ]),
@@ -2890,9 +2990,11 @@
       }
 
       for (const sess of b.sessions || []) {
+        const sModel = sess.model || b.model || "";
         sessionRows.push(
           el("tr", null, [
             el("td", { textContent: name }),
+            el("td", { className: "req-model", title: sModel, textContent: sModel || "—" }),
             el("td", { textContent: sess.phase || "—" }),
             el("td", { textContent: sess.context_tokens != null ? String(sess.context_tokens) : "—" }),
             el("td", { textContent: sess.cached_tokens != null ? String(sess.cached_tokens) : "—" }),
@@ -2918,7 +3020,7 @@
     if (sessTbl) {
       buildTable(
         sessTbl,
-        ["Backend", "Phase", "Context Tokens", "Cached Tokens", "Generated Tokens", "Client"],
+        ["Backend", "Model", "Phase", "Context Tokens", "Cached Tokens", "Generated Tokens", "Client"],
         sessionRows,
         "No active sessions"
       );
@@ -3033,10 +3135,12 @@
     if (routerTbl) {
       const rows = [];
       for (const r of inflight) {
+        const mStr = r.model ? String(r.model) : "";
         rows.push(
           el("tr", { className: "live" }, [
             el("td", { textContent: fmtTime(r.ts_start) }),
             el("td", { textContent: r.group || "routing" }),
+            el("td", { className: "req-model" + (mStr ? "" : " is-empty"), title: mStr, textContent: mStr || "—" }),
             el("td", { textContent: (r.method || "POST") + " " + (r.path || "") }),
             el("td", { className: "st", textContent: "◐ " + fmtDur(r.age_s) }),
             el("td", { textContent: "—" }),
@@ -3052,10 +3156,12 @@
       for (const r of recent) {
         const bad = Boolean(r.error || r.status == null || r.status >= 400);
         const sp = computeRequestSpeeds(r);
+        const mStr = r.model ? String(r.model) : "";
         rows.push(
           el("tr", { className: bad ? "bad" : "" }, [
             el("td", { textContent: fmtTime(r.ts_start) }),
             el("td", { textContent: r.group || "—" }),
+            el("td", { className: "req-model" + (mStr ? "" : " is-empty"), title: mStr, textContent: mStr || "—" }),
             el("td", { textContent: (r.method || "POST") + " " + (r.path || "") }),
             el("td", { className: "st", textContent: r.status == null ? "none" : String(r.status) }),
             el("td", { textContent: fmtTok(r.prompt_tokens, r.cached_tokens, r.completion_tokens) }),
@@ -3070,7 +3176,7 @@
       }
       buildTable(
         routerTbl,
-        ["Started", "Group", "Request", "Status", "Tokens in → out", "TTFB", "Duration", "Client", "Session", "Notes", "Prompt tail"],
+        ["Started", "Group", "Model", "Request", "Status", "Tokens in → out", "TTFB", "Duration", "Client", "Session", "Notes", "Prompt tail"],
         rows,
         "No requests yet"
       );
@@ -3097,8 +3203,10 @@
           const tbl = el("table", { className: "data-table req-table" });
           const trs = rows.map((r) => {
             const bad = r.outcome && r.outcome !== "success";
+            const mStr = r.model ? String(r.model) : "";
             return el("tr", { className: bad ? "bad" : "" }, [
               el("td", { textContent: fmtTime(r.ts_end) }),
+              el("td", { className: "req-model" + (mStr ? "" : " is-empty"), title: mStr, textContent: mStr || "—" }),
               el("td", { textContent: (r.path || "") + (r.stream ? " (stream)" : "") }),
               el("td", { className: "st", textContent: r.outcome || "—" }),
               el("td", { textContent: fmtTok(r.prompt_tokens, r.cached_tokens, r.generation_tokens) }),
@@ -3111,7 +3219,7 @@
           });
           buildTable(
             tbl,
-            ["Ended", "Request", "Outcome", "Tokens in → out", "TTFT", "Duration", "Client", "Peer", "Prompt tail"],
+            ["Ended", "Model", "Request", "Outcome", "Tokens in → out", "TTFT", "Duration", "Client", "Peer", "Prompt tail"],
             trs,
             "No direct requests in server ring"
           );
@@ -3126,6 +3234,7 @@
     }
 
     renderOverviewRequests(d);
+    renderOverviewNodes();
     restoreOpenTails();
   }
 
@@ -3368,6 +3477,8 @@
       const usedKey = loadKey();
       const res = await fetchJson(ROUTES.requests, { headers: authHeaders() });
       if (res.status === 401) {
+        lastRequests = null;
+        renderOverviewNodes();
         const msg = usedKey ? "Invalid router API key (401)" : "Router API key required to view request feed (401)";
         if (notice) {
           notice.textContent = msg;

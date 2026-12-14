@@ -23,6 +23,7 @@ pub const WINDOW_S: f64 = 8.0;
 pub const WINDOW_5M_S: f64 = 300.0;
 
 const MAX_METRICS_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MODELS_REFRESH_S: f64 = 60.0;
 
 const TTFT_HIST_KEYS: &[&str] = &[
     "time_to_first_token_ms",
@@ -43,6 +44,56 @@ type PropsFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Option<Value>> + Send + 'a>>;
 type PropsFetcherFn =
     Arc<dyn for<'a> Fn(&'a BackendSpec, Option<&'a str>) -> PropsFuture<'a> + Send + Sync>;
+
+fn clean_model_name(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let cleaned: String = s.chars().filter(|c| !c.is_control()).take(128).collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn extract_model_from_models_json(val: &Value) -> Option<String> {
+    let data = val.get("data").and_then(Value::as_array)?;
+    let mut first_id: Option<String> = None;
+    for item in data {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let Some(id) = clean_model_name(obj.get("id").and_then(Value::as_str)) else {
+            continue;
+        };
+        let is_loaded = obj.get("loaded").and_then(Value::as_bool) == Some(true)
+            || obj
+                .get("state")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("ready"));
+        if is_loaded {
+            return Some(id);
+        }
+        if first_id.is_none() {
+            first_id = Some(id);
+        }
+    }
+    first_id
+}
+
+fn extract_model_from_props_json(val: &Value) -> Option<String> {
+    let obj = val.as_object()?;
+    clean_model_name(
+        obj.get("default_generation_settings")
+            .and_then(Value::as_object)
+            .and_then(|d| d.get("model"))
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("model_alias").and_then(Value::as_str))
+            .or_else(|| obj.get("model").and_then(Value::as_str)),
+    )
+}
 
 #[inline]
 fn json_num(val: Option<&Value>) -> Option<f64> {
@@ -592,6 +643,8 @@ impl SeriesRing {
 
 #[derive(Debug, Clone, Serialize)]
 struct SessionSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
     phase: String,
     context_tokens: i64,
     cached_tokens: i64,
@@ -608,7 +661,9 @@ struct BackendState {
     chip: Option<String>,
     cpu_cores: Option<u32>,
     gpu_cores: Option<u32>,
+    model: Option<String>,
     props_fetched: bool,
+    models_fetched_at: Option<f64>,
     rates: Rates,
     ok: bool,
     note: String,
@@ -637,7 +692,9 @@ impl BackendState {
             chip: spec.chip.clone(),
             cpu_cores: spec.cpu_cores,
             gpu_cores: spec.gpu_cores,
+            model: None,
             props_fetched: false,
+            models_fetched_at: None,
             rates: Rates::new(),
             ok: false,
             note: String::new(),
@@ -738,6 +795,8 @@ impl BackendState {
         if restarted {
             self.win_samples.clear();
             self.props_fetched = false;
+            self.models_fetched_at = None;
+            self.model = None;
         }
 
         let req_total = counters_num.get("requests_total").copied().or(ttft_count);
@@ -848,6 +907,7 @@ impl BackendState {
         self.check_restart_and_update_5m(m, now);
         if !was_ok {
             self.props_fetched = false;
+            self.models_fetched_at = None;
         }
         let metrics_hw = crate::hw::extract_hardware_from_json(m);
         self.merge_hardware(&metrics_hw);
@@ -911,12 +971,18 @@ impl BackendState {
         );
 
         let mut sessions = Vec::new();
+        let mut live_model = clean_model_name(m.get("model").and_then(Value::as_str));
         if let Some(raw_sessions) = m.get("sessions").and_then(Value::as_array) {
             for s in raw_sessions {
                 let Some(sobj) = s.as_object() else {
                     continue;
                 };
+                let smodel = clean_model_name(sobj.get("model").and_then(Value::as_str));
+                if live_model.is_none() {
+                    live_model = smodel.clone();
+                }
                 sessions.push(SessionSummary {
+                    model: smodel,
                     phase: sobj
                         .get("phase")
                         .and_then(Value::as_str)
@@ -932,6 +998,9 @@ impl BackendState {
                         .to_string(),
                 });
             }
+        }
+        if let Some(lm) = live_model {
+            self.model = Some(lm);
         }
         self.sessions = sessions;
     }
@@ -980,6 +1049,9 @@ impl BackendState {
         }
         if let Some(g) = self.gpu_cores {
             obj.insert("gpu_cores".into(), json!(g));
+        }
+        if let Some(ref model) = self.model {
+            obj.insert("model".into(), json!(model));
         }
         obj.insert(
             "latest".into(),
@@ -1163,6 +1235,17 @@ async fn http_fetch_props(backend: &BackendSpec, api_key: Option<&str>) -> Optio
     if ok { val } else { None }
 }
 
+async fn http_fetch_models(backend: &BackendSpec, api_key: Option<&str>) -> Option<Value> {
+    if backend.scheme != "http" {
+        return None;
+    }
+    let addr = backend.addr();
+    let stream = TcpStream::connect(&addr).await.ok()?;
+    let (ok, val, _) =
+        http_fetch_json_path_io(stream, "/v1/models", &addr, api_key, MAX_PROPS_BODY_BYTES).await;
+    if ok { val } else { None }
+}
+
 /// Polls backend `/metrics.json` endpoints and computes live rates, 5m windows, and watchdog progress.
 pub struct BackendSampler {
     api_key: Option<String>,
@@ -1172,6 +1255,7 @@ pub struct BackendSampler {
     by_box: HashMap<String, Vec<usize>>,
     fetcher: FetcherFn,
     props_fetcher: Option<PropsFetcherFn>,
+    models_fetcher: Option<PropsFetcherFn>,
     clock: ClockFn,
 }
 
@@ -1186,6 +1270,8 @@ impl BackendSampler {
             Arc::new(|spec, key| Box::pin(http_fetch_metrics(spec, key)));
         let props_fetcher: PropsFetcherFn =
             Arc::new(|spec, key| Box::pin(http_fetch_props(spec, key)));
+        let models_fetcher: PropsFetcherFn =
+            Arc::new(|spec, key| Box::pin(http_fetch_models(spec, key)));
         let clock: ClockFn = Arc::new(unix_now_s);
         Self::new_with_all_hooks(
             backends,
@@ -1194,6 +1280,7 @@ impl BackendSampler {
             history,
             fetcher,
             Some(props_fetcher),
+            Some(models_fetcher),
             clock,
             true,
         )
@@ -1208,7 +1295,7 @@ impl BackendSampler {
         fetcher: FetcherFn,
         clock: ClockFn,
     ) -> Arc<Self> {
-        Self::new_with_all_hooks(backends, api_key, interval_s, history, fetcher, None, clock, false)
+        Self::new_with_all_hooks(backends, api_key, interval_s, history, fetcher, None, None, clock, false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1219,6 +1306,7 @@ impl BackendSampler {
         history: usize,
         fetcher: FetcherFn,
         props_fetcher: Option<PropsFetcherFn>,
+        models_fetcher: Option<PropsFetcherFn>,
         clock: ClockFn,
         seed_local_hw: bool,
     ) -> Arc<Self> {
@@ -1259,6 +1347,7 @@ impl BackendSampler {
             by_box,
             fetcher,
             props_fetcher,
+            models_fetcher,
             clock,
         })
     }
@@ -1340,23 +1429,50 @@ impl BackendSampler {
             )
             .await;
 
-            let need_props = {
+            let (mut need_props, need_models) = {
                 let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
                 match res {
                     Ok((true, Some(payload), _)) => {
                         st.apply_success(&payload, sample_now);
-                        !st.props_fetched && st.has_missing_hardware()
+                        let props = !st.props_fetched && st.has_missing_hardware();
+                        let models_stale = st
+                            .models_fetched_at
+                            .is_none_or(|t| (sample_now - t).abs() >= MODELS_REFRESH_S);
+                        let models = self.models_fetcher.is_some()
+                            && models_stale
+                            && (st.model.is_none() || st.sessions.is_empty());
+                        (props, models)
                     }
                     Ok((_, _, note)) => {
                         st.apply_failure(note, sample_now);
-                        false
+                        (false, false)
                     }
                     Err(_) => {
                         st.apply_failure("timeout".to_string(), sample_now);
-                        false
+                        (false, false)
                     }
                 }
             };
+
+            if need_models {
+                if let Some(ref mf) = self.models_fetcher {
+                    let models_timeout = timeout_dur.min(std::time::Duration::from_secs(2));
+                    let models_val = tokio::time::timeout(
+                        models_timeout,
+                        mf(&slot.spec, self.api_key.as_deref()),
+                    )
+                    .await
+                    .ok()
+                    .flatten();
+                    let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(model) = models_val.as_ref().and_then(extract_model_from_models_json) {
+                        st.model = Some(model);
+                    } else if st.model.is_none() && !st.props_fetched {
+                        need_props = true;
+                    }
+                    st.models_fetched_at = Some(sample_now);
+                }
+            }
 
             if need_props {
                 if let Some(ref pf) = self.props_fetcher {
@@ -1372,6 +1488,9 @@ impl BackendSampler {
                     if let Some(val) = props_val {
                         let hw = crate::hw::extract_hardware_from_json(&val);
                         st.merge_hardware(&hw);
+                        if st.model.is_none() {
+                            st.model = extract_model_from_props_json(&val);
+                        }
                     }
                     st.props_fetched = true;
                 }
@@ -2266,6 +2385,7 @@ mod tests {
             10,
             fetcher,
             Some(props_fetcher),
+            None,
             Arc::new(|| 1000.0),
             false,
         );
@@ -2285,5 +2405,131 @@ mod tests {
         assert_eq!(snap["backends"]["N2"]["chip"], json!("M5 Ultra"));
         assert_eq!(snap["backends"]["N2"]["cpu_cores"], json!(30));
         assert_eq!(snap["backends"]["N2"]["gpu_cores"], json!(64));
+    }
+
+    #[tokio::test]
+    async fn sampler_extracts_model_from_v1_models_props_and_live_sessions_and_refreshes_on_restart() {
+        let now = Arc::new(Mutex::new(1000.0_f64));
+        let now_cl = Arc::clone(&now);
+        let clock: ClockFn = Arc::new(move || *now_cl.lock().unwrap());
+
+        let start_time = Arc::new(Mutex::new(100.0_f64));
+        let st_cl = Arc::clone(&start_time);
+        let session_model = Arc::new(Mutex::new(Option::<String>::None));
+        let sm_cl = Arc::clone(&session_model);
+
+        let fetcher: FetcherFn = Arc::new(move |_b, _key| {
+            let st = *st_cl.lock().unwrap();
+            let sm = sm_cl.lock().unwrap().clone();
+            Box::pin(async move {
+                let sessions = match sm {
+                    Some(m) => json!([{
+                        "model": m,
+                        "phase": "decode",
+                        "context_tokens": 2048,
+                        "cached_tokens": 1024,
+                        "generated_tokens": 64
+                    }]),
+                    None => json!([]),
+                };
+                (
+                    true,
+                    Some(json!({
+                        "gauges": {
+                            "process_start_time_seconds": st,
+                            "requests_running": if sessions.as_array().unwrap().is_empty() { 0 } else { 1 }
+                        },
+                        "counters": {},
+                        "sessions": sessions
+                    })),
+                    String::new(),
+                )
+            })
+        });
+
+        let models_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mc_cl = Arc::clone(&models_calls);
+        let models_payload = Arc::new(Mutex::new(Some(json!({
+            "object": "list",
+            "data": [
+                {"id": "unloaded-model", "loaded": false, "state": "unloaded"},
+                {"id": "DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw", "loaded": true, "state": "ready"}
+            ]
+        }))));
+        let mp_cl = Arc::clone(&models_payload);
+        let models_fetcher: PropsFetcherFn = Arc::new(move |b, _key| {
+            mc_cl.fetch_add(1, AtomicOrdering::SeqCst);
+            let name = b.name.clone();
+            let payload = mp_cl.lock().unwrap().clone();
+            Box::pin(async move {
+                if name == "S1" { payload } else { None }
+            })
+        });
+
+        let props_fetcher: PropsFetcherFn = Arc::new(move |_b, _key| {
+            Box::pin(async move {
+                Some(json!({
+                    "default_generation_settings": {"model": "deepseek_v41"}
+                }))
+            })
+        });
+
+        let mut s1_spec = spec("S1", "127.0.0.1", 11311, "studio1", Some(256.0));
+        s1_spec.chip = Some("M5 Ultra".to_string());
+        s1_spec.cpu_cores = Some(30);
+        s1_spec.gpu_cores = Some(64);
+        let mut s2_spec = spec("S2", "127.0.0.1", 11312, "studio2", Some(256.0));
+        s2_spec.chip = Some("M5 Ultra".to_string());
+        s2_spec.cpu_cores = Some(30);
+        s2_spec.gpu_cores = Some(64);
+
+        let sampler = BackendSampler::new_with_all_hooks(
+            vec![s1_spec, s2_spec],
+            None,
+            1.0,
+            10,
+            fetcher,
+            Some(props_fetcher),
+            Some(models_fetcher),
+            clock,
+            false,
+        );
+
+        // First sample: S1 gets loaded model from /v1/models; S2 falls back to /props.
+        sampler.sample_once().await;
+        let snap = sampler.snapshot();
+        assert_eq!(
+            snap["backends"]["S1"]["model"],
+            json!("DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw")
+        );
+        assert_eq!(snap["backends"]["S2"]["model"], json!("deepseek_v41"));
+        assert_eq!(models_calls.load(AtomicOrdering::SeqCst), 2);
+
+        // Second sample 1s later must NOT re-fetch /v1/models (TTL 60s).
+        *now.lock().unwrap() = 1001.0;
+        sampler.sample_once().await;
+        assert_eq!(models_calls.load(AtomicOrdering::SeqCst), 2);
+
+        // Active session with a model updates session summary + backend model immediately.
+        *now.lock().unwrap() = 1002.0;
+        *session_model.lock().unwrap() = Some("qwen3-coder-next".to_string());
+        sampler.sample_once().await;
+        let snap = sampler.snapshot();
+        assert_eq!(snap["backends"]["S1"]["sessions"][0]["model"], json!("qwen3-coder-next"));
+        assert_eq!(snap["backends"]["S1"]["model"], json!("qwen3-coder-next"));
+
+        // Backend restart clears old model and re-fetches /v1/models.
+        *now.lock().unwrap() = 1003.0;
+        *session_model.lock().unwrap() = None;
+        *start_time.lock().unwrap() = 200.0;
+        *models_payload.lock().unwrap() = Some(json!({
+            "object": "list",
+            "data": [{"id": "reloaded-model-v2", "loaded": true, "state": "ready"}]
+        }));
+        sampler.sample_once().await;
+        let snap = sampler.snapshot();
+        assert_eq!(snap["backends"]["S1"]["model"], json!("reloaded-model-v2"));
+        assert_eq!(snap["backends"]["S2"]["model"], json!("deepseek_v41"));
+        assert_eq!(models_calls.load(AtomicOrdering::SeqCst), 4);
     }
 }
