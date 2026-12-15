@@ -1076,20 +1076,27 @@
     for (const v of dec) {
       if (v != null && Number.isFinite(v) && v > maxDec) maxDec = v;
     }
+    let maxPre = 1000;
+    for (const pv of pre) {
+      if (pv != null && Number.isFinite(pv) && pv > maxPre) maxPre = pv;
+    }
     const slotW = width / count;
     const barW = Math.max(2, slotW - 2);
 
-    for (let i = 0; i < dec.length; i += 1) {
+    for (let i = 0; i < count; i += 1) {
+      const pv = pre[i];
+      if (pv != null && Number.isFinite(pv) && pv > 1) {
+        const ph = Math.max(2, (pv / maxPre) * (height - 8));
+        ctx.fillStyle = "rgba(255, 190, 40, 0.36)";
+        ctx.fillRect(i * slotW + 1, height - ph, barW, ph);
+        ctx.fillStyle = "#ffbe28";
+        ctx.fillRect(i * slotW + 1, height - ph, barW, Math.min(2, ph));
+      }
       const v = dec[i];
       if (v != null && Number.isFinite(v) && v > 0) {
         const bh = Math.max(1.5, (v / maxDec) * (height - 8));
         ctx.fillStyle = "rgba(0, 225, 120, 0.30)";
         ctx.fillRect(i * slotW + 1, height - bh, barW, bh);
-      }
-      const pv = pre[i];
-      if (pv != null && Number.isFinite(pv) && pv > 1) {
-        ctx.fillStyle = "#ffbe28";
-        ctx.fillRect(i * slotW + 1, height - 3, barW, 3);
       }
     }
 

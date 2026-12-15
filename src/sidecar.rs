@@ -430,10 +430,17 @@ impl SidecarPool {
             let need_reclaim = if primary_names.is_empty() {
                 true
             } else {
-                let all_primaries_busy = primary_names
-                    .iter()
-                    .all(|n| router.inflight_of(&[(*n).clone()]) >= PRIMARY_PRESSURE_INFLIGHT);
-                all_primaries_busy
+                let mut total_primary_inflight: u64 = 0;
+                let mut any_primary_under_pressure = false;
+                for n in &primary_names {
+                    let inf = router.inflight_of(&[(*n).clone()]);
+                    total_primary_inflight = total_primary_inflight.saturating_add(inf);
+                    if inf >= PRIMARY_PRESSURE_INFLIGHT {
+                        any_primary_under_pressure = true;
+                    }
+                }
+                any_primary_under_pressure
+                    || total_primary_inflight >= primary_names.len() as u64
             };
 
             if !need_reclaim {
@@ -1476,5 +1483,32 @@ mod tests {
         assert!(!pool.is_sidecar_owned("S4"));
 
         drop((g1, g2, g3, g4, g5));
+
+        // 4. Once a sidecar box has been idle past idle_reclaim_s and any Primary hits >= 2 inflight
+        //    (or total Primary inflight >= Primary count), ensure_primary_available reclaims it.
+        {
+            let mut st = pool.state.lock().unwrap();
+            for name in ["S2", "S3"] {
+                if let Some(bs) = st.boxes.get_mut(name) {
+                    bs.last_sidecar_activity = unix_now_s() - 120.0;
+                }
+            }
+        }
+        let (p_a, _) = router.pick_route(Some("p-a"), &HashSet::new(), false, Some("S4"), &[]);
+        assert_eq!(p_a.unwrap().name, "S4");
+        let (p_b, _) = router.pick_route(Some("p-b"), &HashSet::new(), false, Some("S4"), &[]);
+        assert_eq!(p_b.unwrap().name, "S4");
+        // S1 has 0 inflight, S4 has 2 inflight -> still reclaims one idle sidecar immediately!
+        pool.ensure_primary_available(&router, None).await.unwrap();
+        let primary_after = ["S1", "S2", "S3", "S4"]
+            .iter()
+            .filter(|n| !pool.is_sidecar_owned(n))
+            .count();
+        assert_eq!(
+            primary_after, 3,
+            "idle sidecar must reclaim when any Primary hits >=2 inflight even if another Primary has 0"
+        );
+        router.release_inflight("S4");
+        router.release_inflight("S4");
     }
 }

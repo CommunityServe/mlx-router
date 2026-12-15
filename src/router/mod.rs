@@ -594,7 +594,8 @@ impl RouterCore {
                         .get(&self.backends[other_idx].spec.name)
                         .copied()
                         .unwrap_or(0);
-                    home_inf >= other_inf + 2
+                    (home_inf >= 2 && home_inf > other_inf)
+                        || (home_inf >= 1 && other_inf == 0 && other_act == 0)
                         || (home_inf >= 1
                             && home_inf >= other_inf
                             && home_act >= other_act + 2)
@@ -4300,6 +4301,36 @@ mod tests {
         assert_eq!(c2.unwrap().name, "S1", "balanced 2-per-node steady state must not ping-pong");
         r.release_inflight("S1");
         r.release_inflight("S1");
+
+        // Imbalanced skew (e.g. S4 already holds 2 inflight while S2 holds 1): a 3rd colliding
+        // request on S4 must spill to S2 (2/2) instead of piling 3 vs 1 on S4.
+        let s4_keys: Vec<String> = held
+            .iter()
+            .filter(|(_, d)| d == "S4")
+            .map(|(k, _)| k.clone())
+            .collect();
+        let s2_keys: Vec<String> = held
+            .iter()
+            .filter(|(_, d)| d == "S2")
+            .map(|(k, _)| k.clone())
+            .collect();
+        let s3_keys: Vec<String> = held
+            .iter()
+            .filter(|(_, d)| d == "S3")
+            .map(|(k, _)| k.clone())
+            .collect();
+        // Seed a 3rd sticky session on S4 and hold S1=2, S3=2, S2=1, S4=2 inflight.
+        let (k3_c, _, _, _) = r.pick_route_for_request(Some("s4-extra"), &skip, false, Some("S4"), &cluster, &no_barred, true);
+        assert_eq!(k3_c.unwrap().name, "S4");
+        r.confirm_route_claim(Some("s4-extra"), "S4");
+        r.release_inflight("S4");
+        for k in [&s1_keys[0], &s1_keys[1], &s3_keys[0], &s3_keys[1], &s2_keys[0], &s4_keys[0], &s4_keys[1]] {
+            let (c, _, _, _) = r.pick_route_for_request(Some(k), &skip, false, None, &cluster, &no_barred, true);
+            assert!(c.is_some());
+        }
+        let (c3, prev3, _, _) = r.pick_route_for_request(Some("s4-extra"), &skip, false, None, &cluster, &no_barred, true);
+        assert_eq!(prev3.as_ref().map(|b| b.name.as_str()), Some("S4"));
+        assert_eq!(c3.unwrap().name, "S2", "3rd colliding request on S4 must spill to 1-inflight S2");
     }
 
     #[test]
