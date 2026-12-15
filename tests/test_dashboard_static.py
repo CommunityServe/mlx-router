@@ -1584,6 +1584,45 @@ sandbox.window.document = sandbox.document;
   const det2b = forkLiveDets.find(d => d.dataset.tail === "ov:follow-turn-2b");
   assert(det2a && det2a.open === true, "earliest forked continuation (follow-turn-2a) must auto-open");
   assert(det2b && det2b.open === false, "second forked continuation (follow-turn-2b) must remain closed");
+  assert(det2a.querySelector(".trace-meta-grid").querySelector("input.follow-cb"), "Follow checkbox must sit inline inside .trace-meta-grid");
+  assert(!det2a.querySelector(".follow-bar"), "Follow control must not consume a separate full-width .follow-bar row");
+
+  // 16) Prefilling live row renders "Prefilling M/N" inside the step box from session/backend prefill progress.
+  inflightOverride = [
+    {
+      id: "pre-1",
+      ts_start: 1020,
+      age_s: 1.2,
+      method: "POST",
+      path: "/v1/chat/completions",
+      phase: "prefilling",
+      model: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+      bytes_in: 32768,
+      group: "S1",
+      client: "10.0.0.9",
+      ua: "omp/19.6.1",
+      key: "pre-k",
+    },
+  ];
+  backendS1Sessions = [
+    {
+      id: "201",
+      router_id: "pre-1",
+      model: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+      phase: "prefill",
+      context_tokens: 60000,
+      cached_tokens: 12000,
+      generated_tokens: 0,
+      prefill_done: 12400,
+      prefill_total: 48000,
+    },
+  ];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  const preStepOv = byId.get("overview-req-stream").querySelector(".is-live").querySelector(".trace-step");
+  assert.strictEqual(preStepOv.textContent, "Prefilling 12.4K/48.0K", "overview prefill step box must display M/N, got: " + preStepOv.textContent);
+  const preStepAr = byId.get("req-active-table").querySelector(".ar-step-pill");
+  assert.strictEqual(preStepAr.textContent, "Prefilling 12.4K/48.0K", "active requests table prefill pill must display M/N, got: " + preStepAr.textContent);
 
   inflightOverride = null;
 })();

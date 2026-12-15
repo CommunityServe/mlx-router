@@ -565,6 +565,8 @@ struct LatestMetrics {
     running: i64,
     waiting: i64,
     prefilling: i64,
+    prefill_tokens_live: Option<i64>,
+    prefill_tokens_expected: Option<i64>,
     memory_gb: Option<f64>,
     gpu_pct: Option<f64>,
     ttft_p50_ms: Option<f64>,
@@ -677,6 +679,7 @@ fn non_neg_f64(val: Option<&Value>) -> Option<f64> {
 fn extract_session_memory_bytes(sobj: &serde_json::Map<String, Value>) -> Option<u64> {
     if let Some(b) = non_neg_f64(
         sobj.get("memory_bytes")
+            .or_else(|| sobj.get("state_bytes"))
             .or_else(|| sobj.get("kv_bytes"))
             .or_else(|| sobj.get("kv_cache_bytes")),
     ) {
@@ -716,6 +719,10 @@ struct SessionSummary {
     speed_tps: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     memory_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefill_done: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefill_total: Option<i64>,
     client: String,
 }
 
@@ -1017,12 +1024,17 @@ impl BackendState {
                 .saturating_add(pre_live),
         });
 
+        let pre_live_opt = non_neg_f64(g.and_then(|o| o.get("prefill_tokens_live"))).map(|v| v.round() as i64);
+        let pre_expected_opt = non_neg_f64(g.and_then(|o| o.get("prefill_tokens_expected"))).map(|v| v.round() as i64);
+
         self.latest = LatestMetrics {
             decode_tps: rates_res.dec,
             prefill_tps: rates_res.pre,
             running,
             waiting,
             prefilling,
+            prefill_tokens_live: pre_live_opt,
+            prefill_tokens_expected: pre_expected_opt,
             memory_gb: mem_gb_snapshot,
             gpu_pct,
             ttft_p50_ms: self.window_5m.ttft_p50_ms,
@@ -1059,7 +1071,10 @@ impl BackendState {
                 if live_model.is_none() {
                     live_model = smodel.clone();
                 }
-                let elapsed_s = non_neg_f64(sobj.get("elapsed_s")).or_else(|| {
+                let elapsed_s = non_neg_f64(
+                    sobj.get("elapsed_s").or_else(|| sobj.get("elapsed_seconds")),
+                )
+                .or_else(|| {
                     non_neg_f64(sobj.get("elapsed_ms")).map(|ms| (ms / 100.0).round() / 10.0)
                 });
                 let speed_tps = non_neg_f64(
@@ -1072,7 +1087,21 @@ impl BackendState {
                 let max_context = positive_i64(
                     sobj.get("max_context")
                         .or_else(|| sobj.get("max_context_tokens"))
+                        .or_else(|| sobj.get("context_length"))
                         .or_else(|| sobj.get("context_window")),
+                );
+                let prefill_done = non_neg_f64(
+                    sobj.get("prefill_done")
+                        .or_else(|| sobj.get("prefilled_tokens"))
+                        .or_else(|| sobj.get("prefill_tokens_done"))
+                        .or_else(|| sobj.get("prefill_tokens_live")),
+                )
+                .map(|v| v.round() as i64);
+                let prefill_total = positive_i64(
+                    sobj.get("prefill_total")
+                        .or_else(|| sobj.get("prefill_tokens_expected"))
+                        .or_else(|| sobj.get("prefill_tokens_total"))
+                        .or_else(|| sobj.get("uncached_tokens")),
                 );
                 if self.max_context.is_none() && max_context.is_some() {
                     self.max_context = max_context;
@@ -1096,6 +1125,8 @@ impl BackendState {
                     elapsed_s,
                     speed_tps,
                     memory_bytes: extract_session_memory_bytes(sobj),
+                    prefill_done,
+                    prefill_total,
                     client: sobj
                         .get("client")
                         .and_then(Value::as_str)
@@ -1126,6 +1157,8 @@ impl BackendState {
             running: 0,
             waiting: 0,
             prefilling: 0,
+            prefill_tokens_live: None,
+            prefill_tokens_expected: None,
             memory_gb: None,
             gpu_pct: None,
             ttft_p50_ms: self.window_5m.ttft_p50_ms,
@@ -1161,21 +1194,27 @@ impl BackendState {
         if let Some(max_ctx) = self.max_context {
             obj.insert("max_context".into(), json!(max_ctx));
         }
-        obj.insert(
-            "latest".into(),
-            json!({
-                "decode_tps": self.latest.decode_tps,
-                "prefill_tps": self.latest.prefill_tps,
-                "running": self.latest.running,
-                "waiting": self.latest.waiting,
-                "prefilling": self.latest.prefilling,
-                "memory_gb": self.latest.memory_gb,
-                "gpu_pct": self.latest.gpu_pct,
-                "ttft_p50_ms": self.latest.ttft_p50_ms,
-                "ttft_p90_ms": self.latest.ttft_p90_ms,
-                "cache_hit_rate": self.latest.cache_hit_rate,
-            }),
-        );
+        let mut latest_obj = serde_json::json!({
+            "decode_tps": self.latest.decode_tps,
+            "prefill_tps": self.latest.prefill_tps,
+            "running": self.latest.running,
+            "waiting": self.latest.waiting,
+            "prefilling": self.latest.prefilling,
+            "memory_gb": self.latest.memory_gb,
+            "gpu_pct": self.latest.gpu_pct,
+            "ttft_p50_ms": self.latest.ttft_p50_ms,
+            "ttft_p90_ms": self.latest.ttft_p90_ms,
+            "cache_hit_rate": self.latest.cache_hit_rate,
+        });
+        if let Some(lm) = latest_obj.as_object_mut() {
+            if let Some(v) = self.latest.prefill_tokens_live {
+                lm.insert("prefill_tokens_live".into(), json!(v));
+            }
+            if let Some(v) = self.latest.prefill_tokens_expected {
+                lm.insert("prefill_tokens_expected".into(), json!(v));
+            }
+        }
+        obj.insert("latest".into(), latest_obj);
         obj.insert("series".into(), self.series.to_json());
         obj.insert(
             "window_5m".into(),

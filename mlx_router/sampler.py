@@ -506,6 +506,8 @@ class _BackendState:
         self.last_nm_gpu_pct = gpu_pct
         self.last_nm_busy = (running > 0) or (prefilling > 0)
 
+        pre_live = _num(g.get("prefill_tokens_live"))
+        pre_expected = _num(g.get("prefill_tokens_expected"))
         self.latest = {
             "decode_tps": rates_res["dec"],
             "prefill_tps": rates_res["pre"],
@@ -518,6 +520,10 @@ class _BackendState:
             "ttft_p90_ms": self.window_5m["ttft_p90_ms"],
             "cache_hit_rate": self.window_5m["cache_hit_rate"],
         }
+        if pre_live is not None and pre_live >= 0:
+            self.latest["prefill_tokens_live"] = int(round(pre_live))
+        if pre_expected is not None and pre_expected >= 0:
+            self.latest["prefill_tokens_expected"] = int(round(pre_expected))
         self._append_series(
             now,
             rates_res["dec"],
@@ -566,6 +572,7 @@ class _BackendState:
                 s_max_ctx = (
                     _num(s.get("max_context"))
                     or _num(s.get("max_context_tokens"))
+                    or _num(s.get("context_length"))
                     or _num(s.get("context_window"))
                 )
                 if s_max_ctx is not None and s_max_ctx > 0:
@@ -576,6 +583,8 @@ class _BackendState:
                 if s_max_tok is not None and s_max_tok > 0:
                     row["max_tokens"] = int(round(s_max_tok))
                 s_elapsed = _num(s.get("elapsed_s"))
+                if s_elapsed is None:
+                    s_elapsed = _num(s.get("elapsed_seconds"))
                 if s_elapsed is None:
                     s_elapsed_ms = _num(s.get("elapsed_ms"))
                     if s_elapsed_ms is not None and s_elapsed_ms >= 0:
@@ -596,6 +605,8 @@ class _BackendState:
                 s_mem_b = (
                     _num(s.get("memory_bytes"))
                     if _num(s.get("memory_bytes")) is not None
+                    else _num(s.get("state_bytes"))
+                    if _num(s.get("state_bytes")) is not None
                     else _num(s.get("kv_bytes"))
                     if _num(s.get("kv_bytes")) is not None
                     else _num(s.get("kv_cache_bytes"))
@@ -616,6 +627,25 @@ class _BackendState:
                     )
                     if s_mem_mb is not None and s_mem_mb >= 0:
                         row["memory_bytes"] = int(round(s_mem_mb * 1024.0 * 1024.0))
+                s_pre_done = (
+                    _num(s.get("prefill_done"))
+                    if _num(s.get("prefill_done")) is not None
+                    else _num(s.get("prefilled_tokens"))
+                    if _num(s.get("prefilled_tokens")) is not None
+                    else _num(s.get("prefill_tokens_done"))
+                    if _num(s.get("prefill_tokens_done")) is not None
+                    else _num(s.get("prefill_tokens_live"))
+                )
+                if s_pre_done is not None and s_pre_done >= 0:
+                    row["prefill_done"] = int(round(s_pre_done))
+                s_pre_tot = (
+                    _num(s.get("prefill_total"))
+                    or _num(s.get("prefill_tokens_expected"))
+                    or _num(s.get("prefill_tokens_total"))
+                    or _num(s.get("uncached_tokens"))
+                )
+                if s_pre_tot is not None and s_pre_tot > 0:
+                    row["prefill_total"] = int(round(s_pre_tot))
                 sessions.append(row)
         if live_model is not None:
             self.model = live_model

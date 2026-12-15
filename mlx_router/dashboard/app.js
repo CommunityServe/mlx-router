@@ -3155,6 +3155,15 @@
         ? sess.memory_bytes
         : null;
 
+      let prefillDone = (sess && Number.isFinite(sess.prefill_done) && sess.prefill_done >= 0) ? sess.prefill_done : null;
+      let prefillTotal = (sess && Number.isFinite(sess.prefill_total) && sess.prefill_total > 0) ? sess.prefill_total : null;
+      if (step.cls === "is-pre" && (prefillDone == null || prefillTotal == null) && b && b.latest) {
+        const bLive = Number.isFinite(b.latest.prefill_tokens_live) && b.latest.prefill_tokens_live >= 0 ? b.latest.prefill_tokens_live : null;
+        const bExp = Number.isFinite(b.latest.prefill_tokens_expected) && b.latest.prefill_tokens_expected > 0 ? b.latest.prefill_tokens_expected : null;
+        if (prefillTotal == null && bExp != null) prefillTotal = bExp;
+        if (prefillDone == null && bLive != null) prefillDone = bLive;
+      }
+
       rows.push({
         id: (sess && sess.id) ? String(sess.id) : shortReqId(r.id),
         fullId: r.id != null ? String(r.id) : (sess && sess.id ? String(sess.id) : ""),
@@ -3163,6 +3172,8 @@
         loadedModel,
         displayModel,
         step,
+        prefillDone,
+        prefillTotal,
         contextTokens,
         contextApprox,
         reusedTokens,
@@ -3194,6 +3205,15 @@
       const reused = (ctx != null && Number.isFinite(s.cached_tokens)) ? Math.max(0, Math.min(s.cached_tokens, ctx)) : null;
       const newTok = (ctx != null && reused != null) ? Math.max(0, ctx - reused) : null;
       const gen = Number.isFinite(s.generated_tokens) && s.generated_tokens > 0 ? s.generated_tokens : 0;
+      const sStep = normalizeActiveStep(s.phase || "generating");
+      let sPreDone = Number.isFinite(s.prefill_done) && s.prefill_done >= 0 ? s.prefill_done : null;
+      let sPreTot = Number.isFinite(s.prefill_total) && s.prefill_total > 0 ? s.prefill_total : null;
+      if (sStep.cls === "is-pre" && (sPreDone == null || sPreTot == null) && b && b.latest) {
+        const bLive = Number.isFinite(b.latest.prefill_tokens_live) && b.latest.prefill_tokens_live >= 0 ? b.latest.prefill_tokens_live : null;
+        const bExp = Number.isFinite(b.latest.prefill_tokens_expected) && b.latest.prefill_tokens_expected > 0 ? b.latest.prefill_tokens_expected : null;
+        if (sPreTot == null && bExp != null) sPreTot = bExp;
+        if (sPreDone == null && bLive != null) sPreDone = bLive;
+      }
       rows.push({
         id: s.id ? String(s.id) : ("s" + (c.idx + 1)),
         fullId: s.id ? String(s.id) : (c.backendName + ":session-" + (c.idx + 1)),
@@ -3201,7 +3221,9 @@
         requestedModel: "",
         loadedModel,
         displayModel: loadedModel,
-        step: normalizeActiveStep(s.phase || "generating"),
+        step: sStep,
+        prefillDone: sPreDone,
+        prefillTotal: sPreTot,
         contextTokens: ctx,
         contextApprox: false,
         reusedTokens: reused,
@@ -3258,6 +3280,23 @@
       item.maxContext ? "max " + fmtContextLimit(item.maxContext) : null,
     ].filter(Boolean).join(" · ");
     return el("div", { className: barClass, title: barTitle }, segs);
+  }
+
+  function fmtStepBoxLabel(item) {
+    if (item && item.step && item.step.cls === "is-pre" && item.prefillDone != null && item.prefillTotal != null && item.prefillTotal > 0) {
+      const done = Math.min(item.prefillDone, item.prefillTotal);
+      return "Prefilling " + fmtTokCompact(done) + "/" + fmtTokCompact(item.prefillTotal);
+    }
+    return item && item.step ? item.step.label : "Routing";
+  }
+
+  function fmtStepBoxTitle(item) {
+    if (item && item.step && item.step.cls === "is-pre" && item.prefillDone != null && item.prefillTotal != null && item.prefillTotal > 0) {
+      const done = Math.min(item.prefillDone, item.prefillTotal);
+      const pct = Math.round((done / item.prefillTotal) * 100);
+      return "Prefilling " + fmtInt(done) + " / " + fmtInt(item.prefillTotal) + " tokens (" + pct + "%)";
+    }
+    return item && item.step ? item.step.label : "";
   }
 
   function renderActiveRequests() {
@@ -3317,7 +3356,7 @@
           item.isDirect ? el("span", { className: "ar-direct-tag", textContent: "direct" }) : null,
         ])),
         el("td", { className: "ar-model-cell" + (item.displayModel ? "" : " is-empty"), title: modelTitle, textContent: fmtModelShort(item.displayModel) || "—" }),
-        el("td", null, el("span", { className: "ar-step-pill " + item.step.cls, textContent: item.step.label })),
+        el("td", null, el("span", { className: "ar-step-pill " + item.step.cls, title: fmtStepBoxTitle(item), textContent: fmtStepBoxLabel(item) })),
         el("td", null, ctxCell),
         el("td", { title: reusedTitle, textContent: reusedTxt }),
         el("td", null, genCell),
@@ -4081,11 +4120,12 @@
       seenOvTails.add(tailKey);
       knownOvTails.add(tailKey);
       const isFollowed = Boolean(followedConv && item.key && followedConv.key === item.key);
+      const stepLabel = fmtStepBoxLabel(item);
       const liveSig = [
         item.node || "",
         modelFull,
         item.loadedModel || "",
-        item.step.label,
+        stepLabel,
         tokSummary,
         hitPct == null ? "" : hitPct,
         speedTxt,
@@ -4118,6 +4158,9 @@
       if (item.loadedModel && item.loadedModel !== modelFull) addMeta("Loaded", item.loadedModel);
       addMeta("Client", item.client);
       addMeta("Route", (item.method || "POST") + " " + pathStr);
+      if (item.step.cls === "is-pre" && item.prefillDone != null && item.prefillTotal > 0) {
+        addMeta("Prefill", fmtInt(Math.min(item.prefillDone, item.prefillTotal)) + " / " + fmtInt(item.prefillTotal));
+      }
       if (item.contextTokens != null) {
         addMeta(
           "Tokens",
@@ -4142,7 +4185,7 @@
             el("span", { className: "live-client", title: item.client, textContent: item.client }),
           ]),
           el("div", { className: "live-card-stats" }, [
-            el("span", { className: "trace-step " + item.step.cls, textContent: item.step.label }),
+            el("span", { className: "trace-step " + item.step.cls, title: fmtStepBoxTitle(item), textContent: stepLabel }),
             el("span", { className: "trace-speed live-speed" + (item.speedTps != null ? "" : " is-empty"), textContent: speedTxt }),
             el("span", { className: "live-elapsed", textContent: latTxt }),
           ]),
