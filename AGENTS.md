@@ -60,3 +60,11 @@ ssh studio1 'set -euo pipefail
 - **Never evict active branches**: eviction above `CONV_PER_KEY` in `ConvEntry.sids` only removes expired checkpoints (`!active_inflight` and older than `ACTIVE_S`).
 - **RAII route claim rollback**: `RouteClaimGuard` reverts provisional route picks (restoring `prev_confirmed_session` or removing unconfirmed entries) on every error, refusal, timeout, or client-disconnect drop path; always drop `InflightBranchGuard` before `RouteClaimGuard`.
 - **Chat demand is independent of `sessions` LRU pruning**: `active_sessions_locked` counts chat keys from `convs` (committed within `ACTIVE_S`) union live `inflight_branches`, so long-running streams (>600 s) stay counted even if `sessions` prunes the sticky record.
+
+## Sidecar switching (`src/sidecar.rs`)
+
+- Each Studio runs a headless `mlx-serve` sidecar (`M1`–`M4` on `:11321`–`:11324`, `0 MB` GPU idle, launched via `~/bench/mlx-serve-sidecar.sh` and ensured by `~/bench/live-guard.sh`) alongside primary `sushi` (`S1`–`S4` on `:11311`–`:11314`).
+- `SidecarPool` owns per-box transitions (`Primary` ↔ `Sidecar`): flipping to sidecar drains primary inflight, evacuates active KV caches, and calls `POST <primary>/v1/unload-model` fail-closed; reclaiming calls `POST <sidecar>/v1/unload-model {"model": m, "if_idle": true}` fail-closed. Sidecar-owned boxes are barred from Primary routing, `SwitchController`, and `Mover`.
+- `reconcile_on_startup()` probes every sidecar's `/v1/models` before serving traffic so router restarts preserve live `Sidecar` ownership and never route Primary traffic onto a box holding sidecar models.
+- `~/bench/model-lock.py` on all 4 Studios allows registered `ds41-group-M*.pid` sidecars only when `/v1/models` reports zero loaded models and `bytes_resident == 0` (fail-closed otherwise).
+- Remember to keep the `sidecar` block in `~/bench/ds41-tp2x2.sh` / `~/.mlx-router/router.json` aligned with the live sidecar ports and model IDs (`Qwen4-35B-A3B-oQ4e-mtp`, `dust-research-v1-9b-mlx`).
