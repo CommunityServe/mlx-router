@@ -1164,10 +1164,10 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
         let sc_key = resolve_backend_api_key(&cfg)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?
             .or_else(|| api_key.clone());
-        Some(
-            SidecarPool::new(cfg.sidecar.clone(), &specs, sc_key)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
-        )
+        let pool = SidecarPool::new(cfg.sidecar.clone(), &specs, sc_key)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        pool.reconcile_on_startup().await;
+        Some(pool)
     } else {
         None
     };

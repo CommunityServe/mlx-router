@@ -216,6 +216,53 @@ impl SidecarPool {
         self.cfg.enabled && !self.entries.is_empty() && !self.model_match.is_empty()
     }
 
+    /// Probe every configured sidecar's `/v1/models` on router startup so a router restart
+    /// preserves live ownership of any box whose sidecar already has models loaded in GPU memory.
+    pub async fn reconcile_on_startup(&self) {
+        if !self.enabled() {
+            return;
+        }
+        let mut tasks = Vec::with_capacity(self.order.len());
+        for name in &self.order {
+            let Some(entry) = self.entries.get(name) else {
+                continue;
+            };
+            let name = name.clone();
+            let spec = entry.sidecar.clone();
+            let api_key = self.api_key.clone();
+            tasks.push(tokio::spawn(async move {
+                let loaded = probe_loaded_models(&spec, api_key.as_deref()).await;
+                (name, loaded)
+            }));
+        }
+        let now = unix_now_s();
+        for task in tasks {
+            let Ok((name, loaded)) = task.await else {
+                continue;
+            };
+            if loaded.is_empty() {
+                continue;
+            }
+            {
+                let mut st = self.state.lock().expect("sidecar pool lock poisoned");
+                if let Some(bs) = st.boxes.get_mut(&name) {
+                    if bs.owner == EngineOwner::Primary && bs.sidecar_inflight == 0 {
+                        bs.owner = EngineOwner::Sidecar;
+                        bs.loaded_models = loaded.iter().cloned().collect();
+                        bs.last_sidecar_activity = now;
+                        bs.last_error = None;
+                    }
+                }
+            }
+            emit_structured_log(&json!({
+                "event": "sidecar_reconcile",
+                "backend": name,
+                "owner": "sidecar",
+                "loaded_models": loaded,
+            }));
+        }
+    }
+
     /// True if `model` should be served by the `mlx-serve` sidecar pool rather than primary `sushi`.
     pub fn is_sidecar_model(&self, model: &str) -> bool {
         if !self.enabled() {
@@ -770,6 +817,38 @@ impl SidecarPool {
     }
 }
 
+async fn probe_loaded_models(spec: &BackendSpec, api_key: Option<&str>) -> Vec<String> {
+    let Ok((status, body)) =
+        get_json(spec, "/v1/models", None, api_key, MODELS_FETCH_TIMEOUT).await
+    else {
+        return Vec::new();
+    };
+    if !status.is_success() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(&body) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("data").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut loaded = Vec::new();
+    for item in arr {
+        let is_loaded = item.get("loaded").and_then(|v| v.as_bool()).unwrap_or(false)
+            || item
+                .get("bytes_resident")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                > 0;
+        if is_loaded {
+            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                loaded.push(id.to_string());
+            }
+        }
+    }
+    loaded
+}
+
 async fn fetch_first_models(
     specs: &[BackendSpec],
     auth_header: Option<&str>,
@@ -1106,5 +1185,49 @@ mod tests {
             .expect("must fail closed on 409");
         assert!(err.contains("409"));
         assert!(!pool.is_sidecar_owned("S1"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_on_startup_recovers_loaded_sidecar() {
+        let s1_status = Arc::new(AtomicU16::new(200));
+        let s1_calls = Arc::new(AtomicUsize::new(0));
+        let (s1_port, _h1) = spawn_mock_engine(
+            Arc::clone(&s1_status),
+            Arc::clone(&s1_calls),
+            r#"{"object":"list","data":[{"id":"Qwen4","loaded":false,"bytes_resident":0}]}"#
+                .to_string(),
+        )
+        .await;
+        let s2_status = Arc::new(AtomicU16::new(200));
+        let s2_calls = Arc::new(AtomicUsize::new(0));
+        let (s2_port, _h2) = spawn_mock_engine(
+            Arc::clone(&s2_status),
+            Arc::clone(&s2_calls),
+            r#"{"object":"list","data":[{"id":"Qwen4","loaded":true,"bytes_resident":65000000000},{"id":"Dust9B","loaded":true,"bytes_resident":18000000000}]}"#
+                .to_string(),
+        )
+        .await;
+
+        let primaries = vec![make_spec("S1", 19001), make_spec("S2", 19002)];
+        let mut backends = BTreeMap::new();
+        backends.insert("S1".to_string(), format!("http://127.0.0.1:{s1_port}"));
+        backends.insert("S2".to_string(), format!("http://127.0.0.1:{s2_port}"));
+        let cfg = SidecarConfig {
+            enabled: true,
+            models: vec!["Qwen4".to_string(), "Dust9B".to_string()],
+            primary_model: "DS41".to_string(),
+            idle_reclaim_s: 60.0,
+            backends,
+        };
+        let pool = SidecarPool::new(cfg, &primaries, None).unwrap();
+        assert!(!pool.is_sidecar_owned("S1"));
+        assert!(!pool.is_sidecar_owned("S2"));
+
+        pool.reconcile_on_startup().await;
+        assert!(!pool.is_sidecar_owned("S1"));
+        assert!(pool.is_sidecar_owned("S2"));
+        let rep = pool.report();
+        assert_eq!(rep["boxes"]["S2"]["owner"], "sidecar");
+        assert_eq!(rep["boxes"]["S2"]["loaded_models"], json!(["Dust9B", "Qwen4"]));
     }
 }
