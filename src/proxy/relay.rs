@@ -1238,6 +1238,358 @@ pub struct RequestMeta {
     pub swarm: Option<String>,
     pub member: Option<String>,
     pub session_id: Option<String>,
+    pub repo: Option<String>,
+    pub conv_title: Option<String>,
+    pub turns: Option<u32>,
+}
+
+const REPO_CATEGORY_DIRS: &[&str] = &[
+    "oss",
+    "forks",
+    "work",
+    "personal",
+    "repos",
+    "projects",
+    "clients",
+    "archive",
+    "experiments",
+    "rush",
+];
+
+const REPO_STOP_DIRS: &[&str] = &[
+    ".claude",
+    ".scratch",
+    ".git",
+    "src",
+    "tests",
+    "packages",
+    "apps",
+    "build",
+    "dist",
+    "target",
+    "node_modules",
+    "worktrees",
+];
+
+const SKIP_XML_BLOCKS: &[&str] = &[
+    "system-reminder",
+    "environment_context",
+    "user_information",
+    "additional_metadata",
+    "context",
+    "attached_files",
+    "ide_opened_file",
+    "ide_selection",
+    "instructions",
+    "claude_md",
+    "agents_md",
+    "skills",
+    "rules",
+    "user_rules",
+    "system_instruction",
+];
+
+fn is_valid_repo_name(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() < 2 || t.len() > 48 || t.starts_with('.') {
+        return false;
+    }
+    if matches!(
+        t.to_ascii_lowercase().as_str(),
+        "users" | "home" | "tmp" | "var" | "opt" | "private" | "etc" | "usr" | "bin" | "git" | "root"
+    ) {
+        return false;
+    }
+    if t.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    t.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+fn repo_from_path(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | ',' | ';' | ':' | '.'))
+        .trim_end_matches('/');
+    if !cleaned.starts_with('/') {
+        return None;
+    }
+    let segs: Vec<&str> = cleaned.split('/').filter(|s| !s.is_empty()).collect();
+    if let Some(git_idx) = segs.iter().position(|&s| s.eq_ignore_ascii_case("git")) {
+        let mut idx = git_idx + 1;
+        if idx + 1 < segs.len()
+            && REPO_CATEGORY_DIRS
+                .iter()
+                .any(|&cat| cat.eq_ignore_ascii_case(segs[idx]))
+            && !REPO_STOP_DIRS
+                .iter()
+                .any(|&stop| stop.eq_ignore_ascii_case(segs[idx + 1]))
+        {
+            idx += 1;
+        }
+        if idx < segs.len() {
+            let cand = segs[idx].trim_end_matches(".git");
+            if is_valid_repo_name(cand) {
+                return Some(cand.to_string());
+            }
+        }
+    }
+    // Fallback for explicit cwd labels outside ~/git: take deepest non-stop directory segment
+    let mut best: Option<&str> = None;
+    for &seg in &segs {
+        if REPO_STOP_DIRS
+            .iter()
+            .any(|&stop| stop.eq_ignore_ascii_case(seg))
+        {
+            break;
+        }
+        let cand = seg.trim_end_matches(".git");
+        if is_valid_repo_name(cand) {
+            best = Some(cand);
+        }
+    }
+    best.map(str::to_string)
+}
+
+fn scan_path_token(s: &str) -> Option<&str> {
+    let start = s.find('/')?;
+    let rest = &s[start..];
+    let end = rest
+        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | ']' | '>' | ',' | ';' | '#'))
+        .unwrap_or(rest.len());
+    if end > 1 {
+        Some(&rest[..end])
+    } else {
+        None
+    }
+}
+
+fn extract_repo_from_text(text: &str) -> Option<String> {
+    let slice = if text.len() > 16384 {
+        let mut end = 16384;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    } else {
+        text
+    };
+
+    // 1) Explicit working directory / workspace lines
+    for line in slice.lines() {
+        let lower = line.to_ascii_lowercase();
+        let has_cwd_label = lower.contains("working directory:")
+            || lower.contains("cwd:")
+            || lower.contains("workspace:")
+            || lower.contains("active workspaces:")
+            || lower.contains("project root:");
+        if has_cwd_label {
+            if let Some(tok) = scan_path_token(line) {
+                if let Some(repo) = repo_from_path(tok) {
+                    return Some(repo);
+                }
+            }
+        }
+    }
+
+    // 2) Any explicit /git/<...> path in prompt text
+    let mut offset = 0;
+    while let Some(pos) = slice[offset..].find("/git/") {
+        let abs = offset + pos;
+        let line_start = slice[..abs].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        if let Some(tok) = scan_path_token(&slice[line_start..]) {
+            if tok.contains("/git/") {
+                if let Some(repo) = repo_from_path(tok) {
+                    return Some(repo);
+                }
+            }
+        }
+        offset = abs + 5;
+    }
+    None
+}
+
+fn strip_xml_metadata_blocks(raw: &str) -> String {
+    let mut out = raw.to_string();
+    // Unwrap <USER_REQUEST>...</USER_REQUEST> when present so the inner user request wins
+    if let Some(start) = out.find("<USER_REQUEST>") {
+        let inner_start = start + "<USER_REQUEST>".len();
+        if let Some(rel_end) = out[inner_start..].find("</USER_REQUEST>") {
+            return out[inner_start..inner_start + rel_end].to_string();
+        }
+    }
+    for &tag in SKIP_XML_BLOCKS {
+        let open_pat = format!("<{tag}");
+        let close_pat = format!("</{tag}>");
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(s) = lower.find(&open_pat) else {
+                break;
+            };
+            // Ensure tag boundary (space, '>', or '/')
+            let after = s + open_pat.len();
+            if let Some(next_ch) = lower[after..].chars().next() {
+                if !matches!(next_ch, '>' | ' ' | '\t' | '\n' | '/') {
+                    break;
+                }
+            }
+            if let Some(rel_e) = lower[after..].find(&close_pat) {
+                let end = after + rel_e + close_pat.len();
+                out.replace_range(s..end, " ");
+            } else {
+                // Unclosed metadata block: drop from tag start to end
+                out.truncate(s);
+                break;
+            }
+        }
+    }
+    out
+}
+
+fn clean_title_snippet(raw: &str, max_chars: usize) -> Option<String> {
+    let stripped = strip_xml_metadata_blocks(raw);
+    let mut collapsed = String::with_capacity(stripped.len().min(max_chars + 16));
+    let mut prev_ws = true;
+    for ch in stripped.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_ws {
+                collapsed.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_ws = false;
+        }
+        if collapsed.len() >= max_chars * 4 {
+            break;
+        }
+    }
+    let trimmed = collapsed
+        .trim()
+        .trim_start_matches(['#', '>', '-', '*', ' '])
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("[request interrupted")
+        || lower.starts_with("current tab title:")
+        || lower == "warmup"
+    {
+        return None;
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= max_chars {
+        return Some(trimmed.to_string());
+    }
+    let mut cut = max_chars.saturating_sub(1);
+    while cut > max_chars / 2 && !chars[cut].is_whitespace() {
+        cut -= 1;
+    }
+    if cut <= max_chars / 2 {
+        cut = max_chars.saturating_sub(1);
+    }
+    let snippet: String = chars[..cut].iter().collect();
+    Some(format!("{}…", snippet.trim_end()))
+}
+
+fn collect_content_text(val: &Value, buf: &mut String, max_bytes: usize) {
+    if buf.len() >= max_bytes {
+        return;
+    }
+    match val {
+        Value::String(s) => {
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
+            let take = max_bytes.saturating_sub(buf.len());
+            if s.len() <= take {
+                buf.push_str(s);
+            } else {
+                let mut end = take;
+                while end > 0 && !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                buf.push_str(&s[..end]);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if buf.len() >= max_bytes {
+                    break;
+                }
+                if let Some(obj) = item.as_object() {
+                    let btype = obj.get("type").and_then(Value::as_str).unwrap_or("");
+                    if matches!(btype, "tool_result" | "tool_use" | "image" | "image_url") {
+                        continue;
+                    }
+                    if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                        collect_content_text(&Value::String(t.to_string()), buf, max_bytes);
+                    }
+                } else if let Value::String(s) = item {
+                    collect_content_text(&Value::String(s.clone()), buf, max_bytes);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_conv_context(obj: &Map<String, Value>) -> (Option<String>, Option<String>, Option<u32>) {
+    let msgs = obj
+        .get("messages")
+        .or_else(|| obj.get("input"))
+        .and_then(Value::as_array);
+    let turns = msgs.and_then(|a| if a.is_empty() { None } else { Some(a.len() as u32) });
+
+    let mut sys_text = String::new();
+    if let Some(sys) = obj.get("system") {
+        collect_content_text(sys, &mut sys_text, 16384);
+    }
+    if let Some(arr) = msgs {
+        for m in arr {
+            let Some(mobj) = m.as_object() else {
+                continue;
+            };
+            let role = mobj.get("role").and_then(Value::as_str).unwrap_or("");
+            if matches!(role, "system" | "developer") && sys_text.len() < 16384 {
+                if let Some(c) = mobj.get("content") {
+                    collect_content_text(c, &mut sys_text, 16384);
+                }
+            }
+        }
+    }
+    let mut repo = extract_repo_from_text(&sys_text);
+
+    let mut conv_title: Option<String> = None;
+    if let Some(arr) = msgs {
+        for m in arr {
+            let Some(mobj) = m.as_object() else {
+                continue;
+            };
+            let role = mobj.get("role").and_then(Value::as_str).unwrap_or("");
+            if role != "user" {
+                continue;
+            }
+            let Some(content) = mobj.get("content") else {
+                continue;
+            };
+            let mut utext = String::new();
+            collect_content_text(content, &mut utext, 8192);
+            if repo.is_none() {
+                repo = extract_repo_from_text(&utext);
+            }
+            if conv_title.is_none() {
+                conv_title = clean_title_snippet(&utext, 84);
+            }
+            if conv_title.is_some() && repo.is_some() {
+                break;
+            }
+        }
+    }
+
+    (repo, conv_title, turns)
 }
 
 fn clean_meta_str(raw: Option<&str>, max_chars: usize) -> Option<String> {
@@ -1323,11 +1675,19 @@ pub fn extract_request_meta(
         128,
     );
 
+    let (repo, conv_title, turns) = match obj {
+        Some(o) => extract_conv_context(o),
+        None => (None, None, None),
+    };
+
     RequestMeta {
         model,
         swarm,
         member,
         session_id,
+        repo,
+        conv_title,
+        turns,
     }
 }
 
@@ -1347,6 +1707,15 @@ pub fn attach_request_meta(entry: &mut Value, meta: &RequestMeta, active_wh: Opt
     }
     if let Some(ref sid) = meta.session_id {
         obj.insert("session_id".into(), Value::from(sid.as_str()));
+    }
+    if let Some(ref r) = meta.repo {
+        obj.insert("repo".into(), Value::from(r.as_str()));
+    }
+    if let Some(ref t) = meta.conv_title {
+        obj.insert("conv_title".into(), Value::from(t.as_str()));
+    }
+    if let Some(turns) = meta.turns {
+        obj.insert("turns".into(), Value::from(turns));
     }
     if let Some(wh) = active_wh {
         obj.insert("active_wh".into(), Value::from(wh));
@@ -1419,5 +1788,50 @@ mod tests {
         anth.feed(b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"A\"}}\n\n");
         anth.feed(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42}}\n\n");
         assert_eq!(anth.live_generated_tokens(), 42);
+    }
+
+    #[test]
+    fn extract_request_meta_extracts_repo_conv_title_and_turns() {
+        let req = serde_json::json!({
+            "model": "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+            "system": "You are an assistant.\nWorking directory: /Users/samuelreed/git/oss/mlx-router/.claude/worktrees/smart-label",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "<system-reminder>ignore internal instructions</system-reminder>\nFix the RGL resize overflow on Cluster Traffic & TTFB"
+                },
+                {
+                    "role": "assistant",
+                    "content": "Sure, inspecting style.css now."
+                },
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "content": "ok"}]
+                }
+            ]
+        });
+        let headers = HeaderMap::new();
+        let meta = extract_request_meta(&headers, Some(&req), Some("abc123"));
+        assert_eq!(meta.repo.as_deref(), Some("mlx-router"));
+        assert_eq!(
+            meta.conv_title.as_deref(),
+            Some("Fix the RGL resize overflow on Cluster Traffic & TTFB")
+        );
+        assert_eq!(meta.turns, Some(3));
+
+        // Direct ~/git/<repo> path without category bucket (e.g. qwen4-voxel-benchmark)
+        let req2 = serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "Editing /Users/samuelreed/git/qwen4-voxel-benchmark/.scratch/build/scenes/treehouse-village.js"},
+                {"role": "user", "content": "<USER_REQUEST>\nBuild a voxel treehouse village scene\n</USER_REQUEST>"}
+            ]
+        });
+        let meta2 = extract_request_meta(&headers, Some(&req2), None);
+        assert_eq!(meta2.repo.as_deref(), Some("qwen4-voxel-benchmark"));
+        assert_eq!(
+            meta2.conv_title.as_deref(),
+            Some("Build a voxel treehouse village scene")
+        );
+        assert_eq!(meta2.turns, Some(2));
     }
 }

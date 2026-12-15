@@ -1333,6 +1333,15 @@ async fn handle_request_with_stream(
             if let Some(ref mb) = req_meta.member {
                 obj.insert("member".into(), Value::from(mb.as_str()));
             }
+            if let Some(ref r) = req_meta.repo {
+                obj.insert("repo".into(), Value::from(r.as_str()));
+            }
+            if let Some(ref t) = req_meta.conv_title {
+                obj.insert("conv_title".into(), Value::from(t.as_str()));
+            }
+            if let Some(turns) = req_meta.turns {
+                obj.insert("turns".into(), Value::from(turns));
+            }
             if let Some(req_obj) = decoded_req.as_ref().and_then(Value::as_object) {
                 let max_tok = req_obj
                     .get("max_tokens")

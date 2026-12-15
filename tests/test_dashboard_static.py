@@ -1624,6 +1624,36 @@ sandbox.window.document = sandbox.document;
   const preStepAr = byId.get("req-active-table").querySelector(".ar-step-pill");
   assert.strictEqual(preStepAr.textContent, "Prefilling 12.4K/48.0K", "active requests table prefill pill must display M/N, got: " + preStepAr.textContent);
 
+  // 17) Generating live row shows "Generating N tok" and smart conversation label (repo + conv_title + turns) renders in wide mode.
+  inflightOverride = [
+    {
+      id: "gen-label-1",
+      ts_start: 1025,
+      age_s: 12.0,
+      method: "POST",
+      path: "/v1/chat/completions",
+      phase: "generating",
+      model: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+      bytes_in: 32768,
+      generated_tokens: 2540,
+      decode_tps: 98.5,
+      group: "S3",
+      client: "10.0.0.9",
+      ua: "omp/19.6.1",
+      key: "smart-k",
+      repo: "mlx-router",
+      conv_title: "Add smart conversation labels in full-width mode",
+      turns: 14,
+    },
+  ];
+  backendS1Sessions = [];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  const genStepOv = byId.get("overview-req-stream").querySelector(".is-live").querySelector(".trace-step");
+  assert.strictEqual(genStepOv.textContent, "Generating 2.5K tok", "generating step pill must display N tok, got: " + genStepOv.textContent);
+  const liveConvTxt = byId.get("overview-req-stream").querySelector(".is-live").querySelector(".live-conv").textContent;
+  assert(liveConvTxt.includes("mlx-router") && liveConvTxt.includes("Add smart conversation labels") && liveConvTxt.includes("14t"), "live row must render repo, conv_title, and turns: " + liveConvTxt);
+
   inflightOverride = null;
 })();
 """

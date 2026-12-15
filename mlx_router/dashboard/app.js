@@ -65,6 +65,7 @@
   let clusterModeErr = null;
 
   const openTails = new Map();
+  const convLabelCache = new Map();
   const sourceErrors = new Map();
   const clusterHist = {
     gpu: [],
@@ -3186,6 +3187,11 @@
         memoryBytes,
         client: [r.ua, r.client, sess && sess.client].filter(Boolean)[0] || "client",
         key: r.key || null,
+        swarm: r.swarm || null,
+        member: r.member || null,
+        repo: r.repo || null,
+        convTitle: r.conv_title || null,
+        turns: Number.isFinite(r.turns) && r.turns > 0 ? r.turns : null,
         bytesIn: Number.isFinite(r.bytes_in) ? r.bytes_in : 0,
         method: r.method || "POST",
         path: r.path || "",
@@ -3287,6 +3293,9 @@
       const done = Math.min(item.prefillDone, item.prefillTotal);
       return "Prefilling " + fmtTokCompact(done) + "/" + fmtTokCompact(item.prefillTotal);
     }
+    if (item && item.step && item.step.cls === "is-gen" && item.generatedTokens != null && item.generatedTokens > 0) {
+      return "Generating " + fmtTokCompact(item.generatedTokens) + " tok";
+    }
     return item && item.step ? item.step.label : "Routing";
   }
 
@@ -3296,7 +3305,57 @@
       const pct = Math.round((done / item.prefillTotal) * 100);
       return "Prefilling " + fmtInt(done) + " / " + fmtInt(item.prefillTotal) + " tokens (" + pct + "%)";
     }
+    if (item && item.step && item.step.cls === "is-gen" && item.generatedTokens != null && item.generatedTokens > 0) {
+      return "Generating (" + fmtInt(item.generatedTokens) + " tokens)";
+    }
     return item && item.step ? item.step.label : "";
+  }
+
+  function recordConvLabel(key, src) {
+    if (!key || !src) return;
+    const prev = convLabelCache.get(key) || {};
+    const swarm = src.swarm || prev.swarm || null;
+    const member = src.member || prev.member || null;
+    const repo = src.repo || prev.repo || null;
+    const convTitle = src.convTitle || src.conv_title || prev.convTitle || null;
+    if (swarm || member || repo || convTitle) {
+      convLabelCache.set(key, { swarm, member, repo, convTitle });
+      if (convLabelCache.size > 512) {
+        const firstKey = convLabelCache.keys().next().value;
+        if (firstKey !== undefined) convLabelCache.delete(firstKey);
+      }
+    }
+  }
+
+  function resolveConvLabel(key, src) {
+    const cached = (key && convLabelCache.get(key)) || {};
+    const swarm = (src && src.swarm) || cached.swarm || null;
+    const member = (src && src.member) || cached.member || null;
+    const repo = (src && src.repo) || cached.repo || null;
+    const convTitle = (src && (src.convTitle || src.conv_title)) || cached.convTitle || null;
+    const turns = (src && Number.isFinite(src.turns) && src.turns > 0) ? src.turns : null;
+    return { swarm, member, repo, convTitle, turns };
+  }
+
+  function buildConvSummaryNode(info, clsName) {
+    const parts = [];
+    const swarmTag = info.swarm && info.member
+      ? (info.swarm + "/" + info.member)
+      : (info.swarm || info.member || null);
+    if (swarmTag) {
+      parts.push(el("span", { className: "conv-tag is-swarm", title: "Swarm: " + swarmTag, textContent: swarmTag }));
+    }
+    if (info.repo) {
+      parts.push(el("span", { className: "conv-tag is-repo", title: "Repo: " + info.repo, textContent: info.repo }));
+    }
+    if (info.convTitle) {
+      parts.push(el("span", { className: "conv-title", title: info.convTitle, textContent: info.convTitle }));
+    }
+    if (info.turns != null) {
+      parts.push(el("span", { className: "conv-turns", title: info.turns + " messages in conversation", textContent: info.turns + "t" }));
+    }
+    const fullTitle = [swarmTag, info.repo, info.convTitle, info.turns != null ? (info.turns + " turns") : null].filter(Boolean).join(" · ");
+    return el("span", { className: clsName, title: fullTitle }, parts);
   }
 
   function renderActiveRequests() {
@@ -4063,6 +4122,8 @@
     }
 
     const activeLive = collectActiveRequests(d, lastBackends).filter((item) => !item.isDirect);
+    for (const item of activeLive) recordConvLabel(item.key, item);
+    for (const r of recent) recordConvLabel(r.key, r);
     syncFollowedConversation(activeLive, wrap);
     const maxRecent = Math.max(12, 18 - activeLive.length * 2);
     const recentTailKey = (r) => "ov:" + String(r.id || [r.ts_start || 0, r.group || "", String(r.path || "")].join("|"));
@@ -4120,6 +4181,7 @@
       seenOvTails.add(tailKey);
       knownOvTails.add(tailKey);
       const isFollowed = Boolean(followedConv && item.key && followedConv.key === item.key);
+      const convInfo = resolveConvLabel(item.key, item);
       const stepLabel = fmtStepBoxLabel(item);
       const liveSig = [
         item.node || "",
@@ -4133,6 +4195,11 @@
         item.reusedTokens == null ? "" : item.reusedTokens,
         item.generatedTokens || 0,
         item.promptTail || "",
+        convInfo.swarm || "",
+        convInfo.member || "",
+        convInfo.repo || "",
+        convInfo.convTitle || "",
+        convInfo.turns || "",
         isFollowed ? "1" : "0",
         openTails.has(tailKey) ? "o" : "c",
       ].join("|");
@@ -4156,6 +4223,9 @@
       addMeta("Node", item.node);
       if (modelFull) addMeta("Model", modelFull);
       if (item.loadedModel && item.loadedModel !== modelFull) addMeta("Loaded", item.loadedModel);
+      if (convInfo.repo) addMeta("Repo", convInfo.repo);
+      if (convInfo.convTitle) addMeta("Task", convInfo.convTitle);
+      if (convInfo.turns != null) addMeta("Turns", String(convInfo.turns));
       addMeta("Client", item.client);
       addMeta("Route", (item.method || "POST") + " " + pathStr);
       if (item.step.cls === "is-pre" && item.prefillDone != null && item.prefillTotal > 0) {
@@ -4183,6 +4253,7 @@
             }),
             sessionChip(item.key),
             el("span", { className: "live-client", title: item.client, textContent: item.client }),
+            buildConvSummaryNode(convInfo, "live-conv"),
           ]),
           el("div", { className: "live-card-stats" }, [
             el("span", { className: "trace-step " + item.step.cls, title: fmtStepBoxTitle(item), textContent: stepLabel }),
@@ -4250,6 +4321,7 @@
     for (const r of shownRecent) {
       const pathStr = String(r.path || "");
       const rowKey = "rec:" + String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"));
+      const recConvInfo = resolveConvLabel(r.key, r);
       const rowSig = [
         r.ts_start || 0,
         r.ts_end || 0,
@@ -4273,6 +4345,11 @@
         r.reason || "",
         r.moved_from || "",
         r.prompt_tail || "",
+        recConvInfo.swarm || "",
+        recConvInfo.member || "",
+        recConvInfo.repo || "",
+        recConvInfo.convTitle || "",
+        recConvInfo.turns || "",
         (followedConv && r.key && followedConv.key === r.key) ? "1" : "0",
         openTails.has("ov:" + String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"))) ? "o" : "c",
       ].join("|");
@@ -4358,6 +4435,7 @@
           textContent: modelShort || "—",
         }),
         el("span", { className: "trace-client", title: client, textContent: client }),
+        buildConvSummaryNode(recConvInfo, "trace-conv"),
         sessionChip(r.key),
         el("div", { className: "trace-bar", title: barTitle }, [
           wHit > 0.5 ? el("div", { className: "tb-hit", style: "width:" + wHit.toFixed(1) + "%" }) : null,
@@ -4417,6 +4495,7 @@
                 textContent: fmtModelShort(dModelStr) || "—",
               }),
               el("span", { className: "trace-client", textContent: dr.client || dr.peer || "direct" }),
+              el("span", { className: "trace-conv" }),
               el("span", { className: "sess-chip" }),
               el("div", { className: "trace-bar" }, [
                 hitW > 0 ? el("div", { className: "tb-hit", style: "width:" + hitW.toFixed(1) + "%" }) : null,
