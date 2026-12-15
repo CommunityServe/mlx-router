@@ -915,6 +915,62 @@ impl Mover {
         }
     }
 
+    /// Synchronously evacuate active sticky sessions off `backend_name` onto other healthy
+    /// Primary backends before `backend_name` unloads its primary model (e.g., for a sidecar flip).
+    /// Returns the number of sessions moved off `backend_name` within `budget`.
+    pub async fn evacuate_backend(&self, backend_name: &str, budget: Duration) -> usize {
+        if !self.enabled() || budget.is_zero() {
+            return 0;
+        }
+        let active_keys = self
+            .host
+            .active_session_keys(backend_name, self.tuning.evac_active_s);
+        if active_keys.is_empty() {
+            return 0;
+        }
+        {
+            let mut state = self.state.lock().expect("mover mutex poisoned");
+            for key in &active_keys {
+                Self::enqueue_locked(
+                    &mut state,
+                    self.host.as_ref(),
+                    key,
+                    backend_name,
+                    None,
+                    MoveKind::Evacuate,
+                    true,
+                );
+            }
+        }
+        self.wake.notify_one();
+
+        let deadline = tokio::time::Instant::now() + budget;
+        let key_set: HashSet<&str> = active_keys.iter().map(String::as_str).collect();
+        loop {
+            let notified = self.pending_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            let any_pending = {
+                let state = self.state.lock().expect("mover mutex poisoned");
+                key_set.iter().any(|k| state.pending.contains(*k))
+            };
+            if !any_pending {
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let _ = tokio::time::timeout(deadline.saturating_duration_since(now), notified).await;
+        }
+
+        active_keys
+            .iter()
+            .filter(|k| self.host.table_home(k).as_deref() != Some(backend_name))
+            .count()
+    }
+
     fn evacuation_budget_remaining(
         state: &MoverState,
         evac_budget_s: f64,

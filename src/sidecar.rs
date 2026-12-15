@@ -30,6 +30,16 @@ const MODELS_FETCH_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_ADMIN_BODY_BYTES: usize = 4 * 1024 * 1024;
 const DRAIN_WAIT_MAX: Duration = Duration::from_secs(10);
 const DRAIN_POLL: Duration = Duration::from_millis(100);
+/// Maximum time to wait for Mover to RDMA-evacuate hot sticky KV sessions off a Primary box
+/// BEFORE calling `POST /v1/unload-model` (so `sushi` still holds its model identity during offer).
+const PRE_FLIP_EVAC_BUDGET: Duration = Duration::from_secs(8);
+/// Sticky cache recency windows used to prefer flipping cold/empty Primary boxes first.
+const FLIP_HOT_AGE_S: f64 = 300.0;
+const FLIP_WARM_AGE_S: f64 = 1800.0;
+/// Protect a Primary box holding a hot large session (>= 64K tokens used within 120s) from
+/// automatic sidecar scale-out when an existing Sidecar box is already warm.
+const SCALE_OUT_PROTECT_AGE_S: f64 = 120.0;
+const SCALE_OUT_PROTECT_TOKENS: u64 = 64_000;
 /// Scale out to a second Studio only when all existing Sidecar boxes have at least this many
 /// concurrent sidecar requests AND an idle Primary box is free.
 const SIDECAR_SCALE_OUT_INFLIGHT: u64 = 2;
@@ -312,7 +322,7 @@ impl SidecarPool {
                 return Err(format!("sidecar not configured on pinned group {pg}"));
             }
             return self
-                .acquire_specific_sidecar(router, pg, model, sticky_key)
+                .acquire_specific_sidecar(router, cluster, pg, model, sticky_key)
                 .await;
         }
 
@@ -321,13 +331,47 @@ impl SidecarPool {
             return Ok((spec, guard));
         }
 
+        // Scale-out guard: when at least one Sidecar box already exists, keep at least half of the
+        // cluster (rounded up, e.g. >= 2 of 4 boxes) on Primary DS4.1 rather than letting a sidecar
+        // burst evict warm DS4.1 caches down to a single node.
+        let (sidecar_count, primary_count) = {
+            let st = self.state.lock().expect("sidecar pool lock poisoned");
+            let sc = st
+                .boxes
+                .values()
+                .filter(|bs| {
+                    matches!(
+                        bs.owner,
+                        EngineOwner::Sidecar | EngineOwner::SwitchingToSidecar
+                    )
+                })
+                .count();
+            let pr = st
+                .boxes
+                .values()
+                .filter(|bs| bs.owner == EngineOwner::Primary)
+                .count();
+            (sc, pr)
+        };
+        let total_boxes = self.order.len();
+        let min_primary_keep = if total_boxes <= 1 {
+            0
+        } else {
+            total_boxes.div_ceil(2)
+        };
+        let allow_scale_out = sidecar_count == 0 || primary_count > min_primary_keep;
+
         // Need to flip an idle Primary box (either 0 Sidecar boxes exist, or all Sidecar boxes
-        // have >= SIDECAR_SCALE_OUT_INFLIGHT concurrent requests).
-        let candidates = self.rank_primary_candidates_for_flip(router, cluster);
+        // have >= SIDECAR_SCALE_OUT_INFLIGHT concurrent requests and Primary headroom allows scale-out).
+        let candidates = if allow_scale_out {
+            self.rank_primary_candidates_for_flip(router, cluster, sidecar_count > 0)
+        } else {
+            Vec::new()
+        };
         let mut last_err: Option<String> = None;
         for name in candidates {
             match self
-                .acquire_specific_sidecar(router, &name, model, sticky_key)
+                .acquire_specific_sidecar(router, cluster, &name, model, sticky_key)
                 .await
             {
                 Ok(res) => return Ok(res),
@@ -466,14 +510,44 @@ impl SidecarPool {
         &self,
         router: &Router,
         cluster: &dyn ClusterApi,
+        protect_hot_sessions: bool,
     ) -> Vec<String> {
         let report = router.report(cluster);
         let groups = report.get("groups").and_then(|v| v.as_object());
+        let sticky_table = router.sticky_table_snapshot();
+        let (_, key_meta) = router.key_meta_snapshot();
+        let now = unix_now_s();
+
+        // Accumulate sticky KV cache weight per Primary box:
+        // - recent_hot: tokens touched within SCALE_OUT_PROTECT_AGE_S (120s)
+        // - hot_tokens: tokens touched within FLIP_HOT_AGE_S (5m)
+        // - warm_tokens: tokens touched within FLIP_WARM_AGE_S (30m)
+        let mut recent_hot_by_box: HashMap<String, u64> = HashMap::new();
+        let mut hot_by_box: HashMap<String, u64> = HashMap::new();
+        let mut warm_by_box: HashMap<String, u64> = HashMap::new();
+        for (k, home) in sticky_table {
+            let Some(m) = key_meta.get(&k) else {
+                continue;
+            };
+            let age = (now - m.last).max(0.0);
+            let tok = m.tokens.unwrap_or(1);
+            if age <= SCALE_OUT_PROTECT_AGE_S {
+                *recent_hot_by_box.entry(home.clone()).or_insert(0) += tok;
+            }
+            if age <= FLIP_HOT_AGE_S {
+                *hot_by_box.entry(home.clone()).or_insert(0) += tok;
+            }
+            if age <= FLIP_WARM_AGE_S {
+                *warm_by_box.entry(home).or_insert(0) += tok;
+            }
+        }
+
         let st = self.state.lock().expect("sidecar pool lock poisoned");
 
-        // Prefer higher-numbered Studios first (S4 > S3 > S2 > S1) so S1 (cluster leader) stays
-        // on DS4.1 longest, prioritizing zero-inflight healthy boxes.
-        let mut ranked: Vec<(u64, std::cmp::Reverse<usize>, String)> = Vec::new();
+        // Prefer zero-inflight healthy Primary boxes with the least hot/warm cached KV tokens,
+        // breaking ties by higher-numbered Studio first (S4 > S3 > S2 > S1) so S1 (cluster leader)
+        // stays on DS4.1 longest.
+        let mut ranked: Vec<(u64, u64, std::cmp::Reverse<usize>, String)> = Vec::new();
         for (idx, name) in self.order.iter().enumerate() {
             let Some(bs) = st.boxes.get(name) else {
                 continue;
@@ -496,15 +570,22 @@ impl SidecarPool {
             if inf > 0 {
                 continue;
             }
-            ranked.push((inf, std::cmp::Reverse(idx), name.clone()));
+            let recent_hot = recent_hot_by_box.get(name).copied().unwrap_or(0);
+            if protect_hot_sessions && recent_hot >= SCALE_OUT_PROTECT_TOKENS {
+                continue;
+            }
+            let hot = hot_by_box.get(name).copied().unwrap_or(0);
+            let warm = warm_by_box.get(name).copied().unwrap_or(0);
+            ranked.push((hot, warm, std::cmp::Reverse(idx), name.clone()));
         }
-        ranked.sort_by_key(|(inf, rev_idx, _)| (*inf, *rev_idx));
-        ranked.into_iter().map(|(_, _, n)| n).collect()
+        ranked.sort_by_key(|(hot, warm, rev_idx, _)| (*hot, *warm, *rev_idx));
+        ranked.into_iter().map(|(_, _, _, n)| n).collect()
     }
 
     async fn acquire_specific_sidecar(
         self: &Arc<Self>,
         router: &Router,
+        cluster: &dyn ClusterApi,
         backend_name: &str,
         model: &str,
         sticky_key: Option<&str>,
@@ -569,6 +650,20 @@ impl SidecarPool {
                 return Err(format!("box {backend_name} primary remained busy"));
             }
             tokio::time::sleep(DRAIN_POLL).await;
+        }
+
+        // Evacuate active sticky KV sessions off this box WHILE primary `sushi` still holds its
+        // loaded model identity (otherwise `POST /v1/cache/rdma/offer` returns 409 IdentityPending
+        // once `/v1/unload-model` begins).
+        let evacuated = cluster
+            .evacuate_backend(backend_name, PRE_FLIP_EVAC_BUDGET)
+            .await;
+        if evacuated > 0 {
+            emit_structured_log(&json!({
+                "event": "sidecar_pre_flip_evacuated",
+                "backend": backend_name,
+                "moved": evacuated,
+            }));
         }
 
         // Fail-closed: unload Primary DS4.1 model BEFORE allowing Sidecar to touch GPU RAM.
@@ -1229,5 +1324,151 @@ mod tests {
         let rep = pool.report();
         assert_eq!(rep["boxes"]["S2"]["owner"], "sidecar");
         assert_eq!(rep["boxes"]["S2"]["loaded_models"], json!(["Dust9B", "Qwen4"]));
+    }
+
+    #[tokio::test]
+    async fn flip_ranking_prefers_cold_box_over_hot_cached_box_and_evacuates_before_unload() {
+        let events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct RecordingCluster {
+            events: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl ClusterApi for RecordingCluster {
+            async fn evacuate_backend(&self, backend_name: &str, _budget: Duration) -> usize {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("evacuate:{backend_name}"));
+                1
+            }
+        }
+
+        // Mock engine that records every /v1/unload-model into `events`.
+        async fn spawn_recording_engine(
+            tag: &'static str,
+            events: Arc<Mutex<Vec<String>>>,
+        ) -> (u16, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let ev = Arc::clone(&events);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = hyper::service::service_fn(
+                            move |req: Request<hyper::body::Incoming>| {
+                                let ev = Arc::clone(&ev);
+                                async move {
+                                    let path = req.uri().path().to_string();
+                                    let _ = req.into_body().collect().await;
+                                    if path == "/v1/unload-model" {
+                                        ev.lock().unwrap().push(format!("unload:{tag}"));
+                                    }
+                                    Ok::<_, std::convert::Infallible>(
+                                        hyper::Response::builder()
+                                            .status(200)
+                                            .header("content-type", "application/json")
+                                            .body(Full::new(Bytes::from_static(b"{\"ok\":true}")))
+                                            .unwrap(),
+                                    )
+                                }
+                            },
+                        );
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            });
+            (port, handle)
+        }
+
+        let (p1, _h1) = spawn_recording_engine("S1", Arc::clone(&events)).await;
+        let (p2, _h2) = spawn_recording_engine("S2", Arc::clone(&events)).await;
+        let (p3, _h3) = spawn_recording_engine("S3", Arc::clone(&events)).await;
+        let (p4, _h4) = spawn_recording_engine("S4", Arc::clone(&events)).await;
+        let primaries = vec![
+            make_spec("S1", p1),
+            make_spec("S2", p2),
+            make_spec("S3", p3),
+            make_spec("S4", p4),
+        ];
+        let router = Router::builder(primaries.clone()).build();
+
+        // Seed hot 388K sticky session on S4 (the highest-numbered Studio, which would otherwise
+        // flip first under Reverse(idx) tie-breaking).
+        let (picked, _) =
+            router.pick_route(Some("hot-388k"), &HashSet::new(), false, Some("S4"), &[]);
+        assert_eq!(picked.unwrap().name, "S4");
+        router.release_inflight("S4");
+        router.record_key_usage("hot-388k", "S4", Some(&json!({"prompt_tokens": 388_000})));
+
+        let mut backends = BTreeMap::new();
+        for (name, port) in [("S1", p1), ("S2", p2), ("S3", p3), ("S4", p4)] {
+            backends.insert(name.to_string(), format!("http://127.0.0.1:{port}"));
+        }
+        let cfg = SidecarConfig {
+            enabled: true,
+            models: vec!["Dust9B".to_string()],
+            primary_model: "DS41".to_string(),
+            idle_reclaim_s: 60.0,
+            backends,
+        };
+        let pool = SidecarPool::new(cfg, &primaries, None).unwrap();
+        let cluster = RecordingCluster {
+            events: Arc::clone(&events),
+        };
+
+        // 1. First sidecar request must skip hot S4 and flip cold S3 instead, evacuating before unload.
+        let (spec1, g1) = pool
+            .acquire_for_sidecar(&router, &cluster, "Dust9B", None, None)
+            .await
+            .unwrap();
+        assert_eq!(spec1.name, "S3", "must prefer cold S3 over hot 388K S4");
+        {
+            let ev = events.lock().unwrap();
+            assert_eq!(
+                ev.as_slice(),
+                &["evacuate:S3".to_string(), "unload:S3".to_string()],
+                "must evacuate active sessions BEFORE calling /v1/unload-model"
+            );
+        }
+
+        // 2. Saturate S3 (>= SIDECAR_SCALE_OUT_INFLIGHT = 2) -> scales out to cold S2 (2nd sidecar).
+        let (spec2, g2) = pool
+            .acquire_for_sidecar(&router, &cluster, "Dust9B", None, None)
+            .await
+            .unwrap();
+        assert_eq!(spec2.name, "S3");
+        let (spec3, g3) = pool
+            .acquire_for_sidecar(&router, &cluster, "Dust9B", None, None)
+            .await
+            .unwrap();
+        assert_eq!(spec3.name, "S2", "2nd sidecar scale-out must pick cold S2, keeping S1 and hot S4");
+
+        // 3. Saturate S2 as well -> 4-box cluster already has 2 sidecars (min_primary_keep = 2),
+        //    so a 5th concurrent sidecar request MUST NOT flip S1 or S4; it reuses existing sidecar.
+        let (spec4, g4) = pool
+            .acquire_for_sidecar(&router, &cluster, "Dust9B", None, None)
+            .await
+            .unwrap();
+        assert_eq!(spec4.name, "S2");
+        let (spec5, g5) = pool
+            .acquire_for_sidecar(&router, &cluster, "Dust9B", None, None)
+            .await
+            .unwrap();
+        assert!(
+            spec5.name == "S2" || spec5.name == "S3",
+            "scale-out cap must preserve >= 2 Primary boxes on 4-box cluster, got {}",
+            spec5.name
+        );
+        assert!(!pool.is_sidecar_owned("S1"));
+        assert!(!pool.is_sidecar_owned("S4"));
+
+        drop((g1, g2, g3, g4, g5));
     }
 }

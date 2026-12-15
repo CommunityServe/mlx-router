@@ -820,6 +820,14 @@ impl ClusterApi for WiredCluster {
         }
     }
 
+    async fn evacuate_backend(&self, backend_name: &str, budget: Duration) -> usize {
+        if self.mover_enabled {
+            self.mover.evacuate_backend(backend_name, budget).await
+        } else {
+            0
+        }
+    }
+
     fn layout_mode_n(&self) -> (String, u64) {
         if self.switcher_enabled {
             self.switcher.layout_mode_n()

@@ -614,6 +614,13 @@ pub trait ClusterApi: Send + Sync {
     fn serving_nodes(&self, _backend_name: &str) -> Vec<String> {
         Vec::new()
     }
+
+    /// Synchronously evacuate active sticky KV sessions off `backend_name` up to `budget`
+    /// (used before sidecar flips unload the primary model so RDMA offer succeeds while loaded).
+    /// Returns the number of sessions moved off `backend_name`.
+    async fn evacuate_backend(&self, _backend_name: &str, _budget: Duration) -> usize {
+        0
+    }
 }
 
 /// No-op cluster controller used when `cluster.enabled == false` (pure v1 mode).
