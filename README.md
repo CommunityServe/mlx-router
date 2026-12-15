@@ -4,7 +4,7 @@
 
 Point your coding agents, IDE plugins, and scripts at a single URL (`http://cluster:11234`). Behind that address, `mlx-router` - a single Rust binary (~6.5 MB, ~35 MB RSS, zero runtime dependencies) - spreads work across every healthy Mac in your cluster, keeps each conversation pinned to its warm KV prefix cache, migrates live KV caches peer-to-peer over **Thunderbolt 5 RDMA**, and orchestrates live **4x TP1 <-> 2x TP2 <-> TP4** cluster switching without dropping clients.
 
-![mlx-router v2 Overview dashboard showing 4 Mac Studio backends, Cluster Control & TB5 RDMA transfer status, 1m/5m/1h latency windows, and 60-minute cluster traffic](docs/images/dashboard-overview.png)
+![mlx-router Overview dashboard showing 4 Mac Studio backends, 128x64 Pixoticker mirror, generation and prompt speed charts, Thunderbolt 5 RDMA mesh, live and recent requests, and 60-minute cluster traffic](docs/images/dashboard-overview.png)
 
 ---
 
@@ -147,10 +147,10 @@ Open **`http://127.0.0.1:11234/dashboard`** to watch your cluster live.
 
 ## Live Cluster Dashboard
 
-`mlx-router` embeds a four-tab dashboard (`Overview`, `Backends`, `Requests`, `Display`) directly inside the binary at `/dashboard` (`GET /` redirects there) with light/dark theme support, strict safe-DOM rendering (`createElement`/`textContent` only, zero `innerHTML`), and isolated per-panel error banners.
+`mlx-router` embeds a five-tab dashboard (`Overview`, `Backends`, `Requests`, `Stats`, `Display`) directly inside the binary at `/dashboard` (`GET /` redirects there) with light/dark theme support, strict safe-DOM rendering (`createElement`/`textContent` only, zero `innerHTML`), and isolated per-panel error banners.
 
-- **Overview and telemetry**: Live topology (`TP1` / `TP2` / `TP4`), `SwitchController` state and blockers, `AdmissionQueue` waiters, RDMA vs. relay transfer stats, `Mover` and `ProgressWatchdog` counters, `1m`/`5m`/`1h` latency windows, live sparklines, and per-node cards showing silicon metadata (`chip`, `cpu_cores`, `gpu_cores`, `mem_total_gb`), decode/prefill rates, GPU %, memory, TTFT `p50`/`p90`, and active sessions.
-- **Backends and Requests**: Per-backend live decode/prefill/queue/GPU/memory charts plus inflight and recent requests across the cluster (cached vs. total prompt tokens, TTFT, duration, sticky session key, `moved from <group>` notes, expandable 500-char prompt tails, and direct-to-server rows). Authenticated via `Authorization: Bearer` / `X-Api-Key`; the key persists in `localStorage` and a `401` surfaces an inline **Add API key** button.
+- **Overview and telemetry**: Cluster summary bar with inline 128×64 Pixoticker mirror, per-node Studio cards showing silicon metadata (`chip`, `cpu_cores`, `gpu_cores`, `mem_total_gb`), decode/prefill rates, GPU/CPU/memory bars, temps/watts, cache hit ring, Latch lease state, and active sessions. Below the node cards, a draggable and resizable 12-column grid (powered by bundled `react-grid-layout/core`, zero React, with lock/reset controls and a full-width Requests toggle) arranges the **Generation speed** area chart (Aggregate / Per Node), **Prompt speed** lollipop chart (one point per finished request), **Thunderbolt 5 Mesh & Cluster Mode** (`TP1`/`TP2`/`TP4`, RDMA vs. relay transfers, `SwitchController` / `AdmissionQueue`), **Cluster Traffic & TTFB** (`60m` volume + `1m`/`5m`/`1h` TTFB whiskers), and **Live & Recent Requests** (live `Prefilling M/N` and fixed-width `Generating N tok` step pills, smart conversation labels, click-to-expand previews, and **Follow conversation** auto-tracking across shared-cache turns).
+- **Backends, Requests, and Stats**: Per-backend live decode/prefill/queue/GPU/memory charts; a full-width **Active Requests** table fusing live SSE relay progress with backend `sessions[]` telemetry alongside searchable recent and direct-to-server rows; and a SQLite-backed **Stats** history view (`5m` through `lifetime`, filterable by model, swarm, and session). Protected inspection routes use `Authorization: Bearer` / `X-Api-Key`; the key persists in `localStorage` and a `401` surfaces an inline **Add API key** button.
 - **Optional 128x64 display and Pixoticker controls**: Inline Pixoticker controls on Overview appear only when `"display": {"enabled": true}` is configured.
 
 ## Optional: Built-in 128×64 Cluster Display & Hardware Mirroring

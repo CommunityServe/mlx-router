@@ -28,14 +28,29 @@ ssh studio1 'set -euo pipefail
   bash ~/bench/signbin.sh ~/opt/mlx-router/mlx-router.<SHA>
   ~/opt/mlx-router/mlx-router.<SHA> --config ~/.mlx-router/router.json --check
   OLD_PIDS=$(lsof -tiTCP:11234 -sTCP:LISTEN || true)
-  if [ -n "$OLD_PIDS" ]; then kill $OLD_PIDS; fi
+  if [ -n "$OLD_PIDS" ]; then
+    kill $OLD_PIDS
+    for _ in $(seq 1 30); do
+      lsof -tiTCP:11234 -sTCP:LISTEN >/dev/null 2>&1 || break
+      sleep 0.2
+    done
+  fi
   cp -p ~/opt/mlx-router/mlx-router.<SHA> ~/opt/mlx-router/mlx-router.new
   mv -f ~/opt/mlx-router/mlx-router.new ~/opt/mlx-router/mlx-router
   bash ~/bench/ds41-tp2x2.sh router
 '
 ```
 
-`~/bench/ds41-tp2x2.sh` regenerates `~/.mlx-router/router.json` on router start; preserve per-backend hardware metadata (`chip`, `cpu_cores`, `gpu_cores`, `mem_total_gb`) and any live `display.ha_dim` settings there rather than hand-editing `~/.mlx-router/router.json` alone.
+`mlx-router` drains for up to 3 seconds on `SIGTERM` (`SHUTDOWN_DRAIN_TIMEOUT`), so always wait for `:11234` to clear before invoking `ds41-tp2x2.sh router` (otherwise startup fails with `EADDRINUSE`). `~/bench/ds41-tp2x2.sh` regenerates `~/.mlx-router/router.json` on router start; preserve per-backend hardware metadata (`chip`, `cpu_cores`, `gpu_cores`, `mem_total_gb`) and any live `display.ha_dim` settings there rather than hand-editing `~/.mlx-router/router.json` alone.
+
+## Dashboard assets (`mlx_router/dashboard/`)
+
+- `src/proxy/mod.rs` embeds `index.html`, `app.js`, `rgl-core.js`, and `style.css` via `include_bytes!`. `tests/test_dashboard_static.py` enforces zero external `http(s)://` URLs and zero raw `innerHTML` in `app.js`.
+- `mlx_router/dashboard/rgl-core.js` is a standalone IIFE bundle of `react-grid-layout@2.4.0/core` (zero React/ReactDOM) exposing `window.RGLCore` / `globalThis.RGLCore` (`verticalCompactor`, `moveElement`, `calcGridItemPosition`, `calcXY`, `calcWH`, `bottom`, `correctBounds`, `cloneLayout`, `getLayoutItem`, `getBreakpointFromWidth`, `getColsFromBreakpoint`, `findOrGenerateResponsiveLayout`, `applyPositionConstraints`, `applySizeConstraints`, `defaultConstraints`, `validateLayoutInput`). To rebuild or upgrade it in a scratch directory:
+  ```bash
+  bun add react-grid-layout@2.4.0
+  bun build entry.js --target=browser --format=iife --minify --outfile mlx_router/dashboard/rgl-core.js
+  ```
 
 ## Branch demand accounting invariants (`src/router/mod.rs`, `src/proxy/mod.rs`)
 
