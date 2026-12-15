@@ -25,6 +25,7 @@ use crate::router::{
     chat_cache_variant, fetch_metrics, is_memory_refusal, parse_request,
     GenerationGuard, InflightGuard, Router, CONNECT_S, GENERATION_PATHS,
 };
+use crate::sidecar::{SidecarInflightGuard, SidecarPool};
 use crate::stats::{HistoryQuery, StatsStore, StatsWindow};
 use crate::types::{unix_now_s, BackendSpec, ClusterApi, DisplayApi, NoopCluster, SamplerApi};
 use relay::{
@@ -202,6 +203,7 @@ pub struct ProxyState {
     pub cluster: Arc<dyn ClusterApi>,
     pub feed: Arc<dyn FeedApi>,
     pub stats_store: Option<Arc<StatsStore>>,
+    pub sidecar: Option<Arc<SidecarPool>>,
     pub read_timeout: Duration,
     pub prompt_tail_chars: usize,
 }
@@ -215,9 +217,15 @@ impl ProxyState {
             cluster: Arc::new(NoopCluster),
             feed: Arc::new(InMemoryFeed::default()),
             stats_store: None,
+            sidecar: None,
             read_timeout: Duration::from_secs(3600),
             prompt_tail_chars: PROMPT_TAIL_CHARS_DEFAULT,
         }
+    }
+
+    pub fn with_sidecar(mut self, sidecar: Arc<SidecarPool>) -> Self {
+        self.sidecar = Some(sidecar);
+        self
     }
 
     pub fn with_stats_store(mut self, stats_store: Arc<StatsStore>) -> Self {
@@ -1052,7 +1060,12 @@ async fn handle_request_with_stream(
             }
             "/router.json" => {
                 state.cluster.scan_drains();
-                let report = state.router.report(state.cluster.as_ref());
+                let mut report = state.router.report(state.cluster.as_ref());
+                if let Some(ref sc) = state.sidecar {
+                    if let Some(obj) = report.as_object_mut() {
+                        obj.insert("sidecar".into(), sc.report());
+                    }
+                }
                 return Ok(json_value_reply(StatusCode::OK, &report));
             }
             "/stats.json" => {
@@ -1451,8 +1464,35 @@ async fn handle_request_with_stream(
     };
     let uncached_est = uncached_now();
 
-    // Wait for cluster admission if switching is active.
-    let mut held_ms = if is_generation {
+    if method == Method::GET && path == "/v1/models" && pin_group.is_none() {
+        if let Some(ref sc) = state.sidecar {
+            if sc.enabled() {
+                let auth_hdr = parts
+                    .headers
+                    .get(http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok());
+                if let Some(merged) = sc.merged_models_json(auth_hdr).await {
+                    feed_guard.active = false;
+                    return Ok(json_value_reply(StatusCode::OK, &merged));
+                }
+            }
+        }
+    }
+
+    let sidecar_model: Option<String> = if method == Method::POST {
+        req_meta.model.as_deref().and_then(|m| {
+            state
+                .sidecar
+                .as_ref()
+                .filter(|sc| sc.is_sidecar_model(m))
+                .map(|_| m.to_string())
+        })
+    } else {
+        None
+    };
+
+    // Wait for cluster admission if switching is active (Primary DS4.1 only).
+    let mut held_ms = if is_generation && sidecar_model.is_none() {
         state
             .feed
             .update(&rid, serde_json::json!({"phase": "queued"}));
@@ -1548,17 +1588,27 @@ async fn handle_request_with_stream(
         0
     };
 
+    if is_generation && sidecar_model.is_none() {
+        if let Some(ref sc) = state.sidecar {
+            if sc.enabled() {
+                let _ = sc
+                    .ensure_primary_available(&state.router, pin_group.as_deref())
+                    .await;
+            }
+        }
+    }
+
     let mut t0 = state.router.now();
     let mut skip: HashSet<String> = HashSet::new();
     let mut sticky_prev: Option<BackendSpec> = None;
     let mut route_claim = RouteClaimGuard::new(Arc::clone(&state.router), key.clone());
     let mut first_route = true;
     let mut last_refusal: Option<(BackendSpec, HeaderMap, Bytes)> = None;
-    let mut can_fetch = is_chat;
+    let mut can_fetch = is_chat && sidecar_model.is_none();
     let mut moved_from: Option<String> = None;
     let mut fetch_note = String::from("none");
     let mut fetch_ms: Option<f64> = None;
-    let mut gen_guard: Option<GenerationGuard> = if is_generation {
+    let mut gen_guard: Option<GenerationGuard> = if is_generation && sidecar_model.is_none() {
         Some(state.router.generation_guard())
     } else {
         None
@@ -1568,6 +1618,105 @@ async fn handle_request_with_stream(
     let mut recovery_attempts: usize = 0;
 
     loop {
+        let mut sidecar_guard: Option<SidecarInflightGuard> = None;
+        let (backend, inflight_guard, prev) = if let Some(ref sc_model) = sidecar_model {
+            let sc = state.sidecar.as_ref().expect("sidecar present");
+            state
+                .feed
+                .update(&rid, serde_json::json!({"phase": "switching"}));
+            match sc
+                .acquire_for_sidecar(
+                    &state.router,
+                    state.cluster.as_ref(),
+                    sc_model,
+                    key.as_deref(),
+                    pin_group.as_deref(),
+                )
+                .await
+            {
+                Ok((spec, sg)) => {
+                    sidecar_guard = Some(sg);
+                    let ig = InflightGuardDisarmer::new(
+                        None,
+                        Arc::clone(&state.router),
+                        spec.name.clone(),
+                    );
+                    (spec, ig, None)
+                }
+                Err(reason) => {
+                    let err_bytes = serde_json::to_vec(
+                        &serde_json::json!({"error": "sidecar unavailable", "reason": reason}),
+                    )
+                    .unwrap_or_default();
+                    let now = state.router.now();
+                    let dur_ms = (now - t0) * 1000.0;
+                    let total_ms = (now - t_req_start) * 1000.0;
+                    state.router.record(
+                        None,
+                        true,
+                        None,
+                        Some(dur_ms),
+                        body_bytes.len() as u64,
+                        err_bytes.len() as u64,
+                        None,
+                    );
+                    let mut entry = build_log_entry(
+                        &rid,
+                        method.as_str(),
+                        &client_ip_str,
+                        &ua,
+                        ts_start,
+                        unix_now_s(),
+                        None,
+                        None,
+                        dur_ms,
+                        total_ms,
+                        Some(503),
+                        true,
+                        false,
+                        false,
+                        body_bytes.len() as u64,
+                        err_bytes.len() as u64,
+                        &path,
+                        key_hash.as_deref(),
+                        None,
+                        None,
+                        &inflight_snap,
+                        false,
+                        Some(&reason),
+                        None,
+                        &mode,
+                        n_val,
+                        held_ms,
+                        "none",
+                        None,
+                    );
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert(
+                            "prompt_tail".into(),
+                            tail_str.clone().map(Value::from).unwrap_or(Value::Null),
+                        );
+                    }
+                    finalize_request_record(
+                        state.feed.as_ref(),
+                        state.stats_store.as_deref(),
+                        &rid,
+                        entry,
+                        &req_meta,
+                        None,
+                        method == Method::POST,
+                    );
+                    feed_guard.active = false;
+                    return Ok(Response::builder()
+                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                        .header(http::header::CONTENT_TYPE, "application/json")
+                        .header(http::header::RETRY_AFTER, "2")
+                        .header(http::header::CONTENT_LENGTH, err_bytes.len().to_string())
+                        .body(full_body(Bytes::from(err_bytes)))
+                        .expect("valid 503"));
+                }
+            }
+        } else {
         if key_guard.is_none() {
             if let Some(ref k) = key {
                 state.cluster.begin_key_request(k, is_chat);
@@ -1584,13 +1733,24 @@ async fn handle_request_with_stream(
         // Cap and credit are read together, before the pick, under the slot, and again once
         // the branch SID is claimed so a concurrent ancestor claim cannot authorize stale credit.
         let barred = || {
-            if !is_generation {
-                return Vec::new();
+            let mut out = if is_generation {
+                let uncached_live = uncached_now();
+                state
+                    .cluster
+                    .barred_backends(home.as_deref(), prompt_tokens, uncached_live, None)
+            } else {
+                Vec::new()
+            };
+            if let Some(ref sc) = state.sidecar {
+                if sc.enabled() {
+                    for name in sc.barred_for_primary() {
+                        if !out.contains(&name) {
+                            out.push(name);
+                        }
+                    }
+                }
             }
-            let uncached_live = uncached_now();
-            state
-                .cluster
-                .barred_backends(home.as_deref(), prompt_tokens, uncached_live, None)
+            out
         };
         let (chosen, prev, next_claim, before_gen) = state.router.pick_route_for_request(
             key.as_deref(),
@@ -1808,9 +1968,14 @@ async fn handle_request_with_stream(
             Arc::clone(&state.router),
             backend.name.clone(),
         );
+        (backend, inflight_guard, prev)
+        };
         // After admission and route pick, resolve/allocate the branch ID and hold an RAII
         // in-flight branch guard that releases automatically on retry, refusal, error, or EOF.
-        let (session_id, mut branch_guard): (Option<String>, Option<crate::router::InflightBranchGuard>) = match (
+        let (session_id, mut branch_guard): (Option<String>, Option<crate::router::InflightBranchGuard>) = if sidecar_model.is_some() {
+            (key.clone(), None)
+        } else {
+        match (
             is_chat,
             key.as_deref(),
             messages.as_deref(),
@@ -1828,10 +1993,11 @@ async fn handle_request_with_stream(
             }
             (_, Some(k), _) => (Some(k.to_string()), None),
             _ => (None, None),
+        }
         };
         // Re-check prompt cap against the actual claimed SID under both the held route slot and
         // branch guard so a concurrent branch claiming the ancestor cannot authorize stale credit.
-        if is_generation && is_chat {
+        if is_generation && is_chat && sidecar_model.is_none() {
             if let (Some(k), Some(sid)) = (key.as_deref(), session_id.as_deref()) {
                 let uncached_claimed = state.router.uncached_for_home(
                     state.cluster.as_ref(),
@@ -2002,6 +2168,16 @@ async fn handle_request_with_stream(
                 s
             }
             Err(error) => {
+                if sidecar_model.is_some() {
+                    drop(sidecar_guard);
+                    drop(inflight_guard);
+                    feed_guard.active = false;
+                    let err_bytes = serde_json::to_vec(
+                        &serde_json::json!({"error": format!("sidecar {} connect failed: {error}", backend.name)}),
+                    )
+                    .unwrap_or_default();
+                    return Ok(json_reply(StatusCode::BAD_GATEWAY, &err_bytes));
+                }
                 state.router.failed(&backend.name, error);
                 skip.insert(backend.name.clone());
                 drop(inflight_guard);
@@ -2013,6 +2189,16 @@ async fn handle_request_with_stream(
         let (mut sender, conn) = match handshake {
             Ok(parts) => parts,
             Err(e) => {
+                if sidecar_model.is_some() {
+                    drop(sidecar_guard);
+                    drop(inflight_guard);
+                    feed_guard.active = false;
+                    let err_bytes = serde_json::to_vec(
+                        &serde_json::json!({"error": format!("sidecar {} handshake failed: {}", backend.name, crate::util::error_chain(&e))}),
+                    )
+                    .unwrap_or_default();
+                    return Ok(json_reply(StatusCode::BAD_GATEWAY, &err_bytes));
+                }
                 state
                     .router
                     .failed(&backend.name, format!("http handshake: {}", crate::util::error_chain(&e)));
@@ -2608,12 +2794,17 @@ async fn handle_request_with_stream(
         let held_inflight = inflight_guard.take();
         let held_gen = gen_guard.take();
         let held_key = key_guard.take();
+        let mut held_sidecar = sidecar_guard.take();
 
         let on_finish = Box::new(move |outcome: RelayOutcome| {
             let usage = outcome.tail.usage();
             let stream_refused =
                 (200..300).contains(&status_u16) && outcome.tail.is_stream && outcome.tail.has_refusal();
-            if stream_refused {
+            if let Some(ref mut sg) = held_sidecar {
+                if (200..300).contains(&status_u16) && !outcome.was_cut && !stream_refused {
+                    sg.mark_succeeded();
+                }
+            } else if stream_refused {
                 router_c.refused(&backend_c.name);
                 let drained = router_c.collect_drained_from(cluster_c.as_ref());
                 if router_c
@@ -2721,6 +2912,7 @@ async fn handle_request_with_stream(
             drop(held_inflight);
             drop(held_gen);
             drop(held_key);
+            drop(held_sidecar);
         });
 
         let feed_progress = Arc::clone(&state.feed);

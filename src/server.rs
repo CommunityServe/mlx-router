@@ -38,6 +38,7 @@ use crate::proxy::{serve_listener, FeedApi, ProxyState};
 use crate::router::sticky::StickyStore;
 use crate::router::{Router, ACTIVE_S};
 use crate::sampler::BackendSampler;
+use crate::sidecar::SidecarPool;
 use crate::stats::StatsStore;
 use crate::types::{
     unix_now_s, AppConfig, BackendSpec, ClusterApi, DisplayApi, NoopCluster, PeerFetchResult,
@@ -165,6 +166,7 @@ struct ClusterSwitchHost {
     router: Arc<Router>,
     layout_dir: PathBuf,
     mover: OnceLock<Weak<Mover>>,
+    sidecar: Option<Arc<SidecarPool>>,
 }
 
 impl ClusterSwitchHost {
@@ -207,6 +209,10 @@ impl SwitchHost for ClusterSwitchHost {
 
     fn is_borrowed_or_drained(&self, backend_name: &str) -> bool {
         is_drained(&self.layout_dir, backend_name)
+            || self
+                .sidecar
+                .as_ref()
+                .is_some_and(|s| s.is_sidecar_owned(backend_name))
     }
 
     fn is_backend_down(&self, backend_name: &str) -> bool {
@@ -253,6 +259,7 @@ struct ClusterMoverHost {
     switcher: Arc<SwitchController>,
     backend_api_key: Option<String>,
     fallback_api_key: Option<String>,
+    sidecar: Option<Arc<SidecarPool>>,
 }
 
 impl MoverHost for ClusterMoverHost {
@@ -293,7 +300,11 @@ impl MoverHost for ClusterMoverHost {
                     .and_then(|o| o.get("down"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let drained = is_drained(&self.layout_dir, &spec.name);
+                let drained = is_drained(&self.layout_dir, &spec.name)
+                    || self
+                        .sidecar
+                        .as_ref()
+                        .is_some_and(|s| s.is_sidecar_owned(&spec.name));
                 let admits = !self.switcher_enabled || self.switcher.admits(&spec.name);
                 let tp_width = if self.switcher_enabled {
                     self.switcher.serving_width(&spec.name)
@@ -537,6 +548,16 @@ impl WiredCluster {
         sampler: Option<Arc<dyn SamplerApi>>,
         api_key: Option<String>,
     ) -> Result<Arc<Self>, String> {
+        Self::new_with_sidecar(cfg, router, sampler, api_key, None)
+    }
+
+    pub fn new_with_sidecar(
+        cfg: &AppConfig,
+        router: Arc<Router>,
+        sampler: Option<Arc<dyn SamplerApi>>,
+        api_key: Option<String>,
+        sidecar: Option<Arc<SidecarPool>>,
+    ) -> Result<Arc<Self>, String> {
         let cluster_cfg = &cfg.cluster;
         let specs = router.backend_specs();
         let group_names: Vec<String> = specs.iter().map(|b| b.name.clone()).collect();
@@ -604,6 +625,7 @@ impl WiredCluster {
             router: Arc::clone(&router),
             layout_dir: layout_dir.clone(),
             mover: OnceLock::new(),
+            sidecar: sidecar.clone(),
         });
 
         let switcher = Arc::new(
@@ -629,6 +651,7 @@ impl WiredCluster {
             switcher: Arc::clone(&switcher),
             backend_api_key,
             fallback_api_key: api_key.clone(),
+            sidecar,
         });
         let move_executor: Arc<dyn MoveTransferExecutor> =
             Arc::new(CoordinatorMoveExecutor::new(Arc::clone(&peer_fetch)));
@@ -1137,12 +1160,25 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
         None
     };
 
+    let sidecar_pool: Option<Arc<SidecarPool>> = if cfg.sidecar.enabled {
+        let sc_key = resolve_backend_api_key(&cfg)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?
+            .or_else(|| api_key.clone());
+        Some(
+            SidecarPool::new(cfg.sidecar.clone(), &specs, sc_key)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
+        )
+    } else {
+        None
+    };
+
     let wired_cluster: Option<Arc<WiredCluster>> = if cfg.cluster.enabled {
-        Some(WiredCluster::new(
+        Some(WiredCluster::new_with_sidecar(
             &cfg,
             Arc::clone(&router),
             Some(Arc::clone(&sampler_api)),
             api_key,
+            sidecar_pool.clone(),
         )?)
     } else {
         None
@@ -1189,6 +1225,9 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
     }
     if let Some(ref st) = stats_store {
         state = state.with_stats_store(Arc::clone(st));
+    }
+    if let Some(ref sc) = sidecar_pool {
+        state = state.with_sidecar(Arc::clone(sc));
     }
     let state = Arc::new(state);
 
@@ -1388,6 +1427,7 @@ mod tests {
                 db_path: None,
                 electricity_usd_per_kwh: 0.15,
             },
+            sidecar: crate::types::SidecarConfig::default(),
         }
     }
 
@@ -1414,6 +1454,7 @@ mod tests {
             router: Arc::clone(&router),
             layout_dir: dir.path().to_path_buf(),
             mover: OnceLock::new(),
+            sidecar: None,
         };
         {
             let _g1 = router.generation_guard();

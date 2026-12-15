@@ -34,6 +34,29 @@ pub struct AppConfig {
     pub cluster: ClusterConfig,
     #[serde(default)]
     pub stats: StatsConfig,
+    #[serde(default)]
+    pub sidecar: SidecarConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SidecarConfig {
+    pub enabled: bool,
+    pub models: Vec<String>,
+    pub primary_model: String,
+    pub idle_reclaim_s: f64,
+    pub backends: BTreeMap<String, String>,
+}
+
+impl Default for SidecarConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            models: Vec::new(),
+            primary_model: String::new(),
+            idle_reclaim_s: 60.0,
+            backends: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -12,7 +12,8 @@ use crate::display::ha_dim::{build_template, parse_ws_url, DEFAULT_STALE_S};
 use crate::types::{
     AppConfig, BackendConfig, BackendSpec, ClusterConfig, DisplayConfig, FeedConfig, HaDimConfig,
     MirrorConfig, MoverConfig, PeerFetchConfig, RdmaLinkConfig, RequestLogConfig, SamplerConfig,
-    StatsConfig, StickyConfig, SwitchGroupConfig, SwitcherConfig, TransportMode, WatchdogConfig,
+    SidecarConfig, StatsConfig, StickyConfig, SwitchGroupConfig, SwitcherConfig, TransportMode,
+    WatchdogConfig,
 };
 use crate::util::{expand_tilde, parse_listen, read_secret_file};
 
@@ -33,6 +34,14 @@ const TOP_KEYS: &[&str] = &[
     "display",
     "cluster",
     "stats",
+    "sidecar",
+];
+const SIDECAR_KEYS: &[&str] = &[
+    "enabled",
+    "models",
+    "primary_model",
+    "idle_reclaim_s",
+    "backends",
 ];
 
 const BACKEND_KEYS: &[&str] = &[
@@ -358,6 +367,7 @@ pub fn default_config() -> AppConfig {
             },
         },
         stats: StatsConfig::default(),
+        sidecar: SidecarConfig::default(),
     }
 }
 
@@ -691,7 +701,80 @@ pub fn validate_config_value(raw: &Value) -> Result<AppConfig, ConfigError> {
     let cluster_raw = root.get("cluster");
     validate_cluster(cluster_raw, &cfg.backends, &mut cfg.cluster)?;
 
+    if let Some(v) = root.get("sidecar") {
+        validate_sidecar(v, &cfg.backends, &mut cfg.sidecar)?;
+    }
+
     Ok(cfg)
+}
+
+fn validate_sidecar(
+    val: &Value,
+    backends: &[BackendConfig],
+    sidecar: &mut SidecarConfig,
+) -> Result<(), ConfigError> {
+    let obj = require_object(val, "sidecar")?;
+    reject_unknown_keys(obj, SIDECAR_KEYS, "sidecar")?;
+
+    if let Some(v) = obj.get("enabled") {
+        sidecar.enabled = require_bool(v, "sidecar.enabled")?;
+    }
+    if let Some(v) = obj.get("models") {
+        let arr = v
+            .as_array()
+            .ok_or_else(|| ConfigError("sidecar.models must be a list of non-empty strings".to_string()))?;
+        let mut models = Vec::with_capacity(arr.len());
+        for item in arr {
+            let s = item
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ConfigError("sidecar.models must be a list of non-empty strings".to_string())
+                })?;
+            models.push(s.to_string());
+        }
+        sidecar.models = models;
+    }
+    if let Some(v) = obj.get("primary_model") {
+        sidecar.primary_model = require_str(v, "sidecar.primary_model")?;
+    }
+    if let Some(v) = obj.get("idle_reclaim_s") {
+        sidecar.idle_reclaim_s = require_non_negative_f64(v, "sidecar.idle_reclaim_s")?;
+    }
+    if let Some(v) = obj.get("backends") {
+        let map = require_object(v, "sidecar.backends")?;
+        let known: HashSet<&str> = backends.iter().map(|b| b.name.as_str()).collect();
+        let mut out = BTreeMap::new();
+        for (name, url_val) in map {
+            if !known.contains(name.as_str()) {
+                return Err(ConfigError(format!(
+                    "sidecar.backends.{name} does not match any configured backend"
+                )));
+            }
+            let url = validate_http_url(url_val, &format!("sidecar.backends.{name}"))?;
+            out.insert(name.clone(), url);
+        }
+        sidecar.backends = out;
+    }
+    if sidecar.enabled {
+        if sidecar.models.is_empty() {
+            return Err(ConfigError(
+                "sidecar.models must not be empty when sidecar.enabled is true".to_string(),
+            ));
+        }
+        if sidecar.primary_model.trim().is_empty() {
+            return Err(ConfigError(
+                "sidecar.primary_model must be non-empty when sidecar.enabled is true".to_string(),
+            ));
+        }
+        if sidecar.backends.is_empty() {
+            return Err(ConfigError(
+                "sidecar.backends must not be empty when sidecar.enabled is true".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_backends(val: &Value) -> Result<Vec<BackendConfig>, ConfigError> {
