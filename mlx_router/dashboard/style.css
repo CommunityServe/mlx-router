@@ -2205,26 +2205,52 @@ h2.panel-title {
 }
 
 .trace-step {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-family: var(--mono);
   font-size: 9.5px;
   font-weight: 600;
-  padding: 1px 7px;
+  font-variant-numeric: tabular-nums;
+  padding: 2px 8px;
   border-radius: 999px;
   border: 1px solid var(--border-strong);
   color: var(--fg-sec);
   background: var(--surface-alt);
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .trace-step.is-gen {
   color: var(--ok);
   background: var(--ok-bg);
   border-color: rgba(0, 225, 120, 0.32);
+  width: 146px;
+  justify-content: space-between;
 }
 
 .trace-step.is-pre {
   color: var(--warn);
   background: var(--warn-bg);
   border-color: rgba(255, 190, 40, 0.34);
+  min-width: 146px;
+  justify-content: space-between;
+}
+
+.step-num {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  opacity: 0.92;
+}
+
+.step-num.is-gen-num {
+  min-width: 9ch;
+}
+
+.step-num.is-pre-num {
+  min-width: 11ch;
 }
 
 .trace-step.is-queued {
@@ -3454,11 +3480,14 @@ table.active-req-table tbody tr:hover {
 .ar-step-pill {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
+  gap: 6px;
   padding: 3px 10px;
   border-radius: 999px;
-  font-family: var(--sans);
-  font-size: 11px;
+  font-family: var(--mono);
+  font-size: 10.5px;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
   border: 1px solid var(--border-strong);
   background: var(--surface-alt);
   color: var(--fg-sec);
@@ -3469,12 +3498,16 @@ table.active-req-table tbody tr:hover {
   color: var(--ok);
   background: var(--ok-bg);
   border-color: rgba(0, 225, 120, 0.34);
+  width: 158px;
+  justify-content: space-between;
 }
 
 .ar-step-pill.is-pre {
   color: var(--warn);
   background: var(--warn-bg);
   border-color: rgba(255, 190, 40, 0.36);
+  min-width: 158px;
+  justify-content: space-between;
 }
 
 .ar-step-pill.is-queued {

@@ -1624,7 +1624,24 @@ sandbox.window.document = sandbox.document;
   const preStepAr = byId.get("req-active-table").querySelector(".ar-step-pill");
   assert.strictEqual(preStepAr.textContent, "Prefilling 12.4K/48.0K", "active requests table prefill pill must display M/N, got: " + preStepAr.textContent);
 
-  // 17) Generating live row shows "Generating N tok" and smart conversation label (repo + conv_title + turns) renders in wide mode.
+  // Idle cached sessions from mlx-serve (phase: "cached") must NOT hijack a prefilling request's phase; prefill M/N still falls back to uncached/prompt tokens when gauge expected is 0.
+  backendS1Sessions = [
+    {
+      id: "99",
+      model: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+      phase: "cached",
+      context_tokens: 100000,
+      cached_tokens: 100000,
+      generated_tokens: 0,
+    },
+  ];
+  inflightOverride[0].prompt_tokens_est = 8200;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  const preCachedFallback = byId.get("overview-req-stream").querySelector(".is-live").querySelector(".trace-step");
+  assert.strictEqual(preCachedFallback.textContent, "Prefilling 0/8.2K", "prefilling request must ignore phase:cached sessions and show 0/N fallback, got: " + preCachedFallback.textContent);
+
+  // 17) Generating live row shows fixed-width "Generating N tok" (with monospace .step-num) and smart conversation label (repo + conv_title + turns) renders in wide mode.
   inflightOverride = [
     {
       id: "gen-label-1",
@@ -1651,6 +1668,7 @@ sandbox.window.document = sandbox.document;
   await new Promise(r => setTimeout(r, 30));
   const genStepOv = byId.get("overview-req-stream").querySelector(".is-live").querySelector(".trace-step");
   assert.strictEqual(genStepOv.textContent, "Generating 2.5K tok", "generating step pill must display N tok, got: " + genStepOv.textContent);
+  assert(genStepOv.querySelector(".step-num"), "generating pill must render fixed-width monospace .step-num");
   const liveConvTxt = byId.get("overview-req-stream").querySelector(".is-live").querySelector(".live-conv").textContent;
   assert(liveConvTxt.includes("mlx-router") && liveConvTxt.includes("Add smart conversation labels") && liveConvTxt.includes("14t"), "live row must render repo, conv_title, and turns: " + liveConvTxt);
 

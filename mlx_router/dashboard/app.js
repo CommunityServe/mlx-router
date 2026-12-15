@@ -3045,6 +3045,8 @@
       for (let i = 0; i < b.sessions.length; i += 1) {
         const s = b.sessions[i];
         if (!s || typeof s !== "object") continue;
+        // Skip idle cached KV entries reported by mlx-serve (not active in-flight requests)
+        if (String(s.phase || "").trim().toLowerCase() === "cached") continue;
         const entry = { backendName: bName, backend: b, sess: s, used: false, idx: i };
         list.push(entry);
         allPool.push(entry);
@@ -3071,12 +3073,14 @@
       if (!grp || !candidates.length) return null;
       const rModel = r.model ? String(r.model) : "";
       const rClients = [r.ua, r.client].filter(Boolean).map(String);
-      // 2) Same backend + matching model or client
+      const rStepCls = normalizeActiveStep(r.phase || "").cls;
+      // 2) Same backend + matching phase, model, or client
       let best = null;
       let bestScore = -1;
       for (const c of candidates) {
         if (c.used) continue;
         let score = 0;
+        if (rStepCls !== "is-route" && normalizeActiveStep(c.sess.phase || "").cls === rStepCls) score += 3;
         if (rModel && c.sess.model && String(c.sess.model) === rModel) score += 2;
         if (c.sess.client && rClients.some((rc) => rc === String(c.sess.client))) score += 1;
         if (score > bestScore) {
@@ -3158,11 +3162,24 @@
 
       let prefillDone = (sess && Number.isFinite(sess.prefill_done) && sess.prefill_done >= 0) ? sess.prefill_done : null;
       let prefillTotal = (sess && Number.isFinite(sess.prefill_total) && sess.prefill_total > 0) ? sess.prefill_total : null;
-      if (step.cls === "is-pre" && (prefillDone == null || prefillTotal == null) && b && b.latest) {
-        const bLive = Number.isFinite(b.latest.prefill_tokens_live) && b.latest.prefill_tokens_live >= 0 ? b.latest.prefill_tokens_live : null;
-        const bExp = Number.isFinite(b.latest.prefill_tokens_expected) && b.latest.prefill_tokens_expected > 0 ? b.latest.prefill_tokens_expected : null;
+      if (step.cls === "is-pre") {
+        const bLatest = b && b.latest ? b.latest : null;
+        const bLive = (bLatest && Number.isFinite(bLatest.prefill_tokens_live) && bLatest.prefill_tokens_live >= 0)
+          ? bLatest.prefill_tokens_live
+          : null;
+        const bExp = (bLatest && Number.isFinite(bLatest.prefill_tokens_expected) && bLatest.prefill_tokens_expected > 0)
+          ? bLatest.prefill_tokens_expected
+          : null;
         if (prefillTotal == null && bExp != null) prefillTotal = bExp;
         if (prefillDone == null && bLive != null) prefillDone = bLive;
+        // Fallback when backend gauge prefill_tokens_expected is 0/absent: use session uncached newTokens (or prompt_tokens_est)
+        if (prefillTotal == null && newTokens != null && newTokens > 0) {
+          prefillTotal = newTokens;
+          if (prefillDone == null) prefillDone = bLive != null ? bLive : 0;
+        } else if (prefillTotal == null && contextTokens != null && contextTokens > 0) {
+          prefillTotal = contextTokens;
+          if (prefillDone == null) prefillDone = bLive != null ? bLive : 0;
+        }
       }
 
       rows.push({
@@ -3214,11 +3231,23 @@
       const sStep = normalizeActiveStep(s.phase || "generating");
       let sPreDone = Number.isFinite(s.prefill_done) && s.prefill_done >= 0 ? s.prefill_done : null;
       let sPreTot = Number.isFinite(s.prefill_total) && s.prefill_total > 0 ? s.prefill_total : null;
-      if (sStep.cls === "is-pre" && (sPreDone == null || sPreTot == null) && b && b.latest) {
-        const bLive = Number.isFinite(b.latest.prefill_tokens_live) && b.latest.prefill_tokens_live >= 0 ? b.latest.prefill_tokens_live : null;
-        const bExp = Number.isFinite(b.latest.prefill_tokens_expected) && b.latest.prefill_tokens_expected > 0 ? b.latest.prefill_tokens_expected : null;
+      if (sStep.cls === "is-pre") {
+        const bLatest = b && b.latest ? b.latest : null;
+        const bLive = (bLatest && Number.isFinite(bLatest.prefill_tokens_live) && bLatest.prefill_tokens_live >= 0)
+          ? bLatest.prefill_tokens_live
+          : null;
+        const bExp = (bLatest && Number.isFinite(bLatest.prefill_tokens_expected) && bLatest.prefill_tokens_expected > 0)
+          ? bLatest.prefill_tokens_expected
+          : null;
         if (sPreTot == null && bExp != null) sPreTot = bExp;
         if (sPreDone == null && bLive != null) sPreDone = bLive;
+        if (sPreTot == null && newTok != null && newTok > 0) {
+          sPreTot = newTok;
+          if (sPreDone == null) sPreDone = bLive != null ? bLive : 0;
+        } else if (sPreTot == null && ctx != null && ctx > 0) {
+          sPreTot = ctx;
+          if (sPreDone == null) sPreDone = bLive != null ? bLive : 0;
+        }
       }
       rows.push({
         id: s.id ? String(s.id) : ("s" + (c.idx + 1)),
@@ -3293,10 +3322,35 @@
       const done = Math.min(item.prefillDone, item.prefillTotal);
       return "Prefilling " + fmtTokCompact(done) + "/" + fmtTokCompact(item.prefillTotal);
     }
-    if (item && item.step && item.step.cls === "is-gen" && item.generatedTokens != null && item.generatedTokens > 0) {
-      return "Generating " + fmtTokCompact(item.generatedTokens) + " tok";
+    if (item && item.step && item.step.cls === "is-gen") {
+      const n = item.generatedTokens != null && item.generatedTokens > 0 ? fmtTokCompact(item.generatedTokens) : "—";
+      return "Generating " + n;
     }
     return item && item.step ? item.step.label : "Routing";
+  }
+
+  function buildStepPillNode(item, baseCls) {
+    const cls = baseCls + " " + (item && item.step ? item.step.cls : "is-route");
+    const title = fmtStepBoxTitle(item);
+    if (item && item.step && item.step.cls === "is-pre" && item.prefillDone != null && item.prefillTotal != null && item.prefillTotal > 0) {
+      const done = Math.min(item.prefillDone, item.prefillTotal);
+      return el("span", { className: cls + " has-num", title }, [
+        el("span", { className: "step-lbl", textContent: "Prefilling" }),
+        " ",
+        el("span", { className: "step-num is-pre-num", textContent: fmtTokCompact(done) + "/" + fmtTokCompact(item.prefillTotal) }),
+      ]);
+    }
+    if (item && item.step && item.step.cls === "is-gen") {
+      const numTxt = item.generatedTokens != null && item.generatedTokens > 0
+        ? (fmtTokCompact(item.generatedTokens) + " tok")
+        : "— tok";
+      return el("span", { className: cls + " has-num", title }, [
+        el("span", { className: "step-lbl", textContent: "Generating" }),
+        " ",
+        el("span", { className: "step-num is-gen-num", textContent: numTxt }),
+      ]);
+    }
+    return el("span", { className: cls, title, textContent: item && item.step ? item.step.label : "Routing" });
   }
 
   function fmtStepBoxTitle(item) {
@@ -3415,7 +3469,7 @@
           item.isDirect ? el("span", { className: "ar-direct-tag", textContent: "direct" }) : null,
         ])),
         el("td", { className: "ar-model-cell" + (item.displayModel ? "" : " is-empty"), title: modelTitle, textContent: fmtModelShort(item.displayModel) || "—" }),
-        el("td", null, el("span", { className: "ar-step-pill " + item.step.cls, title: fmtStepBoxTitle(item), textContent: fmtStepBoxLabel(item) })),
+        el("td", null, buildStepPillNode(item, "ar-step-pill")),
         el("td", null, ctxCell),
         el("td", { title: reusedTitle, textContent: reusedTxt }),
         el("td", null, genCell),
@@ -4256,7 +4310,7 @@
             buildConvSummaryNode(convInfo, "live-conv"),
           ]),
           el("div", { className: "live-card-stats" }, [
-            el("span", { className: "trace-step " + item.step.cls, title: fmtStepBoxTitle(item), textContent: stepLabel }),
+            buildStepPillNode(item, "trace-step"),
             el("span", { className: "trace-speed live-speed" + (item.speedTps != null ? "" : " is-empty"), textContent: speedTxt }),
             el("span", { className: "live-elapsed", textContent: latTxt }),
           ]),
