@@ -1014,45 +1014,7 @@ h1 {
 }
 
 /* ── RGL OVERVIEW GRID (react-grid-layout/core) ── */
-.rgl-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin: -6px 2px 10px;
-}
-
-.rgl-hint {
-  font-size: 10px;
-  color: var(--muted);
-  opacity: 0.78;
-}
-
-.rgl-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.rgl-tool-btn {
-  appearance: none;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--muted);
-  font-size: 10px;
-  padding: 3px 9px;
-  border-radius: 6px;
-  cursor: pointer;
-  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
-}
-
-.rgl-tool-btn:hover {
-  color: var(--fg);
-  border-color: var(--border-strong);
-  background: var(--surface-alt);
-}
-
-.rgl-tool-btn.is-active {
+.icon-btn.is-active {
   color: var(--accent);
   border-color: var(--accent);
   background: var(--bg-control);
@@ -1168,6 +1130,7 @@ h1 {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  overflow: hidden;
 }
 
 .rgl-scroll-body {
@@ -1177,15 +1140,30 @@ h1 {
 }
 
 .rgl-chart-box {
-  flex: 1;
-  min-height: 0;
+  flex: 1 1 0;
+  min-height: 82px;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+}
+
+.rgl-canvas-slot {
+  flex: 1 1 0;
+  min-height: 44px;
+  position: relative;
+  overflow: hidden;
 }
 
 .rgl-grow-canvas {
-  flex: 1;
-  min-height: 84px;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.rgl-flex-body .whisker-section {
+  flex-shrink: 0;
+  gap: 6px;
+  padding-top: 8px;
 }
 
 /* Fallback layout before RGL JS initializes */
@@ -1253,48 +1231,28 @@ h1 {
   opacity: 1;
 }
 
-.follow-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-top: 8px;
-  padding: 6px 10px;
-  border-radius: 6px;
-  background: var(--bg-bar);
-  border: 1px solid var(--border);
-  font-family: var(--mono);
-  font-size: 10.5px;
-}
-
-.follow-label {
+.follow-inline {
+  margin-left: auto;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 5px;
   color: var(--fg-sec);
   cursor: pointer;
   user-select: none;
+  font-size: 10px;
 }
 
-.follow-label input[type="checkbox"] {
+.follow-inline input[type="checkbox"] {
   accent-color: var(--accent);
-  width: 13px;
-  height: 13px;
+  width: 12px;
+  height: 12px;
   margin: 0;
   cursor: pointer;
 }
 
-.follow-label.is-checked {
+.follow-inline.is-checked {
   color: var(--accent);
   font-weight: 600;
-}
-
-.follow-conv-id {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--muted);
-  font-size: 10px;
 }
 
 .panel {

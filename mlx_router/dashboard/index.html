@@ -33,6 +33,20 @@
       </div>
       <div class="controls">
         <span class="uptime-meta" id="header-meta">Connecting…</span>
+        <button type="button" class="icon-btn" id="overview-rgl-lock" title="Lock or unlock Overview panel layout (drag headers to move, corner to resize)" aria-label="Lock or unlock Overview panel layout" aria-pressed="false">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect>
+            <path d="M7 11V7a5 5 0 0 1 9.9-1"></path>
+          </svg>
+        </button>
+        <button type="button" class="icon-btn" id="overview-rgl-reset" title="Reset Overview panel layout" aria-label="Reset Overview panel layout">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7" rx="1"></rect>
+            <rect x="14" y="3" width="7" height="7" rx="1"></rect>
+            <rect x="3" y="14" width="7" height="7" rx="1"></rect>
+            <rect x="14" y="14" width="7" height="7" rx="1"></rect>
+          </svg>
+        </button>
         <button type="button" class="icon-btn" id="key-btn" title="Configure router API key" aria-label="Configure router API key">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="7.5" cy="15.5" r="4.5"></circle>
@@ -90,14 +104,6 @@
         <section class="nodes-grid" id="overview-nodes" aria-label="Cluster Nodes"></section>
 
         <!-- Responsive Drag & Resize Overview Grid (react-grid-layout/core) -->
-        <div class="rgl-toolbar" id="overview-rgl-toolbar">
-          <span class="rgl-hint mono" id="overview-rgl-hint">Drag panel headers to rearrange · drag corner to resize</span>
-          <div class="rgl-actions">
-            <button type="button" class="rgl-tool-btn mono" id="overview-rgl-lock" aria-pressed="false" title="Lock or unlock grid drag/resize">Unlocked</button>
-            <button type="button" class="rgl-tool-btn mono" id="overview-rgl-reset" title="Reset Overview panel layout to default">Reset layout</button>
-          </div>
-        </div>
-
         <section class="rgl-grid" id="overview-rgl-grid" aria-label="Overview Telemetry Grid">
           <div class="rgl-placeholder" id="overview-rgl-placeholder" hidden></div>
 
@@ -121,7 +127,9 @@
               <div class="hist-box speed-chart-box rgl-chart-box">
                 <div class="chart-hover mono" id="overview-gen-hover" hidden></div>
                 <div class="hist-legend mono" id="overview-gen-legend" hidden></div>
-                <canvas id="overview-gen-canvas" class="spark-canvas rgl-grow-canvas" height="146"></canvas>
+                <div class="rgl-canvas-slot">
+                  <canvas id="overview-gen-canvas" class="spark-canvas rgl-grow-canvas" height="146"></canvas>
+                </div>
                 <div class="hist-axis mono" id="overview-gen-axis">
                   <span>-5m</span><span>now</span>
                 </div>
@@ -145,7 +153,9 @@
             <div class="panel-body rgl-flex-body">
               <div class="hist-box speed-chart-box rgl-chart-box">
                 <div class="chart-hover mono" id="overview-pre-hover" hidden></div>
-                <canvas id="overview-pre-canvas" class="spark-canvas rgl-grow-canvas" height="146"></canvas>
+                <div class="rgl-canvas-slot">
+                  <canvas id="overview-pre-canvas" class="spark-canvas rgl-grow-canvas" height="146"></canvas>
+                </div>
                 <div class="hist-axis mono" id="overview-pre-axis">
                   <span>-5m</span><span>now</span>
                 </div>
@@ -186,7 +196,9 @@
                   <span class="hist-lg-item"><i class="lg-sq lg-err"></i>err</span>
                   <span class="hist-lg-item" id="overview-series-lg-ttfb" hidden><i class="lg-line lg-ttfb"></i>p90 TTFB</span>
                 </div>
-                <canvas id="overview-cluster-canvas" class="spark-canvas rgl-grow-canvas" height="140"></canvas>
+                <div class="rgl-canvas-slot">
+                  <canvas id="overview-cluster-canvas" class="spark-canvas rgl-grow-canvas" height="140"></canvas>
+                </div>
                 <div class="hist-axis mono" id="overview-series-axis">
                   <span>-60m</span><span>-45m</span><span>-30m</span><span>-15m</span><span>now</span>
                 </div>

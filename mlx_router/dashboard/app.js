@@ -247,15 +247,9 @@
     if (grid) grid.classList.toggle("is-locked", rglLocked);
     const btn = document.getElementById("overview-rgl-lock");
     if (btn) {
-      btn.textContent = rglLocked ? "Locked" : "Unlocked";
       btn.classList.toggle("is-active", rglLocked);
       btn.setAttribute("aria-pressed", rglLocked ? "true" : "false");
-    }
-    const hint = document.getElementById("overview-rgl-hint");
-    if (hint) {
-      hint.textContent = rglLocked
-        ? "Layout locked · click Locked to rearrange panels"
-        : "Drag panel headers to rearrange · drag corner to resize";
+      btn.setAttribute("title", rglLocked ? "Overview layout locked — click to unlock drag & resize" : "Overview layout unlocked — drag panel headers to move, corner to resize (click to lock)");
     }
   }
 
@@ -1229,8 +1223,9 @@
 
     ctx.strokeStyle = "#1d221f";
     ctx.lineWidth = 1;
-    for (let g = 0; g <= 4; g += 1) {
-      const gy = Math.round(padT + (plotH / 4) * g) + 0.5;
+    const gridBands = plotH < 64 ? 2 : 4;
+    for (let g = 0; g <= gridBands; g += 1) {
+      const gy = Math.round(padT + (plotH / gridBands) * g) + 0.5;
       ctx.beginPath();
       ctx.moveTo(padL, gy);
       ctx.lineTo(padL + plotW, gy);
@@ -1244,10 +1239,12 @@
     ctx.textBaseline = "middle";
     if (rawPeak > 0) {
       ctx.fillText([rawPeak, "m"].join("/"), padL - 6, padT + 2);
-      const midVal = Math.round(rawPeak / 2);
-      if (midVal > 0 && midVal < rawPeak) {
-        const midY = padT + plotH - (midVal / peak) * plotH;
-        ctx.fillText([midVal, "m"].join("/"), padL - 6, midY);
+      if (plotH >= 52) {
+        const midVal = Math.round(rawPeak / 2);
+        if (midVal > 0 && midVal < rawPeak) {
+          const midY = padT + plotH - (midVal / peak) * plotH;
+          ctx.fillText([midVal, "m"].join("/"), padL - 6, midY);
+        }
       }
     }
     ctx.fillText("0", padL - 6, padT + plotH);
@@ -1285,7 +1282,9 @@
       ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       ctx.fillText(fmtMs(ttfbScale), padL + plotW + 6, padT + 2);
-      ctx.fillText(fmtMs(Math.round(ttfbScale / 2)), padL + plotW + 6, padT + plotH / 2);
+      if (plotH >= 52) {
+        ctx.fillText(fmtMs(Math.round(ttfbScale / 2)), padL + plotW + 6, padT + plotH / 2);
+      }
 
       ctx.strokeStyle = "#00c8ff";
       ctx.fillStyle = "#00c8ff";
@@ -3337,8 +3336,11 @@
   function measureGrowCanvasHeight(canvas, fallback) {
     if (!canvas) return fallback;
     const grid = document.getElementById("overview-rgl-grid");
-    if (grid && grid.classList.contains("is-rgl-ready") && canvas.clientHeight && canvas.clientHeight >= 110) {
-      return Math.max(110, Math.min(520, Math.round(canvas.clientHeight)));
+    const slot = canvas.parentNode && canvas.parentNode.classList && canvas.parentNode.classList.contains("rgl-canvas-slot")
+      ? canvas.parentNode
+      : null;
+    if (grid && grid.classList.contains("is-rgl-ready") && slot && slot.clientHeight && slot.clientHeight >= 40) {
+      return Math.max(44, Math.min(520, Math.round(slot.clientHeight)));
     }
     return fallback;
   }
@@ -3543,13 +3545,14 @@
     ctx.fillStyle = "#8b958f";
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
-    for (let g = 0; g <= 4; g += 1) {
-      const gy = Math.round(padT + (plotH / 4) * g) + 0.5;
+    const gridSteps = plotH < 72 ? 2 : 4;
+    for (let g = 0; g <= gridSteps; g += 1) {
+      const gy = Math.round(padT + (plotH / gridSteps) * g) + 0.5;
       ctx.beginPath();
       ctx.moveTo(padL, gy);
       ctx.lineTo(padL + plotW, gy);
       ctx.stroke();
-      const labelVal = yMax * (1 - g / 4);
+      const labelVal = yMax * (1 - g / gridSteps);
       ctx.fillText(fmtTokAxis(labelVal), padL - 6, gy);
     }
 
@@ -3738,13 +3741,14 @@
     ctx.fillStyle = "#8b958f";
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
-    for (let g = 0; g <= 4; g += 1) {
-      const gy = Math.round(padT + (plotH / 4) * g) + 0.5;
+    const gridSteps = plotH < 72 ? 2 : 4;
+    for (let g = 0; g <= gridSteps; g += 1) {
+      const gy = Math.round(padT + (plotH / gridSteps) * g) + 0.5;
       ctx.beginPath();
       ctx.moveTo(padL, gy);
       ctx.lineTo(padL + plotW, gy);
       ctx.stroke();
-      const labelVal = yMax * (1 - g / 4);
+      const labelVal = yMax * (1 - g / gridSteps);
       ctx.fillText(fmtTokAxis(labelVal), padL - 6, gy);
     }
 
@@ -3816,17 +3820,17 @@
     );
   }
 
-  function buildFollowBar(convKey, reqId, isLive) {
+  function buildFollowControl(convKey, reqId, isLive) {
     if (!convKey) return null;
     const checked = Boolean(followedConv && followedConv.key === convKey);
     const cb = el("input", { type: "checkbox", className: "follow-cb" });
     cb.checked = checked;
     const lbl = el("label", {
-      className: "follow-label" + (checked ? " is-checked" : ""),
-      title: "Close when this turn completes and auto-open the next continuation with shared cache",
+      className: "trace-meta-item follow-inline" + (checked ? " is-checked" : ""),
+      title: "Close when this turn completes and auto-open the next continuation (" + String(convKey).slice(0, 8) + ")",
     }, [
       cb,
-      el("span", { textContent: "Follow conversation" }),
+      el("span", { textContent: "Follow" }),
     ]);
     cb.addEventListener("change", () => {
       if (cb.checked) {
@@ -3842,13 +3846,7 @@
       renderFollowPill();
       if (lastRequests) renderOverviewRequests(lastRequests);
     });
-    return el("div", { className: "follow-bar" }, [
-      lbl,
-      el("span", { className: "follow-conv-id" }, [
-        sessionChip(convKey),
-        el("span", { textContent: String(convKey).slice(0, 8) }),
-      ]),
-    ]);
+    return lbl;
   }
 
   function syncFollowedConversation(activeLive, wrap) {
@@ -4164,16 +4162,11 @@
           det.open = openTails.has(tailKey);
           const sumEl = det.querySelector("summary");
           if (sumEl) sumEl.replaceChildren(summaryCard);
-          const followEl = det.querySelector(".follow-bar");
-          const nextFollow = buildFollowBar(item.key, stableId, true);
-          if (nextFollow) {
-            if (followEl && typeof det.replaceChild === "function") det.replaceChild(nextFollow, followEl);
-            else if (!followEl && sumEl && typeof det.insertBefore === "function") det.insertBefore(nextFollow, det.children[1] || null);
-          } else if (followEl && typeof det.removeChild === "function") {
-            det.removeChild(followEl);
-          }
           const metaEl = det.querySelector(".trace-meta-grid");
-          if (metaEl) metaEl.replaceChildren(...liveMetaItems);
+          if (metaEl) {
+            const followCtrl = buildFollowControl(item.key, stableId, true);
+            metaEl.replaceChildren(...(followCtrl ? [...liveMetaItems, followCtrl] : liveMetaItems));
+          }
           const preEl = det.querySelector("pre");
           const nextTail = item.promptTail ? String(item.promptTail) : "";
           if (nextTail) {
@@ -4190,10 +4183,10 @@
         }
       }
 
+      const liveFollowCtrl = buildFollowControl(item.key, stableId, true);
       const detChildren = [
         el("summary", null, summaryCard),
-        buildFollowBar(item.key, stableId, true),
-        el("div", { className: "trace-meta-grid" }, liveMetaItems),
+        el("div", { className: "trace-meta-grid" }, liveFollowCtrl ? [...liveMetaItems, liveFollowCtrl] : liveMetaItems),
       ];
       if (item.promptTail) {
         detChildren.push(el("pre", { textContent: String(item.promptTail) }));
@@ -4337,10 +4330,12 @@
       ]);
 
       const recStableId = String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"));
+      const recMetaGrid = buildTraceMetaGrid(r, sp);
+      const recFollowCtrl = buildFollowControl(r.key, recStableId, false);
+      if (recFollowCtrl) recMetaGrid.appendChild(recFollowCtrl);
       const detChildren = [
         el("summary", null, line),
-        buildFollowBar(r.key, recStableId, false),
-        buildTraceMetaGrid(r, sp),
+        recMetaGrid,
       ];
       if (r.prompt_tail) {
         detChildren.push(el("pre", { textContent: String(r.prompt_tail) }));
@@ -6083,6 +6078,10 @@
 
   function switchTab(tab) {
     activeTab = tab;
+    const lockBtn = document.getElementById("overview-rgl-lock");
+    const resetBtn = document.getElementById("overview-rgl-reset");
+    if (lockBtn) lockBtn.hidden = tab !== "overview";
+    if (resetBtn) resetBtn.hidden = tab !== "overview";
     for (const btn of document.querySelectorAll(".tab[data-tab]")) {
       const active = btn.dataset.tab === tab;
       btn.classList.toggle("is-active", active);
