@@ -2857,6 +2857,66 @@ pub fn raw_cache_variant(body: &[u8]) -> Result<IndexMap<String, String>, String
     Ok(out)
 }
 
+/// Replace top-level JSON string `"model"` values in-place while preserving every other byte
+/// (whitespace, key order, and nested objects like `tools` / `messages` for KV prefix caching).
+pub fn rewrite_top_level_model(body: &[u8], replacement: &str) -> Option<Vec<u8>> {
+    let raw_text = std::str::from_utf8(body).ok()?;
+    let bom_len = if raw_text.starts_with('\u{FEFF}') { 3 } else { 0 };
+    let text = &raw_text[bom_len..];
+    let bytes = text.as_bytes();
+    let mut pos = skip_json_ws(bytes, 0);
+    if pos >= bytes.len() || bytes[pos] != b'{' {
+        return None;
+    }
+    pos += 1;
+
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    loop {
+        pos = skip_json_ws(bytes, pos);
+        if pos >= bytes.len() {
+            return None;
+        }
+        if bytes[pos] == b'}' {
+            break;
+        }
+        let key_end = scan_json_string(bytes, pos).ok()?;
+        let field_name: String = serde_json::from_str(&text[pos..key_end]).ok()?;
+        pos = skip_json_ws(bytes, key_end);
+        if pos >= bytes.len() || bytes[pos] != b':' {
+            return None;
+        }
+        let val_start = skip_json_ws(bytes, pos + 1);
+        let val_end = scan_json_value(text, val_start, 0).ok()?;
+        if field_name == "model" && bytes.get(val_start) == Some(&b'"') {
+            spans.push((bom_len + val_start, bom_len + val_end));
+        }
+        pos = skip_json_ws(bytes, val_end);
+        if pos >= bytes.len() {
+            return None;
+        }
+        if bytes[pos] == b',' {
+            pos += 1;
+        } else if bytes[pos] == b'}' {
+            break;
+        } else {
+            return None;
+        }
+    }
+    if spans.is_empty() {
+        return None;
+    }
+    let encoded = serde_json::to_string(replacement).ok()?;
+    let mut out = Vec::with_capacity(body.len() + spans.len() * encoded.len());
+    let mut cursor = 0usize;
+    for (start, end) in spans {
+        out.extend_from_slice(&body[cursor..start]);
+        out.extend_from_slice(encoded.as_bytes());
+        cursor = end;
+    }
+    out.extend_from_slice(&body[cursor..]);
+    Some(out)
+}
+
 /// Extract chat cache variant fields, falling back to `serde_json` decode if raw scan fails.
 pub fn chat_cache_variant(body: &[u8]) -> IndexMap<String, String> {
     if let Ok(v) = raw_cache_variant(body) {
@@ -3088,6 +3148,26 @@ mod tests {
         let v_bom = raw_cache_variant(bom_body).unwrap();
         assert_eq!(v_bom["model"], "\"x\"");
         assert_eq!(v_bom["ablation"], "true");
+
+        // rewrite_top_level_model preserves nested JSON & raw tools byte-for-byte
+        let raw_live = br#"{"tools": [ {"b": 1, "a": 2} ], "model": "live", "messages": [{"role":"user","content":"{\"model\":\"live\"}"}]}"#;
+        let rewritten = rewrite_top_level_model(raw_live, "DeepSeek-V4.1-Flash-1214").unwrap();
+        assert_eq!(
+            std::str::from_utf8(&rewritten).unwrap(),
+            r#"{"tools": [ {"b": 1, "a": 2} ], "model": "DeepSeek-V4.1-Flash-1214", "messages": [{"role":"user","content":"{\"model\":\"live\"}"}]}"#
+        );
+        let v_rewritten = raw_cache_variant(&rewritten).unwrap();
+        assert_eq!(v_rewritten["model"], "\"DeepSeek-V4.1-Flash-1214\"");
+        assert_eq!(v_rewritten["tools"], "[ {\"b\": 1, \"a\": 2} ]");
+
+        // BOM + escaped key name still rewrites cleanly
+        let bom_live = "\u{FEFF}{\"mo\\u0064el\": \"live\", \"messages\": []}".as_bytes();
+        let bom_rewritten = rewrite_top_level_model(bom_live, "Primary-1").unwrap();
+        assert_eq!(
+            std::str::from_utf8(&bom_rewritten).unwrap(),
+            "\u{FEFF}{\"mo\\u0064el\": \"Primary-1\", \"messages\": []}"
+        );
+        assert!(rewrite_top_level_model(br#"{"messages":[]}"#, "Primary-1").is_none());
     }
 
     #[test]

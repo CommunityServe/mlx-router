@@ -337,6 +337,9 @@ pub trait SamplerApi: Send + Sync {
     fn snapshot(&self) -> Value;
     fn node_metrics(&self, box_name: &str) -> Option<NodeMetrics>;
     fn raw_progress(&self, backend_name: &str) -> Option<RawProgressCounters>;
+    fn primary_loaded_model(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Display boundary implemented by V2-U5 (`src/display/service.rs`), consumed by V2-U2 (`proxy`).

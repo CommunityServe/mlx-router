@@ -1744,6 +1744,24 @@ impl SamplerApi for BackendSampler {
             .unwrap_or_else(|e| e.into_inner());
         if st.ok { st.raw_progress } else { None }
     }
+
+    fn primary_loaded_model(&self) -> Option<String> {
+        let mut fallback: Option<String> = None;
+        for slot in &self.slots {
+            let st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref m) = st.model {
+                if !m.trim().is_empty() {
+                    if st.ok {
+                        return Some(m.clone());
+                    }
+                    if fallback.is_none() {
+                        fallback = Some(m.clone());
+                    }
+                }
+            }
+        }
+        fallback
+    }
 }
 
 #[cfg(test)]

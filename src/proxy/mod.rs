@@ -22,7 +22,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use crate::router::{
-    chat_cache_variant, fetch_metrics, is_memory_refusal, parse_request,
+    chat_cache_variant, fetch_metrics, is_memory_refusal, parse_request, rewrite_top_level_model,
     GenerationGuard, InflightGuard, Router, CONNECT_S, GENERATION_PATHS,
 };
 use crate::sidecar::{SidecarInflightGuard, SidecarPool};
@@ -824,6 +824,24 @@ fn build_fetch_auth_headers(
     out
 }
 
+fn is_live_model_alias(model: &str) -> bool {
+    model.trim().eq_ignore_ascii_case("live")
+}
+
+fn resolve_live_primary_model(state: &ProxyState) -> Option<String> {
+    state
+        .sampler
+        .as_ref()
+        .and_then(|s| s.primary_loaded_model())
+        .or_else(|| {
+            state
+                .sidecar
+                .as_ref()
+                .and_then(|sc| sc.primary_model())
+                .map(str::to_string)
+        })
+}
+
 fn sha256_prefix16(key: &str) -> String {
     let mut h = Sha256::new();
     h.update(key.as_bytes());
@@ -1311,11 +1329,29 @@ async fn handle_request_with_stream(
         active: true,
     };
 
-    let (key, messages, decoded_req) = if method == Method::POST {
+    let (key, messages, mut decoded_req) = if method == Method::POST {
         parse_request(&body_bytes)
     } else {
         (None, None, None)
     };
+    let mut body_bytes = body_bytes;
+    if method == Method::POST {
+        let wants_live = decoded_req
+            .as_ref()
+            .and_then(|v| v.get("model"))
+            .and_then(Value::as_str)
+            .is_some_and(is_live_model_alias);
+        if wants_live {
+            if let Some(resolved) = resolve_live_primary_model(&state) {
+                if let Some(rewritten) = rewrite_top_level_model(&body_bytes, &resolved) {
+                    body_bytes = Bytes::from(rewritten);
+                    if let Some(obj) = decoded_req.as_mut().and_then(Value::as_object_mut) {
+                        obj.insert("model".into(), Value::String(resolved));
+                    }
+                }
+            }
+        }
+    }
     let key_hash = key.as_deref().map(sha256_prefix16);
     let req_meta = extract_request_meta(&parts.headers, decoded_req.as_ref(), key_hash.as_deref());
     let tail_str = if method == Method::POST {
@@ -5005,5 +5041,152 @@ mod tests {
         assert_eq!(st, 503);
         let _ = tx2.send(true);
         let _ = handle2.await;
+    }
+
+    #[tokio::test]
+    async fn proxy_rewrites_live_model_alias_to_primary_model() {
+        struct ModelSampler(Option<String>);
+        impl SamplerApi for ModelSampler {
+            fn snapshot(&self) -> Value {
+                serde_json::json!({"now": 1.0, "interval_s": 1, "backends": {}})
+            }
+            fn node_metrics(&self, _box_name: &str) -> Option<crate::types::NodeMetrics> {
+                None
+            }
+            fn raw_progress(
+                &self,
+                _backend_name: &str,
+            ) -> Option<crate::types::RawProgressCounters> {
+                None
+            }
+            fn primary_loaded_model(&self) -> Option<String> {
+                self.0.clone()
+            }
+        }
+
+        // Mock upstream that validates the exact primary model ID (like sushi) and echoes back raw body.
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_port = up_listener.local_addr().unwrap().port();
+        let seen_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen_bodies);
+        let up_task = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = up_listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap();
+                let raw = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = raw.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
+                seen_c.lock().unwrap().push(body.clone());
+                let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                let model = parsed
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let (status, resp_body) = if model == "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw"
+                    || model == "Explicit-Model"
+                {
+                    (
+                        "200 OK",
+                        format!(r#"{{"id":"c1","model":"{model}","choices":[{{"message":{{"content":"ok"}}}}]}}"#),
+                    )
+                } else {
+                    (
+                        "404 Not Found",
+                        r#"{"error":{"message":"Unknown model id","type":"model_not_found"}}"#.to_string(),
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let specs = vec![make_spec("S1", up_port, "studio1")];
+        let router = Router::builder(specs.clone())
+            .prober(StaticProber::new(&[("S1", true)]))
+            .build();
+
+        // 1. Sampler knows the loaded primary model -> "live" and "LIVE" rewrite to it, preserving raw tools order.
+        let state = Arc::new(
+            ProxyState::new(Arc::clone(&router)).with_sampler(Arc::new(ModelSampler(Some(
+                "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw".to_string(),
+            )))),
+        );
+        let (addr, tx, handle) = spawn_test_server(state).await;
+
+        let req_live = br#"{"tools": [ {"z": 1, "a": 2} ], "model": "live", "messages": [{"role":"user","content":"hi live"}]}"#;
+        let (st, _, resp) = http_send(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("Content-Type", "application/json")],
+            Some(req_live),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200, "live alias should succeed: {}", String::from_utf8_lossy(&resp));
+
+        // Explicit model ID is forwarded untouched.
+        let req_explicit = br#"{"model":"Explicit-Model","messages":[{"role":"user","content":"hi"}]}"#;
+        let (st2, _, _) = http_send(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[("Content-Type", "application/json")],
+            Some(req_explicit),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st2, 200);
+        let _ = tx.send(true);
+        let _ = handle.await;
+
+        // 2. When sampler has no loaded model yet, fallback to sidecar.primary_model.
+        let sc_cfg = crate::types::SidecarConfig {
+            enabled: true,
+            models: vec!["Qwen4".to_string()],
+            primary_model: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw".to_string(),
+            idle_reclaim_s: 60.0,
+            backends: BTreeMap::new(),
+        };
+        let sc_pool = SidecarPool::new(sc_cfg, &specs, None).unwrap();
+        let state_fb = Arc::new(
+            ProxyState::new(Arc::clone(&router))
+                .with_sampler(Arc::new(ModelSampler(None)))
+                .with_sidecar(sc_pool),
+        );
+        let (addr_fb, tx_fb, handle_fb) = spawn_test_server(state_fb).await;
+        let req_upper = br#"{"model":"LIVE","messages":[{"role":"user","content":"hi fallback"}]}"#;
+        let (st3, _, resp3) = http_send(
+            addr_fb,
+            "POST",
+            "/v1/chat/completions",
+            &[("Content-Type", "application/json")],
+            Some(req_upper),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st3, 200, "sidecar primary_model fallback should succeed: {}", String::from_utf8_lossy(&resp3));
+        let _ = tx_fb.send(true);
+        let _ = handle_fb.await;
+        let _ = up_task.await;
+
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(
+            bodies[0],
+            r#"{"tools": [ {"z": 1, "a": 2} ], "model": "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw", "messages": [{"role":"user","content":"hi live"}]}"#
+        );
+        assert_eq!(
+            bodies[1],
+            r#"{"model":"Explicit-Model","messages":[{"role":"user","content":"hi"}]}"#
+        );
+        assert_eq!(
+            bodies[2],
+            r#"{"model":"DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw","messages":[{"role":"user","content":"hi fallback"}]}"#
+        );
     }
 }

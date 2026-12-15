@@ -226,6 +226,12 @@ impl SidecarPool {
         self.cfg.enabled && !self.entries.is_empty() && !self.model_match.is_empty()
     }
 
+    /// Configured primary model ID, if non-empty.
+    pub fn primary_model(&self) -> Option<&str> {
+        let m = self.cfg.primary_model.trim();
+        if m.is_empty() { None } else { Some(m) }
+    }
+
     /// Probe every configured sidecar's `/v1/models` on router startup so a router restart
     /// preserves live ownership of any box whose sidecar already has models loaded in GPU memory.
     pub async fn reconcile_on_startup(&self) {
