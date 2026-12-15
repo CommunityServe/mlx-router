@@ -1427,6 +1427,42 @@ sandbox.window.document = sandbox.document;
   assert(!byId.get("overview-gen-legend").hidden, "Per Node mode must reveal per-node legend");
   assert(byId.get("overview-gen-legend").textContent.includes("S1"), "Per Node legend must list active nodes, got: " + byId.get("overview-gen-legend").textContent);
 
+  // 13) DeepSeek shortener renders DS41-1214 and an open Live preview stays open when the request finishes and moves to Recent.
+  inflightOverride = [
+    {
+      id: "transition-req-1",
+      ts_start: 995,
+      age_s: 4.0,
+      method: "POST",
+      path: "/v1/chat/completions",
+      phase: "generating",
+      model: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+      bytes_in: 4096,
+      generated_tokens: 40,
+      decode_tps: 80.0,
+      group: "S1",
+      client: "10.0.0.9",
+      ua: "omp/19.6.1",
+      key: "tr1",
+      prompt_tail: "live prompt preview text",
+    },
+  ];
+  backendS1Sessions = [];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  const trLiveRow = byId.get("overview-req-stream").querySelector(".is-live");
+  assert(trLiveRow, "expected live transition row");
+  assert.strictEqual(trLiveRow.querySelector(".trace-model").textContent, "DS41-1214", "DeepSeek model must shorten to DS41-1214, got: " + trLiveRow.querySelector(".trace-model").textContent);
+  const trLiveDet = trLiveRow.querySelector("details[data-tail]");
+  assert.strictEqual(trLiveDet.dataset.tail, "ov:transition-req-1", "live row must share ov:<id> tail key with completed rows");
+  trLiveDet.open = true;
+  await trLiveDet.trigger("toggle");
+
+  // Refresh while still live -> preview stays open.
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  assert.strictEqual(byId.get("overview-req-stream").querySelector(".is-live").querySelector("details[data-tail]").open, true, "open live preview must stay open across polls");
+
   inflightOverride = null;
 })();
 """

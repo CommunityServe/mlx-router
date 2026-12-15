@@ -303,6 +303,10 @@
   function fmtModelShort(raw) {
     const s = String(raw || "").trim();
     if (!s) return "";
+    const ds = s.match(/^deepseek[-_ ]v?(\d+)\.(\d+)(?:[-_ ]flash)?(?:[-_ ](\d{4}))?(?:$|[-_ ])/i);
+    if (ds) {
+      return "DS" + ds[1] + ds[2] + (ds[3] ? "-" + ds[3] : "");
+    }
     const stripped = s.replace(/-(?:\d{4,8}-)?(?:sushi|stq|mlx|gguf|awq|gptq|exl2|fp8|bf16|q\d+[_a-z0-9]*|\d+(?:\.\d+)?bpw).*$/i, "");
     return stripped || s;
   }
@@ -3471,27 +3475,63 @@
 
     const rows = [];
 
-    // Index existing overview rows by stable key so unchanged live/completed rows keep open drawers & selection
+    // Index existing overview rows & section headers by stable key, and preserve live open state before updating
     const existingByKey = new Map();
     const curChildren = wrap.children || [];
     for (let i = 0; i < curChildren.length; i += 1) {
       const ch = curChildren[i];
-      if (ch && ch.dataset && ch.dataset.rowKey) {
+      if (!ch) continue;
+      if (ch.dataset && ch.dataset.rowKey) {
         existingByKey.set(ch.dataset.rowKey, ch);
+      }
+      const det = typeof ch.querySelector === "function" ? ch.querySelector("details[data-tail]") : null;
+      if (det && det.dataset && det.dataset.tail) {
+        if (det.open) {
+          const pre = det.querySelector("pre");
+          openTails.set(det.dataset.tail, pre ? pre.scrollTop : true);
+        } else {
+          openTails.delete(det.dataset.tail);
+        }
       }
     }
 
     const activeLive = collectActiveRequests(d, lastBackends).filter((item) => !item.isDirect);
     const maxRecent = Math.max(12, 18 - activeLive.length * 2);
+    const recentTailKey = (r) => "ov:" + String(r.id || [r.ts_start || 0, r.group || "", String(r.path || "")].join("|"));
     const shownRecent = recent.slice(0, maxRecent);
+    // Keep any currently-open recent preview visible even if new traffic pushes it past maxRecent
+    if (recent.length > maxRecent) {
+      for (let i = maxRecent; i < recent.length; i += 1) {
+        if (openTails.has(recentTailKey(recent[i]))) {
+          shownRecent.push(recent[i]);
+        }
+      }
+    }
     const seenOvTails = new Set();
+    // Keep openTails alive for any request still present in inflight or the full recent ring
+    const knownOvTails = new Set();
+    for (const r of recent) {
+      knownOvTails.add(recentTailKey(r));
+    }
+
+    const reuseSecHead = (key, leftTxt, rightTxt) => {
+      const prev = existingByKey.get(key);
+      if (prev) {
+        existingByKey.delete(key);
+        const spans = prev.children || [];
+        if (spans[0] && spans[0].textContent !== leftTxt) spans[0].textContent = leftTxt;
+        if (spans[1] && spans[1].textContent !== rightTxt) spans[1].textContent = rightTxt;
+        return prev;
+      }
+      return el("div", { className: "req-sec-head", dataset: { rowKey: key } }, [
+        el("span", { textContent: leftTxt }),
+        el("span", { textContent: rightTxt }),
+      ]);
+    };
 
     // Option A: 2-line structured Live cards with click-to-expand prompt preview & metadata
     if (activeLive.length > 0) {
-      rows.push(el("div", { className: "req-sec-head" }, [
-        el("span", { textContent: "LIVE · " + activeLive.length }),
-        el("span", { textContent: "click row for preview" }),
-      ]));
+      rows.push(reuseSecHead("hdr:live", "LIVE · " + activeLive.length, "click row for preview"));
     }
     for (const item of activeLive) {
       const pathStr = String(item.path || "");
@@ -3505,9 +3545,32 @@
         : null;
       const speedTxt = item.speedTps != null ? (fmtRateCompact(item.speedTps) + " t/s") : "—";
       const latTxt = item.elapsedS != null ? fmtElapsedActive(item.elapsedS) : "—";
-      const rowKey = "live:" + String(item.fullId || item.id || [item.tsStart || 0, item.node || ""].join("|"));
-      const tailKey = "ov:live:" + String(item.fullId || item.id || [item.tsStart || 0, item.node || ""].join("|"));
+      const stableId = String(item.fullId || [item.tsStart || 0, item.node || "", pathStr].join("|"));
+      const rowKey = "live:" + stableId;
+      // Share exact same tailKey ("ov:<id>") with completed recent rows so an open preview stays open when the request finishes!
+      const tailKey = "ov:" + stableId;
       seenOvTails.add(tailKey);
+      knownOvTails.add(tailKey);
+      const liveSig = [
+        item.node || "",
+        modelFull,
+        item.loadedModel || "",
+        item.step.label,
+        tokSummary,
+        hitPct == null ? "" : hitPct,
+        speedTxt,
+        latTxt,
+        item.reusedTokens == null ? "" : item.reusedTokens,
+        item.generatedTokens || 0,
+        item.promptTail || "",
+      ].join("|");
+
+      const prevLiveRow = existingByKey.get(rowKey);
+      if (prevLiveRow && prevLiveRow.dataset && prevLiveRow.dataset.rowSig === liveSig) {
+        existingByKey.delete(rowKey);
+        rows.push(prevLiveRow);
+        continue;
+      }
 
       const liveMetaItems = [];
       const addMeta = (k, v) => {
@@ -3559,9 +3622,9 @@
         ]),
       ]);
 
-      const prevLiveRow = existingByKey.get(rowKey);
       if (prevLiveRow) {
         existingByKey.delete(rowKey);
+        prevLiveRow.dataset.rowSig = liveSig;
         const det = prevLiveRow.querySelector("details.trace-details");
         if (det) {
           const sumEl = det.querySelector("summary");
@@ -3596,14 +3659,11 @@
         if (det.open) openTails.set(tailKey, true);
         else openTails.delete(tailKey);
       });
-      rows.push(el("div", { className: "trace-row is-live", dataset: { rowKey } }, [det]));
+      rows.push(el("div", { className: "trace-row is-live", dataset: { rowKey, rowSig: liveSig } }, [det]));
     }
 
     if (activeLive.length > 0 && shownRecent.length > 0) {
-      rows.push(el("div", { className: "req-sec-head" }, [
-        el("span", { textContent: "RECENT" }),
-        el("span", { textContent: shownRecent.length + " of " + recent.length }),
-      ]));
+      rows.push(reuseSecHead("hdr:recent", "RECENT", shownRecent.length + " of " + recent.length));
     }
 
     // Completed rows: crisp fixed-width aligned 1-line strips with expandable detail & preview drawer
@@ -3744,7 +3804,7 @@
       rows.push(el("div", { className: "trace-row is-compact", dataset: { rowKey, rowSig } }, [det]));
     }
     for (const k of Array.from(openTails.keys())) {
-      if (k.startsWith("ov:") && !seenOvTails.has(k)) openTails.delete(k);
+      if (k.startsWith("ov:") && !knownOvTails.has(k)) openTails.delete(k);
     }
 
     // Surface up to 1 recent direct bypass anomaly row
