@@ -1481,7 +1481,6 @@ async fn handle_request_with_stream(
                     .get(http::header::AUTHORIZATION)
                     .and_then(|v| v.to_str().ok());
                 if let Some(merged) = sc.merged_models_json(auth_hdr).await {
-                    feed_guard.active = false;
                     return Ok(json_value_reply(StatusCode::OK, &merged));
                 }
             }
@@ -2180,7 +2179,6 @@ async fn handle_request_with_stream(
                 if sidecar_model.is_some() {
                     drop(sidecar_guard);
                     drop(inflight_guard);
-                    feed_guard.active = false;
                     let err_bytes = serde_json::to_vec(
                         &serde_json::json!({"error": format!("sidecar {} connect failed: {error}", backend.name)}),
                     )
@@ -2201,7 +2199,6 @@ async fn handle_request_with_stream(
                 if sidecar_model.is_some() {
                     drop(sidecar_guard);
                     drop(inflight_guard);
-                    feed_guard.active = false;
                     let err_bytes = serde_json::to_vec(
                         &serde_json::json!({"error": format!("sidecar {} handshake failed: {}", backend.name, crate::util::error_chain(&e))}),
                     )
