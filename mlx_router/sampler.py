@@ -524,10 +524,17 @@ class _BackendState:
             self.latest["prefill_tokens_live"] = int(round(pre_live))
         if pre_expected is not None and pre_expected >= 0:
             self.latest["prefill_tokens_expected"] = int(round(pre_expected))
+        if rates_res.get("pre_last") is not None:
+            self.latest["prefill_last"] = rates_res["pre_last"]
+        if rates_res.get("pre_last_age") is not None:
+            self.latest["prefill_last_age"] = rates_res["pre_last_age"]
+        series_pre = rates_res["pre"]
+        if (series_pre is None or series_pre <= 0) and rates_res.get("pre_last_age") == 0.0 and (rates_res.get("pre_last") or 0) > 0:
+            series_pre = rates_res["pre_last"]
         self._append_series(
             now,
             rates_res["dec"],
-            rates_res["pre"],
+            series_pre,
             running,
             waiting,
             mem_gb_snapshot,

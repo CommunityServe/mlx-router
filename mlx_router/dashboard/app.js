@@ -1769,6 +1769,8 @@
     const hosts = new Map();
     let decSum = 0, decN = 0;
     let preSum = 0, preN = 0;
+    let preBurstSum = 0;
+    let freshestPreLast = null;
     let activeNodes = 0, prefillNodes = 0;
     const countedDispDecHosts = new Set();
 
@@ -1824,6 +1826,15 @@
       if (!isTpFollower) {
         if (decRate != null) { decSum += decRate; decN += 1; }
         if (preRate != null) { preSum += preRate; preN += 1; }
+        if (liveSampler && l.prefill_last != null && Number.isFinite(l.prefill_last) && l.prefill_last > 0) {
+          const pAge = l.prefill_last_age != null && Number.isFinite(l.prefill_last_age) ? Math.max(0, l.prefill_last_age) : 0;
+          if (pAge <= 30 && (!freshestPreLast || pAge < freshestPreLast.age)) {
+            freshestPreLast = { val: l.prefill_last, age: pAge };
+          }
+          if ((preRate == null || preRate <= 0) && pAge <= 2.5) {
+            preBurstSum += l.prefill_last;
+          }
+        }
       }
       const runningCount = liveSampler ? (l.running || 0) : 0;
       const prefillCount = liveSampler ? (l.prefilling || 0) : 0;
@@ -1878,6 +1889,7 @@
     const avgTemp = tempN ? tempSum / tempN : null;
     const decTotal = decN > 0 ? decSum : null;
     const preTotal = preN > 0 ? preSum : null;
+    const preHistSample = preTotal != null ? Math.max(preTotal, preBurstSum) : (preBurstSum > 0 ? preBurstSum : null);
 
     if (recordHistory) {
       pushHist(clusterHist.gpu, avgGpu);
@@ -1885,7 +1897,7 @@
       pushHist(clusterHist.mem, avgMem);
       pushHist(clusterHist.watts, wattsN ? wattsSum : null);
       pushHist(clusterHist.dec, decTotal);
-      pushHist(clusterHist.pre, preTotal);
+      pushHist(clusterHist.pre, preHistSample);
     }
 
     const hostCount = hosts.size || dispNodes.length;
@@ -1903,7 +1915,21 @@
       { label: "Memory", val: avgMem != null ? Math.round(avgMem) : "—", unit: avgMem != null ? "%" : "", sub: memSub, color: "#c77dff", hist: clusterHist.mem },
       { label: "Power", val: wattsN ? Math.round(wattsSum) : "—", unit: wattsN ? "W" : "", sub: pwrSub, color: "#cfd6e0", hist: clusterHist.watts },
       { label: "Decode", val: decTotal != null ? fmtRateCompact(decTotal) : "—", unit: decTotal != null ? "tok/s" : "", sub: decTotal != null ? activeNodes + " active" : "no sample", color: "#00e178", valColor: "#00e178", hist: clusterHist.dec },
-      { label: "Prefill", val: preTotal != null ? fmtRateCompact(preTotal) : "—", unit: preTotal != null ? "tok/s" : "", sub: preTotal != null ? (prefillNodes ? prefillNodes + " burst" : "quiet") : "no sample", color: "#ffbe28", valColor: "#ffbe28", hist: clusterHist.pre },
+      {
+        label: "Prefill",
+        val: (preTotal != null && preTotal > 0)
+          ? fmtRateCompact(preTotal)
+          : (freshestPreLast ? fmtRateCompact(freshestPreLast.val) : (preTotal != null ? fmtRateCompact(preTotal) : "—")),
+        unit: (preTotal != null || freshestPreLast) ? "tok/s" : "",
+        sub: (preTotal != null && preTotal > 0)
+          ? (prefillNodes ? prefillNodes + " burst" : "live")
+          : (freshestPreLast
+              ? ("last " + (freshestPreLast.age < 1 ? "now" : (Math.round(freshestPreLast.age) + "s ago")))
+              : (preTotal != null ? "quiet" : "no sample")),
+        color: "#ffbe28",
+        valColor: (preTotal != null && preTotal > 0) ? "#ffbe28" : (freshestPreLast ? "rgba(255, 190, 40, 0.72)" : "#ffbe28"),
+        hist: clusterHist.pre,
+      },
     ];
 
     const items = [];
@@ -2176,6 +2202,10 @@
       const liveSampler = Boolean(backendsPollOk && b.ok === true);
       const dec = dn && dn.dec != null ? dn.dec : (liveSampler ? l.decode_tps : null);
       const pre = dn && dn.pre != null ? dn.pre : (liveSampler ? l.prefill_tps : null);
+      const preLastAge = liveSampler && l.prefill_last_age != null && Number.isFinite(l.prefill_last_age) ? Math.max(0, l.prefill_last_age) : null;
+      const preLast = liveSampler && l.prefill_last != null && Number.isFinite(l.prefill_last) && l.prefill_last > 0 && (preLastAge == null || preLastAge <= 30)
+        ? l.prefill_last
+        : null;
       const running = liveSampler && l.running != null ? l.running : (g.inflight || 0);
       const waiting = (liveSampler && Number.isFinite(l.waiting)) ? l.waiting : null;
       const prefilling = liveSampler ? (l.prefilling || 0) : 0;
@@ -2200,7 +2230,7 @@
         g, b, l, s, w5, boxName, dn,
         isDown, isHardDown, isLeased, isLeasedOffline, leaseWho, leaseDurText, leaseTooltip, lay,
         samplerDown, liveSampler,
-        dec, pre, running, waiting, prefilling, isBurst, isActive, mood,
+        dec, pre, preLast, preLastAge, running, waiting, prefilling, isBurst, isActive, mood,
         gpuPct, cpuPct, memGb, memTotal, memPct, nodeChip, nodeCpuCores, nodeGpuCores, temp, watts, hitRate,
         sessions, stickyCount,
       });
@@ -2223,6 +2253,8 @@
       const samplerDown = isTpFollower ? false : rm.samplerDown;
       const dec = isTpFollower && leadRm ? leadRm.dec : rm.dec;
       const pre = isTpFollower && leadRm ? leadRm.pre : rm.pre;
+      const preLast = isTpFollower && leadRm ? leadRm.preLast : rm.preLast;
+      const preLastAge = isTpFollower && leadRm ? leadRm.preLastAge : rm.preLastAge;
       const running = isTpFollower && leadRm ? leadRm.running : rm.running;
       const waiting = isTpFollower && leadRm ? leadRm.waiting : rm.waiting;
       const prefilling = isTpFollower && leadRm ? leadRm.prefilling : rm.prefilling;
@@ -2422,11 +2454,16 @@
                     !isDown && dec != null ? el("span", { className: "rate-unit", textContent: "t/s" }) : null,
                   ]),
                 ]),
-                el("div", { className: "rate-block" }, [
+                el("div", {
+                  className: "rate-block",
+                  title: (!isDown && !(pre != null && pre > 0) && preLast != null)
+                    ? ("Last prefill: " + fmtInt(Math.round(preLast)) + " tok/s (" + (preLastAge != null && preLastAge >= 1 ? Math.round(preLastAge) + "s ago" : "just now") + ")")
+                    : "",
+                }, [
                   el("span", { className: "rate-label pre", textContent: isTpFollower ? "TP Prefill" : "Prefill" }),
-                  el("span", { className: "rate-num" }, [
-                    isDown ? "—" : fmtRateCompact(pre),
-                    !isDown && pre != null ? el("span", { className: "rate-unit", textContent: "t/s" }) : null,
+                  el("span", { className: "rate-num" + (!isDown && !(pre != null && pre > 0) && preLast != null ? " is-last" : "") }, [
+                    isDown ? "—" : ((pre != null && pre > 0) ? fmtRateCompact(pre) : (preLast != null ? fmtRateCompact(preLast) : fmtRateCompact(pre))),
+                    !isDown && (pre != null || preLast != null) ? el("span", { className: "rate-unit", textContent: "t/s" }) : null,
                   ]),
                 ]),
               ]),
@@ -3107,7 +3144,34 @@
       const rPhase = r.phase ? String(r.phase) : "";
       const sPhase = sess && sess.phase ? String(sess.phase) : "";
       const effectivePhase = (rPhase === "generating" || !sPhase) ? (rPhase || (r.group ? "prefilling" : "routing")) : sPhase;
-      const step = normalizeActiveStep(effectivePhase);
+      let step = normalizeActiveStep(effectivePhase);
+      let stepNote = "";
+
+      const elapsedS = Number.isFinite(r.age_s)
+        ? Math.max(0, r.age_s)
+        : (sess && Number.isFinite(sess.elapsed_s) ? Math.max(0, sess.elapsed_s) : null);
+
+      const bLatest = (backendsPollOk && b && b.ok === true && b.latest) ? b.latest : null;
+      const bLivePre = (bLatest && Number.isFinite(bLatest.prefill_tokens_live) && bLatest.prefill_tokens_live >= 0)
+        ? bLatest.prefill_tokens_live
+        : null;
+      const bExpPre = (bLatest && Number.isFinite(bLatest.prefill_tokens_expected) && bLatest.prefill_tokens_expected > 0)
+        ? bLatest.prefill_tokens_expected
+        : null;
+      const backendActivelyPrefilling = Boolean(
+        (sess && normalizeActiveStep(sPhase).cls === "is-pre")
+        || (bLatest && ((bLatest.prefilling || 0) > 0 || (bLivePre != null && bLivePre > 0) || bExpPre != null))
+      );
+
+      if (step.cls === "is-pre" && bLatest && !backendActivelyPrefilling) {
+        if ((bLatest.waiting || 0) > 0) {
+          step = { label: "Queued", short: "Q", cls: "is-queued" };
+          stepNote = "Queued on " + (r.group || "backend") + " (" + bLatest.waiting + " waiting)";
+        } else if (elapsedS != null && elapsedS >= 2.0) {
+          step = { label: "Waiting", short: "Wait", cls: "is-route" };
+          stepNote = "Waiting on " + (r.group || "backend") + " — backend reports 0 active prefills (loading model, restoring cache, or stalled)";
+        }
+      }
 
       let contextTokens = null;
       let contextApprox = false;
@@ -3142,10 +3206,6 @@
         ? sess.max_tokens
         : (Number.isFinite(r.max_tokens) && r.max_tokens > 0 ? r.max_tokens : null);
 
-      const elapsedS = Number.isFinite(r.age_s)
-        ? Math.max(0, r.age_s)
-        : (sess && Number.isFinite(sess.elapsed_s) ? Math.max(0, sess.elapsed_s) : null);
-
       let speedTps = null;
       if (sess && Number.isFinite(sess.speed_tps) && sess.speed_tps > 0) {
         speedTps = sess.speed_tps;
@@ -3163,22 +3223,16 @@
       let prefillDone = (sess && Number.isFinite(sess.prefill_done) && sess.prefill_done >= 0) ? sess.prefill_done : null;
       let prefillTotal = (sess && Number.isFinite(sess.prefill_total) && sess.prefill_total > 0) ? sess.prefill_total : null;
       if (step.cls === "is-pre") {
-        const bLatest = b && b.latest ? b.latest : null;
-        const bLive = (bLatest && Number.isFinite(bLatest.prefill_tokens_live) && bLatest.prefill_tokens_live >= 0)
-          ? bLatest.prefill_tokens_live
-          : null;
-        const bExp = (bLatest && Number.isFinite(bLatest.prefill_tokens_expected) && bLatest.prefill_tokens_expected > 0)
-          ? bLatest.prefill_tokens_expected
-          : null;
-        if (prefillTotal == null && bExp != null) prefillTotal = bExp;
-        if (prefillDone == null && bLive != null) prefillDone = bLive;
-        // Fallback when backend gauge prefill_tokens_expected is 0/absent: use session uncached newTokens (or prompt_tokens_est)
+        if (prefillTotal == null && bExpPre != null) prefillTotal = bExpPre;
+        if (prefillDone == null && bLivePre != null) prefillDone = bLivePre;
+        // Only fall back to uncached newTokens (when backend reported cached_tokens) or exact prompt tokens while actively prefilling.
+        // Never fabricate "0/N" from bytes_in prompt_tokens_est when the backend hasn't started prefilling or reported cache reuse.
         if (prefillTotal == null && newTokens != null && newTokens > 0) {
           prefillTotal = newTokens;
-          if (prefillDone == null) prefillDone = bLive != null ? bLive : 0;
-        } else if (prefillTotal == null && contextTokens != null && contextTokens > 0) {
+          if (prefillDone == null) prefillDone = bLivePre != null ? bLivePre : 0;
+        } else if (prefillTotal == null && !contextApprox && backendActivelyPrefilling && contextTokens != null && contextTokens > 0) {
           prefillTotal = contextTokens;
-          if (prefillDone == null) prefillDone = bLive != null ? bLive : 0;
+          if (prefillDone == null) prefillDone = bLivePre != null ? bLivePre : 0;
         }
       }
 
@@ -3190,6 +3244,7 @@
         loadedModel,
         displayModel,
         step,
+        stepNote,
         prefillDone,
         prefillTotal,
         contextTokens,
@@ -3288,9 +3343,10 @@
     const ctx = item.contextTokens || 0;
     const gen = item.generatedTokens || 0;
     const hasTokens = ctx > 0 || gen > 0;
-    if (!hasTokens) {
+    const unconfirmedWait = (item.step.cls === "is-route" || item.step.cls === "is-queued") && item.contextApprox && item.reusedTokens == null && gen === 0;
+    if (!hasTokens || unconfirmedWait) {
       const pulseW = item.step.cls === "is-queued" ? 18 : 28;
-      return el("div", { className: barClass, title: item.step.label }, [
+      return el("div", { className: barClass, title: item.stepNote || item.step.label }, [
         el("div", { className: "tb-live", style: "width:" + pulseW + "%" }),
       ]);
     }
@@ -3354,6 +3410,7 @@
   }
 
   function fmtStepBoxTitle(item) {
+    if (item && item.stepNote) return item.stepNote;
     if (item && item.step && item.step.cls === "is-pre" && item.prefillDone != null && item.prefillTotal != null && item.prefillTotal > 0) {
       const done = Math.min(item.prefillDone, item.prefillTotal);
       const pct = Math.round((done / item.prefillTotal) * 100);

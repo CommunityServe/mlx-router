@@ -567,6 +567,8 @@ struct LatestMetrics {
     prefilling: i64,
     prefill_tokens_live: Option<i64>,
     prefill_tokens_expected: Option<i64>,
+    prefill_last: Option<f64>,
+    prefill_last_age: Option<f64>,
     memory_gb: Option<f64>,
     gpu_pct: Option<f64>,
     ttft_p50_ms: Option<f64>,
@@ -1026,6 +1028,17 @@ impl BackendState {
 
         let pre_live_opt = non_neg_f64(g.and_then(|o| o.get("prefill_tokens_live"))).map(|v| v.round() as i64);
         let pre_expected_opt = non_neg_f64(g.and_then(|o| o.get("prefill_tokens_expected"))).map(|v| v.round() as i64);
+        // Sub-second prefills complete between 1 Hz polls so gauges.requests_prefilling stays 0;
+        // record the completed counter/histogram burst into series.prefill_tps on the tick it lands.
+        let series_pre_tps = match rates_res.pre {
+            Some(v) if v > 0.0 => Some(v),
+            _ if rates_res.pre_last_age == Some(0.0)
+                && rates_res.pre_last.is_some_and(|v| v > 0.0) =>
+            {
+                rates_res.pre_last
+            }
+            other => other,
+        };
 
         self.latest = LatestMetrics {
             decode_tps: rates_res.dec,
@@ -1035,6 +1048,8 @@ impl BackendState {
             prefilling,
             prefill_tokens_live: pre_live_opt,
             prefill_tokens_expected: pre_expected_opt,
+            prefill_last: rates_res.pre_last,
+            prefill_last_age: rates_res.pre_last_age,
             memory_gb: mem_gb_snapshot,
             gpu_pct,
             ttft_p50_ms: self.window_5m.ttft_p50_ms,
@@ -1044,7 +1059,7 @@ impl BackendState {
         self.series.push(
             now,
             rates_res.dec,
-            rates_res.pre,
+            series_pre_tps,
             running,
             waiting,
             mem_gb_snapshot,
@@ -1159,6 +1174,8 @@ impl BackendState {
             prefilling: 0,
             prefill_tokens_live: None,
             prefill_tokens_expected: None,
+            prefill_last: rates_res.pre_last,
+            prefill_last_age: rates_res.pre_last_age,
             memory_gb: None,
             gpu_pct: None,
             ttft_p50_ms: self.window_5m.ttft_p50_ms,
@@ -1212,6 +1229,12 @@ impl BackendState {
             }
             if let Some(v) = self.latest.prefill_tokens_expected {
                 lm.insert("prefill_tokens_expected".into(), json!(v));
+            }
+            if let Some(v) = self.latest.prefill_last {
+                lm.insert("prefill_last".into(), json!(v));
+            }
+            if let Some(v) = self.latest.prefill_last_age {
+                lm.insert("prefill_last_age".into(), json!(v));
             }
         }
         obj.insert("latest".into(), latest_obj);
@@ -2755,5 +2778,58 @@ mod tests {
         assert!(sess1.get("memory_bytes").is_none());
         assert!(sess1.get("speed_tps").is_none());
         assert!(sess1.get("id").is_none());
+    }
+
+    #[tokio::test]
+    async fn sampler_records_subsecond_prefill_burst_into_series_and_latest_last() {
+        let now_bits = Arc::new(AtomicU64::new(100.0_f64.to_bits()));
+        let now_clone = Arc::clone(&now_bits);
+        let clock: ClockFn = Arc::new(move || f64::from_bits(now_clone.load(AtomicOrdering::SeqCst)));
+
+        let tick = Arc::new(AtomicU64::new(0));
+        let tick_c = Arc::clone(&tick);
+        let fetcher: FetcherFn = Arc::new(move |_spec, _api_key| {
+            let n = tick_c.fetch_add(1, AtomicOrdering::SeqCst);
+            Box::pin(async move {
+                // Tick 0: baseline (0 prefills). Tick 1: sub-second prefill completed between polls
+                // (requests_prefilling=0, prefill_tokens_live=0, but total jumped +2000 in 0.5s = 4000 tok/s).
+                // Tick 2: quiet again (no new prefill).
+                let payload = match n {
+                    0 => rates_metrics(10.0, 0, 0, 1, 0, 100, 10000, 2.0, 3.0),
+                    1 => rates_metrics(10.0, 50, 0, 1, 0, 150, 12000, 2.5, 3.5),
+                    _ => rates_metrics(10.0, 100, 0, 1, 0, 150, 12000, 2.5, 3.5),
+                };
+                (true, Some(payload), String::new())
+            })
+        });
+
+        let sampler = BackendSampler::new_with_hooks(
+            vec![spec("S1", "127.0.0.1", 11311, "studio1", Some(256.0))],
+            None,
+            1.0,
+            10,
+            fetcher,
+            clock,
+        );
+
+        sampler.sample_once().await;
+        now_bits.store(101.0_f64.to_bits(), AtomicOrdering::SeqCst);
+        sampler.sample_once().await;
+
+        let snap1 = sampler.snapshot();
+        let s1 = &snap1["backends"]["S1"];
+        assert_eq!(s1["latest"]["prefill_tps"], json!(0.0));
+        assert_eq!(s1["latest"]["prefill_last"], json!(4000.0));
+        assert_eq!(s1["latest"]["prefill_last_age"], json!(0.0));
+        assert_eq!(s1["series"]["prefill_tps"], json!([0.0, 4000.0]));
+
+        now_bits.store(102.0_f64.to_bits(), AtomicOrdering::SeqCst);
+        sampler.sample_once().await;
+
+        let snap2 = sampler.snapshot();
+        let s1_2 = &snap2["backends"]["S1"];
+        assert_eq!(s1_2["latest"]["prefill_last"], json!(4000.0));
+        assert_eq!(s1_2["latest"]["prefill_last_age"], json!(1.0));
+        assert_eq!(s1_2["series"]["prefill_tps"], json!([0.0, 4000.0, 0.0]));
     }
 }

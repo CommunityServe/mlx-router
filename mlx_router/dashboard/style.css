@@ -776,6 +776,8 @@ h1 {
 }
 
 .is-idle .rate-num { color: #9ea8a2; }
+.rate-num.is-last { color: rgba(255, 190, 40, 0.72); }
+.is-idle .rate-num.is-last { color: rgba(255, 190, 40, 0.56); }
 .is-down .rate-num { color: var(--led-hot); }
 
 .rate-unit {

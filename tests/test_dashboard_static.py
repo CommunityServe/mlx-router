@@ -1624,7 +1624,9 @@ sandbox.window.document = sandbox.document;
   const preStepAr = byId.get("req-active-table").querySelector(".ar-step-pill");
   assert.strictEqual(preStepAr.textContent, "Prefilling 12.4K/48.0K", "active requests table prefill pill must display M/N, got: " + preStepAr.textContent);
 
-  // Idle cached sessions from mlx-serve (phase: "cached") must NOT hijack a prefilling request's phase; prefill M/N still falls back to uncached/prompt tokens when gauge expected is 0.
+  // Idle cached sessions from mlx-serve (phase: "cached") must NOT hijack a prefilling request's phase;
+  // when backend reports 0 active prefills and no prefill gauges, do NOT fabricate fake "0/N" from prompt_tokens_est,
+  // and after >= 2s switch from "Prefilling" to "Waiting" with a muted bar instead of a solid orange bar.
   backendS1Sessions = [
     {
       id: "99",
@@ -1636,10 +1638,20 @@ sandbox.window.document = sandbox.document;
     },
   ];
   inflightOverride[0].prompt_tokens_est = 8200;
+  inflightOverride[0].age_s = 1.2;
   intervalCb();
   await new Promise(r => setTimeout(r, 30));
-  const preCachedFallback = byId.get("overview-req-stream").querySelector(".is-live").querySelector(".trace-step");
-  assert.strictEqual(preCachedFallback.textContent, "Prefilling 0/8.2K", "prefilling request must ignore phase:cached sessions and show 0/N fallback, got: " + preCachedFallback.textContent);
+  const preCachedEarly = byId.get("overview-req-stream").querySelector(".is-live").querySelector(".trace-step");
+  assert.strictEqual(preCachedEarly.textContent, "Prefilling", "early prefill without backend gauges must not fabricate 0/N, got: " + preCachedEarly.textContent);
+
+  inflightOverride[0].age_s = 13.3;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  const stalledLiveRow = byId.get("overview-req-stream").querySelector(".is-live");
+  const stalledStep = stalledLiveRow.querySelector(".trace-step");
+  assert.strictEqual(stalledStep.textContent, "Waiting", "stalled prefill (>=2s with 0 active prefills on backend) must show Waiting, got: " + stalledStep.textContent);
+  assert(!stalledLiveRow.querySelector(".tb-new"), "stalled Waiting row with approx tokens must not paint solid orange prefill bar");
+  assert(stalledLiveRow.querySelector(".tb-live"), "stalled Waiting row must paint muted indeterminate bar");
 
   // 17) Generating live row shows fixed-width "Generating N tok" (with monospace .step-num) and smart conversation label (repo + conv_title + turns) renders in wide mode.
   inflightOverride = [
