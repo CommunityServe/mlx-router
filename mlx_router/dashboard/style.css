@@ -1027,6 +1027,45 @@ h1 {
   gap: var(--gap);
 }
 
+.ops-grid.is-req-wide {
+  grid-template-columns: 1fr;
+}
+
+.ops-grid.is-req-wide .req-stream-panel {
+  order: -1;
+}
+
+.ops-grid.is-req-wide .ops-left {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--gap);
+  align-items: stretch;
+}
+
+.ops-grid.is-req-wide .ops-left:has(> .cluster-card[hidden]) {
+  grid-template-columns: 1fr;
+}
+
+.req-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.req-wide-btn {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: 6px;
+}
+
+.req-wide-btn.is-active {
+  background: var(--bg-control);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .panel {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -1771,6 +1810,27 @@ h2.panel-title {
   gap: 8px;
   font-family: var(--mono);
   font-size: 11px;
+}
+
+.trace-line .trace-client {
+  display: none;
+}
+
+.ops-grid.is-req-wide .req-stream {
+  max-height: 560px;
+}
+
+.ops-grid.is-req-wide .live-client {
+  max-width: 260px;
+}
+
+.ops-grid.is-req-wide .trace-line {
+  grid-template-columns: 56px 36px minmax(110px, 0.9fr) minmax(90px, 0.8fr) 10px minmax(140px, 1.4fr) 98px 66px 58px;
+  gap: 10px;
+}
+
+.ops-grid.is-req-wide .trace-line .trace-client {
+  display: block;
 }
 
 .trace-time {
@@ -3215,8 +3275,16 @@ table.active-req-table tbody tr:hover {
   .stats-kpi-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-  .ops-grid {
+  .ops-grid,
+  .ops-grid.is-req-wide .ops-left {
     grid-template-columns: 1fr;
+  }
+  .ops-grid.is-req-wide .trace-line {
+    grid-template-columns: 52px 32px minmax(0, 1.15fr) 10px minmax(56px, 0.85fr) 88px 58px 52px;
+    gap: 8px;
+  }
+  .ops-grid.is-req-wide .trace-line .trace-client {
+    display: none;
   }
 }
 

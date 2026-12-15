@@ -19,6 +19,7 @@
   const THEME_SLOT = "mlx-router-theme";
   const STATS_WIN_SLOT = "mlx-router-stats-window";
   const STATS_RATE_SLOT = "mlx-router-kwh-rate";
+  const REQ_WIDE_SLOT = "mlx-router-req-wide";
   const DEFAULT_LAYOUTS = ["rows", "cols", "quad", "spark", "focus"];
   const STATS_WINDOWS = ["5m", "15m", "1h", "8h", "1d", "7d", "30d", "90d", "365d", "lifetime"];
 
@@ -47,6 +48,7 @@
   let statsPollCounter = 0;
   let statsChartState = null;
   let genSpeedMode = "aggregate";
+  let reqWide = false;
   let genChartState = null;
   let promptChartState = null;
   let promptHoverIdx = -1;
@@ -138,6 +140,22 @@
     const parsedRate = Number(storedRateRaw);
     if (Number.isFinite(parsedRate) && parsedRate >= 0 && parsedRate <= 5) {
       statsCustomRate = parsedRate;
+    }
+  }
+  if (safeGetStorage(REQ_WIDE_SLOT) === "1") {
+    reqWide = true;
+  }
+
+  function applyReqWide(wide) {
+    reqWide = Boolean(wide);
+    safeSetStorage(REQ_WIDE_SLOT, reqWide ? "1" : null);
+    const grid = document.getElementById("overview-ops-grid");
+    if (grid) grid.classList.toggle("is-req-wide", reqWide);
+    const btn = document.getElementById("overview-req-wide-btn");
+    if (btn) {
+      btn.classList.toggle("is-active", reqWide);
+      btn.setAttribute("aria-pressed", reqWide ? "true" : "false");
+      btn.setAttribute("title", reqWide ? "Return to side-by-side layout" : "Expand Live & Recent Requests full width");
     }
   }
 
@@ -3775,6 +3793,7 @@
           title: [modelStr ? ("Model: " + modelStr) : null, client ? ("Client: " + client) : null, (r.method || "POST") + " " + pathStr].filter(Boolean).join(" · "),
           textContent: modelShort || "—",
         }),
+        el("span", { className: "trace-client", title: client, textContent: client }),
         sessionChip(r.key),
         el("div", { className: "trace-bar", title: barTitle }, [
           wHit > 0.5 ? el("div", { className: "tb-hit", style: "width:" + wHit.toFixed(1) + "%" }) : null,
@@ -3829,6 +3848,7 @@
                 title: [dModelStr ? ("Model: " + dModelStr) : null, dr.client || dr.peer || "direct"].filter(Boolean).join(" · "),
                 textContent: fmtModelShort(dModelStr) || "—",
               }),
+              el("span", { className: "trace-client", textContent: dr.client || dr.peer || "direct" }),
               el("span", { className: "sess-chip" }),
               el("div", { className: "trace-bar" }, [
                 hitW > 0 ? el("div", { className: "tb-hit", style: "width:" + hitW.toFixed(1) + "%" }) : null,
@@ -5792,6 +5812,15 @@
       });
       statsCanvas.addEventListener("mouseleave", () => {
         statsHover.hidden = true;
+      });
+    }
+
+    const reqWideBtn = document.getElementById("overview-req-wide-btn");
+    if (reqWideBtn) {
+      applyReqWide(reqWide);
+      reqWideBtn.addEventListener("click", () => {
+        applyReqWide(!reqWide);
+        requestAnimationFrame(redrawVisibleCanvases);
       });
     }
 

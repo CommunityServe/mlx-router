@@ -1463,6 +1463,18 @@ sandbox.window.document = sandbox.document;
   await new Promise(r => setTimeout(r, 30));
   assert.strictEqual(byId.get("overview-req-stream").querySelector(".is-live").querySelector("details[data-tail]").open, true, "open live preview must stay open across polls");
 
+  // 14) Full-width Live & Recent Requests toggle flips .is-req-wide on #overview-ops-grid and persists state.
+  const opsGrid = byId.get("overview-ops-grid");
+  const wideBtn = byId.get("overview-req-wide-btn");
+  assert(opsGrid && wideBtn, "expected overview-ops-grid and overview-req-wide-btn");
+  assert.strictEqual(opsGrid.classList.contains("is-req-wide"), false, "default layout must be side-by-side");
+  await wideBtn.trigger("click");
+  assert.strictEqual(opsGrid.classList.contains("is-req-wide"), true, "clicking toggle must enable full-width requests layout");
+  assert.strictEqual(wideBtn.getAttribute("aria-pressed"), "true");
+  await wideBtn.trigger("click");
+  assert.strictEqual(opsGrid.classList.contains("is-req-wide"), false, "second click must restore side-by-side layout");
+  assert.strictEqual(wideBtn.getAttribute("aria-pressed"), "false");
+
   inflightOverride = null;
 })();
 """
