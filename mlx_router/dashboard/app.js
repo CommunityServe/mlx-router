@@ -1790,6 +1790,7 @@
           watts: dn && dn.watts != null && Number.isFinite(dn.watts) ? dn.watts : null,
           temp: dn && dn.temp != null && Number.isFinite(dn.temp) ? dn.temp : null,
           dispMemPct: dn && dn.mem != null && Number.isFinite(dn.mem) ? dn.mem : null,
+          dispMemFromAgent: Boolean(dn && dn.source === "agent" && dn.mem != null && Number.isFinite(dn.mem)),
           memUsed: 0,
           hasMemUsed: false,
           memCap: null,
@@ -1859,10 +1860,15 @@
         if (h.cpuCores) cpuCoresTot += h.cpuCores;
         if (h.gpuCores) gpuCoresTot += h.gpuCores;
         if (h.chip) chipCounts.set(h.chip, (chipCounts.get(h.chip) || 0) + 1);
-        if (h.hasMemUsed) memAnyUsed += h.memUsed;
-        if (h.hasMemUsed && h.memCap != null) {
-          memMatchedUsed += h.memUsed;
-          memMatchedCap += h.memCap;
+        const hostUsed = (h.dispMemFromAgent && h.memCap != null && h.memCap > 0)
+          ? (h.memCap * h.dispMemPct) / 100
+          : (h.hasMemUsed ? h.memUsed : null);
+        if (hostUsed != null) {
+          memAnyUsed += hostUsed;
+          if (h.memCap != null) {
+            memMatchedUsed += hostUsed;
+            memMatchedCap += h.memCap;
+          }
         }
       }
     } else if (dispNodes.length) {
@@ -2219,7 +2225,18 @@
       const nodeChip = b.chip || (dn && dn.chip) || null;
       const nodeCpuCores = b.cpu_cores || (dn && dn.cpu_cores) || null;
       const nodeGpuCores = b.gpu_cores || (dn && dn.gpu_cores) || null;
-      const memPct = dn && dn.mem != null ? dn.mem : (memGb != null && memTotal ? Math.min(100, (100 * memGb) / memTotal) : null);
+      const hostMemPct = (dn && dn.mem != null && Number.isFinite(dn.mem)) ? dn.mem : null;
+      const hostMemGb = (hostMemPct != null && memTotal != null && memTotal > 0) ? (memTotal * hostMemPct) / 100 : null;
+      const dispMemGb = hostMemGb != null ? hostMemGb : memGb;
+      const memPct = hostMemPct != null ? hostMemPct : (memGb != null && memTotal ? Math.min(100, (100 * memGb) / memTotal) : null);
+      const scBox = (lastStats && lastStats.sidecar && lastStats.sidecar.enabled && lastStats.sidecar.boxes)
+        ? lastStats.sidecar.boxes[name] || null
+        : null;
+      const scOwner = scBox && scBox.owner ? String(scBox.owner) : "primary";
+      const scLoaded = (scBox && Array.isArray(scBox.loaded_models)) ? scBox.loaded_models.filter(Boolean).map(String) : [];
+      const scInflight = (scBox && Number.isFinite(scBox.sidecar_inflight)) ? scBox.sidecar_inflight : 0;
+      const scIdleS = (scBox && Number.isFinite(scBox.idle_s)) ? scBox.idle_s : null;
+      const hasSidecar = Boolean(scBox && (scOwner !== "primary" || scLoaded.length > 0 || scInflight > 0));
       const temp = dn && dn.temp != null ? dn.temp : null;
       const watts = dn && dn.watts != null ? dn.watts : null;
       const hitRate = w5.cache_hit_rate != null ? w5.cache_hit_rate : null;
@@ -2231,7 +2248,8 @@
         isDown, isHardDown, isLeased, isLeasedOffline, leaseWho, leaseDurText, leaseTooltip, lay,
         samplerDown, liveSampler,
         dec, pre, preLast, preLastAge, running, waiting, prefilling, isBurst, isActive, mood,
-        gpuPct, cpuPct, memGb, memTotal, memPct, nodeChip, nodeCpuCores, nodeGpuCores, temp, watts, hitRate,
+        gpuPct, cpuPct, memGb, hostMemGb, dispMemGb, hostMemPct, memTotal, memPct, nodeChip, nodeCpuCores, nodeGpuCores, temp, watts, hitRate,
+        scOwner, scLoaded, scInflight, scIdleS, hasSidecar,
         sessions, stickyCount,
       });
     }
@@ -2248,7 +2266,8 @@
       const {
         g, b, s, boxName, isDown, isHardDown, isLeased, isLeasedOffline,
         leaseWho, leaseDurText, leaseTooltip, lay,
-        gpuPct, cpuPct, memGb, memTotal, memPct, nodeChip, nodeCpuCores, nodeGpuCores, temp, watts,
+        gpuPct, cpuPct, memGb, hostMemGb, dispMemGb, hostMemPct, memTotal, memPct, nodeChip, nodeCpuCores, nodeGpuCores, temp, watts,
+        scOwner, scLoaded, scInflight, scIdleS, hasSidecar,
       } = rm;
       const samplerDown = isTpFollower ? false : rm.samplerDown;
       const dec = isTpFollower && leadRm ? leadRm.dec : rm.dec;
@@ -2406,9 +2425,47 @@
             textContent: shortWho ? ("LATCH · " + shortWho) : "LATCH",
           }));
         }
+        if (hasSidecar) {
+          const scLabel = (scOwner === "switching_to_sidecar" || scOwner === "switching_to_primary")
+            ? "Switching"
+            : (scInflight > 0 ? ("Sidecar · " + scInflight + "r") : "Sidecar");
+          const scTipParts = ["Sidecar (" + scOwner + ")"];
+          if (scLoaded.length) scTipParts.push("Loaded: " + scLoaded.join(", "));
+          if (scIdleS != null) scTipParts.push("idle " + Math.round(scIdleS) + "s");
+          headBadges.push(el("span", {
+            className: "badge st-sidecar",
+            title: scTipParts.join(" · "),
+            textContent: scLabel,
+          }));
+        }
         if (samplerDown) {
           headBadges.push(el("span", { className: "badge st-warn", title: b.note || "Metrics sampler unavailable", textContent: "metrics off" }));
         }
+      }
+
+      const primaryUnloaded = scOwner === "sidecar" && memGb != null && memGb < 32;
+      const showSidecarChip = scLoaded.length > 0 && !primaryUnloaded;
+      const effectiveModelLabel = primaryUnloaded && scLoaded.length ? scLoaded.join(" + ") : (modelLabel || "—");
+      const effectiveModelTitle = primaryUnloaded && scLoaded.length
+        ? ("Sidecar loaded: " + scLoaded.join(", "))
+        : (modelTitle || modelLabel || "");
+      const effectiveModelState = primaryUnloaded && scLoaded.length
+        ? (scInflight > 0 ? "active" : "idle")
+        : modelState;
+
+      let memRowTitle = "Unified memory";
+      if (hostMemGb != null && memTotal != null) {
+        const parts = ["Host RAM: " + Math.round(hostMemGb) + " / " + Math.round(memTotal) + " GB (" + Math.round(hostMemPct) + "%)"];
+        if (memGb != null) {
+          parts.push("Primary engine: " + Math.round(memGb) + " GB");
+          const otherGb = Math.round(hostMemGb - memGb);
+          if (otherGb >= 2) {
+            parts.push((scLoaded.length ? "Sidecar + OS" : "Other / OS") + ": ~" + otherGb + " GB" + (scLoaded.length ? " (" + scLoaded.join(", ") + ")" : ""));
+          }
+        }
+        memRowTitle = parts.join(" · ");
+      } else if (memGb != null) {
+        memRowTitle = "Primary engine: " + Math.round(memGb) + (memTotal ? " / " + Math.round(memTotal) + " GB" : " GB");
       }
 
       const cardCls = "node-card"
@@ -2428,11 +2485,20 @@
             specParts.length
               ? el("div", { className: "node-spec", textContent: specParts.join(" · ") })
               : el("div", { className: "node-spec", textContent: b.at || g.at || "—" }),
-            el("div", {
-              className: "node-model" + (modelState === "empty" ? " is-empty" : modelState === "idle" ? " is-idle" : ""),
-              title: modelTitle || modelLabel || "",
-              textContent: modelLabel || "—",
-            }),
+            el("div", { className: "node-model-row" }, [
+              el("div", {
+                className: "node-model" + (effectiveModelState === "empty" ? " is-empty" : effectiveModelState === "idle" ? " is-idle" : ""),
+                title: effectiveModelTitle,
+                textContent: effectiveModelLabel,
+              }),
+              showSidecarChip
+                ? el("span", {
+                    className: "node-sidecar-tag",
+                    title: "Sidecar loaded: " + scLoaded.join(", "),
+                    textContent: "+ " + scLoaded.map(fmtModelShort).join(", "),
+                  })
+                : null,
+            ]),
           ]),
 
           el("div", { className: "node-oled" }, [
@@ -2483,12 +2549,12 @@
                 buildSegmentedMeter(cpuPct, "#95adff", cpuSegs, segMax),
                 el("span", { className: "hw-val", textContent: cpuPct != null ? Math.round(cpuPct) + "%" : "—" }),
               ]),
-              el("div", { className: "hw-row", title: "Unified memory" }, [
+              el("div", { className: "hw-row", title: memRowTitle }, [
                 el("span", { className: "hw-key mem", textContent: "M" }),
                 buildSegmentedMeter(memPct, memPct != null && memPct > 90 ? "#ff6452" : "#c77dff", memSegs, segMax),
                 el("span", { className: "hw-val" }, [
                   memPct != null ? Math.round(memPct) + "% " : "",
-                  el("span", { className: "dim", textContent: memGb != null ? Math.round(memGb) + "G" : "—" }),
+                  el("span", { className: "dim", textContent: dispMemGb != null ? Math.round(dispMemGb) + "G" : "—" }),
                 ]),
               ]),
             ]),

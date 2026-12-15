@@ -437,6 +437,8 @@ let backendsHttpFail = false;
 let statsHttpFail = false;
 let mirrorEnabled = false;
 let clusterPayload = null;
+let sidecarPayload = null;
+let displayS1MemPct = 50;
 let groupsOverride = null;
 let seriesOverride = null;
 let clusterModeStatus = 200;
@@ -475,6 +477,9 @@ async function fakeFetch(url, opts) {
         };
         if (clusterPayload !== null) {
           base.cluster = clusterPayload;
+        }
+        if (sidecarPayload !== null) {
+          base.sidecar = sidecarPayload;
         }
         return base;
       },
@@ -541,7 +546,7 @@ async function fakeFetch(url, opts) {
           layouts: ["rows", "cols", "quad", "spark", "focus"],
           layout: displayLayout, current: displayLayout === "auto" ? "quad" : displayLayout, rotate_s: 15, tick_s: 1, dim_factor: 1.0,
           nodes: [
-            { name: "studio1", state: "LIVE", source: "sampler", age: 0.4, seen_at: displaySeenAt, rates_seen_at: displaySeenAt, gpu: 78, mem: 50, dec: 44.2, pre: 310.5, temp: null, watts: null, cpu: null, tp: null },
+            { name: "studio1", state: "LIVE", source: "sampler", age: 0.4, seen_at: displaySeenAt, rates_seen_at: displaySeenAt, gpu: 78, mem: displayS1MemPct, dec: 44.2, pre: 310.5, temp: null, watts: null, cpu: null, tp: null },
           ],
           mirror: { enabled: mirrorEnabled, sent: mirrorEnabled ? 3 : 2, last_sent_at: 999, last_ok: true, url: "http://relay.local", last_error: null },
         };
@@ -1684,6 +1689,40 @@ sandbox.window.document = sandbox.document;
   const liveConvTxt = byId.get("overview-req-stream").querySelector(".is-live").querySelector(".live-conv").textContent;
   assert(liveConvTxt.includes("mlx-router") && liveConvTxt.includes("Add smart conversation labels") && liveConvTxt.includes("14t"), "live row must render repo, conv_title, and turns: " + liveConvTxt);
 
+  // 18) Studio node card aligns host memory % & GB (with breakdown tooltip) and surfaces sidecar badge + loaded model chip.
+  displayEnabled = true;
+  displayS1MemPct = 93;
+  backendS1MemGb = 64.5;
+  sidecarPayload = {
+    enabled: true,
+    models: ["dust-research-v1-9b-mlx"],
+    primary_model: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+    idle_reclaim_s: 60.0,
+    boxes: {
+      S1: {
+        owner: "sidecar",
+        sidecar_inflight: 0,
+        loaded_models: ["dust-research-v1-9b-mlx"],
+        idle_s: 12.4,
+        last_error: null,
+      },
+    },
+  };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  const scCard = byId.get("overview-nodes").querySelector(".node-card");
+  assert(scCard, "expected S1 node card");
+  const scBadge = scCard.querySelector(".st-sidecar");
+  assert(scBadge && scBadge.textContent === "Sidecar", "node card must render Sidecar badge when sidecar owns/loads models; card=" + scCard.textContent);
+  const scTag = scCard.querySelector(".node-sidecar-tag");
+  assert(scTag && scTag.textContent.includes("dust-research-v1-9b"), "node card must render sidecar model chip, got: " + (scTag && scTag.textContent));
+  const memRows = scCard.querySelectorAll(".hw-row");
+  const memRow = memRows[2];
+  assert(memRow && memRow.textContent.includes("93%") && memRow.textContent.includes("119G"), "M row must show consistent host RAM % and GB (93% of 128G = 119G), got: " + (memRow && memRow.textContent));
+  const memTitle = memRow.getAttribute("title") || "";
+  assert(memTitle.includes("Host RAM: 119 / 128 GB") && memTitle.includes("Primary engine: 65 GB") && memTitle.includes("dust-research-v1-9b-mlx"), "M row tooltip must break down host vs primary vs sidecar RAM, got: " + memTitle);
+
+  sidecarPayload = null;
   inflightOverride = null;
 })();
 """

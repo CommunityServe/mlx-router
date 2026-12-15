@@ -640,6 +640,12 @@ h1 {
   border: 1px solid rgba(217, 155, 38, 0.42);
 }
 
+.badge.st-sidecar {
+  background: rgba(167, 139, 250, 0.14);
+  color: #c4b5fd;
+  border: 1px solid rgba(167, 139, 250, 0.38);
+}
+
 .node-client.is-leased {
   color: #f6c453;
 }
@@ -705,6 +711,14 @@ h1 {
   font-weight: 500;
 }
 
+.node-model-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 16px;
+}
+
 .node-model {
   font-family: var(--mono);
   font-size: 11px;
@@ -713,7 +727,26 @@ h1 {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1 1 auto;
   min-height: 16px;
+}
+
+.node-sidecar-tag {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 500;
+  padding: 0 5px;
+  line-height: 15px;
+  border-radius: 4px;
+  background: rgba(167, 139, 250, 0.14);
+  color: #c4b5fd;
+  border: 1px solid rgba(167, 139, 250, 0.34);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 0;
+  max-width: 54%;
 }
 
 .node-model.is-idle {
