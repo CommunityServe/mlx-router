@@ -37,6 +37,7 @@
   let lastBackends = null;
   let lastRequests = null;
   let lastDisplay = null;
+  let lastRdmaPortsSig = "";
   let lastStatsHistory = null;
   let statsWindow = "7d";
   const statsFilter = { model: "", modelMissing: false, swarm: "", member: "", memberMissing: false, session: "" };
@@ -1492,20 +1493,44 @@
     if (Array.isArray(rdmaEdges) && rdmaEdges.length > 0) {
       for (const pair of rdmaEdges) {
         if (!pair) continue;
-        const aName = pair[0];
-        const bName = pair[1];
+        const aName = Array.isArray(pair) ? pair[0] : pair.a;
+        const bName = Array.isArray(pair) ? pair[1] : pair.b;
+        const status = (!Array.isArray(pair) && pair.status) ? String(pair.status) : "unknown";
         if (aName && bName && aName !== bName && pos.has(aName) && pos.has(bName)) {
           const edgeKey = [aName, bName].sort().join("<>");
-          edgesToDraw.push([pos.get(aName), pos.get(bName), edgeKey]);
+          edgesToDraw.push([pos.get(aName), pos.get(bName), edgeKey, status]);
           configuredEdgeSet.add(edgeKey);
         }
       }
     }
 
-    for (const [a, b, edgeKey] of edgesToDraw) {
+    // Paint healthy/unknown links underneath, then active TP/degraded, then down (red) on top so a broken diagonal is never hidden.
+    const edgeRank = (status, activeEdge) => {
+      if (status === "down") return 3;
+      if (status === "degraded") return 2;
+      if (activeEdge) return 1;
+      return 0;
+    };
+    edgesToDraw.sort((x, y) => edgeRank(x[3], tp4Active || formedEdgeSet.has(x[2])) - edgeRank(y[3], tp4Active || formedEdgeSet.has(y[2])));
+
+    for (const [a, b, edgeKey, status] of edgesToDraw) {
       const activeEdge = tp4Active || formedEdgeSet.has(edgeKey);
-      ctx.strokeStyle = activeEdge ? "rgba(0, 225, 120, 0.52)" : "#2f3632";
-      ctx.lineWidth = activeEdge ? 2.1 : 1.4;
+      if (status === "down") {
+        ctx.strokeStyle = "rgba(255, 93, 93, 0.80)";
+        ctx.lineWidth = 2.0;
+      } else if (status === "degraded") {
+        ctx.strokeStyle = "rgba(255, 190, 40, 0.55)";
+        ctx.lineWidth = 1.7;
+      } else if (activeEdge) {
+        ctx.strokeStyle = "rgba(0, 225, 120, 0.58)";
+        ctx.lineWidth = 2.1;
+      } else if (status === "up") {
+        ctx.strokeStyle = "rgba(0, 210, 125, 0.28)";
+        ctx.lineWidth = 1.5;
+      } else {
+        ctx.strokeStyle = "#2f3632";
+        ctx.lineWidth = 1.4;
+      }
       ctx.beginPath();
       ctx.moveTo(a[0], a[1]);
       ctx.lineTo(b[0], b[1]);
@@ -2834,23 +2859,83 @@
       const bx = groupsObj[nm] && groupsObj[nm].box;
       if (bx) boxToNode.set(String(bx), nm);
     }
-    const rawPairs = Array.isArray(cl.rdma_pairs)
-      ? cl.rdma_pairs
-      : (Array.isArray(rdmaLinksRaw) ? rdmaLinksRaw : null);
-    let resolvedEdges = null;
-    if (rawPairs) {
-      resolvedEdges = [];
-      for (const item of rawPairs) {
-        let a = null, b = null;
-        if (Array.isArray(item) && item.length >= 2) {
-          a = boxToNode.get(String(item[0])) || String(item[0]);
-          b = boxToNode.get(String(item[1])) || String(item[1]);
-        } else if (item && typeof item === "object" && item.a && item.b) {
-          a = boxToNode.get(String(item.a)) || String(item.a);
-          b = boxToNode.get(String(item.b)) || String(item.b);
-        }
-        if (a && b) resolvedEdges.push([a, b]);
+    const rdmaPortsByNode = new Map();
+    if (lastDisplay && Array.isArray(lastDisplay.nodes)) {
+      for (const dn of lastDisplay.nodes) {
+        if (!dn || !dn.name || !dn.rdma_ports || typeof dn.rdma_ports !== "object") continue;
+        const st = String(dn.state || "").toLowerCase();
+        if (st !== "live" && st !== "idle") continue;
+        const boxName = String(dn.name);
+        rdmaPortsByNode.set(boxName, dn.rdma_ports);
+        const mapped = boxToNode.get(boxName);
+        if (mapped) rdmaPortsByNode.set(mapped, dn.rdma_ports);
       }
+    }
+    const rawSpecs = Array.isArray(cl.rdma_link_specs) && cl.rdma_link_specs.length > 0
+      ? cl.rdma_link_specs
+      : (Array.isArray(cl.rdma_pairs)
+        ? cl.rdma_pairs
+        : (Array.isArray(rdmaLinksRaw) ? rdmaLinksRaw : null));
+    let resolvedEdges = null;
+    let knownLinkCount = 0;
+    let upLinkCount = 0;
+    let downLinkCount = 0;
+    const meshTooltipDown = [];
+    const meshTooltipOther = [];
+    if (rawSpecs) {
+      resolvedEdges = [];
+      for (const item of rawSpecs) {
+        let a = null, b = null, aBox = null, bBox = null, aDev = null, bDev = null;
+        if (Array.isArray(item) && item.length >= 2) {
+          aBox = String(item[0]);
+          bBox = String(item[1]);
+          a = boxToNode.get(aBox) || aBox;
+          b = boxToNode.get(bBox) || bBox;
+        } else if (item && typeof item === "object" && item.a && item.b) {
+          aBox = String(item.a);
+          bBox = String(item.b);
+          a = boxToNode.get(aBox) || aBox;
+          b = boxToNode.get(bBox) || bBox;
+          aDev = item.a_dev ? String(item.a_dev) : null;
+          bDev = item.b_dev ? String(item.b_dev) : null;
+        }
+        if (!a || !b) continue;
+        let status = "unknown";
+        let aState = null, bState = null;
+        if (aDev && bDev) {
+          const aPorts = rdmaPortsByNode.get(aBox) || rdmaPortsByNode.get(a);
+          const bPorts = rdmaPortsByNode.get(bBox) || rdmaPortsByNode.get(b);
+          aState = aPorts && typeof aPorts[aDev] === "string" ? aPorts[aDev].toLowerCase() : null;
+          bState = bPorts && typeof bPorts[bDev] === "string" ? bPorts[bDev].toLowerCase() : null;
+          if (aState === "down" || bState === "down") {
+            status = "down";
+          } else if (aState === "active" && bState === "active") {
+            status = "up";
+          } else if ((aState && aState !== "active") || (bState && bState !== "active")) {
+            status = "degraded";
+          }
+        }
+        if (status !== "unknown") {
+          knownLinkCount += 1;
+          if (status === "up") upLinkCount += 1;
+          if (status === "down") {
+            downLinkCount += 1;
+            meshTooltipDown.push(
+              a + "↔" + b + ": DOWN (" +
+              aBox + ":" + aDev + "=" + (aState || "?") + ", " +
+              bBox + ":" + bDev + "=" + (bState || "?") + ")"
+            );
+          } else {
+            meshTooltipOther.push(a + "↔" + b + ": " + status);
+          }
+        }
+        resolvedEdges.push({ a, b, status });
+      }
+    }
+    if (knownLinkCount > 0) {
+      const tipLines = meshTooltipDown.slice();
+      if (meshTooltipOther.length) tipLines.push(meshTooltipOther.join(" · "));
+      meshCanvas.title = tipLines.join("\n");
     }
 
     // Interactive TP allocation selector (Auto | TP1 | TP2 | TP4) when switcher supports modes, else read-only rocker
@@ -2949,7 +3034,11 @@
       el("div", { className: "cluster-inline-stats" }, [
         el("span", {
           textContent:
-            (rdmaLinks != null ? rdmaLinks + " RDMA links · " : "") +
+            (rdmaLinks != null
+              ? (knownLinkCount > 0
+                ? (upLinkCount + "/" + rdmaLinks + " RDMA links" + (downLinkCount > 0 ? " (" + downLinkCount + " down)" : "") + " · ")
+                : (rdmaLinks + " RDMA links · "))
+              : "") +
             rdmaPct + "% (" + "rdma " + rdmaCount + " · relay " + relayCount + (fallbackPf ? " · fb " + fallbackPf : "") + ")" +
             (bytesPf > 0 ? " · " + fmtBytes(bytesPf) : "") +
             (avgRateStr !== "—" ? " · " + avgRateStr : "") +
@@ -5166,6 +5255,13 @@
 
     renderTelemetryStrip(false);
     renderOverviewNodes();
+    const rdmaSig = Array.isArray(state.nodes)
+      ? state.nodes.map((n) => (n && n.name ? n.name : "") + ":" + (n && n.state ? n.state : "") + ":" + JSON.stringify((n && n.rdma_ports) || null)).join("|")
+      : "";
+    if (rdmaSig !== lastRdmaPortsSig) {
+      lastRdmaPortsSig = rdmaSig;
+      if (lastStats) renderClusterStrip(lastStats);
+    }
   }
 
   function renderDisplayGallery(layouts, pinned, current) {

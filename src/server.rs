@@ -524,6 +524,7 @@ pub struct WiredCluster {
     transport_mode: TransportMode,
     rdma_link_count: usize,
     rdma_pairs: Vec<(String, String)>,
+    rdma_link_specs: Vec<Value>,
     peer_fetch_enabled: bool,
     peer_fetch_timeout_s: f64,
     mover_enabled: bool,
@@ -688,6 +689,18 @@ impl WiredCluster {
                 .iter()
                 .map(|l| (l.a.clone(), l.b.clone()))
                 .collect(),
+            rdma_link_specs: cluster_cfg
+                .rdma_links
+                .iter()
+                .map(|l| {
+                    json!({
+                        "a": l.a,
+                        "a_dev": l.a_dev,
+                        "b": l.b,
+                        "b_dev": l.b_dev,
+                    })
+                })
+                .collect(),
             peer_fetch_enabled: cluster_cfg.peer_fetch.enabled,
             peer_fetch_timeout_s: cluster_cfg.peer_fetch.timeout_s,
             mover_enabled: cluster_cfg.mover.enabled,
@@ -798,6 +811,7 @@ impl WiredCluster {
         );
         out.insert("rdma_links".into(), json!(self.rdma_link_count));
         out.insert("rdma_pairs".into(), json!(self.rdma_pairs));
+        out.insert("rdma_link_specs".into(), json!(self.rdma_link_specs));
         out.insert("fetch_enabled".into(), json!(self.fetch_enabled()));
         if let Some(boxes) = sw_stats.get("boxes") {
             out.insert("boxes".into(), boxes.clone());

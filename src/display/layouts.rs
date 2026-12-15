@@ -1,5 +1,7 @@
 //! Five 128x64 cluster layouts ported with byte-for-byte parity to mlx_router/display/layouts.py.
 
+use std::collections::BTreeMap;
+
 use crate::display::canvas::{Canvas, Color, FG, H, W};
 use crate::display::font46;
 
@@ -108,6 +110,7 @@ pub struct Node {
     pub cpu_cores: Option<u32>,
     pub gpu_cores: Option<u32>,
     pub latch: Option<LatchStatus>,
+    pub rdma_ports: Option<BTreeMap<String, String>>,
 }
 
 impl Node {
@@ -134,6 +137,7 @@ impl Node {
             cpu_cores: None,
             gpu_cores: None,
             latch: None,
+            rdma_ports: None,
         }
     }
 

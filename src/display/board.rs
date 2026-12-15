@@ -1,6 +1,6 @@
 //! Board state machine, Peaks learning, Dimmer (jiff TZ), and RGB888 dimming.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -331,6 +331,7 @@ struct AgentReport {
     worker: bool,
     follows: Option<String>,
     latch: Option<LatchStatus>,
+    rdma_ports: Option<BTreeMap<String, String>>,
 }
 
 fn trunc_str(s: &str, max_chars: usize) -> String {
@@ -414,6 +415,23 @@ fn parse_latch_status(val: Option<&Value>) -> Option<LatchStatus> {
         isolated,
         jobs,
     })
+}
+
+fn parse_rdma_ports(val: Option<&Value>) -> Option<BTreeMap<String, String>> {
+    let obj = val?.as_object()?;
+    let mut out = BTreeMap::new();
+    for (k, v) in obj.iter().take(64) {
+        let dev = k.trim();
+        let Some(raw_state) = v.as_str() else {
+            continue;
+        };
+        let state = raw_state.trim().to_ascii_lowercase();
+        if dev.is_empty() || dev.len() > 64 || state.is_empty() || state.len() > 32 {
+            continue;
+        }
+        out.insert(dev.to_string(), state);
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Cluster display state machine supporting agent reports and backend sampler fallback.
@@ -542,6 +560,7 @@ impl Board {
             worker: body.get("worker").and_then(|v| v.as_bool()) == Some(true),
             follows,
             latch: parse_latch_status(body.get("latch")),
+            rdma_ports: parse_rdma_ports(body.get("rdma_ports")),
         };
 
         self.reports.insert(name.to_string(), report);
@@ -710,6 +729,7 @@ impl Board {
         node.cpu_cores = r.cpu_cores;
         node.gpu_cores = r.gpu_cores;
         node.latch = r.latch.clone();
+        node.rdma_ports = r.rdma_ports.clone();
         if let (Some(mem_gb), Some(mem_total)) = (r.mem_gb, r.mem_total_gb) {
             if mem_total != 0.0 {
                 node.mem = Some((100.0 * mem_gb / mem_total).min(100.0));
@@ -1257,5 +1277,39 @@ mod tests {
         assert!(out[6] >= NIGHT_FLOOR);
         assert!(out[9] > out[6]);
         assert!(out[9] <= 235);
+    }
+
+    #[test]
+    fn rdma_ports_ingest_and_stale_expiry() {
+        let now = Arc::new(std::sync::Mutex::new(1000.0_f64));
+        let clk_now = Arc::clone(&now);
+        let clk: Clock = Arc::new(move || *clk_now.lock().unwrap());
+        let mut board = Board::new(
+            vec!["studio2".to_string()],
+            "rows",
+            None,
+            clk,
+            None,
+            10.0,
+            15.0,
+        )
+        .unwrap();
+        board
+            .ingest(&json!({
+                "node": "studio2",
+                "gpu": 5.0,
+                "rdma_ports": {"rdma_en2": "ACTIVE", "rdma_en3": "down", "": "bad"}
+            }))
+            .unwrap();
+        let fresh = &board.nodes()[0];
+        let rp = fresh.rdma_ports.as_ref().expect("fresh rdma_ports");
+        assert_eq!(rp.get("rdma_en2").map(String::as_str), Some("active"));
+        assert_eq!(rp.get("rdma_en3").map(String::as_str), Some("down"));
+        assert!(!rp.contains_key(""));
+
+        *now.lock().unwrap() = 1020.0;
+        let stale = &board.nodes()[0];
+        assert_eq!(stale.state, NodeState::Stale);
+        assert!(stale.rdma_ports.is_none());
     }
 }

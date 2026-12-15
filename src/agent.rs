@@ -5,7 +5,7 @@
 //! `/metrics.json` token rates, TP worker role, and optional Latch lease status to an `mlx-router`
 //! server's `POST /ingest` endpoint every second.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
@@ -31,6 +31,9 @@ const TEMP_STALE_S: f64 = 60.0;
 const LATCH_POLL_S: f64 = 5.0;
 const LATCH_STALE_S: f64 = 30.0;
 const LATCH_MISSING_BACKOFF_S: f64 = 60.0;
+const RDMA_POLL_S: f64 = 5.0;
+const RDMA_STALE_S: f64 = 20.0;
+const RDMA_MISSING_BACKOFF_S: f64 = 60.0;
 const TP_POLL_S: f64 = 5.0;
 const REFUSAL_LOG_S: f64 = 60.0;
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -1113,6 +1116,93 @@ impl LatchWatch {
     }
 }
 
+fn find_ibv_devinfo_bin() -> Option<PathBuf> {
+    let sys_bin = PathBuf::from("/usr/bin/ibv_devinfo");
+    if sys_bin.is_file() {
+        return Some(sys_bin);
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("ibv_devinfo");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Parse `ibv_devinfo` stdout into `{ hca_id => normalized_port_state }`, e.g. `"rdma_en2" => "active"`.
+pub fn parse_ibv_devinfo(text: &str) -> BTreeMap<String, String> {
+    let mut ports = BTreeMap::new();
+    let mut current_dev: Option<String> = None;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("hca_id:") {
+            let dev = rest.trim();
+            current_dev = if dev.is_empty() {
+                None
+            } else {
+                Some(dev.to_string())
+            };
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("state:") {
+            if let Some(dev) = current_dev.as_ref() {
+                if let Some(tok) = rest.split_whitespace().next() {
+                    let norm = tok
+                        .strip_prefix("PORT_")
+                        .unwrap_or(tok)
+                        .to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        ports.entry(dev.clone()).or_insert(norm);
+                    }
+                }
+            }
+        }
+    }
+    ports
+}
+
+struct RdmaWatch {
+    value: Option<BTreeMap<String, String>>,
+    at: Option<f64>,
+    next: f64,
+}
+
+impl RdmaWatch {
+    fn new() -> Self {
+        Self {
+            value: None,
+            at: None,
+            next: 0.0,
+        }
+    }
+
+    fn check(&mut self, now: f64) -> Option<BTreeMap<String, String>> {
+        if now >= self.next {
+            let Some(bin) = find_ibv_devinfo_bin() else {
+                self.next = now + RDMA_MISSING_BACKOFF_S;
+                return None;
+            };
+            self.next = now + RDMA_POLL_S;
+            if let Ok(out) = Command::new(bin).output() {
+                if out.status.success() {
+                    let parsed = parse_ibv_devinfo(&String::from_utf8_lossy(&out.stdout));
+                    if !parsed.is_empty() {
+                        self.value = Some(parsed);
+                        self.at = Some(now);
+                    }
+                }
+            }
+        }
+        match (&self.value, self.at) {
+            (Some(v), Some(at)) if now - at <= RDMA_STALE_S => Some(v.clone()),
+            _ => None,
+        }
+    }
+}
+
 struct RefusalLog {
     next: HashMap<u16, f64>,
 }
@@ -1326,6 +1416,7 @@ pub async fn run_agent(args: AgentArgs) -> Result<(), String> {
     let mut temp_watch = TempWatch::new();
     let mut cpu_load = CpuLoad::default();
     let mut latch_watch = LatchWatch::new();
+    let mut rdma_watch = RdmaWatch::new();
     let mut refusals = RefusalLog::new();
     let mut failing = false;
 
@@ -1355,6 +1446,7 @@ pub async fn run_agent(args: AgentArgs) -> Result<(), String> {
         let temp = temp_watch.check(now, &mut smc);
         let cpu = cpu_load.sample();
         let latch = latch_watch.check(now);
+        let rdma_ports = rdma_watch.check(now);
 
         let total_gb = total_gb_mem.or(hw.mem_total_gb);
         let mut payload = json!({
@@ -1389,6 +1481,9 @@ pub async fn run_agent(args: AgentArgs) -> Result<(), String> {
             }
             if let Some(l) = latch {
                 obj.insert("latch".into(), l);
+            }
+            if let Some(rp) = rdma_ports {
+                obj.insert("rdma_ports".into(), json!(rp));
             }
         }
 
@@ -1592,5 +1687,31 @@ Pages purgeable:                           500.
             .to_ascii_lowercase()
             .contains("x-api-key: secret-ingest-key-123456"));
         assert!(captured.contains("\"chip\":\"M5 Max\""));
+    }
+
+    #[test]
+    fn parses_ibv_devinfo_port_states() {
+        let sample = "\
+hca_id:\trdma_en2
+\ttransport:\t\t\tThunderbolt (100)
+\tphys_port_cnt:\t\t\t1
+\t\tport:\t1
+\t\t\tstate:\t\t\tPORT_ACTIVE (4)
+\t\t\tmax_mtu:\t\t4096 (5)
+
+hca_id:\trdma_en3
+\ttransport:\t\t\tThunderbolt (100)
+\t\tport:\t1
+\t\t\tstate:\t\t\tPORT_DOWN (1)
+
+hca_id:\trdma_en4
+\t\tport:\t1
+\t\t\tstate:\t\t\tPORT_INIT (2)
+";
+        let ports = parse_ibv_devinfo(sample);
+        assert_eq!(ports.get("rdma_en2").map(String::as_str), Some("active"));
+        assert_eq!(ports.get("rdma_en3").map(String::as_str), Some("down"));
+        assert_eq!(ports.get("rdma_en4").map(String::as_str), Some("init"));
+        assert_eq!(ports.len(), 3);
     }
 }

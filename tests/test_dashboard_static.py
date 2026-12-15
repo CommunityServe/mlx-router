@@ -421,6 +421,7 @@ buildStubTree();
 
 let reqCall = 0;
 let displayEnabled = false;
+let displayNodesOverride = null;
 let displayLayout = "auto";
 let displaySeenAt = 1000.0;
 let backendsOk = true;
@@ -545,7 +546,7 @@ async function fakeFetch(url, opts) {
         return {
           layouts: ["rows", "cols", "quad", "spark", "focus"],
           layout: displayLayout, current: displayLayout === "auto" ? "quad" : displayLayout, rotate_s: 15, tick_s: 1, dim_factor: 1.0,
-          nodes: [
+          nodes: displayNodesOverride || [
             { name: "studio1", state: "LIVE", source: "sampler", age: 0.4, seen_at: displaySeenAt, rates_seen_at: displaySeenAt, gpu: 78, mem: displayS1MemPct, dec: 44.2, pre: 310.5, temp: null, watts: null, cpu: null, tp: null },
           ],
           mirror: { enabled: mirrorEnabled, sent: mirrorEnabled ? 3 : 2, last_sent_at: 999, last_ok: true, url: "http://relay.local", last_error: null },
@@ -1280,6 +1281,34 @@ sandbox.window.document = sandbox.document;
   assert.strictEqual(okSegs.length, 3, "successful Last KV with stage_ms must render 3 phase segments, got " + okSegs.length);
   const meshOk = byId.get("overview-cluster-body").querySelector(".mesh-canvas");
   assert(meshOk._drawStats.strokes.includes("#00c8ff"), "successful RDMA Last KV must highlight mesh edge in cyan");
+
+  // 9b) Per-link RDMA port health colors healthy links subtly green and down links red.
+  const prevDispEn = displayEnabled;
+  displayEnabled = true;
+  clusterPayload.rdma_links = 2;
+  clusterPayload.rdma_link_specs = [
+    { a: "studio1", a_dev: "rdma_en2", b: "studio2", b_dev: "rdma_en2" },
+    { a: "studio2", a_dev: "rdma_en3", b: "studio4", b_dev: "rdma_en2" },
+  ];
+  groupsOverride.S1.box = "studio1";
+  groupsOverride.S2.box = "studio2";
+  groupsOverride.S4.box = "studio4";
+  displayNodesOverride = [
+    { name: "studio1", state: "live", source: "agent", age: 0, rdma_ports: { rdma_en2: "active" } },
+    { name: "studio2", state: "live", source: "agent", age: 0, rdma_ports: { rdma_en2: "active", rdma_en3: "down" } },
+    { name: "studio4", state: "idle", source: "agent", age: 0, rdma_ports: { rdma_en2: "down" } },
+  ];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const meshHealth = byId.get("overview-cluster-body").querySelector(".mesh-canvas");
+  assert(meshHealth._drawStats.strokes.includes("rgba(0, 210, 125, 0.28)"), "healthy RDMA edge must stroke subtly green, got: " + JSON.stringify(meshHealth._drawStats.strokes));
+  assert(meshHealth._drawStats.strokes.includes("rgba(255, 93, 93, 0.80)"), "down RDMA edge must stroke red, got: " + JSON.stringify(meshHealth._drawStats.strokes));
+  assert(String(meshHealth.title || "").includes("S2↔S4: DOWN"), "mesh canvas tooltip must call out down link, got: " + meshHealth.title);
+  const meshStatsTxt = byId.get("overview-cluster-body").textContent;
+  assert(meshStatsTxt.includes("1/2 RDMA links (1 down)"), "cluster inline stats must show up/total and down count, got: " + meshStatsTxt);
+  displayNodesOverride = null;
+  displayEnabled = prevDispEn;
+  delete clusterPayload.rdma_link_specs;
 
   // 10) Leased/borrowed offline Studio renders amber LEASED card with lessee instead of red DOWN/OFF.
   groupsOverride.S4.state = "down";

@@ -498,6 +498,7 @@ impl DisplayApi for DisplayService {
                     "cpu_cores": v.cpu_cores,
                     "gpu_cores": v.gpu_cores,
                     "latch": v.latch,
+                    "rdma_ports": v.rdma_ports,
                 })
             })
             .collect();
