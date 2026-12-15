@@ -1865,7 +1865,7 @@ h2.panel-title {
 }
 
 .req-sec-head {
-  padding: 8px 16px 7px;
+  padding: 7px 16px;
   font-family: var(--mono);
   font-size: 10px;
   font-weight: 700;
@@ -1873,7 +1873,7 @@ h2.panel-title {
   text-transform: uppercase;
   color: var(--fg-sec);
   background: var(--bg-bar);
-  border-bottom: 1.5px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-strong);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1883,26 +1883,27 @@ h2.panel-title {
   border-top: none;
 }
 
+.req-sec-head.is-live-head {
+  border-bottom-color: rgba(0, 225, 120, 0.42);
+}
+
 .req-sec-head.is-recent-head {
   border-top: 1px solid var(--border-strong);
+  border-bottom-color: rgba(96, 165, 250, 0.36);
 }
 
 .req-sec-title {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding-bottom: 2px;
-  border-bottom: 2px solid var(--border-strong);
 }
 
 .req-sec-head.is-live-head .req-sec-title {
   color: var(--ok);
-  border-bottom-color: var(--ok);
 }
 
 .req-sec-head.is-recent-head .req-sec-title {
   color: var(--fg-sec);
-  border-bottom-color: var(--ctx-reused);
 }
 
 .req-sec-sub {
