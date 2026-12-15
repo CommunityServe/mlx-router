@@ -123,6 +123,7 @@ pub struct UsageTail {
     stream_refused: bool,
     first_token_seen: bool,
     first_token_lost: bool,
+    stream_delta_chunks: u64,
 }
 
 fn non_empty_str(obj: &Map<String, Value>, key: &str) -> bool {
@@ -199,11 +200,46 @@ impl UsageTail {
             stream_refused: false,
             first_token_seen: false,
             first_token_lost: false,
+            stream_delta_chunks: 0,
         }
     }
 
     pub fn has_first_token(&self) -> bool {
         self.first_token_seen && !self.first_token_lost
+    }
+
+    /// Best-effort live generated token count while streaming: prefers explicit
+    /// `usage.output_tokens`/`completion_tokens` when reported mid-stream,
+    /// otherwise falls back to the number of token-carrying SSE delta chunks.
+    pub fn live_generated_tokens(&self) -> u64 {
+        self.stream_output_tokens
+            .filter(|&v| v > 0)
+            .unwrap_or(self.stream_delta_chunks)
+    }
+
+    /// Best-effort live total prompt tokens when reported early in the stream
+    /// (e.g., Anthropic `message_start` usage).
+    pub fn live_prompt_tokens(&self) -> Option<u64> {
+        if self.stream_usage_is_anthropic {
+            if self.stream_input_tokens.is_none()
+                && self.stream_cached_tokens.is_none()
+                && self.stream_cache_creation_tokens.is_none()
+            {
+                return None;
+            }
+            return Some(
+                self.stream_input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(self.stream_cached_tokens.unwrap_or(0))
+                    .saturating_add(self.stream_cache_creation_tokens.unwrap_or(0)),
+            );
+        }
+        self.stream_input_tokens
+    }
+
+    /// Best-effort live cached prompt tokens when reported early in the stream.
+    pub fn live_cached_tokens(&self) -> Option<u64> {
+        self.stream_cached_tokens
     }
 
     pub fn flush_sse_line(&mut self) {
@@ -231,11 +267,16 @@ impl UsageTail {
         if !self.stream_refused && is_memory_refusal(trimmed, true) {
             self.stream_refused = true;
         }
-        // Only JSON-parse SSE lines before the first token is seen (and not lost) or when usage is present.
+        // Only JSON-parse SSE lines that can carry a token delta, model name, or usage.
         let need_token = !self.first_token_seen && !self.first_token_lost;
         let need_model = self.stream_model.is_none() && payload.contains("\"model\"");
         let has_usage = payload.contains("\"usage\"");
-        if !need_token && !need_model && !has_usage {
+        let may_have_delta = payload.contains("\"delta\"")
+            || payload.contains("\"content\"")
+            || payload.contains("\"text\"")
+            || payload.contains("\"reasoning")
+            || payload.contains("\"tool_calls\"");
+        if !need_token && !need_model && !has_usage && !may_have_delta {
             return;
         }
         let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(payload) else {
@@ -263,8 +304,11 @@ impl UsageTail {
                 self.stream_model = Some(m.chars().take(128).collect());
             }
         }
-        if need_token && sse_has_token_delta(&obj) {
-            self.first_token_seen = true;
+        if (need_token || may_have_delta) && sse_has_token_delta(&obj) {
+            self.stream_delta_chunks = self.stream_delta_chunks.saturating_add(1);
+            if need_token {
+                self.first_token_seen = true;
+            }
         }
         if !has_usage {
             return;
@@ -407,6 +451,7 @@ impl UsageTail {
                 stream_refused: self.stream_refused,
                 first_token_seen: self.first_token_seen,
                 first_token_lost: self.first_token_lost,
+                stream_delta_chunks: self.stream_delta_chunks,
             };
             probe.inspect_sse_line(&self.sse_line_buf);
             input = probe.stream_input_tokens;
@@ -728,6 +773,22 @@ pub fn build_buffered_response(
 pub type RelayFinalizeFn =
     Box<dyn FnOnce(RelayOutcome) + Send + 'static>;
 
+/// Live streaming progress snapshot emitted on phase transitions and throttled ticks.
+#[derive(Debug, Clone)]
+pub struct RelayProgress {
+    pub phase: &'static str,
+    pub ttft_ms: Option<f64>,
+    pub generated_tokens: u64,
+    pub decode_tps: Option<f64>,
+    pub bytes_out: u64,
+    pub prompt_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub model: Option<String>,
+}
+
+/// Callback invoked periodically while a streaming relay is active.
+pub type RelayProgressFn = Box<dyn FnMut(RelayProgress) + Send + 'static>;
+
 #[derive(Debug, Clone)]
 pub struct RelayOutcome {
     pub ttfb_ms: Option<f64>,
@@ -807,12 +868,42 @@ pub fn start_streaming_relay(
     router: Arc<Router>,
     backend: BackendSpec,
     upstream_headers: &HeaderMap,
+    upstream_body: Incoming,
+    upstream_conn: Option<tokio::task::JoinHandle<()>>,
+    read_timeout: Duration,
+    t0: f64,
+    status: StatusCode,
+    is_head: bool,
+    on_finish: RelayFinalizeFn,
+) -> http::Response<ProxyBody> {
+    start_streaming_relay_with_progress(
+        router,
+        backend,
+        upstream_headers,
+        upstream_body,
+        upstream_conn,
+        read_timeout,
+        t0,
+        status,
+        is_head,
+        None,
+        on_finish,
+    )
+}
+
+/// Start streaming `upstream_body` with optional live progress updates.
+#[allow(clippy::too_many_arguments)]
+pub fn start_streaming_relay_with_progress(
+    router: Arc<Router>,
+    backend: BackendSpec,
+    upstream_headers: &HeaderMap,
     mut upstream_body: Incoming,
     upstream_conn: Option<tokio::task::JoinHandle<()>>,
     read_timeout: Duration,
     t0: f64,
     status: StatusCode,
     is_head: bool,
+    mut on_progress: Option<RelayProgressFn>,
     on_finish: RelayFinalizeFn,
 ) -> http::Response<ProxyBody> {
     let expected_len = upstream_headers
@@ -883,6 +974,8 @@ pub fn start_streaming_relay(
         let mut bytes_from_upstream: u64 = 0;
         let mut was_cut = false;
         let mut client_gone = false;
+        let mut last_progress_at: f64 = 0.0;
+        let mut last_progress_phase: &str = "";
 
         loop {
             if client_dropped_c.load(Ordering::Acquire) {
@@ -904,12 +997,47 @@ pub fn start_streaming_relay(
                     if let Some(data) = frame.data_ref() {
                         if !data.is_empty() {
                             bytes_from_upstream += data.len() as u64;
+                            let now = router.now();
                             if ttfb_ms.is_none() {
-                                ttfb_ms = Some((router.now() - t0) * 1000.0);
+                                ttfb_ms = Some((now - t0) * 1000.0);
                             }
                             tail.feed(data);
                             if is_stream && ttft_ms.is_none() && tail.has_first_token() {
-                                ttft_ms = Some((router.now() - t0) * 1000.0);
+                                ttft_ms = Some((now - t0) * 1000.0);
+                            }
+                            if let Some(ref mut cb) = on_progress {
+                                let phase = if ttft_ms.is_some() {
+                                    "generating"
+                                } else {
+                                    "prefilling"
+                                };
+                                let should_emit = phase != last_progress_phase
+                                    || (now - last_progress_at) >= 0.25;
+                                if should_emit {
+                                    let gen_toks = tail.live_generated_tokens();
+                                    let decode_tps = if let Some(ttft) = ttft_ms {
+                                        let dec_s = (now - t0) - (ttft / 1000.0);
+                                        if gen_toks >= 2 && dec_s >= 0.1 {
+                                            Some(((gen_toks as f64 / dec_s) * 10.0).round() / 10.0)
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    cb(RelayProgress {
+                                        phase,
+                                        ttft_ms,
+                                        generated_tokens: gen_toks,
+                                        decode_tps,
+                                        bytes_out: bytes_from_upstream,
+                                        prompt_tokens: tail.live_prompt_tokens(),
+                                        cached_tokens: tail.live_cached_tokens(),
+                                        model: tail.response_model(),
+                                    });
+                                    last_progress_at = now;
+                                    last_progress_phase = phase;
+                                }
                             }
                             enum SendOutcome {
                                 Sent,
@@ -1268,5 +1396,28 @@ mod tests {
             b"data: {\"type\":\"response.created\",\"response\":{\"model\":\"gpt-test-1\",\"usage\":{\"input_tokens\":50}}}\n\n",
         );
         assert_eq!(tail.response_model().as_deref(), Some("gpt-test-1"));
+    }
+
+    #[test]
+    fn live_stream_progress_counts_deltas_and_anthropic_prompt_usage() {
+        let mut oai = UsageTail::new(true);
+        oai.feed(b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n");
+        assert!(!oai.has_first_token());
+        assert_eq!(oai.live_generated_tokens(), 0);
+        oai.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n");
+        oai.feed(b"data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n");
+        assert!(oai.has_first_token());
+        assert_eq!(oai.live_generated_tokens(), 2);
+
+        let mut anth = UsageTail::new(true);
+        anth.feed(
+            b"data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-test\",\"usage\":{\"input_tokens\":120,\"cache_read_input_tokens\":900,\"cache_creation_input_tokens\":80}}}\n\n",
+        );
+        assert_eq!(anth.live_prompt_tokens(), Some(1100));
+        assert_eq!(anth.live_cached_tokens(), Some(900));
+        assert_eq!(anth.response_model().as_deref(), Some("claude-test"));
+        anth.feed(b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"A\"}}\n\n");
+        anth.feed(b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":42}}\n\n");
+        assert_eq!(anth.live_generated_tokens(), 42);
     }
 }

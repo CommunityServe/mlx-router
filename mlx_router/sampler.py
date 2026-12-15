@@ -332,6 +332,7 @@ class _BackendState:
             "requests": 0,
         }
         self.sessions: List[Dict[str, Any]] = []
+        self.max_context: Optional[int] = None
         self.last_nm_mem_gb: Optional[float] = None
         self.last_nm_gpu_pct: Optional[float] = None
         self.last_nm_busy: bool = False
@@ -531,6 +532,14 @@ class _BackendState:
         sessions: List[Dict[str, Any]] = []
         raw_top_model = m.get("model")
         live_model = raw_top_model.strip()[:128] if isinstance(raw_top_model, str) and raw_top_model.strip() else None
+        raw_top_ctx = (
+            _num(m.get("max_context"))
+            or _num(m.get("max_context_tokens"))
+            or _num(m.get("context_length"))
+            or _num(g.get("max_context_tokens"))
+        )
+        if raw_top_ctx is not None and raw_top_ctx > 0:
+            self.max_context = int(round(raw_top_ctx))
         if isinstance(raw_sessions, list):
             for s in raw_sessions:
                 if not isinstance(s, dict):
@@ -546,8 +555,67 @@ class _BackendState:
                     "generated_tokens": _int_or_zero(s.get("generated_tokens")),
                     "client": str(s.get("client") or ""),
                 }
+                raw_sid = s.get("id") if s.get("id") is not None else s.get("request_id")
+                if raw_sid is not None and str(raw_sid).strip():
+                    row["id"] = str(raw_sid).strip()[:64]
+                raw_rid = s.get("router_id")
+                if raw_rid is not None and str(raw_rid).strip():
+                    row["router_id"] = str(raw_rid).strip()[:64]
                 if sm is not None:
                     row["model"] = sm
+                s_max_ctx = (
+                    _num(s.get("max_context"))
+                    or _num(s.get("max_context_tokens"))
+                    or _num(s.get("context_window"))
+                )
+                if s_max_ctx is not None and s_max_ctx > 0:
+                    row["max_context"] = int(round(s_max_ctx))
+                    if self.max_context is None:
+                        self.max_context = row["max_context"]
+                s_max_tok = _num(s.get("max_tokens")) or _num(s.get("max_completion_tokens"))
+                if s_max_tok is not None and s_max_tok > 0:
+                    row["max_tokens"] = int(round(s_max_tok))
+                s_elapsed = _num(s.get("elapsed_s"))
+                if s_elapsed is None:
+                    s_elapsed_ms = _num(s.get("elapsed_ms"))
+                    if s_elapsed_ms is not None and s_elapsed_ms >= 0:
+                        s_elapsed = round(s_elapsed_ms / 1000.0, 1)
+                if s_elapsed is not None and s_elapsed >= 0:
+                    row["elapsed_s"] = s_elapsed
+                s_speed = (
+                    _num(s.get("speed_tps"))
+                    if _num(s.get("speed_tps")) is not None
+                    else _num(s.get("decode_tps"))
+                    if _num(s.get("decode_tps")) is not None
+                    else _num(s.get("gen_tps"))
+                    if _num(s.get("gen_tps")) is not None
+                    else _num(s.get("tok_per_s"))
+                )
+                if s_speed is not None and s_speed >= 0:
+                    row["speed_tps"] = round(s_speed, 1)
+                s_mem_b = (
+                    _num(s.get("memory_bytes"))
+                    if _num(s.get("memory_bytes")) is not None
+                    else _num(s.get("kv_bytes"))
+                    if _num(s.get("kv_bytes")) is not None
+                    else _num(s.get("kv_cache_bytes"))
+                )
+                if s_mem_b is not None and s_mem_b >= 0:
+                    row["memory_bytes"] = int(round(s_mem_b))
+                else:
+                    s_mem_mb = (
+                        _num(s.get("memory_mib"))
+                        if _num(s.get("memory_mib")) is not None
+                        else _num(s.get("memory_mb"))
+                        if _num(s.get("memory_mb")) is not None
+                        else _num(s.get("kv_mib"))
+                        if _num(s.get("kv_mib")) is not None
+                        else _num(s.get("kv_mb"))
+                        if _num(s.get("kv_mb")) is not None
+                        else _num(s.get("kv_cache_mb"))
+                    )
+                    if s_mem_mb is not None and s_mem_mb >= 0:
+                        row["memory_bytes"] = int(round(s_mem_mb * 1024.0 * 1024.0))
                 sessions.append(row)
         if live_model is not None:
             self.model = live_model
@@ -598,6 +666,8 @@ class _BackendState:
             out["gpu_cores"] = self.gpu_cores
         if self.model is not None:
             out["model"] = self.model
+        if self.max_context is not None:
+            out["max_context"] = self.max_context
         return out
 
     def to_node_metrics(self, now: float) -> Dict[str, Any]:

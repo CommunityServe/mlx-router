@@ -571,6 +571,49 @@ class TestBackendSamplerSnapshot(unittest.TestCase):
         s1 = sampler.snapshot()["backends"]["S1"]
         self.assertNotIn("model", s1)
 
+    def test_session_optional_telemetry_pass_through(self):
+        b1 = _backend("S1", "127.0.0.1", 11311, "studio1", 256)
+        payload = _payload(
+            start=500.0,
+            running=1,
+            sessions=[
+                {
+                    "id": 1675,
+                    "router_id": "req-xyz",
+                    "model": "DeepSeek-V4.1-Flash",
+                    "phase": "decode",
+                    "context_tokens": 215513,
+                    "cached_tokens": 212167,
+                    "generated_tokens": 2853,
+                    "max_tokens": 256000,
+                    "elapsed_s": 110.0,
+                    "speed_tps": 32.54,
+                    "memory_mib": 484.3,
+                    "client": "claude-cli",
+                },
+                {
+                    "phase": "prefill",
+                    "context_tokens": 4000,
+                    "cached_tokens": 0,
+                    "generated_tokens": 0,
+                },
+            ],
+        )
+        payload["max_context"] = 1000000
+        sampler = BackendSampler([b1], fetcher=lambda _b: payload, clock=lambda: 200.0)
+        sampler.sample_once()
+        s1 = sampler.snapshot()["backends"]["S1"]
+        self.assertEqual(s1["max_context"], 1000000)
+        sess0 = s1["sessions"][0]
+        self.assertEqual(sess0["id"], "1675")
+        self.assertEqual(sess0["router_id"], "req-xyz")
+        self.assertEqual(sess0["max_tokens"], 256000)
+        self.assertEqual(sess0["speed_tps"], 32.5)
+        self.assertEqual(sess0["memory_bytes"], int(round(484.3 * 1024 * 1024)))
+        sess1 = s1["sessions"][1]
+        self.assertNotIn("memory_bytes", sess1)
+        self.assertNotIn("speed_tps", sess1)
+
 
 if __name__ == "__main__":
     unittest.main()

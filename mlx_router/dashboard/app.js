@@ -46,6 +46,10 @@
   let statsHistorySeq = 0;
   let statsPollCounter = 0;
   let statsChartState = null;
+  let genSpeedMode = "aggregate";
+  let genChartState = null;
+  let promptChartState = null;
+  let promptHoverIdx = -1;
   let backendsPollOk = false;
   let statsPollOk = false;
   let telemetryDirty = false;
@@ -260,6 +264,57 @@
     if (seconds == null || !Number.isFinite(seconds)) return "—";
     if (seconds < 10) return seconds.toFixed(1) + "s";
     return fmtDur(seconds);
+  }
+
+  function fmtElapsedActive(seconds) {
+    if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return "—";
+    if (seconds < 10) return seconds.toFixed(2) + " s";
+    if (seconds < 60) return seconds.toFixed(1) + " s";
+    return fmtDur(seconds);
+  }
+
+  function fmtMemBinary(bytes) {
+    if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return "—";
+    if (bytes >= 1073741824) return (bytes / 1073741824).toFixed(2) + " GiB";
+    if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + " MiB";
+    if (bytes >= 1024) return Math.round(bytes / 1024) + " KiB";
+    return Math.round(bytes) + " B";
+  }
+
+  function fmtTokAxis(v) {
+    if (!Number.isFinite(v) || v <= 0) return "0";
+    if (v >= 1e6) return (v / 1e6).toFixed(v % 1e6 === 0 ? 0 : 2).replace(/\.?0+$/, "") + "M";
+    if (v >= 1e3) {
+      const k = v / 1e3;
+      const decimals = k % 1 === 0 ? 0 : (Math.abs((k * 4) - Math.round(k * 4)) < 1e-6 ? 2 : 1);
+      return k.toFixed(decimals).replace(/\.?0+$/, "") + "k";
+    }
+    return Number.isInteger(v) ? String(v) : v.toFixed(1).replace(/\.0$/, "");
+  }
+
+  function fmtContextLimit(n) {
+    if (n == null || !Number.isFinite(n) || n <= 0) return "";
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    if (n >= 1e3) return Math.round(n / 1e3) + "k";
+    return fmtInt(n);
+  }
+
+  function niceAxisMax(rawMax, floor) {
+    const baseFloor = floor || 10;
+    if (!Number.isFinite(rawMax) || rawMax <= 0) return baseFloor;
+    const target = Math.max(baseFloor, rawMax * 1.12);
+    const exp = Math.pow(10, Math.floor(Math.log10(target)));
+    const norm = target / exp;
+    const mult = norm <= 1 ? 1 : norm <= 1.25 ? 1.25 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
+    return mult * exp;
+  }
+
+  function fmtWindowAgoLabel(spanS) {
+    if (!Number.isFinite(spanS) || spanS <= 0) return "-5m";
+    if (spanS < 90) return "-" + Math.max(15, Math.round(spanS)) + "s";
+    if (spanS < 5400) return "-" + Math.round(spanS / 60) + "m";
+    if (spanS < 172800) return "-" + Math.round(spanS / 3600) + "h";
+    return "-" + Math.round(spanS / 86400) + "d";
   }
 
   function fmtBytes(n) {
@@ -2536,6 +2591,760 @@
     renderClusterStrip(d);
     renderOverviewNodes();
     renderTelemetryStrip(false);
+    renderGenSpeedChart();
+    renderPromptSpeedChart();
+    renderActiveRequests();
+  }
+
+  function normalizeActiveStep(phase) {
+    const p = String(phase || "").trim().toLowerCase();
+    if (p === "generating" || p === "decode" || p === "decoding" || p === "streaming") {
+      return { label: "Generating", short: "Gen", cls: "is-gen" };
+    }
+    if (p === "prefilling" || p === "prefill" || p === "prompt") {
+      return { label: "Prefilling", short: "Pre", cls: "is-pre" };
+    }
+    if (p === "queued" || p === "waiting" || p === "hold") {
+      return { label: "Queued", short: "Q", cls: "is-queued" };
+    }
+    return { label: "Routing", short: "Rte", cls: "is-route" };
+  }
+
+  function shortReqId(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "—";
+    if (s.length <= 8) return s;
+    return s.slice(0, 6);
+  }
+
+  function collectActiveRequests(reqData, backendsData) {
+    const inflight = (reqData && Array.isArray(reqData.inflight)) ? reqData.inflight : [];
+    const backends = (backendsPollOk && backendsData && backendsData.backends && typeof backendsData.backends === "object")
+      ? backendsData.backends
+      : {};
+
+    const poolByBackend = new Map();
+    const allPool = [];
+    for (const [bName, b] of Object.entries(backends)) {
+      if (!b || b.ok !== true || !Array.isArray(b.sessions) || !b.sessions.length) continue;
+      const list = [];
+      for (let i = 0; i < b.sessions.length; i += 1) {
+        const s = b.sessions[i];
+        if (!s || typeof s !== "object") continue;
+        const entry = { backendName: bName, backend: b, sess: s, used: false, idx: i };
+        list.push(entry);
+        allPool.push(entry);
+      }
+      if (list.length) poolByBackend.set(bName, list);
+    }
+
+    const matchSession = (r) => {
+      const rid = r && r.id != null ? String(r.id) : "";
+      const grp = r && r.group ? String(r.group) : "";
+      const candidates = grp ? (poolByBackend.get(grp) || []) : allPool;
+      // 1) Exact match by router_id or id
+      if (rid) {
+        for (const c of candidates) {
+          if (c.used) continue;
+          const sRid = c.sess.router_id != null ? String(c.sess.router_id) : "";
+          const sId = c.sess.id != null ? String(c.sess.id) : "";
+          if ((sRid && sRid === rid) || (sId && sId === rid)) {
+            c.used = true;
+            return c;
+          }
+        }
+      }
+      if (!grp || !candidates.length) return null;
+      const rModel = r.model ? String(r.model) : "";
+      const rClients = [r.ua, r.client].filter(Boolean).map(String);
+      // 2) Same backend + matching model or client
+      let best = null;
+      let bestScore = -1;
+      for (const c of candidates) {
+        if (c.used) continue;
+        let score = 0;
+        if (rModel && c.sess.model && String(c.sess.model) === rModel) score += 2;
+        if (c.sess.client && rClients.some((rc) => rc === String(c.sess.client))) score += 1;
+        if (score > bestScore) {
+          bestScore = score;
+          best = c;
+        }
+      }
+      if (best) {
+        best.used = true;
+        return best;
+      }
+      return null;
+    };
+
+    const rows = [];
+    for (const r of inflight) {
+      const matched = matchSession(r);
+      const sess = matched ? matched.sess : null;
+      const b = matched ? matched.backend : (r.group ? backends[r.group] : null);
+      const requestedModel = r.model ? String(r.model) : "";
+      const loadedModel = (sess && sess.model) ? String(sess.model) : (b && b.model ? String(b.model) : "");
+      const displayModel = requestedModel || loadedModel;
+
+      const rPhase = r.phase ? String(r.phase) : "";
+      const sPhase = sess && sess.phase ? String(sess.phase) : "";
+      const effectivePhase = (rPhase === "generating" || !sPhase) ? (rPhase || (r.group ? "prefilling" : "routing")) : sPhase;
+      const step = normalizeActiveStep(effectivePhase);
+
+      let contextTokens = null;
+      let contextApprox = false;
+      if (sess && Number.isFinite(sess.context_tokens) && sess.context_tokens > 0) {
+        contextTokens = sess.context_tokens;
+      } else if (Number.isFinite(r.prompt_tokens) && r.prompt_tokens > 0) {
+        contextTokens = r.prompt_tokens;
+      } else if (Number.isFinite(r.prompt_tokens_est) && r.prompt_tokens_est > 0) {
+        contextTokens = r.prompt_tokens_est;
+        contextApprox = true;
+      }
+
+      let reusedTokens = null;
+      if (sess && Number.isFinite(sess.context_tokens) && sess.context_tokens > 0 && Number.isFinite(sess.cached_tokens)) {
+        reusedTokens = Math.max(0, Math.min(sess.cached_tokens, sess.context_tokens));
+      } else if (Number.isFinite(r.cached_tokens) && r.cached_tokens >= 0) {
+        reusedTokens = contextTokens != null ? Math.min(r.cached_tokens, contextTokens) : r.cached_tokens;
+      }
+
+      const newTokens = (contextTokens != null && reusedTokens != null)
+        ? Math.max(0, contextTokens - reusedTokens)
+        : null;
+
+      const sGen = sess && Number.isFinite(sess.generated_tokens) ? Math.max(0, sess.generated_tokens) : 0;
+      const rGen = Number.isFinite(r.generated_tokens) ? Math.max(0, r.generated_tokens) : 0;
+      const generatedTokens = sGen > 0 ? sGen : rGen;
+
+      const maxContext = (sess && Number.isFinite(sess.max_context) && sess.max_context > 0)
+        ? sess.max_context
+        : (b && Number.isFinite(b.max_context) && b.max_context > 0 ? b.max_context : null);
+      const maxTokens = (sess && Number.isFinite(sess.max_tokens) && sess.max_tokens > 0)
+        ? sess.max_tokens
+        : (Number.isFinite(r.max_tokens) && r.max_tokens > 0 ? r.max_tokens : null);
+
+      const elapsedS = Number.isFinite(r.age_s)
+        ? Math.max(0, r.age_s)
+        : (sess && Number.isFinite(sess.elapsed_s) ? Math.max(0, sess.elapsed_s) : null);
+
+      let speedTps = null;
+      if (sess && Number.isFinite(sess.speed_tps) && sess.speed_tps > 0) {
+        speedTps = sess.speed_tps;
+      } else if (Number.isFinite(r.decode_tps) && r.decode_tps > 0) {
+        speedTps = r.decode_tps;
+      } else if (generatedTokens >= 2 && elapsedS != null && Number.isFinite(r.ttft_ms)) {
+        const decS = elapsedS - (r.ttft_ms / 1000);
+        if (decS >= 0.1) speedTps = Math.round((generatedTokens / decS) * 10) / 10;
+      }
+
+      const memoryBytes = (sess && Number.isFinite(sess.memory_bytes) && sess.memory_bytes > 0)
+        ? sess.memory_bytes
+        : null;
+
+      rows.push({
+        id: (sess && sess.id) ? String(sess.id) : shortReqId(r.id),
+        fullId: r.id != null ? String(r.id) : (sess && sess.id ? String(sess.id) : ""),
+        node: r.group || (matched ? matched.backendName : "…"),
+        requestedModel,
+        loadedModel,
+        displayModel,
+        step,
+        contextTokens,
+        contextApprox,
+        reusedTokens,
+        newTokens,
+        generatedTokens,
+        maxContext,
+        maxTokens,
+        elapsedS,
+        speedTps,
+        memoryBytes,
+        client: [r.ua, r.client, sess && sess.client].filter(Boolean)[0] || "client",
+        key: r.key || null,
+        bytesIn: Number.isFinite(r.bytes_in) ? r.bytes_in : 0,
+        method: r.method || "POST",
+        path: r.path || "",
+        tsStart: r.ts_start,
+        promptTail: r.prompt_tail || null,
+        isDirect: false,
+      });
+    }
+
+    // Include any unmatched backend sessions (direct-to-mlx-serve live requests)
+    for (const c of allPool) {
+      if (c.used) continue;
+      const s = c.sess;
+      const b = c.backend;
+      const loadedModel = (s.model ? String(s.model) : "") || (b && b.model ? String(b.model) : "");
+      const ctx = Number.isFinite(s.context_tokens) && s.context_tokens > 0 ? s.context_tokens : null;
+      const reused = (ctx != null && Number.isFinite(s.cached_tokens)) ? Math.max(0, Math.min(s.cached_tokens, ctx)) : null;
+      const newTok = (ctx != null && reused != null) ? Math.max(0, ctx - reused) : null;
+      const gen = Number.isFinite(s.generated_tokens) && s.generated_tokens > 0 ? s.generated_tokens : 0;
+      rows.push({
+        id: s.id ? String(s.id) : ("s" + (c.idx + 1)),
+        fullId: s.id ? String(s.id) : (c.backendName + ":session-" + (c.idx + 1)),
+        node: c.backendName,
+        requestedModel: "",
+        loadedModel,
+        displayModel: loadedModel,
+        step: normalizeActiveStep(s.phase || "generating"),
+        contextTokens: ctx,
+        contextApprox: false,
+        reusedTokens: reused,
+        newTokens: newTok,
+        generatedTokens: gen,
+        maxContext: (Number.isFinite(s.max_context) && s.max_context > 0) ? s.max_context : (b && Number.isFinite(b.max_context) && b.max_context > 0 ? b.max_context : null),
+        maxTokens: Number.isFinite(s.max_tokens) && s.max_tokens > 0 ? s.max_tokens : null,
+        elapsedS: Number.isFinite(s.elapsed_s) && s.elapsed_s >= 0 ? s.elapsed_s : null,
+        speedTps: Number.isFinite(s.speed_tps) && s.speed_tps > 0 ? s.speed_tps : null,
+        memoryBytes: Number.isFinite(s.memory_bytes) && s.memory_bytes > 0 ? s.memory_bytes : null,
+        client: s.client || "direct",
+        key: null,
+        bytesIn: 0,
+        method: "POST",
+        path: "",
+        tsStart: null,
+        promptTail: null,
+        isDirect: true,
+      });
+    }
+
+    return rows;
+  }
+
+  function buildActiveContextBar(item, barClass, segPrefix) {
+    const segs = [];
+    const ctx = item.contextTokens || 0;
+    const gen = item.generatedTokens || 0;
+    const hasTokens = ctx > 0 || gen > 0;
+    if (!hasTokens) {
+      const pulseW = item.step.cls === "is-queued" ? 18 : 28;
+      return el("div", { className: barClass, title: item.step.label }, [
+        el("div", { className: "tb-live", style: "width:" + pulseW + "%" }),
+      ]);
+    }
+    const denom = item.maxContext ? Math.max(item.maxContext, ctx + gen) : Math.max(1, ctx + gen);
+    if (item.reusedTokens != null && item.newTokens != null) {
+      const wReused = (item.reusedTokens / denom) * 100;
+      const wNew = (item.newTokens / denom) * 100;
+      const wGen = (gen / denom) * 100;
+      if (item.reusedTokens > 0) segs.push(el("div", { className: segPrefix + "reused", style: "width:" + wReused.toFixed(2) + "%" }));
+      if (item.newTokens > 0) segs.push(el("div", { className: segPrefix + "new", style: "width:" + wNew.toFixed(2) + "%" }));
+      if (gen > 0) segs.push(el("div", { className: segPrefix + "gen", style: "width:" + wGen.toFixed(2) + "%" }));
+    } else {
+      const wCtx = (ctx / denom) * 100;
+      const wGen = (gen / denom) * 100;
+      if (ctx > 0) segs.push(el("div", { className: segPrefix + "new", style: "width:" + wCtx.toFixed(2) + "%" }));
+      if (gen > 0) segs.push(el("div", { className: segPrefix + "gen", style: "width:" + wGen.toFixed(2) + "%" }));
+    }
+    const barTitle = [
+      item.reusedTokens != null ? "reused " + fmtInt(item.reusedTokens) : null,
+      item.newTokens != null ? "new " + fmtInt(item.newTokens) : (ctx > 0 ? (item.contextApprox ? "~" : "") + fmtInt(ctx) + " prompt" : null),
+      gen > 0 ? "generated " + fmtInt(gen) : null,
+      item.maxContext ? "max " + fmtContextLimit(item.maxContext) : null,
+    ].filter(Boolean).join(" · ");
+    return el("div", { className: barClass, title: barTitle }, segs);
+  }
+
+  function renderActiveRequests() {
+    const tbl = document.getElementById("req-active-table");
+    const pill = document.getElementById("req-active-pill");
+    const served = document.getElementById("req-active-served");
+    if (!tbl) return;
+
+    const active = collectActiveRequests(lastRequests, lastBackends);
+    if (pill) {
+      pill.textContent = active.length + " running";
+      pill.classList.toggle("is-idle", active.length === 0);
+    }
+    if (served) {
+      const routed = lastStats && lastStats.total && Number.isFinite(lastStats.total.routed)
+        ? lastStats.total.routed
+        : null;
+      served.textContent = routed != null ? fmtInt(routed) + " served" : "";
+    }
+
+    const showMemory = active.some((item) => item.memoryBytes != null);
+    const headers = ["ID", "Node", "Model", "Step", "Context", "Reused", "Generated", "Elapsed", "Speed"];
+    if (showMemory) headers.push("Memory");
+
+    const trs = active.map((item) => {
+      const modelTitle = item.requestedModel && item.loadedModel && item.requestedModel !== item.loadedModel
+        ? (item.requestedModel + " (Loaded: " + item.loadedModel + ")")
+        : (item.displayModel || "");
+      const ctxNumStr = item.contextTokens != null
+        ? ((item.contextApprox ? "~" : "") + fmtInt(item.contextTokens))
+        : (item.bytesIn > 0 ? fmtBytes(item.bytesIn) : "—");
+      const ctxNums = el("span", { className: "ar-ctx-nums" }, [
+        ctxNumStr,
+        item.maxContext ? el("span", { className: "ar-denom", textContent: " / " + fmtContextLimit(item.maxContext) }) : null,
+      ]);
+      const ctxCell = el("div", { className: "ar-ctx-cell" }, [
+        ctxNums,
+        buildActiveContextBar(item, "ar-ctx-bar", "ar-seg-"),
+      ]);
+
+      const reusedPct = (item.reusedTokens != null && item.contextTokens > 0)
+        ? Math.round((item.reusedTokens / item.contextTokens) * 100)
+        : null;
+      const reusedTxt = item.reusedTokens != null ? fmtInt(item.reusedTokens) : "—";
+      const reusedTitle = reusedPct != null ? (reusedTxt + " cached (" + reusedPct + "%)") : "";
+
+      const genCell = el("span", null, [
+        item.generatedTokens > 0 || item.step.cls === "is-gen" ? fmtInt(item.generatedTokens) : "—",
+        item.maxTokens ? el("span", { className: "ar-denom", textContent: " / " + fmtInt(item.maxTokens) }) : null,
+      ]);
+
+      const speedTxt = item.speedTps != null ? (item.speedTps.toFixed(1) + " tok/s") : "—";
+      const cells = [
+        el("td", null, el("span", { className: "ar-id-pill", title: item.fullId, textContent: item.id })),
+        el("td", null, el("span", { className: "ar-node-wrap" }, [
+          el("span", { className: "trace-node", textContent: item.node }),
+          item.isDirect ? el("span", { className: "ar-direct-tag", textContent: "direct" }) : null,
+        ])),
+        el("td", { className: "ar-model-cell" + (item.displayModel ? "" : " is-empty"), title: modelTitle, textContent: item.displayModel || "—" }),
+        el("td", null, el("span", { className: "ar-step-pill " + item.step.cls, textContent: item.step.label })),
+        el("td", null, ctxCell),
+        el("td", { title: reusedTitle, textContent: reusedTxt }),
+        el("td", null, genCell),
+        el("td", { textContent: fmtElapsedActive(item.elapsedS) }),
+        el("td", { className: "ar-speed" + (item.speedTps != null ? "" : " is-empty"), textContent: speedTxt }),
+      ];
+      if (showMemory) {
+        cells.push(el("td", { className: "ar-mem", textContent: fmtMemBinary(item.memoryBytes) }));
+      }
+      return el("tr", { className: "ar-row" }, cells);
+    });
+
+    buildTable(tbl, headers, trs, "Idle — no active requests", headers.length);
+  }
+
+  function collectFormedFollowersSet() {
+    const set = new Set();
+    const clusterObj = lastStats && lastStats.cluster;
+    const formedList = (clusterObj && clusterObj.switcher && Array.isArray(clusterObj.switcher.formed))
+      ? clusterObj.switcher.formed
+      : [];
+    for (const fg of formedList) {
+      if (!fg || !Array.isArray(fg.members)) continue;
+      for (const m of fg.members) {
+        if (m && m !== fg.leader) set.add(String(m));
+      }
+    }
+    return set;
+  }
+
+  function renderGenSpeedChart() {
+    const canvas = document.getElementById("overview-gen-canvas");
+    const pill = document.getElementById("overview-gen-pill");
+    const sub = document.getElementById("overview-gen-sub");
+    const axis = document.getElementById("overview-gen-axis");
+    const legend = document.getElementById("overview-gen-legend");
+    const modeWrap = document.getElementById("overview-gen-mode");
+    const modeBtns = (modeWrap && modeWrap.querySelectorAll(".seg-btn[data-gen-mode]").length)
+      ? modeWrap.querySelectorAll(".seg-btn[data-gen-mode]")
+      : document.querySelectorAll(".seg-btn[data-gen-mode]");
+    for (const btn of modeBtns) {
+      btn.classList.toggle("is-active", btn.dataset.genMode === genSpeedMode);
+    }
+
+    const backends = (lastBackends && lastBackends.backends) || {};
+    const followers = collectFormedFollowersSet();
+    const bNames = Object.keys(backends).sort().filter((n) => {
+      const b = backends[n];
+      const dn = findDisplayNode(n, b && b.box);
+      return !(followers.has(n) || (dn && dn.tp != null));
+    });
+
+    const NODE_COLORS = ["#f59e78", "#60a5fa", "#00e178", "#c77dff", "#ffbe28", "#38bdf8"];
+    const nowTs = (lastBackends && Number.isFinite(lastBackends.now))
+      ? lastBackends.now
+      : (Date.now() / 1000);
+    const windowS = 300;
+    const tEnd = nowTs;
+    const tStart = tEnd - windowS;
+
+    // Collect per-node timestamped series inside the trailing 5m window
+    const perNode = [];
+    let liveTotal = 0;
+    let liveAny = false;
+    let minSampleTs = tEnd;
+    for (let idx = 0; idx < bNames.length; idx += 1) {
+      const name = bNames[idx];
+      const b = backends[name] || {};
+      const l = b.latest || {};
+      const liveDec = (backendsPollOk && b.ok === true && Number.isFinite(l.decode_tps)) ? l.decode_tps : null;
+      if (liveDec != null) {
+        liveTotal += liveDec;
+        liveAny = true;
+      }
+      const s = b.series || {};
+      const tsArr = Array.isArray(s.t) ? s.t : [];
+      const decArr = Array.isArray(s.decode_tps) ? s.decode_tps : [];
+      const pts = [];
+      const len = Math.min(tsArr.length, decArr.length);
+      for (let i = 0; i < len; i += 1) {
+        const ts = tsArr[i];
+        const v = decArr[i];
+        if (!Number.isFinite(ts) || ts < tStart - 15) continue;
+        if (ts < minSampleTs) minSampleTs = ts;
+        pts.push({ t: ts, v: (v != null && Number.isFinite(v) && v >= 0) ? v : null });
+      }
+      perNode.push({
+        name,
+        color: NODE_COLORS[idx % NODE_COLORS.length],
+        liveDec,
+        pts,
+      });
+    }
+
+    // Build aggregate time buckets from backend series (or fallback to clusterHist.dec)
+    const bucketMap = new Map();
+    for (const node of perNode) {
+      for (const p of node.pts) {
+        if (p.t < tStart) continue;
+        const bk = Math.round(p.t / 3) * 3;
+        let entry = bucketMap.get(bk);
+        if (!entry) {
+          entry = { t: bk, sum: 0, count: 0, byNode: {} };
+          bucketMap.set(bk, entry);
+        }
+        if (p.v != null) {
+          entry.sum += p.v;
+          entry.count += 1;
+          entry.byNode[node.name] = p.v;
+        }
+      }
+    }
+    let aggPts = Array.from(bucketMap.values())
+      .filter((e) => e.count > 0)
+      .sort((a, b) => a.t - b.t)
+      .map((e) => ({ t: e.t, v: Math.round(e.sum * 10) / 10, byNode: e.byNode }));
+
+    if (!aggPts.length && clusterHist.dec.length) {
+      const step = POLL_MS / 1000;
+      const n = clusterHist.dec.length;
+      aggPts = [];
+      for (let i = 0; i < n; i += 1) {
+        const v = clusterHist.dec[i];
+        if (v != null && Number.isFinite(v)) {
+          aggPts.push({ t: tEnd - (n - 1 - i) * step, v, byNode: {} });
+        }
+      }
+    }
+
+    const isLive = liveAny && liveTotal > 0.1;
+    if (pill) {
+      pill.textContent = liveAny ? (liveTotal.toFixed(1) + " tok/s") : "—";
+      pill.classList.toggle("is-live", isLive);
+    }
+    if (sub) {
+      sub.textContent = isLive
+        ? (genSpeedMode === "node" ? "per node" : "while generating")
+        : "idle";
+    }
+    if (legend) {
+      if (genSpeedMode === "node" && perNode.length) {
+        legend.hidden = false;
+        const items = perNode.map((n) => el("span", { className: "hist-lg-item" }, [
+          el("i", { className: "lg-sq", style: "background:" + n.color }),
+          n.name + (n.liveDec != null ? " " + n.liveDec.toFixed(0) : ""),
+        ]));
+        legend.replaceChildren(...items);
+      } else {
+        legend.hidden = true;
+      }
+    }
+
+    const spanS = Math.max(60, Math.min(windowS, Math.max(windowS, tEnd - minSampleTs)));
+    const plotStart = tEnd - spanS;
+    if (axis) {
+      axis.replaceChildren(
+        el("span", { textContent: fmtWindowAgoLabel(spanS) }),
+        el("span", { textContent: "now" })
+      );
+    }
+
+    if (!canvas || activeTab !== "overview") return;
+    const view = setupCanvas(canvas, 0, 146);
+    if (!view) return;
+    const { ctx, width, height } = view;
+    ctx.clearRect(0, 0, width, height);
+
+    const padL = 42;
+    const padR = 10;
+    const padT = 10;
+    const padB = 10;
+    if (axis) {
+      axis.setAttribute("style", "padding-left:" + padL + "px;padding-right:" + padR + "px");
+    }
+    const plotW = Math.max(10, width - padL - padR);
+    const plotH = Math.max(10, height - padT - padB);
+
+    let rawMax = 0;
+    if (genSpeedMode === "node") {
+      for (const n of perNode) {
+        for (const p of n.pts) {
+          if (p.t >= plotStart && p.v != null && p.v > rawMax) rawMax = p.v;
+        }
+      }
+    } else {
+      for (const p of aggPts) {
+        if (p.t >= plotStart && p.v > rawMax) rawMax = p.v;
+      }
+    }
+    const yMax = niceAxisMax(rawMax, 40);
+
+    // Gridlines + Y-axis labels
+    ctx.strokeStyle = "#1d221f";
+    ctx.lineWidth = 1;
+    ctx.font = "9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#8b958f";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    for (let g = 0; g <= 4; g += 1) {
+      const gy = Math.round(padT + (plotH / 4) * g) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(padL, gy);
+      ctx.lineTo(padL + plotW, gy);
+      ctx.stroke();
+      const labelVal = yMax * (1 - g / 4);
+      ctx.fillText(fmtTokAxis(labelVal), padL - 6, gy);
+    }
+
+    const toX = (t) => padL + Math.max(0, Math.min(1, (t - plotStart) / spanS)) * plotW;
+    const toY = (v) => padT + plotH - Math.max(0, Math.min(1, v / yMax)) * plotH;
+
+    if (genSpeedMode === "node") {
+      for (const n of perNode) {
+        const pts = n.pts.filter((p) => p.t >= plotStart && p.v != null);
+        if (!pts.length) continue;
+        ctx.strokeStyle = n.color;
+        ctx.fillStyle = n.color;
+        ctx.lineWidth = 1.6;
+        if (pts.length === 1) {
+          ctx.beginPath();
+          ctx.arc(toX(pts[0].t), toY(pts[0].v), 2.5, 0, Math.PI * 2);
+          ctx.fill();
+        } else {
+          ctx.beginPath();
+          for (let i = 0; i < pts.length; i += 1) {
+            const px = toX(pts[i].t);
+            const py = toY(pts[i].v);
+            if (i === 0) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          ctx.stroke();
+        }
+      }
+    } else {
+      const pts = aggPts.filter((p) => p.t >= plotStart);
+      if (pts.length === 1) {
+        ctx.fillStyle = "#f59e78";
+        ctx.beginPath();
+        ctx.arc(toX(pts[0].t), toY(pts[0].v), 3, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (pts.length > 1) {
+        // Area fill
+        ctx.beginPath();
+        ctx.moveTo(toX(pts[0].t), padT + plotH);
+        for (let i = 0; i < pts.length; i += 1) {
+          ctx.lineTo(toX(pts[i].t), toY(pts[i].v));
+        }
+        ctx.lineTo(toX(pts[pts.length - 1].t), padT + plotH);
+        if (typeof ctx.closePath === "function") ctx.closePath();
+        if (typeof ctx.createLinearGradient === "function") {
+          const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+          grad.addColorStop(0, "rgba(245, 158, 120, 0.24)");
+          grad.addColorStop(1, "rgba(245, 158, 120, 0.01)");
+          ctx.fillStyle = grad;
+        } else {
+          ctx.fillStyle = "rgba(245, 158, 120, 0.14)";
+        }
+        ctx.fill();
+
+        // Stroke curve
+        ctx.strokeStyle = "#f59e78";
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        for (let i = 0; i < pts.length; i += 1) {
+          const px = toX(pts[i].t);
+          const py = toY(pts[i].v);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+    }
+
+    genChartState = {
+      mode: genSpeedMode,
+      padL,
+      plotW,
+      plotStart,
+      spanS,
+      aggPts: aggPts.filter((p) => p.t >= plotStart),
+      perNode,
+    };
+  }
+
+  function renderPromptSpeedChart() {
+    const canvas = document.getElementById("overview-pre-canvas");
+    const pill = document.getElementById("overview-pre-pill");
+    const sub = document.getElementById("overview-pre-sub");
+    const axis = document.getElementById("overview-pre-axis");
+
+    const recent = (lastRequests && Array.isArray(lastRequests.recent)) ? lastRequests.recent : [];
+    const allPts = [];
+    for (const r of recent) {
+      const sp = computeRequestSpeeds(r);
+      const ts = r.ts_end || r.ts_start;
+      if (sp.prefillTps != null && Number.isFinite(sp.prefillTps) && sp.prefillTps > 0 && Number.isFinite(ts)) {
+        allPts.push({
+          t: ts,
+          tps: sp.prefillTps,
+          uncached: sp.uncached || 0,
+          ttftMs: sp.ttftMs,
+          node: r.group || "—",
+          model: r.model || "",
+        });
+      }
+    }
+    allPts.sort((a, b) => a.t - b.t);
+
+    const nowTs = (lastRequests && Number.isFinite(lastRequests.now))
+      ? lastRequests.now
+      : (allPts.length ? Math.max(Date.now() / 1000, allPts[allPts.length - 1].t) : (Date.now() / 1000));
+
+    // Pick tightest trailing window that contains points (5m -> 15m -> 1h -> actual span)
+    const candidateSpans = [300, 900, 3600, 21600, 86400];
+    let spanS = 300;
+    let pts = [];
+    if (allPts.length) {
+      for (const s of candidateSpans) {
+        const filtered = allPts.filter((p) => p.t >= nowTs - s);
+        if (filtered.length > 0) {
+          spanS = s;
+          pts = filtered;
+          break;
+        }
+      }
+      if (!pts.length) {
+        pts = allPts;
+        spanS = Math.max(300, nowTs - allPts[0].t);
+      }
+    }
+    const plotStart = nowTs - spanS;
+
+    // Token-weighted average prompt speed over plotted points
+    let avgTps = null;
+    if (pts.length) {
+      let tokSum = 0;
+      let secSum = 0;
+      for (const p of pts) {
+        if (p.uncached > 0 && p.ttftMs > 0) {
+          tokSum += p.uncached;
+          secSum += p.ttftMs / 1000;
+        }
+      }
+      avgTps = secSum > 0
+        ? (tokSum / secSum)
+        : (pts.reduce((a, p) => a + p.tps, 0) / pts.length);
+    }
+
+    if (pill) {
+      pill.textContent = avgTps != null ? (fmtInt(Math.round(avgTps)) + " tok/s") : "—";
+      pill.classList.toggle("is-live", avgTps != null);
+    }
+    if (sub) {
+      sub.textContent = pts.length
+        ? (pts.length + " req" + (pts.length === 1 ? "" : "s") + " · one point per finished request")
+        : "one point per finished request";
+    }
+    if (axis) {
+      axis.replaceChildren(
+        el("span", { textContent: fmtWindowAgoLabel(spanS) }),
+        el("span", { textContent: "now" })
+      );
+    }
+
+    if (!canvas || activeTab !== "overview") return;
+    const view = setupCanvas(canvas, 0, 146);
+    if (!view) return;
+    const { ctx, width, height } = view;
+    ctx.clearRect(0, 0, width, height);
+
+    const padL = 42;
+    const padR = 10;
+    const padT = 10;
+    const padB = 10;
+    if (axis) {
+      axis.setAttribute("style", "padding-left:" + padL + "px;padding-right:" + padR + "px");
+    }
+    const plotW = Math.max(10, width - padL - padR);
+    const plotH = Math.max(10, height - padT - padB);
+
+    let rawMax = 0;
+    for (const p of pts) {
+      if (p.tps > rawMax) rawMax = p.tps;
+    }
+    const yMax = niceAxisMax(rawMax, 1000);
+
+    // Gridlines + Y-axis labels
+    ctx.strokeStyle = "#1d221f";
+    ctx.lineWidth = 1;
+    ctx.font = "9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#8b958f";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+    for (let g = 0; g <= 4; g += 1) {
+      const gy = Math.round(padT + (plotH / 4) * g) + 0.5;
+      ctx.beginPath();
+      ctx.moveTo(padL, gy);
+      ctx.lineTo(padL + plotW, gy);
+      ctx.stroke();
+      const labelVal = yMax * (1 - g / 4);
+      ctx.fillText(fmtTokAxis(labelVal), padL - 6, gy);
+    }
+
+    const baseY = padT + plotH;
+    const screenPts = [];
+    for (let i = 0; i < pts.length; i += 1) {
+      const p = pts[i];
+      const x = padL + Math.max(0, Math.min(1, (p.t - plotStart) / spanS)) * plotW;
+      const y = padT + plotH - Math.max(0, Math.min(1, p.tps / yMax)) * plotH;
+      const isHover = i === promptHoverIdx;
+      const radius = isHover ? 4.8 : 3.6;
+
+      // Stem
+      ctx.strokeStyle = isHover ? "#93c5fd" : "rgba(96, 165, 250, 0.55)";
+      ctx.lineWidth = isHover ? 2 : 1.5;
+      ctx.beginPath();
+      ctx.moveTo(x, baseY);
+      ctx.lineTo(x, Math.min(baseY, y + radius));
+      ctx.stroke();
+
+      // Hollow circle marker
+      ctx.fillStyle = "#070908";
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = isHover ? "#bfdbfe" : "#60a5fa";
+      ctx.lineWidth = isHover ? 2.2 : 1.7;
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.stroke();
+
+      screenPts.push({ x, y, pt: p });
+    }
+
+    promptChartState = {
+      padL,
+      plotW,
+      screenPts,
+    };
   }
 
   function renderOverviewRequests(d) {
@@ -2640,33 +3449,41 @@
 
     const rows = [];
 
-    // Show every actively streaming row (no 4-row cap) with its 1-line prompt snippet
-    for (const r of inflight) {
-      const pathStr = String(r.path || "");
+    // Show every actively streaming row (no 4-row cap) with fused live context/speed & 1-line prompt snippet
+    const activeLive = collectActiveRequests(d, lastBackends).filter((item) => !item.isDirect);
+    for (const item of activeLive) {
+      const pathStr = String(item.path || "");
       const isAnth = pathStr.indexOf("messages") !== -1;
-      const modelStr = r.model ? String(r.model) : "";
-      const client = [r.ua, r.client].filter(Boolean)[0] || "client";
-      const pct = Math.min(92, 18 + Math.round((r.age_s || 0) * 8));
-      const sizeTxt = Number.isFinite(r.bytes_in) && r.bytes_in > 0 ? fmtBytes(r.bytes_in) : "";
+      const modelStr = item.requestedModel || item.displayModel || "";
+      const tokSummary = item.contextTokens != null
+        ? ((item.contextApprox ? "~" : "") + fmtTokCompact(item.contextTokens) + (item.generatedTokens > 0 ? " → " + fmtTokCompact(item.generatedTokens) : ""))
+        : (item.bytesIn > 0 ? fmtBytes(item.bytesIn) : "");
+      const speedTxt = item.speedTps != null
+        ? (fmtRateCompact(item.speedTps) + " t/s")
+        : item.step.short;
+      const speedCls = item.speedTps != null
+        ? "trace-speed is-warm"
+        : ("trace-step " + item.step.cls);
+      const latTxt = item.elapsedS != null ? ("◐ " + fmtElapsedActive(item.elapsedS)) : "";
       rows.push(
         el("div", { className: "trace-row is-live" }, [
           el("div", { className: "trace-line" }, [
-            el("span", { className: "trace-time", title: fmtTime(r.ts_start), textContent: fmtClock(r.ts_start) }),
-            el("span", { className: "trace-node", textContent: r.group || "…" }),
-            el("span", { className: "trace-proto", title: (r.method || "POST") + " " + pathStr, textContent: isAnth ? "A" : "◎" }),
+            el("span", { className: "trace-time", title: fmtTime(item.tsStart), textContent: fmtClock(item.tsStart) }),
+            el("span", { className: "trace-node", textContent: item.node || "…" }),
+            el("span", { className: "trace-proto", title: (item.method || "POST") + " " + pathStr, textContent: isAnth ? "A" : "◎" }),
             el("span", {
               className: "trace-model" + (modelStr ? "" : " is-empty"),
-              title: modelStr ? ("Model: " + modelStr) : "",
+              title: modelStr ? ("Model: " + modelStr + (item.loadedModel && item.loadedModel !== modelStr ? " · Loaded: " + item.loadedModel : "")) : "",
               textContent: modelStr || "—",
             }),
-            el("span", { className: "trace-client", title: client, textContent: client }),
-            sessionChip(r.key),
-            el("div", { className: "trace-bar" }, el("div", { className: "tb-live", style: "width:" + pct + "%" })),
-            el("span", { className: "trace-toks", textContent: sizeTxt }),
-            el("span", { className: "trace-speed", style: "color:var(--led-decode)", textContent: "◐ " + fmtDur(r.age_s) }),
-            el("span", { className: "trace-lat", textContent: "" }),
+            el("span", { className: "trace-client", title: item.client, textContent: item.client }),
+            sessionChip(item.key),
+            buildActiveContextBar(item, "trace-bar", "tb-"),
+            el("span", { className: "trace-toks", textContent: tokSummary }),
+            el("span", { className: speedCls, title: item.step.label + (item.speedTps != null ? " · " + item.speedTps.toFixed(1) + " tok/s" : ""), textContent: speedTxt }),
+            el("span", { className: "trace-lat", textContent: latTxt }),
           ]),
-          r.prompt_tail ? el("div", { className: "trace-tail", textContent: String(r.prompt_tail).replace(/\s+/g, " ").trim() }) : null,
+          item.promptTail ? el("div", { className: "trace-tail", textContent: String(item.promptTail).replace(/\s+/g, " ").trim() }) : null,
         ])
       );
     }
@@ -3028,6 +3845,9 @@
 
     renderOverviewNodes();
     renderTelemetryStrip(false);
+    renderGenSpeedChart();
+    renderActiveRequests();
+    if (lastRequests) renderOverviewRequests(lastRequests);
   }
 
   function drawBackendCharts(name, series, cSpeed, cQueue, cGpu, cMem) {
@@ -3233,7 +4053,9 @@
       directWrap.replaceChildren(...blocks);
     }
 
+    renderActiveRequests();
     renderOverviewRequests(d);
+    renderPromptSpeedChart();
     renderOverviewNodes();
     restoreOpenTails();
   }
@@ -4521,6 +5343,8 @@
       }
       renderTelemetryStrip(false);
       renderOverviewNodes();
+      renderGenSpeedChart();
+      renderPromptSpeedChart();
     }
     if (activeTab === "backends" && lastBackends) {
       const backends = lastBackends.backends || {};
@@ -4807,6 +5631,112 @@
       });
       statsCanvas.addEventListener("mouseleave", () => {
         statsHover.hidden = true;
+      });
+    }
+
+    const genModeWrap = document.getElementById("overview-gen-mode");
+    if (genModeWrap) {
+      genModeWrap.addEventListener("click", (ev) => {
+        const btn = ev.target && typeof ev.target.closest === "function"
+          ? ev.target.closest(".seg-btn[data-gen-mode]")
+          : null;
+        if (!btn) return;
+        const nextMode = btn.dataset.genMode;
+        if (nextMode === "aggregate" || nextMode === "node") {
+          genSpeedMode = nextMode;
+          renderGenSpeedChart();
+        }
+      });
+    }
+
+    const genCanvas = document.getElementById("overview-gen-canvas");
+    const genHover = document.getElementById("overview-gen-hover");
+    if (genCanvas && genHover) {
+      genCanvas.addEventListener("mousemove", (ev) => {
+        if (!genChartState || !genChartState.aggPts.length) {
+          genHover.hidden = true;
+          return;
+        }
+        const rect = genCanvas.getBoundingClientRect();
+        const x = ev.clientX - rect.left;
+        if (x < genChartState.padL || x > genChartState.padL + genChartState.plotW) {
+          genHover.hidden = true;
+          return;
+        }
+        const targetT = genChartState.plotStart + ((x - genChartState.padL) / genChartState.plotW) * genChartState.spanS;
+        let best = null;
+        let bestDist = Infinity;
+        for (const p of genChartState.aggPts) {
+          const d = Math.abs(p.t - targetT);
+          if (d < bestDist) {
+            bestDist = d;
+            best = p;
+          }
+        }
+        if (!best) {
+          genHover.hidden = true;
+          return;
+        }
+        const parts = [fmtClock(best.t), best.v.toFixed(1) + " tok/s"];
+        if (genChartState.mode === "node" && best.byNode) {
+          const nb = Object.entries(best.byNode)
+            .sort((a, b) => a[0].localeCompare(b[0]))
+            .map(([k, v]) => k + " " + v.toFixed(1));
+          if (nb.length) parts.push(nb.join(" · "));
+        }
+        genHover.textContent = parts.join(" · ");
+        genHover.hidden = false;
+      });
+      genCanvas.addEventListener("mouseleave", () => {
+        genHover.hidden = true;
+      });
+    }
+
+    const preCanvas = document.getElementById("overview-pre-canvas");
+    const preHover = document.getElementById("overview-pre-hover");
+    if (preCanvas && preHover) {
+      preCanvas.addEventListener("mousemove", (ev) => {
+        if (!promptChartState || !promptChartState.screenPts.length) {
+          preHover.hidden = true;
+          return;
+        }
+        const rect = preCanvas.getBoundingClientRect();
+        const x = ev.clientX - rect.left;
+        let bestIdx = -1;
+        let bestDist = 18;
+        for (let i = 0; i < promptChartState.screenPts.length; i += 1) {
+          const d = Math.abs(promptChartState.screenPts[i].x - x);
+          if (d < bestDist) {
+            bestDist = d;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx !== promptHoverIdx) {
+          promptHoverIdx = bestIdx;
+          renderPromptSpeedChart();
+        }
+        if (bestIdx < 0) {
+          preHover.hidden = true;
+          return;
+        }
+        const p = promptChartState.screenPts[bestIdx].pt;
+        const parts = [
+          fmtClock(p.t),
+          p.node,
+          p.model || null,
+          fmtInt(Math.round(p.tps)) + " tok/s",
+          p.uncached > 0 ? fmtTokCompact(p.uncached) + " new" : null,
+          p.ttftMs != null ? fmtMs(p.ttftMs) + " TTFT" : null,
+        ].filter(Boolean);
+        preHover.textContent = parts.join(" · ");
+        preHover.hidden = false;
+      });
+      preCanvas.addEventListener("mouseleave", () => {
+        if (promptHoverIdx !== -1) {
+          promptHoverIdx = -1;
+          renderPromptSpeedChart();
+        }
+        preHover.hidden = true;
       });
     }
 

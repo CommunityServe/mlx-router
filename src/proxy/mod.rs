@@ -30,7 +30,8 @@ use crate::types::{unix_now_s, BackendSpec, ClusterApi, DisplayApi, NoopCluster,
 use relay::{
     attach_request_meta, build_buffered_response, build_log_entry, connection_hop_headers,
     empty_body, extract_normalized_usage_counts, extract_request_meta, full_body, is_hop_header,
-    peek_client_gone, read_buffered_400, start_streaming_relay, Buffered400, ProxyBody,
+    peek_client_gone, read_buffered_400, start_streaming_relay_with_progress, Buffered400,
+    ProxyBody, RelayProgress,
     RelayOutcome, RequestMeta, UsageTail, PIN_GROUP_HEADER, REQUEST_ID_HEADER, SESSION_KEY_HEADER,
 };
 
@@ -1259,6 +1260,7 @@ async fn handle_request_with_stream(
             "ts_start": ts_start,
             "method": method.as_str(),
             "path": path,
+            "phase": "routing",
             "bytes_in": body_bytes.len() as u64,
             "group": Value::Null,
             "key": Value::Null,
@@ -1311,6 +1313,23 @@ async fn handle_request_with_stream(
             }
             if let Some(ref mb) = req_meta.member {
                 obj.insert("member".into(), Value::from(mb.as_str()));
+            }
+            if let Some(req_obj) = decoded_req.as_ref().and_then(Value::as_object) {
+                let max_tok = req_obj
+                    .get("max_tokens")
+                    .or_else(|| req_obj.get("max_completion_tokens"))
+                    .or_else(|| req_obj.get("max_output_tokens"))
+                    .and_then(Value::as_u64)
+                    .filter(|&v| v > 0);
+                if let Some(mt) = max_tok {
+                    obj.insert("max_tokens".into(), Value::from(mt));
+                }
+            }
+            if GENERATION_PATHS.contains(&path.as_str()) && !body_bytes.is_empty() {
+                obj.insert(
+                    "prompt_tokens_est".into(),
+                    Value::from(body_bytes.len().div_ceil(4) as u64),
+                );
             }
         }
         state.feed.update(&rid, patch);
@@ -1428,6 +1447,9 @@ async fn handle_request_with_stream(
 
     // Wait for cluster admission if switching is active.
     let mut held_ms = if is_generation {
+        state
+            .feed
+            .update(&rid, serde_json::json!({"phase": "queued"}));
         let t_wait = state.router.now();
         let (cancel_rx, _cancel_guard) = spawn_client_gone_monitor(peek_stream.as_ref());
         match state
@@ -2058,7 +2080,7 @@ async fn handle_request_with_stream(
         }
         state
             .feed
-            .update(&rid, serde_json::json!({"group": backend.name}));
+            .update(&rid, serde_json::json!({"group": backend.name, "phase": "prefilling"}));
 
         if !body_bytes.is_empty() {
             req_builder = req_builder.header(http::header::CONTENT_LENGTH, body_bytes.len().to_string());
@@ -2695,7 +2717,32 @@ async fn handle_request_with_stream(
             drop(held_key);
         });
 
-        let response = start_streaming_relay(
+        let feed_progress = Arc::clone(&state.feed);
+        let rid_progress = rid.clone();
+        let on_progress = Box::new(move |p: RelayProgress| {
+            let mut patch = serde_json::Map::new();
+            patch.insert("phase".into(), Value::from(p.phase));
+            patch.insert("generated_tokens".into(), Value::from(p.generated_tokens));
+            patch.insert("bytes_out".into(), Value::from(p.bytes_out));
+            if let Some(ttft) = p.ttft_ms {
+                patch.insert("ttft_ms".into(), Value::from((ttft * 10.0).round() / 10.0));
+            }
+            if let Some(tps) = p.decode_tps {
+                patch.insert("decode_tps".into(), Value::from(tps));
+            }
+            if let Some(pt) = p.prompt_tokens {
+                patch.insert("prompt_tokens".into(), Value::from(pt));
+            }
+            if let Some(ct) = p.cached_tokens {
+                patch.insert("cached_tokens".into(), Value::from(ct));
+            }
+            if let Some(mdl) = p.model {
+                patch.insert("model".into(), Value::from(mdl));
+            }
+            feed_progress.update(&rid_progress, Value::Object(patch));
+        });
+
+        let response = start_streaming_relay_with_progress(
             Arc::clone(&state.router),
             backend,
             &up_parts.headers,
@@ -2705,6 +2752,7 @@ async fn handle_request_with_stream(
             t0,
             status,
             method == Method::HEAD,
+            Some(on_progress),
             on_finish,
         );
         return Ok(response);
@@ -4329,8 +4377,8 @@ mod tests {
         let state = Arc::new(ProxyState::new(Arc::clone(&router)).with_cluster(Arc::new(HeldCluster(50))));
         let (addr, tx, handle) = spawn_test_server(Arc::clone(&state)).await;
 
-        // 1) Streaming request: verify live inflight bytes_in, then ttft_ms > ttfb_ms and total_ms >= dur_ms + 40.
-        let stream_body = br#"{"stream":true,"messages":[{"role":"user","content":"measure ttft"}]}"#;
+        // 1) Streaming request: verify live inflight bytes_in + phase + max_tokens, then ttft_ms > ttfb_ms and total_ms >= dur_ms + 40.
+        let stream_body = br#"{"stream":true,"max_tokens":4096,"messages":[{"role":"user","content":"measure ttft"}]}"#;
         let req_task = tokio::spawn(async move {
             http_send(addr, "POST", "/v1/chat/completions", &[], Some(stream_body)).await.unwrap()
         });
@@ -4340,6 +4388,9 @@ mod tests {
         let inflight = live_json["inflight"].as_array().unwrap();
         assert_eq!(inflight.len(), 1);
         assert_eq!(inflight[0]["bytes_in"].as_u64(), Some(stream_body.len() as u64));
+        assert_eq!(inflight[0]["max_tokens"].as_u64(), Some(4096));
+        assert_eq!(inflight[0]["phase"].as_str(), Some("prefilling"));
+        assert!(inflight[0]["prompt_tokens_est"].as_u64().unwrap_or(0) > 0);
 
         let _ = release_tx.send(true);
         let (st, _, _) = req_task.await.unwrap();

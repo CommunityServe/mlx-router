@@ -641,14 +641,81 @@ impl SeriesRing {
     }
 }
 
+fn clean_session_id(val: Option<&Value>) -> Option<String> {
+    match val? {
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.chars().filter(|c| !c.is_control()).take(64).collect())
+            }
+        }
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn positive_i64(val: Option<&Value>) -> Option<i64> {
+    let n = json_num(val)?;
+    if n.is_finite() && n > 0.0 {
+        Some(n.round() as i64)
+    } else {
+        None
+    }
+}
+
+fn non_neg_f64(val: Option<&Value>) -> Option<f64> {
+    let n = json_num(val)?;
+    if n.is_finite() && n >= 0.0 {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+fn extract_session_memory_bytes(sobj: &serde_json::Map<String, Value>) -> Option<u64> {
+    if let Some(b) = non_neg_f64(
+        sobj.get("memory_bytes")
+            .or_else(|| sobj.get("kv_bytes"))
+            .or_else(|| sobj.get("kv_cache_bytes")),
+    ) {
+        return Some(b.round() as u64);
+    }
+    if let Some(mb) = non_neg_f64(
+        sobj.get("memory_mib")
+            .or_else(|| sobj.get("memory_mb"))
+            .or_else(|| sobj.get("kv_mib"))
+            .or_else(|| sobj.get("kv_mb"))
+            .or_else(|| sobj.get("kv_cache_mb")),
+    ) {
+        return Some((mb * 1024.0 * 1024.0).round() as u64);
+    }
+    None
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct SessionSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    router_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
     phase: String,
     context_tokens: i64,
     cached_tokens: i64,
     generated_tokens: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_context: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_tokens: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    elapsed_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    speed_tps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    memory_bytes: Option<u64>,
     client: String,
 }
 
@@ -662,6 +729,7 @@ struct BackendState {
     cpu_cores: Option<u32>,
     gpu_cores: Option<u32>,
     model: Option<String>,
+    max_context: Option<i64>,
     props_fetched: bool,
     models_fetched_at: Option<f64>,
     rates: Rates,
@@ -693,6 +761,7 @@ impl BackendState {
             cpu_cores: spec.cpu_cores,
             gpu_cores: spec.gpu_cores,
             model: None,
+            max_context: None,
             props_fetched: false,
             models_fetched_at: None,
             rates: Rates::new(),
@@ -972,6 +1041,15 @@ impl BackendState {
 
         let mut sessions = Vec::new();
         let mut live_model = clean_model_name(m.get("model").and_then(Value::as_str));
+        let top_max_ctx = positive_i64(
+            m.get("max_context")
+                .or_else(|| m.get("max_context_tokens"))
+                .or_else(|| m.get("context_length"))
+                .or_else(|| g.and_then(|o| o.get("max_context_tokens"))),
+        );
+        if let Some(mc) = top_max_ctx {
+            self.max_context = Some(mc);
+        }
         if let Some(raw_sessions) = m.get("sessions").and_then(Value::as_array) {
             for s in raw_sessions {
                 let Some(sobj) = s.as_object() else {
@@ -981,7 +1059,27 @@ impl BackendState {
                 if live_model.is_none() {
                     live_model = smodel.clone();
                 }
+                let elapsed_s = non_neg_f64(sobj.get("elapsed_s")).or_else(|| {
+                    non_neg_f64(sobj.get("elapsed_ms")).map(|ms| (ms / 100.0).round() / 10.0)
+                });
+                let speed_tps = non_neg_f64(
+                    sobj.get("speed_tps")
+                        .or_else(|| sobj.get("decode_tps"))
+                        .or_else(|| sobj.get("gen_tps"))
+                        .or_else(|| sobj.get("tok_per_s")),
+                )
+                .map(|v| (v * 10.0).round() / 10.0);
+                let max_context = positive_i64(
+                    sobj.get("max_context")
+                        .or_else(|| sobj.get("max_context_tokens"))
+                        .or_else(|| sobj.get("context_window")),
+                );
+                if self.max_context.is_none() && max_context.is_some() {
+                    self.max_context = max_context;
+                }
                 sessions.push(SessionSummary {
+                    id: clean_session_id(sobj.get("id").or_else(|| sobj.get("request_id"))),
+                    router_id: clean_session_id(sobj.get("router_id")),
                     model: smodel,
                     phase: sobj
                         .get("phase")
@@ -991,6 +1089,13 @@ impl BackendState {
                     context_tokens: json_int_or_zero(sobj.get("context_tokens")),
                     cached_tokens: json_int_or_zero(sobj.get("cached_tokens")),
                     generated_tokens: json_int_or_zero(sobj.get("generated_tokens")),
+                    max_context,
+                    max_tokens: positive_i64(
+                        sobj.get("max_tokens").or_else(|| sobj.get("max_completion_tokens")),
+                    ),
+                    elapsed_s,
+                    speed_tps,
+                    memory_bytes: extract_session_memory_bytes(sobj),
                     client: sobj
                         .get("client")
                         .and_then(Value::as_str)
@@ -1052,6 +1157,9 @@ impl BackendState {
         }
         if let Some(ref model) = self.model {
             obj.insert("model".into(), json!(model));
+        }
+        if let Some(max_ctx) = self.max_context {
+            obj.insert("max_context".into(), json!(max_ctx));
         }
         obj.insert(
             "latest".into(),
@@ -2531,5 +2639,82 @@ mod tests {
         assert_eq!(snap["backends"]["S1"]["model"], json!("reloaded-model-v2"));
         assert_eq!(snap["backends"]["S2"]["model"], json!("deepseek_v41"));
         assert_eq!(models_calls.load(AtomicOrdering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn sampler_passes_through_optional_session_telemetry_without_inventing_missing_fields() {
+        let now = Arc::new(Mutex::new(2000.0_f64));
+        let now_c = Arc::clone(&now);
+        let clock: ClockFn = Arc::new(move || *now_c.lock().unwrap());
+        let fetcher: FetcherFn = Arc::new(move |b, _key| {
+            let name = b.name.clone();
+            Box::pin(async move {
+                if name == "S1" {
+                    (
+                        true,
+                        Some(json!({
+                            "max_context": 1000000,
+                            "gauges": {"requests_running": 2, "requests_waiting": 0, "requests_prefilling": 0},
+                            "counters": {},
+                            "histograms": {},
+                            "sessions": [
+                                {
+                                    "id": 1675,
+                                    "router_id": "req-abc",
+                                    "model": "DeepSeek-V4.1-Flash",
+                                    "phase": "decode",
+                                    "context_tokens": 215513,
+                                    "cached_tokens": 212167,
+                                    "generated_tokens": 2853,
+                                    "max_tokens": 256000,
+                                    "elapsed_s": 110.0,
+                                    "speed_tps": 32.54,
+                                    "memory_mib": 484.3,
+                                    "client": "claude-cli"
+                                },
+                                {
+                                    "phase": "prefill",
+                                    "context_tokens": 8000,
+                                    "cached_tokens": 4000,
+                                    "generated_tokens": 0,
+                                    "client": ""
+                                }
+                            ]
+                        })),
+                        String::new(),
+                    )
+                } else {
+                    (true, Some(json!({"gauges": {}, "counters": {}, "histograms": {}, "sessions": []})), String::new())
+                }
+            })
+        });
+
+        let sampler = BackendSampler::new_with_hooks(
+            vec![spec("S1", "127.0.0.1", 11311, "studio1", Some(256.0))],
+            None,
+            1.0,
+            10,
+            fetcher,
+            clock,
+        );
+        sampler.sample_once().await;
+        let snap = sampler.snapshot();
+        let s1 = &snap["backends"]["S1"];
+        assert_eq!(s1["max_context"], json!(1000000));
+        let sess0 = &s1["sessions"][0];
+        assert_eq!(sess0["id"], json!("1675"));
+        assert_eq!(sess0["router_id"], json!("req-abc"));
+        assert_eq!(sess0["max_tokens"], json!(256000));
+        assert_eq!(sess0["elapsed_s"], json!(110.0));
+        assert_eq!(sess0["speed_tps"], json!(32.5));
+        assert_eq!(
+            sess0["memory_bytes"].as_u64(),
+            Some((484.3_f64 * 1024.0 * 1024.0).round() as u64)
+        );
+
+        let sess1 = &s1["sessions"][1];
+        assert!(sess1.get("memory_bytes").is_none());
+        assert!(sess1.get("speed_tps").is_none());
+        assert!(sess1.get("id").is_none());
     }
 }

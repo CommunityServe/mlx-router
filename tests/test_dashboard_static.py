@@ -1131,10 +1131,10 @@ sandbox.window.document = sandbox.document;
   assert.strictEqual(byId.get("overview-cluster-body").querySelectorAll(".tp-seg-btn").length, 0, "disabled switcher must not render interactive mode buttons");
   assert(byId.get("overview-cluster-body").querySelector(".tp-rocker"), "disabled switcher must render read-only rocker fallback");
 
-  // 8) Overview Live & Recent Requests rows show time, live bytes_in, honest TTFT/TTFB, admission-inclusive duration, and unknown-cache handling.
+  // 8) Overview Live & Recent Requests rows show time, live bytes_in (when backend sessions are stale/unavailable), honest TTFT/TTFB, admission-inclusive duration, and unknown-cache handling.
   const reqStream = byId.get("overview-req-stream");
   const liveRow = reqStream.querySelector(".is-live");
-  assert(liveRow && liveRow.querySelector(".trace-toks").textContent === "8.0 KB", "live inflight row must display bytes_in size, got: " + (liveRow && liveRow.querySelector(".trace-toks").textContent));
+  assert(liveRow && liveRow.querySelector(".trace-toks").textContent === "8.0 KB", "live inflight row must display bytes_in size when sampler is unavailable, got: " + (liveRow && liveRow.querySelector(".trace-toks").textContent));
   const detNodes = reqStream.querySelectorAll("details.trace-details");
   assert(detNodes.length >= 4, "expected all 4 completed rows to be expandable, got " + detNodes.length);
   const doneRow = detNodes[0];
@@ -1330,6 +1330,94 @@ sandbox.window.document = sandbox.document;
   await new Promise(r => setTimeout(r, 30));
   const s1AfterIdleReq = byId.get("overview-nodes").querySelectorAll("article.node-card")[0].querySelector(".node-model");
   assert.strictEqual(s1AfterIdleReq.textContent, "DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw", "S1 card must fall back to active session / loaded backend model when inflight is empty, got: " + s1AfterIdleReq.textContent);
+
+  // 12) Full-width Active Requests table (Requests tab) + Generation speed area & Prompt speed lollipop charts (Overview).
+  // 12a) Without memory_bytes on any session, Memory column is cleanly hidden; no Cancel button is rendered.
+  inflightOverride = [
+    {
+      id: "req-abc123",
+      ts_start: 990,
+      age_s: 110.0,
+      method: "POST",
+      path: "/v1/messages",
+      phase: "generating",
+      model: "claude-opus-4-6",
+      bytes_in: 16384,
+      max_tokens: 256000,
+      generated_tokens: 2853,
+      decode_tps: 32.5,
+      group: "S1",
+      client: "10.0.0.9",
+      ua: "claude-cli",
+      key: "abc",
+    },
+  ];
+  backendS1Sessions = [
+    {
+      id: "1675",
+      router_id: "req-abc123",
+      model: "DeepSeek-V4.1-Flash",
+      phase: "decode",
+      context_tokens: 215513,
+      cached_tokens: 212167,
+      generated_tokens: 2853,
+      max_context: 1000000,
+      max_tokens: 256000,
+      speed_tps: 32.5,
+      client: "claude-cli",
+    },
+    {
+      id: "1679",
+      model: "DeepSeek-V4.1-Flash",
+      phase: "prefill",
+      context_tokens: 64000,
+      cached_tokens: 32000,
+      generated_tokens: 0,
+      client: "direct-bench",
+    },
+  ];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+
+  const arTbl = byId.get("req-active-table");
+  const arHeadersNoMem = arTbl.querySelectorAll("th").map(n => n.textContent);
+  assert(!arHeadersNoMem.includes("Memory"), "Memory column must stay hidden when no active request reports memory_bytes, got: " + arHeadersNoMem.join(", "));
+  assert(!arHeadersNoMem.includes("Cancel"), "Cancel column must not be rendered");
+  assert.strictEqual(byId.get("req-active-pill").textContent, "2 running", "Active requests pill must count fused router + direct sessions");
+  const arRows = arTbl.querySelectorAll("tr.ar-row");
+  assert.strictEqual(arRows.length, 2, "expected 1 fused router row + 1 direct session row, got " + arRows.length);
+  const arTxt0 = arRows[0].textContent;
+  assert(arTxt0.includes("1675") && arTxt0.includes("Generating") && arTxt0.includes("215,513") && arTxt0.includes("1.00M") && arTxt0.includes("212,167") && arTxt0.includes("2,853") && arTxt0.includes("32.5 tok/s"), "fused Active Requests row missing expected fields: " + arTxt0);
+  assert(arRows[0].querySelector(".ar-seg-reused") && arRows[0].querySelector(".ar-seg-new") && arRows[0].querySelector(".ar-seg-gen"), "Active Requests row must render reused/new/generated segments");
+  assert(arRows[1].textContent.includes("direct") && arRows[1].textContent.includes("Prefilling"), "unmatched backend session must appear with direct tag and Prefilling step: " + arRows[1].textContent);
+  // Overview compact live row also reflects fused reused/new/generated bar, token summary, and live tok/s.
+  const ovFusedLive = byId.get("overview-req-stream").querySelector(".is-live");
+  assert(ovFusedLive && ovFusedLive.querySelector(".tb-reused") && ovFusedLive.querySelector(".tb-new") && ovFusedLive.querySelector(".tb-gen"), "overview fused live row must render real reused/new/generated segments");
+  assert(ovFusedLive.querySelector(".trace-speed").textContent.includes("t/s"), "overview fused live row must show live speed, got: " + ovFusedLive.querySelector(".trace-speed").textContent);
+
+  // 12b) When a session reports memory_bytes, Memory column appears with MiB formatting.
+  backendS1Sessions[0].memory_bytes = Math.round(484.3 * 1024 * 1024);
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  const arHeadersWithMem = arTbl.querySelectorAll("th").map(n => n.textContent);
+  assert(arHeadersWithMem.includes("Memory"), "Memory column must appear when memory_bytes is reported, got: " + arHeadersWithMem.join(", "));
+  assert(arTbl.textContent.includes("484.3 MiB"), "Memory cell must format MiB cleanly, got: " + arTbl.textContent);
+
+  // 12c) Overview Generation speed area chart (Aggregate + Per Node toggle) and Prompt speed lollipop chart.
+  const genCanvas = byId.get("overview-gen-canvas");
+  const preCanvas = byId.get("overview-pre-canvas");
+  assert(byId.get("overview-gen-pill").textContent.includes("tok/s"), "Generation speed pill must render live tok/s, got: " + byId.get("overview-gen-pill").textContent);
+  assert(genCanvas._drawStats.stroke > 0, "Generation speed canvas must draw grid and series");
+  assert(byId.get("overview-pre-pill").textContent.includes("tok/s"), "Prompt speed lollipop pill must render average tok/s from finished requests, got: " + byId.get("overview-pre-pill").textContent);
+  assert(preCanvas._drawStats.stroke > 0, "Prompt speed lollipop canvas must draw stems and markers");
+
+  // Toggle Generation speed to Per Node mode and verify per-node legend reveals.
+  const nodeModeBtn = bodyEl.querySelector(".seg-btn[data-gen-mode=node]");
+  assert(nodeModeBtn, "expected Per Node toggle button");
+  byId.get("overview-gen-mode").listeners.click[0]({ target: nodeModeBtn });
+  assert(!byId.get("overview-gen-legend").hidden, "Per Node mode must reveal per-node legend");
+  assert(byId.get("overview-gen-legend").textContent.includes("S1"), "Per Node legend must list active nodes, got: " + byId.get("overview-gen-legend").textContent);
+
   inflightOverride = null;
 })();
 """
