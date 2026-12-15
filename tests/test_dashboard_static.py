@@ -1135,7 +1135,7 @@ sandbox.window.document = sandbox.document;
   const reqStream = byId.get("overview-req-stream");
   const liveRow = reqStream.querySelector(".is-live");
   assert(liveRow && liveRow.querySelector(".trace-toks").textContent === "8.0 KB", "live inflight row must display bytes_in size when sampler is unavailable, got: " + (liveRow && liveRow.querySelector(".trace-toks").textContent));
-  const detNodes = reqStream.querySelectorAll("details.trace-details");
+  const detNodes = reqStream.querySelectorAll("div.is-compact").map(r => r.querySelector("details.trace-details")).filter(Boolean);
   assert(detNodes.length >= 4, "expected all 4 completed rows to be expandable, got " + detNodes.length);
   const doneRow = detNodes[0];
   assert(doneRow.querySelector(".trace-time").textContent.includes(":"), "expected HH:MM:SS clock in trace-time");
@@ -1297,7 +1297,7 @@ sandbox.window.document = sandbox.document;
   // Overview Live & Recent Requests rows display requested models directly on the trace line.
   const ovLiveModels = byId.get("overview-req-stream").querySelectorAll(".is-live").map(r => r.querySelector(".trace-model").textContent);
   assert.strictEqual(ovLiveModels[0], "claude-opus-4-6", "overview live row must show requested model, got: " + ovLiveModels);
-  const ovDoneModels = byId.get("overview-req-stream").querySelectorAll("details.trace-details").map(r => r.querySelector(".trace-model").textContent);
+  const ovDoneModels = byId.get("overview-req-stream").querySelectorAll(".is-compact").map(r => r.querySelector(".trace-model")).filter(Boolean).map(n => n.textContent);
   assert.strictEqual(ovDoneModels[0], "ds4.1", "overview completed row must show requested model on summary line, got: " + ovDoneModels);
 
   // Requests tab router & direct tables include Model column with requested models.
@@ -1390,9 +1390,11 @@ sandbox.window.document = sandbox.document;
   assert(arTxt0.includes("1675") && arTxt0.includes("Generating") && arTxt0.includes("215,513") && arTxt0.includes("1.00M") && arTxt0.includes("212,167") && arTxt0.includes("2,853") && arTxt0.includes("32.5 tok/s"), "fused Active Requests row missing expected fields: " + arTxt0);
   assert(arRows[0].querySelector(".ar-seg-reused") && arRows[0].querySelector(".ar-seg-new") && arRows[0].querySelector(".ar-seg-gen"), "Active Requests row must render reused/new/generated segments");
   assert(arRows[1].textContent.includes("direct") && arRows[1].textContent.includes("Prefilling"), "unmatched backend session must appear with direct tag and Prefilling step: " + arRows[1].textContent);
-  // Overview compact live row also reflects fused reused/new/generated bar, token summary, and live tok/s.
+  // Overview compact live row renders as a 2-line expandable card (prompt preview tucked inside details) with fused segments and live speed.
   const ovFusedLive = byId.get("overview-req-stream").querySelector(".is-live");
-  assert(ovFusedLive && ovFusedLive.querySelector(".tb-reused") && ovFusedLive.querySelector(".tb-new") && ovFusedLive.querySelector(".tb-gen"), "overview fused live row must render real reused/new/generated segments");
+  assert(ovFusedLive && ovFusedLive.querySelector(".live-card") && ovFusedLive.querySelector("details.trace-details"), "overview fused live row must render as expandable 2-line card");
+  assert(!ovFusedLive.querySelector(".trace-tail"), "live prompt preview must be tucked inside details rather than inline .trace-tail");
+  assert(ovFusedLive.querySelector(".tb-reused") && ovFusedLive.querySelector(".tb-new") && ovFusedLive.querySelector(".tb-gen"), "overview fused live row must render real reused/new/generated segments");
   assert(ovFusedLive.querySelector(".trace-speed").textContent.includes("t/s"), "overview fused live row must show live speed, got: " + ovFusedLive.querySelector(".trace-speed").textContent);
 
   // 12b) When a session reports memory_bytes, Memory column appears with MiB formatting.
@@ -1408,8 +1410,15 @@ sandbox.window.document = sandbox.document;
   const preCanvas = byId.get("overview-pre-canvas");
   assert(byId.get("overview-gen-pill").textContent.includes("tok/s"), "Generation speed pill must render live tok/s, got: " + byId.get("overview-gen-pill").textContent);
   assert(genCanvas._drawStats.stroke > 0, "Generation speed canvas must draw grid and series");
+  // Generation speed Y-axis must NOT multiply 1Hz samples by 3x (max sample ~92.5 tok/s -> ceiling <= 125, never 250+).
+  const genAxisLabels = genCanvas._drawStats.fillTexts.map(t => t.text);
+  const genAxisTop = Number(genAxisLabels[0]);
+  assert(Number.isFinite(genAxisTop) && genAxisTop > 0 && genAxisTop <= 125, "Generation speed Y-axis must not triple-sum 1Hz samples into 3s buckets, got: " + genAxisLabels.join(", "));
   assert(byId.get("overview-pre-pill").textContent.includes("tok/s"), "Prompt speed lollipop pill must render average tok/s from finished requests, got: " + byId.get("overview-pre-pill").textContent);
   assert(preCanvas._drawStats.stroke > 0, "Prompt speed lollipop canvas must draw stems and markers");
+  // Prompt speed Y-axis must never turn 10k into "1k" when trimming trailing decimal zeros.
+  const preAxisLabels = preCanvas._drawStats.fillTexts.map(t => t.text);
+  assert(!preAxisLabels.some((lbl, idx) => idx === 0 && lbl === "1k" && preAxisLabels.includes("7.5k")), "Prompt speed Y-axis must format 10000 as 10k, not 1k: " + preAxisLabels.join(", "));
 
   // Toggle Generation speed to Per Node mode and verify per-node legend reveals.
   const nodeModeBtn = bodyEl.querySelector(".seg-btn[data-gen-mode=node]");

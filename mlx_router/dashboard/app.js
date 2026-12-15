@@ -281,15 +281,30 @@
     return Math.round(bytes) + " B";
   }
 
+  function trimFixedZeros(s) {
+    return s.indexOf(".") !== -1 ? s.replace(/\.?0+$/, "") : s;
+  }
+
   function fmtTokAxis(v) {
     if (!Number.isFinite(v) || v <= 0) return "0";
-    if (v >= 1e6) return (v / 1e6).toFixed(v % 1e6 === 0 ? 0 : 2).replace(/\.?0+$/, "") + "M";
+    if (v >= 1e6) {
+      const m = v / 1e6;
+      const decimals = Math.abs(m - Math.round(m)) < 1e-6 ? 0 : 2;
+      return trimFixedZeros(m.toFixed(decimals)) + "M";
+    }
     if (v >= 1e3) {
       const k = v / 1e3;
-      const decimals = k % 1 === 0 ? 0 : (Math.abs((k * 4) - Math.round(k * 4)) < 1e-6 ? 2 : 1);
-      return k.toFixed(decimals).replace(/\.?0+$/, "") + "k";
+      const decimals = Math.abs(k - Math.round(k)) < 1e-6 ? 0 : (Math.abs((k * 4) - Math.round(k * 4)) < 1e-6 ? 2 : 1);
+      return trimFixedZeros(k.toFixed(decimals)) + "k";
     }
-    return Number.isInteger(v) ? String(v) : v.toFixed(1).replace(/\.0$/, "");
+    return Number.isInteger(v) ? String(v) : trimFixedZeros(v.toFixed(1));
+  }
+
+  function fmtModelShort(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    const stripped = s.replace(/-(?:\d{4,8}-)?(?:sushi|stq|mlx|gguf|awq|gptq|exl2|fp8|bf16|q\d+[_a-z0-9]*|\d+(?:\.\d+)?bpw).*$/i, "");
+    return stripped || s;
   }
 
   function fmtContextLimit(n) {
@@ -2903,7 +2918,7 @@
           el("span", { className: "trace-node", textContent: item.node }),
           item.isDirect ? el("span", { className: "ar-direct-tag", textContent: "direct" }) : null,
         ])),
-        el("td", { className: "ar-model-cell" + (item.displayModel ? "" : " is-empty"), title: modelTitle, textContent: item.displayModel || "—" }),
+        el("td", { className: "ar-model-cell" + (item.displayModel ? "" : " is-empty"), title: modelTitle, textContent: fmtModelShort(item.displayModel) || "—" }),
         el("td", null, el("span", { className: "ar-step-pill " + item.step.cls, textContent: item.step.label })),
         el("td", null, ctxCell),
         el("td", { title: reusedTitle, textContent: reusedTxt }),
@@ -2999,28 +3014,35 @@
       });
     }
 
-    // Build aggregate time buckets from backend series (or fallback to clusterHist.dec)
+    // Build aggregate time buckets from backend series (per-node averaged inside each bucket so 1Hz samples are never double-counted)
+    const stepS = Math.max(1, Math.round((lastBackends && Number.isFinite(lastBackends.interval_s)) ? lastBackends.interval_s : 1));
     const bucketMap = new Map();
     for (const node of perNode) {
       for (const p of node.pts) {
-        if (p.t < tStart) continue;
-        const bk = Math.round(p.t / 3) * 3;
+        if (p.t < tStart || p.v == null) continue;
+        const bk = Math.round(p.t / stepS) * stepS;
         let entry = bucketMap.get(bk);
         if (!entry) {
-          entry = { t: bk, sum: 0, count: 0, byNode: {} };
+          entry = { t: bk, nodeSums: new Map(), nodeCounts: new Map() };
           bucketMap.set(bk, entry);
         }
-        if (p.v != null) {
-          entry.sum += p.v;
-          entry.count += 1;
-          entry.byNode[node.name] = p.v;
-        }
+        entry.nodeSums.set(node.name, (entry.nodeSums.get(node.name) || 0) + p.v);
+        entry.nodeCounts.set(node.name, (entry.nodeCounts.get(node.name) || 0) + 1);
       }
     }
     let aggPts = Array.from(bucketMap.values())
-      .filter((e) => e.count > 0)
+      .filter((e) => e.nodeSums.size > 0)
       .sort((a, b) => a.t - b.t)
-      .map((e) => ({ t: e.t, v: Math.round(e.sum * 10) / 10, byNode: e.byNode }));
+      .map((e) => {
+        let sum = 0;
+        const byNode = {};
+        for (const [nName, nSum] of e.nodeSums.entries()) {
+          const avg = nSum / (e.nodeCounts.get(nName) || 1);
+          byNode[nName] = Math.round(avg * 10) / 10;
+          sum += avg;
+        }
+        return { t: e.t, v: Math.round(sum * 10) / 10, byNode };
+      });
 
     if (!aggPts.length && clusterHist.dec.length) {
       const step = POLL_MS / 1000;
@@ -3449,46 +3471,7 @@
 
     const rows = [];
 
-    // Show every actively streaming row (no 4-row cap) with fused live context/speed & 1-line prompt snippet
-    const activeLive = collectActiveRequests(d, lastBackends).filter((item) => !item.isDirect);
-    for (const item of activeLive) {
-      const pathStr = String(item.path || "");
-      const isAnth = pathStr.indexOf("messages") !== -1;
-      const modelStr = item.requestedModel || item.displayModel || "";
-      const tokSummary = item.contextTokens != null
-        ? ((item.contextApprox ? "~" : "") + fmtTokCompact(item.contextTokens) + (item.generatedTokens > 0 ? " → " + fmtTokCompact(item.generatedTokens) : ""))
-        : (item.bytesIn > 0 ? fmtBytes(item.bytesIn) : "");
-      const speedTxt = item.speedTps != null
-        ? (fmtRateCompact(item.speedTps) + " t/s")
-        : item.step.short;
-      const speedCls = item.speedTps != null
-        ? "trace-speed is-warm"
-        : ("trace-step " + item.step.cls);
-      const latTxt = item.elapsedS != null ? ("◐ " + fmtElapsedActive(item.elapsedS)) : "";
-      rows.push(
-        el("div", { className: "trace-row is-live" }, [
-          el("div", { className: "trace-line" }, [
-            el("span", { className: "trace-time", title: fmtTime(item.tsStart), textContent: fmtClock(item.tsStart) }),
-            el("span", { className: "trace-node", textContent: item.node || "…" }),
-            el("span", { className: "trace-proto", title: (item.method || "POST") + " " + pathStr, textContent: isAnth ? "A" : "◎" }),
-            el("span", {
-              className: "trace-model" + (modelStr ? "" : " is-empty"),
-              title: modelStr ? ("Model: " + modelStr + (item.loadedModel && item.loadedModel !== modelStr ? " · Loaded: " + item.loadedModel : "")) : "",
-              textContent: modelStr || "—",
-            }),
-            el("span", { className: "trace-client", title: item.client, textContent: item.client }),
-            sessionChip(item.key),
-            buildActiveContextBar(item, "trace-bar", "tb-"),
-            el("span", { className: "trace-toks", textContent: tokSummary }),
-            el("span", { className: speedCls, title: item.step.label + (item.speedTps != null ? " · " + item.speedTps.toFixed(1) + " tok/s" : ""), textContent: speedTxt }),
-            el("span", { className: "trace-lat", textContent: latTxt }),
-          ]),
-          item.promptTail ? el("div", { className: "trace-tail", textContent: String(item.promptTail).replace(/\s+/g, " ").trim() }) : null,
-        ])
-      );
-    }
-
-    // Index existing overview rows by stable key so unchanged completed rows keep their live DOM nodes and text selection
+    // Index existing overview rows by stable key so unchanged live/completed rows keep open drawers & selection
     const existingByKey = new Map();
     const curChildren = wrap.children || [];
     for (let i = 0; i < curChildren.length; i += 1) {
@@ -3498,10 +3481,132 @@
       }
     }
 
-    // Completed rows collapsed into 1-line trace strips with expandable detail drawer (Carbon #1 + #7)
-    const maxRecent = Math.max(5, 10 - inflight.length);
+    const activeLive = collectActiveRequests(d, lastBackends).filter((item) => !item.isDirect);
+    const maxRecent = Math.max(12, 18 - activeLive.length * 2);
     const shownRecent = recent.slice(0, maxRecent);
     const seenOvTails = new Set();
+
+    // Option A: 2-line structured Live cards with click-to-expand prompt preview & metadata
+    if (activeLive.length > 0) {
+      rows.push(el("div", { className: "req-sec-head" }, [
+        el("span", { textContent: "LIVE · " + activeLive.length }),
+        el("span", { textContent: "click row for preview" }),
+      ]));
+    }
+    for (const item of activeLive) {
+      const pathStr = String(item.path || "");
+      const modelFull = item.requestedModel || item.displayModel || "";
+      const modelShort = fmtModelShort(modelFull);
+      const tokSummary = item.contextTokens != null
+        ? ((item.contextApprox ? "~" : "") + fmtTokCompact(item.contextTokens) + (item.generatedTokens > 0 ? " → " + fmtTokCompact(item.generatedTokens) : ""))
+        : (item.bytesIn > 0 ? fmtBytes(item.bytesIn) : "—");
+      const hitPct = (item.reusedTokens != null && item.contextTokens > 0)
+        ? Math.round((item.reusedTokens / item.contextTokens) * 100)
+        : null;
+      const speedTxt = item.speedTps != null ? (fmtRateCompact(item.speedTps) + " t/s") : "—";
+      const latTxt = item.elapsedS != null ? fmtElapsedActive(item.elapsedS) : "—";
+      const rowKey = "live:" + String(item.fullId || item.id || [item.tsStart || 0, item.node || ""].join("|"));
+      const tailKey = "ov:live:" + String(item.fullId || item.id || [item.tsStart || 0, item.node || ""].join("|"));
+      seenOvTails.add(tailKey);
+
+      const liveMetaItems = [];
+      const addMeta = (k, v) => {
+        if (v == null || v === "") return;
+        liveMetaItems.push(el("span", { className: "trace-meta-item" }, [
+          el("span", { className: "trace-meta-k", textContent: k }),
+          el("span", { className: "trace-meta-v", textContent: v }),
+        ]));
+      };
+      addMeta("Started", fmtTime(item.tsStart));
+      addMeta("Node", item.node);
+      if (modelFull) addMeta("Model", modelFull);
+      if (item.loadedModel && item.loadedModel !== modelFull) addMeta("Loaded", item.loadedModel);
+      addMeta("Client", item.client);
+      addMeta("Route", (item.method || "POST") + " " + pathStr);
+      if (item.contextTokens != null) {
+        addMeta(
+          "Tokens",
+          (item.contextApprox ? "~" : "") + fmtInt(item.contextTokens) +
+          (hitPct != null ? " (" + hitPct + "% reused)" : "") +
+          (item.generatedTokens > 0 ? " → " + fmtInt(item.generatedTokens) : "")
+        );
+      } else if (item.bytesIn > 0) {
+        addMeta("Input", fmtBytes(item.bytesIn));
+      }
+
+      const summaryCard = el("div", { className: "live-card" }, [
+        el("div", { className: "live-card-top" }, [
+          el("div", { className: "live-card-id" }, [
+            el("span", { className: "trace-node", textContent: item.node || "…" }),
+            el("span", {
+              className: "trace-model" + (modelFull ? "" : " is-empty"),
+              title: modelFull ? ("Model: " + modelFull + (item.loadedModel && item.loadedModel !== modelFull ? " · Loaded: " + item.loadedModel : "")) : "",
+              textContent: modelShort || "—",
+            }),
+            sessionChip(item.key),
+            el("span", { className: "live-client", title: item.client, textContent: item.client }),
+          ]),
+          el("div", { className: "live-card-stats" }, [
+            el("span", { className: "trace-step " + item.step.cls, textContent: item.step.label }),
+            el("span", { className: "trace-speed live-speed" + (item.speedTps != null ? "" : " is-empty"), textContent: speedTxt }),
+            el("span", { className: "live-elapsed", textContent: latTxt }),
+          ]),
+        ]),
+        el("div", { className: "live-card-bot" }, [
+          buildActiveContextBar(item, "trace-bar is-live-bar", "tb-"),
+          el("span", { className: "trace-toks", textContent: tokSummary }),
+          hitPct != null ? el("span", { className: "live-cache-pct", textContent: hitPct + "% hit" }) : null,
+        ]),
+      ]);
+
+      const prevLiveRow = existingByKey.get(rowKey);
+      if (prevLiveRow) {
+        existingByKey.delete(rowKey);
+        const det = prevLiveRow.querySelector("details.trace-details");
+        if (det) {
+          const sumEl = det.querySelector("summary");
+          if (sumEl) sumEl.replaceChildren(summaryCard);
+          const metaEl = det.querySelector(".trace-meta-grid");
+          if (metaEl) metaEl.replaceChildren(...liveMetaItems);
+          const preEl = det.querySelector("pre");
+          const nextTail = item.promptTail ? String(item.promptTail) : "";
+          if (nextTail) {
+            if (preEl) {
+              if (preEl.textContent !== nextTail) preEl.textContent = nextTail;
+            } else {
+              det.appendChild(el("pre", { textContent: nextTail }));
+            }
+          } else if (preEl && typeof det.removeChild === "function") {
+            det.removeChild(preEl);
+          }
+          rows.push(prevLiveRow);
+          continue;
+        }
+      }
+
+      const detChildren = [
+        el("summary", null, summaryCard),
+        el("div", { className: "trace-meta-grid" }, liveMetaItems),
+      ];
+      if (item.promptTail) {
+        detChildren.push(el("pre", { textContent: String(item.promptTail) }));
+      }
+      const det = el("details", { className: "trace-details", dataset: { tail: tailKey }, open: openTails.has(tailKey) }, detChildren);
+      det.addEventListener("toggle", () => {
+        if (det.open) openTails.set(tailKey, true);
+        else openTails.delete(tailKey);
+      });
+      rows.push(el("div", { className: "trace-row is-live", dataset: { rowKey } }, [det]));
+    }
+
+    if (activeLive.length > 0 && shownRecent.length > 0) {
+      rows.push(el("div", { className: "req-sec-head" }, [
+        el("span", { textContent: "RECENT" }),
+        el("span", { textContent: shownRecent.length + " of " + recent.length }),
+      ]));
+    }
+
+    // Completed rows: crisp fixed-width aligned 1-line strips with expandable detail & preview drawer
     for (const r of shownRecent) {
       const pathStr = String(r.path || "");
       const rowKey = "rec:" + String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"));
@@ -3539,7 +3644,6 @@
         continue;
       }
 
-      const isAnth = pathStr.indexOf("messages") !== -1;
       const client = [r.ua, r.client].filter(Boolean)[0] || "client";
       const sp = computeRequestSpeeds(r);
       const promptNum = sp.prompt != null ? sp.prompt : 0;
@@ -3568,7 +3672,7 @@
       const tokTitle = hasTokens
         ? (
           "prompt " + (sp.prompt != null ? sp.prompt : "?") +
-          (sp.cachedKnown ? " (cached " + sp.cached + ")" : "") +
+          (sp.cachedKnown ? " (reused " + sp.cached + ")" : "") +
           " → out " + (sp.comp != null ? sp.comp : "?") +
           (hasBytes ? " · " + fmtBytes(r.bytes_in || 0) + " in / " + fmtBytes(r.bytes_out || 0) + " out" : "")
         )
@@ -3598,20 +3702,19 @@
       ].filter(Boolean).join(" · ");
       const ts = r.ts_end || r.ts_start;
       const barTitle = sp.cachedKnown
-        ? ("cached " + sp.cached + " · new " + sp.uncached + " · out " + (sp.comp != null ? sp.comp : "?"))
+        ? ("reused " + sp.cached + " · new " + sp.uncached + " · out " + (sp.comp != null ? sp.comp : "?"))
         : ("prompt " + (sp.prompt != null ? sp.prompt : "?") + " · out " + (sp.comp != null ? sp.comp : "?"));
 
       const modelStr = r.model ? String(r.model) : "";
+      const modelShort = fmtModelShort(modelStr);
       const line = el("div", { className: "trace-line" }, [
-        el("span", { className: "trace-time", title: fmtTime(ts), textContent: fmtClock(ts) }),
+        el("span", { className: "trace-time", title: fmtTime(ts) + " · " + client, textContent: fmtClock(ts) }),
         el("span", { className: "trace-node", textContent: r.group || "—" }),
-        el("span", { className: "trace-proto", title: (r.method || "POST") + " " + pathStr, textContent: isAnth ? "A" : "◎" }),
         el("span", {
           className: "trace-model" + (modelStr ? "" : " is-empty"),
-          title: modelStr ? ("Model: " + modelStr) : "",
-          textContent: modelStr || "—",
+          title: [modelStr ? ("Model: " + modelStr) : null, client ? ("Client: " + client) : null, (r.method || "POST") + " " + pathStr].filter(Boolean).join(" · "),
+          textContent: modelShort || "—",
         }),
-        el("span", { className: "trace-client", title: client, textContent: client }),
         sessionChip(r.key),
         el("div", { className: "trace-bar", title: barTitle }, [
           wHit > 0.5 ? el("div", { className: "tb-hit", style: "width:" + wHit.toFixed(1) + "%" }) : null,
@@ -3661,13 +3764,11 @@
             el("div", { className: "trace-line" }, [
               el("span", { className: "trace-time", title: fmtTime(dTs), textContent: fmtClock(dTs) }),
               el("span", { className: "trace-node", style: "color:var(--led-prefill)", textContent: bName }),
-              el("span", { className: "trace-proto", title: dr.path || "direct", textContent: "!" }),
               el("span", {
                 className: "trace-model" + (dModelStr ? "" : " is-empty"),
-                title: dModelStr ? ("Model: " + dModelStr) : "",
-                textContent: dModelStr || "—",
+                title: [dModelStr ? ("Model: " + dModelStr) : null, dr.client || dr.peer || "direct"].filter(Boolean).join(" · "),
+                textContent: fmtModelShort(dModelStr) || "—",
               }),
-              el("span", { className: "trace-client", textContent: dr.client || dr.peer || "direct" }),
               el("span", { className: "sess-chip" }),
               el("div", { className: "trace-bar" }, [
                 hitW > 0 ? el("div", { className: "tb-hit", style: "width:" + hitW.toFixed(1) + "%" }) : null,
@@ -3675,7 +3776,7 @@
               ]),
               el("span", { className: "trace-toks", textContent: fmtTokCompact(p) }),
               el("span", { className: "trace-speed", textContent: "" }),
-              el("span", { className: "badge st-warn", textContent: "Direct" }),
+              el("span", { className: "trace-badges" }, el("span", { className: "badge st-warn", textContent: "Direct" })),
             ]),
           ])
         );

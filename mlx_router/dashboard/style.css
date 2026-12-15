@@ -1016,7 +1016,7 @@ h1 {
 /* ── PANELS & 2-COLUMN READING FLOW ── */
 .ops-grid {
   display: grid;
-  grid-template-columns: 1.05fr 0.95fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--gap);
   align-items: stretch;
 }
@@ -1627,17 +1627,32 @@ h2.panel-title {
   white-space: nowrap;
 }
 
-/* ── LIVE & RECENT REQUEST TRACE STRIPS (Carbon #1) ── */
+/* ── LIVE & RECENT REQUEST TRACE STRIPS (Option A: 2-line Live cards + aligned Recent rows) ── */
 .req-stream {
   display: flex;
   flex-direction: column;
   flex: 1;
-  max-height: 760px;
+  max-height: 780px;
   overflow-y: auto;
 }
 
+.req-sec-head {
+  padding: 6px 16px;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted);
+  background: var(--bg-bar);
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
 .trace-row {
-  padding: 11px 18px;
+  padding: 10px 16px;
   border-bottom: 1px solid var(--border);
   display: flex;
   flex-direction: column;
@@ -1649,18 +1664,111 @@ h2.panel-title {
 }
 
 .trace-row.is-live {
+  padding: 11px 16px;
   background: var(--live-bg);
 }
 
 .trace-row.is-compact {
-  padding: 9px 18px;
+  padding: 8px 16px;
+}
+
+.trace-row:hover {
+  background: var(--surface-alt);
+}
+
+.trace-row.is-live:hover {
+  background: rgba(0, 225, 120, 0.09);
+}
+
+.live-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.live-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.live-card-id {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.live-client {
+  color: var(--muted);
+  font-size: 10.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 110px;
+}
+
+.live-card-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.live-speed {
+  width: 56px;
+  text-align: right;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--speed-warm);
+}
+
+.live-speed.is-empty {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.live-elapsed {
+  width: 52px;
+  text-align: right;
+  color: var(--muted);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.live-card-bot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.trace-bar.is-live-bar {
+  flex: 1;
+  height: 7px;
+  border-radius: 4px;
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+}
+
+.live-cache-pct {
+  color: var(--muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .trace-line {
   display: grid;
-  grid-template-columns: auto auto auto minmax(56px, 126px) minmax(44px, 84px) auto minmax(28px, 1fr) auto auto auto;
+  grid-template-columns: 52px 32px minmax(0, 1.15fr) 10px minmax(56px, 0.85fr) 88px 58px 52px;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   font-family: var(--mono);
   font-size: 11px;
 }
@@ -1679,6 +1787,8 @@ h2.panel-title {
   border-radius: 4px;
   background: var(--bg-control);
   color: var(--led-decode);
+  text-align: center;
+  white-space: nowrap;
 }
 
 .trace-proto {
@@ -1696,11 +1806,12 @@ h2.panel-title {
 
 .trace-model {
   color: var(--accent);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 500;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  min-width: 0;
 }
 
 .trace-model.is-empty {
@@ -1738,10 +1849,10 @@ h2.panel-title {
   min-width: 34px;
 }
 
-.tb-hit { height: 100%; background: var(--led-gpu); }
-.tb-pre { height: 100%; background: var(--led-prefill); }
+.tb-hit { height: 100%; background: var(--ctx-reused); }
+.tb-pre { height: 100%; background: var(--ctx-new); }
 .tb-prompt { height: 100%; background: var(--border-strong); }
-.tb-dec { height: 100%; background: var(--led-decode); }
+.tb-dec { height: 100%; background: var(--ctx-gen); }
 .tb-reused { height: 100%; min-width: 2px; background: var(--ctx-reused); }
 .tb-new { height: 100%; min-width: 2px; background: var(--ctx-new); }
 .tb-gen { height: 100%; min-width: 2px; background: var(--ctx-gen); }
@@ -1753,7 +1864,7 @@ h2.panel-title {
 .trace-step {
   font-size: 9.5px;
   font-weight: 600;
-  padding: 1px 6px;
+  padding: 1px 7px;
   border-radius: 999px;
   border: 1px solid var(--border-strong);
   color: var(--fg-sec);
@@ -1788,6 +1899,7 @@ h2.panel-title {
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+  text-align: right;
 }
 
 .trace-speed {
@@ -1817,6 +1929,7 @@ h2.panel-title {
 .trace-badges {
   display: inline-flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 5px;
 }
 
@@ -3130,10 +3243,11 @@ table.active-req-table tbody tr:hover {
     grid-template-columns: 1fr;
   }
   .trace-line {
-    grid-template-columns: auto auto auto minmax(56px, 1fr) auto auto auto auto;
+    grid-template-columns: 48px 30px minmax(0, 1fr) 76px 52px 48px;
+    gap: 6px;
   }
-  .trace-client,
-  .trace-bar {
+  .trace-line .sess-chip,
+  .trace-line .trace-bar {
     display: none;
   }
 }
