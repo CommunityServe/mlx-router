@@ -44,6 +44,7 @@ pub const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024 * 1024;
 
 const DASHBOARD_INDEX_HTML: &[u8] = include_bytes!("../../mlx_router/dashboard/index.html");
 const DASHBOARD_APP_JS: &[u8] = include_bytes!("../../mlx_router/dashboard/app.js");
+const DASHBOARD_RGL_CORE_JS: &[u8] = include_bytes!("../../mlx_router/dashboard/rgl-core.js");
 const DASHBOARD_STYLE_CSS: &[u8] = include_bytes!("../../mlx_router/dashboard/style.css");
 
 static REQ_ID_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -529,6 +530,11 @@ fn serve_dashboard(path: &str) -> Response<ProxyBody> {
         "app.js" => bytes_reply(
             StatusCode::OK,
             DASHBOARD_APP_JS,
+            "application/javascript; charset=utf-8",
+        ),
+        "rgl-core.js" => bytes_reply(
+            StatusCode::OK,
+            DASHBOARD_RGL_CORE_JS,
             "application/javascript; charset=utf-8",
         ),
         "style.css" => bytes_reply(StatusCode::OK, DASHBOARD_STYLE_CSS, "text/css; charset=utf-8"),

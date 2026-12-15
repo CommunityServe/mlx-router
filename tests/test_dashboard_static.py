@@ -8,6 +8,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DASH_DIR = os.path.join(ROOT, "mlx_router", "dashboard")
 INDEX_PATH = os.path.join(DASH_DIR, "index.html")
 APP_PATH = os.path.join(DASH_DIR, "app.js")
+RGL_CORE_PATH = os.path.join(DASH_DIR, "rgl-core.js")
 STYLE_PATH = os.path.join(DASH_DIR, "style.css")
 
 CANONICAL_ROUTES = {
@@ -221,6 +222,7 @@ const vm = require("vm");
 
 const appCode = fs.readFileSync(process.argv[1], "utf8");
 const html = fs.readFileSync(process.argv[2], "utf8");
+const rglCoreCode = fs.readFileSync(process.argv[3], "utf8");
 
 class FakeClassList {
   constructor(el) { this.el = el; this.set = new Set(); }
@@ -304,6 +306,14 @@ class FakeElement {
     if (idx === -1) this.children.push(c);
     else this.children.splice(idx, 0, c);
     return c;
+  }
+  replaceChild(nextNode, oldNode) {
+    const idx = this.children.indexOf(oldNode);
+    if (idx === -1) return this.appendChild(nextNode);
+    oldNode.parentNode = null;
+    nextNode.parentNode = this;
+    this.children[idx] = nextNode;
+    return oldNode;
   }
   removeChild(c) {
     const idx = this.children.indexOf(c);
@@ -589,6 +599,7 @@ const sandbox = {
     location: { hash: "" },
     get sessionStorage() { throw new Error("SecurityError: storage denied"); },
     addEventListener() {},
+    removeEventListener() {},
   },
   document: {
     title: "",
@@ -613,6 +624,8 @@ const sandbox = {
 sandbox.window.document = sandbox.document;
 
 (async () => {
+  if (byId.get("overview-rgl-grid")) byId.get("overview-rgl-grid").clientWidth = 1280;
+  vm.runInNewContext(rglCoreCode, sandbox);
   vm.runInNewContext(appCode, sandbox);
   await new Promise(r => setTimeout(r, 30));
 
@@ -1463,23 +1476,120 @@ sandbox.window.document = sandbox.document;
   await new Promise(r => setTimeout(r, 30));
   assert.strictEqual(byId.get("overview-req-stream").querySelector(".is-live").querySelector("details[data-tail]").open, true, "open live preview must stay open across polls");
 
-  // 14) Full-width Live & Recent Requests toggle flips .is-req-wide on #overview-ops-grid and persists state.
-  const opsGrid = byId.get("overview-ops-grid");
+  // 14) RGL grid initializes 5 panels, full-width toggle expands requests to 12 cols + wide mode, lock & reset work.
+  const rglGrid = byId.get("overview-rgl-grid");
+  const reqPanel = byId.get("overview-panel-requests");
   const wideBtn = byId.get("overview-req-wide-btn");
-  assert(opsGrid && wideBtn, "expected overview-ops-grid and overview-req-wide-btn");
-  assert.strictEqual(opsGrid.classList.contains("is-req-wide"), false, "default layout must be side-by-side");
+  const lockBtn = byId.get("overview-rgl-lock");
+  const resetBtn = byId.get("overview-rgl-reset");
+  assert(rglGrid && reqPanel && wideBtn && lockBtn && resetBtn, "expected RGL grid and controls");
+  assert.strictEqual(rglGrid.classList.contains("is-rgl-ready"), true, "RGL grid must initialize with react-grid-layout/core");
+  assert.strictEqual(reqPanel.classList.contains("is-wide-panel"), false, "default 6-col requests panel must not be wide");
   await wideBtn.trigger("click");
-  assert.strictEqual(opsGrid.classList.contains("is-req-wide"), true, "clicking toggle must enable full-width requests layout");
+  assert.strictEqual(reqPanel.classList.contains("is-wide-panel"), true, "clicking wide toggle must expand requests to 12-col wide mode");
   assert.strictEqual(wideBtn.getAttribute("aria-pressed"), "true");
   await wideBtn.trigger("click");
-  assert.strictEqual(opsGrid.classList.contains("is-req-wide"), false, "second click must restore side-by-side layout");
+  assert.strictEqual(reqPanel.classList.contains("is-wide-panel"), false, "second click must restore split layout");
   assert.strictEqual(wideBtn.getAttribute("aria-pressed"), "false");
+  await lockBtn.trigger("click");
+  assert.strictEqual(rglGrid.classList.contains("is-locked"), true, "lock button must lock RGL grid");
+  await lockBtn.trigger("click");
+  assert.strictEqual(rglGrid.classList.contains("is-locked"), false, "second click must unlock RGL grid");
+  await resetBtn.trigger("click");
+  assert.strictEqual(reqPanel.classList.contains("is-wide-panel"), false, "reset must restore default layout");
+
+  // 15) Follow conversation tickbox closes expanded view on completion and auto-opens first continuation on fork; LIVE & RECENT headers have underlined title classes.
+  const secHeads = byId.get("overview-req-stream").querySelectorAll(".req-sec-head");
+  assert(secHeads.some(h => h.classList.contains("is-live-head") && h.querySelector(".req-sec-title")), "LIVE section header must have underlined title");
+  assert(secHeads.some(h => h.classList.contains("is-recent-head") && h.querySelector(".req-sec-title")), "RECENT section header must have underlined title");
+
+  inflightOverride = [
+    {
+      id: "follow-turn-1",
+      ts_start: 1001,
+      age_s: 2.0,
+      method: "POST",
+      path: "/v1/chat/completions",
+      phase: "generating",
+      model: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+      bytes_in: 4096,
+      generated_tokens: 20,
+      decode_tps: 75.0,
+      group: "S1",
+      client: "10.0.0.9",
+      ua: "omp/19.6.1",
+      key: "conv-follow-key",
+      prompt_tail: "turn 1 prompt",
+    },
+  ];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  const f1Row = byId.get("overview-req-stream").querySelector(".is-live");
+  const f1Det = f1Row.querySelector("details[data-tail]");
+  f1Det.open = true;
+  await f1Det.trigger("toggle");
+  const f1Cb = f1Det.querySelector("input.follow-cb");
+  assert(f1Cb, "expanded request with conversation key must render Follow conversation checkbox");
+  f1Cb.checked = true;
+  await f1Cb.trigger("change");
+  assert.strictEqual(byId.get("overview-follow-pill").hidden, false, "Follow pill must appear when following");
+
+  // Turn 1 completes -> moves out of inflight -> its expanded view must auto-close and pill shows waiting.
+  inflightOverride = [];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  assert(byId.get("overview-follow-pill").textContent.includes("waiting"), "Follow pill must indicate waiting between turns, got: " + byId.get("overview-follow-pill").textContent);
+
+  // Conversation forks into two concurrent continuations with the same shared-cache key -> pick the FIRST one (earliest ts_start) and auto-open it!
+  inflightOverride = [
+    {
+      id: "follow-turn-2b",
+      ts_start: 1012,
+      age_s: 0.5,
+      method: "POST",
+      path: "/v1/chat/completions",
+      phase: "generating",
+      model: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+      bytes_in: 4096,
+      generated_tokens: 5,
+      decode_tps: 70.0,
+      group: "S2",
+      client: "10.0.0.9",
+      ua: "omp/19.6.1",
+      key: "conv-follow-key",
+      prompt_tail: "fork branch 2",
+    },
+    {
+      id: "follow-turn-2a",
+      ts_start: 1010,
+      age_s: 1.5,
+      method: "POST",
+      path: "/v1/chat/completions",
+      phase: "generating",
+      model: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+      bytes_in: 4096,
+      generated_tokens: 15,
+      decode_tps: 80.0,
+      group: "S1",
+      client: "10.0.0.9",
+      ua: "omp/19.6.1",
+      key: "conv-follow-key",
+      prompt_tail: "fork branch 1 (earliest)",
+    },
+  ];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  const forkLiveDets = byId.get("overview-req-stream").querySelectorAll(".is-live").map(r => r.querySelector("details[data-tail]"));
+  const det2a = forkLiveDets.find(d => d.dataset.tail === "ov:follow-turn-2a");
+  const det2b = forkLiveDets.find(d => d.dataset.tail === "ov:follow-turn-2b");
+  assert(det2a && det2a.open === true, "earliest forked continuation (follow-turn-2a) must auto-open");
+  assert(det2b && det2b.open === false, "second forked continuation (follow-turn-2b) must remain closed");
 
   inflightOverride = null;
 })();
 """
         proc = subprocess.run(
-            [node, "-e", script, APP_PATH, INDEX_PATH],
+            [node, "-e", script, APP_PATH, INDEX_PATH, RGL_CORE_PATH],
             capture_output=True,
             text=True,
         )

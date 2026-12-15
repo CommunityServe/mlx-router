@@ -19,7 +19,8 @@
   const THEME_SLOT = "mlx-router-theme";
   const STATS_WIN_SLOT = "mlx-router-stats-window";
   const STATS_RATE_SLOT = "mlx-router-kwh-rate";
-  const REQ_WIDE_SLOT = "mlx-router-req-wide";
+  const RGL_LAYOUTS_SLOT = "mlx-router-rgl-layouts-v1";
+  const RGL_LOCK_SLOT = "mlx-router-rgl-locked";
   const DEFAULT_LAYOUTS = ["rows", "cols", "quad", "spark", "focus"];
   const STATS_WINDOWS = ["5m", "15m", "1h", "8h", "1d", "7d", "30d", "90d", "365d", "lifetime"];
 
@@ -48,7 +49,11 @@
   let statsPollCounter = 0;
   let statsChartState = null;
   let genSpeedMode = "aggregate";
-  let reqWide = false;
+  let rglLocked = false;
+  let rglLayouts = null;
+  let rglActiveBp = "lg";
+  let rglInteracting = false;
+  let followedConv = null;
   let genChartState = null;
   let promptChartState = null;
   let promptHoverIdx = -1;
@@ -142,20 +147,388 @@
       statsCustomRate = parsedRate;
     }
   }
-  if (safeGetStorage(REQ_WIDE_SLOT) === "1") {
-    reqWide = true;
+  if (safeGetStorage(RGL_LOCK_SLOT) === "1") {
+    rglLocked = true;
   }
 
-  function applyReqWide(wide) {
-    reqWide = Boolean(wide);
-    safeSetStorage(REQ_WIDE_SLOT, reqWide ? "1" : null);
-    const grid = document.getElementById("overview-ops-grid");
-    if (grid) grid.classList.toggle("is-req-wide", reqWide);
-    const btn = document.getElementById("overview-req-wide-btn");
+  const RGL_BREAKPOINTS = { lg: 1080, sm: 0 };
+  const RGL_COLS = { lg: 12, sm: 6 };
+  const RGL_ROW_H = 28;
+  const RGL_MARGIN = [18, 18];
+  const RGL_PADDING = [0, 0];
+
+  function defaultRglLayouts() {
+    return {
+      lg: [
+        { i: "gen", x: 0, y: 0, w: 6, h: 6, minW: 3, minH: 5 },
+        { i: "pre", x: 6, y: 0, w: 6, h: 6, minW: 3, minH: 5 },
+        { i: "mesh", x: 0, y: 6, w: 6, h: 9, minW: 4, minH: 6 },
+        { i: "traffic", x: 0, y: 15, w: 6, h: 9, minW: 4, minH: 7 },
+        { i: "requests", x: 6, y: 6, w: 6, h: 18, minW: 4, minH: 6 },
+      ],
+      sm: [
+        { i: "gen", x: 0, y: 0, w: 6, h: 6, minW: 3, minH: 5 },
+        { i: "pre", x: 0, y: 6, w: 6, h: 6, minW: 3, minH: 5 },
+        { i: "requests", x: 0, y: 12, w: 6, h: 12, minW: 3, minH: 6 },
+        { i: "mesh", x: 0, y: 24, w: 6, h: 9, minW: 3, minH: 6 },
+        { i: "traffic", x: 0, y: 33, w: 6, h: 9, minW: 3, minH: 7 },
+      ],
+    };
+  }
+
+  function wideRequestsRglLayoutLg() {
+    return [
+      { i: "gen", x: 0, y: 0, w: 6, h: 6, minW: 3, minH: 5 },
+      { i: "pre", x: 6, y: 0, w: 6, h: 6, minW: 3, minH: 5 },
+      { i: "requests", x: 0, y: 6, w: 12, h: 11, minW: 4, minH: 6 },
+      { i: "mesh", x: 0, y: 17, w: 6, h: 9, minW: 4, minH: 6 },
+      { i: "traffic", x: 6, y: 17, w: 6, h: 9, minW: 4, minH: 7 },
+    ];
+  }
+
+  function rglApi() {
+    return (typeof window !== "undefined" && window.RGLCore) || (typeof globalThis !== "undefined" && globalThis.RGLCore) || null;
+  }
+
+  function loadStoredRglLayouts() {
+    const defs = defaultRglLayouts();
+    const raw = safeGetStorage(RGL_LAYOUTS_SLOT);
+    if (!raw) return defs;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return defs;
+      const merged = {};
+      for (const bp of Object.keys(defs)) {
+        const defList = defs[bp];
+        const savedList = Array.isArray(parsed[bp]) ? parsed[bp] : null;
+        if (!savedList) {
+          merged[bp] = defList.map((it) => Object.assign({}, it));
+          continue;
+        }
+        const byId = new Map();
+        for (const s of savedList) {
+          if (s && typeof s.i === "string") byId.set(s.i, s);
+        }
+        merged[bp] = defList.map((d) => {
+          const s = byId.get(d.i);
+          if (!s || !Number.isFinite(s.x) || !Number.isFinite(s.y) || !Number.isFinite(s.w) || !Number.isFinite(s.h)) {
+            return Object.assign({}, d);
+          }
+          return {
+            i: d.i,
+            x: Math.max(0, Math.round(s.x)),
+            y: Math.max(0, Math.round(s.y)),
+            w: Math.max(d.minW || 1, Math.round(s.w)),
+            h: Math.max(d.minH || 1, Math.round(s.h)),
+            minW: d.minW,
+            minH: d.minH,
+          };
+        });
+      }
+      return merged;
+    } catch (e) {
+      return defs;
+    }
+  }
+
+  function saveRglLayouts() {
+    if (!rglLayouts) return;
+    try {
+      safeSetStorage(RGL_LAYOUTS_SLOT, JSON.stringify(rglLayouts));
+    } catch (e) {
+      /* ignore */
+    }
+  }
+
+  function applyRglLock(locked) {
+    rglLocked = Boolean(locked);
+    safeSetStorage(RGL_LOCK_SLOT, rglLocked ? "1" : null);
+    const grid = document.getElementById("overview-rgl-grid");
+    if (grid) grid.classList.toggle("is-locked", rglLocked);
+    const btn = document.getElementById("overview-rgl-lock");
     if (btn) {
-      btn.classList.toggle("is-active", reqWide);
-      btn.setAttribute("aria-pressed", reqWide ? "true" : "false");
-      btn.setAttribute("title", reqWide ? "Return to side-by-side layout" : "Expand Live & Recent Requests full width");
+      btn.textContent = rglLocked ? "Locked" : "Unlocked";
+      btn.classList.toggle("is-active", rglLocked);
+      btn.setAttribute("aria-pressed", rglLocked ? "true" : "false");
+    }
+    const hint = document.getElementById("overview-rgl-hint");
+    if (hint) {
+      hint.textContent = rglLocked
+        ? "Layout locked · click Locked to rearrange panels"
+        : "Drag panel headers to rearrange · drag corner to resize";
+    }
+  }
+
+  function getRglItemElements() {
+    const grid = document.getElementById("overview-rgl-grid");
+    if (!grid) return new Map();
+    const map = new Map();
+    const nodes = grid.querySelectorAll(".rgl-item[data-grid-id]");
+    const list = nodes.length ? nodes : document.querySelectorAll(".rgl-item[data-grid-id]");
+    for (const n of list) {
+      if (n && n.dataset && n.dataset.gridId) map.set(n.dataset.gridId, n);
+    }
+    return map;
+  }
+
+  function getRglPositionParams(width, cols) {
+    return {
+      margin: RGL_MARGIN,
+      containerPadding: RGL_PADDING,
+      containerWidth: Math.max(320, width),
+      cols,
+      rowHeight: RGL_ROW_H,
+      maxRows: Infinity,
+    };
+  }
+
+  function mergeVisibleBackIntoBp(bpLayout, visibleCompact) {
+    const byId = new Map();
+    for (const it of visibleCompact) byId.set(it.i, it);
+    return bpLayout.map((it) => (byId.has(it.i) ? Object.assign({}, it, byId.get(it.i)) : it));
+  }
+
+  function applyBoxStyle(node, pos) {
+    if (!node || !pos) return;
+    const styleStr =
+      "width:" + Math.round(pos.width) + "px;" +
+      "height:" + Math.round(pos.height) + "px;" +
+      "transform:translate3d(" + Math.round(pos.left) + "px," + Math.round(pos.top) + "px,0)";
+    node.setAttribute("style", styleStr);
+  }
+
+  function layoutOverviewGrid(redrawCharts, overrideActiveId, overrideBox) {
+    const rgl = rglApi();
+    const grid = document.getElementById("overview-rgl-grid");
+    if (!rgl || !grid) return null;
+    if (!rglLayouts) rglLayouts = loadStoredRglLayouts();
+
+    const width = Math.max(0, Math.round(grid.clientWidth || 0));
+    if (width <= 0) return null;
+
+    const bp = rgl.getBreakpointFromWidth(RGL_BREAKPOINTS, width);
+    const cols = rgl.getColsFromBreakpoint(bp, RGL_COLS);
+    rglActiveBp = bp;
+
+    const itemsById = getRglItemElements();
+    let bpLayout = rglLayouts[bp];
+    if (!bpLayout) {
+      bpLayout = rgl.findOrGenerateResponsiveLayout(rglLayouts, RGL_BREAKPOINTS, bp, bp, cols, rgl.verticalCompactor);
+      rglLayouts[bp] = bpLayout;
+    }
+
+    const visibleRaw = [];
+    for (const item of bpLayout) {
+      const node = itemsById.get(item.i);
+      if (node && !node.hidden) {
+        visibleRaw.push(Object.assign({}, item));
+      }
+    }
+    const validated = rgl.validateLayoutInput(visibleRaw, { cols });
+    const bounded = rgl.correctBounds(rgl.cloneLayout(validated), { cols });
+    const compacted = rgl.verticalCompactor.compact(bounded, cols);
+    rglLayouts[bp] = mergeVisibleBackIntoBp(bpLayout, compacted);
+
+    const posParams = getRglPositionParams(width, cols);
+    const totalRows = rgl.bottom(compacted);
+    const containerH = totalRows > 0
+      ? (totalRows * RGL_ROW_H + Math.max(0, totalRows - 1) * RGL_MARGIN[1] + RGL_PADDING[1] * 2)
+      : 320;
+    grid.classList.add("is-rgl-ready");
+    grid.setAttribute("style", "height:" + Math.round(containerH) + "px");
+
+    let reqItem = null;
+    let reqPos = null;
+    for (const item of compacted) {
+      const node = itemsById.get(item.i);
+      if (!node) continue;
+      const pos = rgl.calcGridItemPosition(posParams, item.x, item.y, item.w, item.h);
+      if (item.i === overrideActiveId && overrideBox) {
+        applyBoxStyle(node, overrideBox);
+      } else {
+        applyBoxStyle(node, pos);
+      }
+      if (item.i === "requests") {
+        reqItem = item;
+        reqPos = pos;
+      }
+    }
+
+    const reqPanel = itemsById.get("requests");
+    const isWide = Boolean(reqItem && ((cols >= 12 && reqItem.w >= 9) || (reqPos && reqPos.width >= 820)));
+    if (reqPanel) reqPanel.classList.toggle("is-wide-panel", isWide);
+    const wideBtn = document.getElementById("overview-req-wide-btn");
+    if (wideBtn) {
+      const isFull = Boolean(reqItem && reqItem.w >= cols);
+      wideBtn.classList.toggle("is-active", isFull);
+      wideBtn.setAttribute("aria-pressed", isFull ? "true" : "false");
+      wideBtn.setAttribute("title", isFull ? "Return to side-by-side layout" : "Expand Live & Recent Requests full width");
+    }
+
+    if (redrawCharts && activeTab === "overview") {
+      requestAnimationFrame(() => redrawOverviewChartCanvasesOnly());
+    }
+    return { bp, cols, posParams, compacted };
+  }
+
+  function toggleOverviewRequestsWide() {
+    const rgl = rglApi();
+    if (!rgl) return;
+    if (!rglLayouts) rglLayouts = loadStoredRglLayouts();
+    const cols = RGL_COLS[rglActiveBp] || 12;
+    const curLayout = rglLayouts[rglActiveBp] || defaultRglLayouts()[rglActiveBp] || defaultRglLayouts().lg;
+    const reqItem = rgl.getLayoutItem(curLayout, "requests");
+    const currentlyFull = Boolean(reqItem && reqItem.w >= cols);
+    if (rglActiveBp === "lg") {
+      rglLayouts.lg = currentlyFull ? defaultRglLayouts().lg : wideRequestsRglLayoutLg();
+    } else if (reqItem) {
+      reqItem.w = currentlyFull ? Math.max(reqItem.minW || 3, Math.floor(cols / 2)) : cols;
+      reqItem.x = 0;
+    }
+    saveRglLayouts();
+    layoutOverviewGrid(true);
+  }
+
+  function resetOverviewGridLayout() {
+    rglLayouts = defaultRglLayouts();
+    saveRglLayouts();
+    layoutOverviewGrid(true);
+  }
+
+  function initOverviewRglInteractions() {
+    const grid = document.getElementById("overview-rgl-grid");
+    const placeholder = document.getElementById("overview-rgl-placeholder");
+    if (!grid) return;
+
+    applyRglLock(rglLocked);
+    layoutOverviewGrid(false);
+
+    const lockBtn = document.getElementById("overview-rgl-lock");
+    if (lockBtn) {
+      lockBtn.addEventListener("click", () => applyRglLock(!rglLocked));
+    }
+    const resetBtn = document.getElementById("overview-rgl-reset");
+    if (resetBtn) {
+      resetBtn.addEventListener("click", resetOverviewGridLayout);
+    }
+
+    const startInteraction = (kind, ev, itemEl) => {
+      if (rglLocked || rglInteracting) return;
+      if (ev.button != null && ev.button !== 0) return;
+      const rgl = rglApi();
+      if (!rgl) return;
+      const id = itemEl && itemEl.dataset && itemEl.dataset.gridId;
+      if (!id) return;
+
+      const state = layoutOverviewGrid(false);
+      if (!state) return;
+      const { bp, cols, posParams, compacted } = state;
+      const startItem = rgl.getLayoutItem(compacted, id);
+      if (!startItem) return;
+      const startPos = rgl.calcGridItemPosition(posParams, startItem.x, startItem.y, startItem.w, startItem.h);
+      const startClientX = ev.clientX;
+      const startClientY = ev.clientY;
+
+      ev.preventDefault();
+      rglInteracting = true;
+      grid.classList.add("is-interacting");
+      itemEl.classList.add(kind === "drag" ? "is-dragging" : "is-resizing");
+      if (placeholder) {
+        placeholder.hidden = false;
+        applyBoxStyle(placeholder, startPos);
+      }
+
+      let working = rgl.cloneLayout(compacted);
+      let lastLiveBox = Object.assign({}, startPos);
+
+      const onMove = (moveEv) => {
+        const dx = moveEv.clientX - startClientX;
+        const dy = moveEv.clientY - startClientY;
+        const curItem = rgl.getLayoutItem(working, id);
+        if (!curItem) return;
+        const constraintCtx = {
+          cols,
+          maxRows: Infinity,
+          containerWidth: posParams.containerWidth,
+          containerHeight: 0,
+          rowHeight: RGL_ROW_H,
+          margin: RGL_MARGIN,
+          layout: working,
+        };
+
+        if (kind === "drag") {
+          const liveLeft = Math.max(0, Math.min(posParams.containerWidth - startPos.width, startPos.left + dx));
+          const liveTop = Math.max(0, startPos.top + dy);
+          lastLiveBox = { left: liveLeft, top: liveTop, width: startPos.width, height: startPos.height };
+          const rawXY = rgl.calcXY(posParams, liveTop, liveLeft, curItem.w, curItem.h);
+          const constrained = rgl.applyPositionConstraints(rgl.defaultConstraints, curItem, rawXY.x, rawXY.y, constraintCtx);
+          const moved = rgl.moveElement(working, curItem, constrained.x, constrained.y, true, false, "vertical", cols, false);
+          working = rgl.verticalCompactor.compact(moved, cols);
+        } else {
+          const liveW = Math.max(120, startPos.width + dx);
+          const liveH = Math.max(100, startPos.height + dy);
+          lastLiveBox = { left: startPos.left, top: startPos.top, width: liveW, height: liveH };
+          const rawWH = rgl.calcWH(posParams, liveW, liveH, curItem.x, curItem.y, "se");
+          const constrained = rgl.applySizeConstraints(rgl.defaultConstraints, curItem, rawWH.w, rawWH.h, "se", constraintCtx);
+          curItem.w = constrained.w;
+          curItem.h = constrained.h;
+          const bounded = rgl.correctBounds(working, { cols });
+          working = rgl.verticalCompactor.compact(bounded, cols);
+        }
+
+        rglLayouts[bp] = mergeVisibleBackIntoBp(rglLayouts[bp], working);
+        const updatedItem = rgl.getLayoutItem(working, id);
+        if (placeholder && updatedItem) {
+          const snapPos = rgl.calcGridItemPosition(posParams, updatedItem.x, updatedItem.y, updatedItem.w, updatedItem.h);
+          applyBoxStyle(placeholder, snapPos);
+        }
+        layoutOverviewGrid(false, id, lastLiveBox);
+      };
+
+      const onEnd = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onEnd);
+        window.removeEventListener("pointercancel", onEnd);
+        rglInteracting = false;
+        grid.classList.remove("is-interacting");
+        itemEl.classList.remove("is-dragging");
+        itemEl.classList.remove("is-resizing");
+        if (placeholder) placeholder.hidden = true;
+        saveRglLayouts();
+        layoutOverviewGrid(true);
+      };
+
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onEnd);
+      window.addEventListener("pointercancel", onEnd);
+    };
+
+    grid.addEventListener("pointerdown", (ev) => {
+      if (rglLocked) return;
+      const target = ev.target;
+      if (!target || typeof target.closest !== "function") return;
+      const resizeHandle = target.closest(".rgl-resize-handle");
+      if (resizeHandle) {
+        const itemEl = resizeHandle.closest(".rgl-item[data-grid-id]");
+        if (itemEl) startInteraction("resize", ev, itemEl);
+        return;
+      }
+      const dragHandle = target.closest(".rgl-drag-handle");
+      if (dragHandle) {
+        if (target.closest("button, input, select, a, label, .seg-toggle, .follow-pill")) return;
+        const itemEl = dragHandle.closest(".rgl-item[data-grid-id]");
+        if (itemEl) startInteraction("drag", ev, itemEl);
+      }
+    });
+
+    if (typeof ResizeObserver === "function") {
+      let roTimer = null;
+      const ro = new ResizeObserver(() => {
+        if (rglInteracting || activeTab !== "overview") return;
+        if (roTimer) clearTimeout(roTimer);
+        roTimer = setTimeout(() => layoutOverviewGrid(true), 40);
+      });
+      ro.observe(grid);
     }
   }
 
@@ -2185,12 +2558,15 @@
   function renderClusterStrip(d) {
     const card = document.getElementById("overview-cluster-card");
     if (!card) return;
+    const prevHidden = card.hidden;
     const cl = d && typeof d.cluster === "object" ? d.cluster : null;
     if (!cl || !cl.enabled) {
       card.hidden = true;
+      if (!prevHidden) layoutOverviewGrid(false);
       return;
     }
     card.hidden = false;
+    if (prevHidden) layoutOverviewGrid(false);
 
     const sw = (cl.switcher && typeof cl.switcher === "object") ? cl.switcher : ((cl.switch && typeof cl.switch === "object") ? cl.switch : {});
     const adm = (cl.admission && typeof cl.admission === "object") ? cl.admission : null;
@@ -2621,7 +2997,8 @@
     }
 
     if (activeTab === "overview") {
-      drawSeriesBars(document.getElementById("overview-cluster-canvas"), series, 140);
+      const c = document.getElementById("overview-cluster-canvas");
+      drawSeriesBars(c, series, measureGrowCanvasHeight(c, 140));
     }
 
     renderWhiskers(wins);
@@ -2957,6 +3334,25 @@
     buildTable(tbl, headers, trs, "Idle — no active requests", headers.length);
   }
 
+  function measureGrowCanvasHeight(canvas, fallback) {
+    if (!canvas) return fallback;
+    const grid = document.getElementById("overview-rgl-grid");
+    if (grid && grid.classList.contains("is-rgl-ready") && canvas.clientHeight && canvas.clientHeight >= 110) {
+      return Math.max(110, Math.min(520, Math.round(canvas.clientHeight)));
+    }
+    return fallback;
+  }
+
+  function redrawOverviewChartCanvasesOnly() {
+    if (activeTab !== "overview") return;
+    if (lastStats) {
+      const c = document.getElementById("overview-cluster-canvas");
+      drawSeriesBars(c, (lastStats.total || {}).series_1h, measureGrowCanvasHeight(c, 140));
+    }
+    renderGenSpeedChart();
+    renderPromptSpeedChart();
+  }
+
   function collectFormedFollowersSet() {
     const set = new Set();
     const clusterObj = lastStats && lastStats.cluster;
@@ -3111,7 +3507,7 @@
     }
 
     if (!canvas || activeTab !== "overview") return;
-    const view = setupCanvas(canvas, 0, 146);
+    const view = setupCanvas(canvas, 0, measureGrowCanvasHeight(canvas, 146));
     if (!view) return;
     const { ctx, width, height } = view;
     ctx.clearRect(0, 0, width, height);
@@ -3314,7 +3710,7 @@
     }
 
     if (!canvas || activeTab !== "overview") return;
-    const view = setupCanvas(canvas, 0, 146);
+    const view = setupCanvas(canvas, 0, measureGrowCanvasHeight(canvas, 146));
     if (!view) return;
     const { ctx, width, height } = view;
     ctx.clearRect(0, 0, width, height);
@@ -3389,6 +3785,122 @@
       plotW,
       screenPts,
     };
+  }
+
+  function renderFollowPill() {
+    const pill = document.getElementById("overview-follow-pill");
+    if (!pill) return;
+    if (!followedConv) {
+      pill.hidden = true;
+      pill.replaceChildren();
+      return;
+    }
+    pill.hidden = false;
+    const statusTxt = followedConv.activeId ? "Following" : "Following · waiting";
+    const closeBtn = el("button", {
+      type: "button",
+      className: "follow-pill-x",
+      title: "Stop following conversation",
+      textContent: "×",
+    });
+    closeBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      followedConv = null;
+      renderFollowPill();
+      if (lastRequests) renderOverviewRequests(lastRequests);
+    });
+    pill.replaceChildren(
+      sessionChip(followedConv.key),
+      el("span", { textContent: statusTxt }),
+      closeBtn
+    );
+  }
+
+  function buildFollowBar(convKey, reqId, isLive) {
+    if (!convKey) return null;
+    const checked = Boolean(followedConv && followedConv.key === convKey);
+    const cb = el("input", { type: "checkbox", className: "follow-cb" });
+    cb.checked = checked;
+    const lbl = el("label", {
+      className: "follow-label" + (checked ? " is-checked" : ""),
+      title: "Close when this turn completes and auto-open the next continuation with shared cache",
+    }, [
+      cb,
+      el("span", { textContent: "Follow conversation" }),
+    ]);
+    cb.addEventListener("change", () => {
+      if (cb.checked) {
+        followedConv = {
+          key: convKey,
+          activeId: isLive ? reqId : null,
+          sourceTailKey: isLive ? null : ("ov:" + reqId),
+          completedIds: new Set(isLive ? [] : [reqId]),
+        };
+      } else if (followedConv && followedConv.key === convKey) {
+        followedConv = null;
+      }
+      renderFollowPill();
+      if (lastRequests) renderOverviewRequests(lastRequests);
+    });
+    return el("div", { className: "follow-bar" }, [
+      lbl,
+      el("span", { className: "follow-conv-id" }, [
+        sessionChip(convKey),
+        el("span", { textContent: String(convKey).slice(0, 8) }),
+      ]),
+    ]);
+  }
+
+  function syncFollowedConversation(activeLive, wrap) {
+    if (!followedConv) {
+      renderFollowPill();
+      return;
+    }
+    const liveIds = new Set(activeLive.map((it) => String(it.fullId || it.id || "")));
+    // 1) If the actively followed request just finished (left inflight), close its expanded view!
+    if (followedConv.activeId && !liveIds.has(followedConv.activeId)) {
+      const doneTailKey = "ov:" + followedConv.activeId;
+      followedConv.completedIds.add(followedConv.activeId);
+      openTails.delete(doneTailKey);
+      if (wrap && typeof wrap.querySelectorAll === "function") {
+        for (const d of wrap.querySelectorAll("details[data-tail]")) {
+          if (d.dataset && d.dataset.tail === doneTailKey) d.open = false;
+        }
+      }
+      followedConv.activeId = null;
+    }
+    // 2) If waiting for next continuation with same shared-cache conversation key, pick the first one (even on fork) and auto-open it!
+    if (!followedConv.activeId) {
+      const candidates = activeLive
+        .filter((it) => {
+          const id = String(it.fullId || it.id || "");
+          return it.key && it.key === followedConv.key && id && !followedConv.completedIds.has(id);
+        })
+        .sort((a, b) => ((a.tsStart || 0) - (b.tsStart || 0)) || String(a.fullId || "").localeCompare(String(b.fullId || "")));
+      if (candidates.length > 0) {
+        const next = candidates[0];
+        const nextId = String(next.fullId || next.id);
+        // Close the previous recent row where Follow was ticked, if still open
+        if (followedConv.sourceTailKey) {
+          openTails.delete(followedConv.sourceTailKey);
+          if (wrap && typeof wrap.querySelectorAll === "function") {
+            for (const d of wrap.querySelectorAll("details[data-tail]")) {
+              if (d.dataset && d.dataset.tail === followedConv.sourceTailKey) d.open = false;
+            }
+          }
+          followedConv.sourceTailKey = null;
+        }
+        followedConv.activeId = nextId;
+        const nextTailKey = "ov:" + nextId;
+        openTails.set(nextTailKey, true);
+        if (wrap && typeof wrap.querySelectorAll === "function") {
+          for (const d of wrap.querySelectorAll("details[data-tail]")) {
+            if (d.dataset && d.dataset.tail === nextTailKey) d.open = true;
+          }
+        }
+      }
+    }
+    renderFollowPill();
   }
 
   function renderOverviewRequests(d) {
@@ -3514,6 +4026,7 @@
     }
 
     const activeLive = collectActiveRequests(d, lastBackends).filter((item) => !item.isDirect);
+    syncFollowedConversation(activeLive, wrap);
     const maxRecent = Math.max(12, 18 - activeLive.length * 2);
     const recentTailKey = (r) => "ov:" + String(r.id || [r.ts_start || 0, r.group || "", String(r.path || "")].join("|"));
     const shownRecent = recent.slice(0, maxRecent);
@@ -3532,7 +4045,7 @@
       knownOvTails.add(recentTailKey(r));
     }
 
-    const reuseSecHead = (key, leftTxt, rightTxt) => {
+    const reuseSecHead = (key, leftTxt, rightTxt, extraCls) => {
       const prev = existingByKey.get(key);
       if (prev) {
         existingByKey.delete(key);
@@ -3541,15 +4054,15 @@
         if (spans[1] && spans[1].textContent !== rightTxt) spans[1].textContent = rightTxt;
         return prev;
       }
-      return el("div", { className: "req-sec-head", dataset: { rowKey: key } }, [
-        el("span", { textContent: leftTxt }),
-        el("span", { textContent: rightTxt }),
+      return el("div", { className: "req-sec-head" + (extraCls ? " " + extraCls : ""), dataset: { rowKey: key } }, [
+        el("span", { className: "req-sec-title", textContent: leftTxt }),
+        el("span", { className: "req-sec-sub", textContent: rightTxt }),
       ]);
     };
 
     // Option A: 2-line structured Live cards with click-to-expand prompt preview & metadata
     if (activeLive.length > 0) {
-      rows.push(reuseSecHead("hdr:live", "LIVE · " + activeLive.length, "click row for preview"));
+      rows.push(reuseSecHead("hdr:live", "LIVE · " + activeLive.length, "click row for preview", "is-live-head"));
     }
     for (const item of activeLive) {
       const pathStr = String(item.path || "");
@@ -3569,6 +4082,7 @@
       const tailKey = "ov:" + stableId;
       seenOvTails.add(tailKey);
       knownOvTails.add(tailKey);
+      const isFollowed = Boolean(followedConv && item.key && followedConv.key === item.key);
       const liveSig = [
         item.node || "",
         modelFull,
@@ -3581,6 +4095,8 @@
         item.reusedTokens == null ? "" : item.reusedTokens,
         item.generatedTokens || 0,
         item.promptTail || "",
+        isFollowed ? "1" : "0",
+        openTails.has(tailKey) ? "o" : "c",
       ].join("|");
 
       const prevLiveRow = existingByKey.get(rowKey);
@@ -3645,8 +4161,17 @@
         prevLiveRow.dataset.rowSig = liveSig;
         const det = prevLiveRow.querySelector("details.trace-details");
         if (det) {
+          det.open = openTails.has(tailKey);
           const sumEl = det.querySelector("summary");
           if (sumEl) sumEl.replaceChildren(summaryCard);
+          const followEl = det.querySelector(".follow-bar");
+          const nextFollow = buildFollowBar(item.key, stableId, true);
+          if (nextFollow) {
+            if (followEl && typeof det.replaceChild === "function") det.replaceChild(nextFollow, followEl);
+            else if (!followEl && sumEl && typeof det.insertBefore === "function") det.insertBefore(nextFollow, det.children[1] || null);
+          } else if (followEl && typeof det.removeChild === "function") {
+            det.removeChild(followEl);
+          }
           const metaEl = det.querySelector(".trace-meta-grid");
           if (metaEl) metaEl.replaceChildren(...liveMetaItems);
           const preEl = det.querySelector("pre");
@@ -3667,6 +4192,7 @@
 
       const detChildren = [
         el("summary", null, summaryCard),
+        buildFollowBar(item.key, stableId, true),
         el("div", { className: "trace-meta-grid" }, liveMetaItems),
       ];
       if (item.promptTail) {
@@ -3680,8 +4206,8 @@
       rows.push(el("div", { className: "trace-row is-live", dataset: { rowKey, rowSig: liveSig } }, [det]));
     }
 
-    if (activeLive.length > 0 && shownRecent.length > 0) {
-      rows.push(reuseSecHead("hdr:recent", "RECENT", shownRecent.length + " of " + recent.length));
+    if (shownRecent.length > 0) {
+      rows.push(reuseSecHead("hdr:recent", "RECENT", shownRecent.length + " of " + recent.length, "is-recent-head"));
     }
 
     // Completed rows: crisp fixed-width aligned 1-line strips with expandable detail & preview drawer
@@ -3711,6 +4237,8 @@
         r.reason || "",
         r.moved_from || "",
         r.prompt_tail || "",
+        (followedConv && r.key && followedConv.key === r.key) ? "1" : "0",
+        openTails.has("ov:" + String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"))) ? "o" : "c",
       ].join("|");
       const tailKey = "ov:" + String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"));
       seenOvTails.add(tailKey);
@@ -3808,8 +4336,10 @@
           : el("span", { className: "trace-lat", title: latTitle, textContent: latTxt }),
       ]);
 
+      const recStableId = String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"));
       const detChildren = [
         el("summary", null, line),
+        buildFollowBar(r.key, recStableId, false),
         buildTraceMetaGrid(r, sp),
       ];
       if (r.prompt_tail) {
@@ -5518,8 +6048,10 @@
 
   function redrawVisibleCanvases() {
     if (activeTab === "overview") {
+      layoutOverviewGrid(false);
       if (lastStats) {
-        drawSeriesBars(document.getElementById("overview-cluster-canvas"), (lastStats.total || {}).series_1h, 140);
+        const c = document.getElementById("overview-cluster-canvas");
+        drawSeriesBars(c, (lastStats.total || {}).series_1h, measureGrowCanvasHeight(c, 140));
         renderClusterStrip(lastStats);
       }
       renderTelemetryStrip(false);
@@ -5815,12 +6347,12 @@
       });
     }
 
+    initOverviewRglInteractions();
+
     const reqWideBtn = document.getElementById("overview-req-wide-btn");
     if (reqWideBtn) {
-      applyReqWide(reqWide);
       reqWideBtn.addEventListener("click", () => {
-        applyReqWide(!reqWide);
-        requestAnimationFrame(redrawVisibleCanvases);
+        toggleOverviewRequestsWide();
       });
     }
 

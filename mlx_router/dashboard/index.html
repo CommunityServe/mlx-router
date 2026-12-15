@@ -89,11 +89,22 @@
         <!-- Top Host Status Strip (4-column Apple Silicon OLED Node Cards) -->
         <section class="nodes-grid" id="overview-nodes" aria-label="Cluster Nodes"></section>
 
-        <!-- Speed Telemetry Pair (Generation Area Chart + Prompt Speed Lollipop) -->
-        <section class="speed-grid" id="overview-speed-grid" aria-label="Generation and Prompt Speed">
-          <section class="panel speed-panel">
-            <div class="panel-head speed-panel-head">
+        <!-- Responsive Drag & Resize Overview Grid (react-grid-layout/core) -->
+        <div class="rgl-toolbar" id="overview-rgl-toolbar">
+          <span class="rgl-hint mono" id="overview-rgl-hint">Drag panel headers to rearrange · drag corner to resize</span>
+          <div class="rgl-actions">
+            <button type="button" class="rgl-tool-btn mono" id="overview-rgl-lock" aria-pressed="false" title="Lock or unlock grid drag/resize">Unlocked</button>
+            <button type="button" class="rgl-tool-btn mono" id="overview-rgl-reset" title="Reset Overview panel layout to default">Reset layout</button>
+          </div>
+        </div>
+
+        <section class="rgl-grid" id="overview-rgl-grid" aria-label="Overview Telemetry Grid">
+          <div class="rgl-placeholder" id="overview-rgl-placeholder" hidden></div>
+
+          <section class="panel speed-panel rgl-item" id="overview-panel-gen" data-grid-id="gen">
+            <div class="panel-head speed-panel-head rgl-drag-handle">
               <div class="panel-head-title">
+                <span class="rgl-grip" aria-hidden="true">⋮⋮</span>
                 <span class="sec-dot sec-dot-gen" aria-hidden="true"></span>
                 <h2 class="panel-title">Generation speed (tokens/s)</h2>
               </div>
@@ -106,21 +117,23 @@
                 <span class="speed-sub mono" id="overview-gen-sub">idle</span>
               </div>
             </div>
-            <div class="panel-body">
-              <div class="hist-box speed-chart-box">
+            <div class="panel-body rgl-flex-body">
+              <div class="hist-box speed-chart-box rgl-chart-box">
                 <div class="chart-hover mono" id="overview-gen-hover" hidden></div>
                 <div class="hist-legend mono" id="overview-gen-legend" hidden></div>
-                <canvas id="overview-gen-canvas" class="spark-canvas" height="146"></canvas>
+                <canvas id="overview-gen-canvas" class="spark-canvas rgl-grow-canvas" height="146"></canvas>
                 <div class="hist-axis mono" id="overview-gen-axis">
                   <span>-5m</span><span>now</span>
                 </div>
               </div>
             </div>
+            <div class="rgl-resize-handle" data-rgl-resize="se" aria-hidden="true"></div>
           </section>
 
-          <section class="panel speed-panel">
-            <div class="panel-head speed-panel-head">
+          <section class="panel speed-panel rgl-item" id="overview-panel-pre" data-grid-id="pre">
+            <div class="panel-head speed-panel-head rgl-drag-handle">
               <div class="panel-head-title">
+                <span class="rgl-grip" aria-hidden="true">⋮⋮</span>
                 <span class="sec-dot sec-dot-pre" aria-hidden="true"></span>
                 <h2 class="panel-title">Prompt speed (tokens/s)</h2>
               </div>
@@ -129,61 +142,67 @@
                 <span class="speed-sub mono" id="overview-pre-sub">one point per finished request</span>
               </div>
             </div>
-            <div class="panel-body">
-              <div class="hist-box speed-chart-box">
+            <div class="panel-body rgl-flex-body">
+              <div class="hist-box speed-chart-box rgl-chart-box">
                 <div class="chart-hover mono" id="overview-pre-hover" hidden></div>
-                <canvas id="overview-pre-canvas" class="spark-canvas" height="146"></canvas>
+                <canvas id="overview-pre-canvas" class="spark-canvas rgl-grow-canvas" height="146"></canvas>
                 <div class="hist-axis mono" id="overview-pre-axis">
                   <span>-5m</span><span>now</span>
                 </div>
               </div>
             </div>
+            <div class="rgl-resize-handle" data-rgl-resize="se" aria-hidden="true"></div>
           </section>
-        </section>
 
-        <!-- Bottom 2-Column Reading Flow (Left: TB5 Mesh + Traffic/TTFB, Right: Live Trace Stream) -->
-        <div class="ops-grid" id="overview-ops-grid">
-          <div class="ops-left">
-            <section class="panel cluster-card" id="overview-cluster-card" hidden>
-              <div class="panel-head">
-                <div class="panel-head-title">
-                  <span class="wd-dot" id="overview-wd-dot" title="Watchdog status"></span>
-                  <h2 class="panel-title">Thunderbolt 5 Mesh &amp; Cluster Mode</h2>
-                  <span class="panel-sub mono" id="overview-cluster-meta"></span>
-                </div>
-                <div class="cluster-badges" id="overview-cluster-badges"></div>
+          <section class="panel cluster-card rgl-item" id="overview-cluster-card" data-grid-id="mesh" hidden>
+            <div class="panel-head rgl-drag-handle">
+              <div class="panel-head-title">
+                <span class="rgl-grip" aria-hidden="true">⋮⋮</span>
+                <span class="wd-dot" id="overview-wd-dot" title="Watchdog status"></span>
+                <h2 class="panel-title">Thunderbolt 5 Mesh &amp; Cluster Mode</h2>
+                <span class="panel-sub mono" id="overview-cluster-meta"></span>
               </div>
-              <div class="panel-body">
-                <div class="cluster-body" id="overview-cluster-body"></div>
-              </div>
-              <div class="panel-foot mono" id="overview-cluster-foot" hidden></div>
-            </section>
+              <div class="cluster-badges" id="overview-cluster-badges"></div>
+            </div>
+            <div class="panel-body rgl-scroll-body">
+              <div class="cluster-body" id="overview-cluster-body"></div>
+            </div>
+            <div class="panel-foot mono" id="overview-cluster-foot" hidden></div>
+            <div class="rgl-resize-handle" data-rgl-resize="se" aria-hidden="true"></div>
+          </section>
 
-            <section class="panel">
-              <div class="panel-head">
+          <section class="panel rgl-item" id="overview-panel-traffic" data-grid-id="traffic">
+            <div class="panel-head rgl-drag-handle">
+              <div class="panel-head-title">
+                <span class="rgl-grip" aria-hidden="true">⋮⋮</span>
                 <h2 class="panel-title">Cluster Traffic &amp; TTFB</h2>
-                <div class="traffic-head-meta mono" id="overview-series-meta">Waiting for /stats.json…</div>
               </div>
-              <div class="panel-body">
-                <div class="hist-box">
-                  <div class="hist-legend mono" id="overview-series-legend">
-                    <span class="hist-lg-item"><i class="lg-sq lg-req"></i>req/m</span>
-                    <span class="hist-lg-item"><i class="lg-sq lg-err"></i>err</span>
-                    <span class="hist-lg-item" id="overview-series-lg-ttfb" hidden><i class="lg-line lg-ttfb"></i>p90 TTFB</span>
-                  </div>
-                  <canvas id="overview-cluster-canvas" class="spark-canvas" height="140"></canvas>
-                  <div class="hist-axis mono" id="overview-series-axis">
-                    <span>-60m</span><span>-45m</span><span>-30m</span><span>-15m</span><span>now</span>
-                  </div>
+              <div class="traffic-head-meta mono" id="overview-series-meta">Waiting for /stats.json…</div>
+            </div>
+            <div class="panel-body rgl-flex-body">
+              <div class="hist-box rgl-chart-box">
+                <div class="hist-legend mono" id="overview-series-legend">
+                  <span class="hist-lg-item"><i class="lg-sq lg-req"></i>req/m</span>
+                  <span class="hist-lg-item"><i class="lg-sq lg-err"></i>err</span>
+                  <span class="hist-lg-item" id="overview-series-lg-ttfb" hidden><i class="lg-line lg-ttfb"></i>p90 TTFB</span>
                 </div>
-                <div class="whisker-section" id="overview-whiskers"></div>
+                <canvas id="overview-cluster-canvas" class="spark-canvas rgl-grow-canvas" height="140"></canvas>
+                <div class="hist-axis mono" id="overview-series-axis">
+                  <span>-60m</span><span>-45m</span><span>-30m</span><span>-15m</span><span>now</span>
+                </div>
               </div>
-            </section>
-          </div>
+              <div class="whisker-section" id="overview-whiskers"></div>
+            </div>
+            <div class="rgl-resize-handle" data-rgl-resize="se" aria-hidden="true"></div>
+          </section>
 
-          <section class="panel req-stream-panel">
-            <div class="panel-head">
-              <h2 class="panel-title">Live &amp; Recent Requests</h2>
+          <section class="panel req-stream-panel rgl-item" id="overview-panel-requests" data-grid-id="requests">
+            <div class="panel-head rgl-drag-handle">
+              <div class="panel-head-title">
+                <span class="rgl-grip" aria-hidden="true">⋮⋮</span>
+                <h2 class="panel-title">Live &amp; Recent Requests</h2>
+                <span class="follow-pill mono" id="overview-follow-pill" hidden></span>
+              </div>
               <div class="req-head-right">
                 <div class="panel-pills" id="overview-req-pills"></div>
                 <button type="button" class="icon-btn req-wide-btn" id="overview-req-wide-btn" title="Expand Live & Recent Requests full width" aria-label="Toggle full-width Live & Recent Requests" aria-pressed="false">
@@ -205,8 +224,9 @@
               </span>
               <span id="overview-req-count">Waiting…</span>
             </div>
+            <div class="rgl-resize-handle" data-rgl-resize="se" aria-hidden="true"></div>
           </section>
-        </div>
+        </section>
       </section>
 
       <section id="panel-backends" class="tab-panel" role="tabpanel" hidden>
@@ -417,6 +437,7 @@
       </section>
     </main>
   </div>
+  <script src="/dashboard/rgl-core.js"></script>
   <script src="/dashboard/app.js"></script>
 </body>
 </html>
