@@ -16,6 +16,7 @@
 
   --border: #282e2a;
   --border-strong: #3a413d;
+  --border-idle: #505954;
   --oled-border: #2b312e;
   --oled-rule: #1b201d;
   --inset-hi: rgba(255, 255, 255, 0.04);
@@ -75,6 +76,7 @@
     --muted: #6f7571;
     --border: #dcdcd6;
     --border-strong: #c8c8c1;
+    --border-idle: #aeb4af;
     --oled-border: #1e2220;
     --inset-hi: rgba(255, 255, 255, 0.75);
     --shadow: 0 3px 8px rgba(0, 0, 0, 0.05);
@@ -102,6 +104,7 @@
   --muted: #6f7571;
   --border: #dcdcd6;
   --border-strong: #c8c8c1;
+  --border-idle: #aeb4af;
   --oled-border: #1e2220;
   --inset-hi: rgba(255, 255, 255, 0.75);
   --shadow: 0 3px 8px rgba(0, 0, 0, 0.05);
@@ -619,7 +622,7 @@ h1 {
 }
 
 .node-card.is-idle {
-  border-top-color: var(--led-prefill);
+  border-top-color: var(--border-idle);
 }
 
 .node-card.is-down {
