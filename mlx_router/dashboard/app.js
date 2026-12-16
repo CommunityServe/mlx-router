@@ -2988,7 +2988,10 @@
             status = "degraded";
           }
         }
-        const prefTag = preferred ? " [preferred]" : "";
+        let prefTag = preferred ? " [preferred]" : "";
+        const missingIpTag = (cl.rdma_topology_source === "discovered" && item && typeof item === "object" && (!item.a_ip || !item.b_ip))
+          ? " [no IPv4]"
+          : "";
         const devLabel = aDev && bDev ? " (" + aDev + "↔" + bDev + ")" : "";
         if (status !== "unknown") {
           knownLinkCount += 1;
@@ -3001,7 +3004,7 @@
               bBox + ":" + bDev + "=" + (bState || "?") + ")"
             );
           } else {
-            meshTooltipOther.push(a + "↔" + b + devLabel + prefTag + ": " + status);
+            meshTooltipOther.push(a + "↔" + b + devLabel + prefTag + missingIpTag + ": " + status);
           }
         }
         resolvedEdges.push({ a, b, status, preferred });
@@ -3111,8 +3114,8 @@
           textContent:
             (rdmaLinks != null
               ? (knownLinkCount > 0
-                ? (upLinkCount + "/" + rdmaLinks + " RDMA links" + (downLinkCount > 0 ? " (" + downLinkCount + " down)" : "") + " · ")
-                : (rdmaLinks + " RDMA links · "))
+                ? (upLinkCount + "/" + rdmaLinks + " RDMA links" + (cl.rdma_topology_source === "discovered" ? " (auto)" : "") + (downLinkCount > 0 ? " (" + downLinkCount + " down)" : "") + " · ")
+                : (rdmaLinks + " RDMA links" + (cl.rdma_topology_source === "discovered" ? " (auto)" : "") + " · "))
               : "") +
             rdmaPct + "% (" + "rdma " + rdmaCount + " · relay " + relayCount + (fallbackPf ? " · fb " + fallbackPf : "") + ")" +
             (bytesPf > 0 ? " · " + fmtBytes(bytesPf) : "") +

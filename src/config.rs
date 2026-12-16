@@ -1142,49 +1142,53 @@ fn validate_cluster(
             cluster.node_addrs = node_addrs;
         }
         if let Some(v) = obj.get("rdma_links") {
-            let arr = v
-                .as_array()
-                .ok_or_else(|| ConfigError("cluster.rdma_links must be a list".to_string()))?;
-            let mut links = Vec::with_capacity(arr.len());
-            for (idx, item) in arr.iter().enumerate() {
-                let path = format!("cluster.rdma_links[{idx}]");
-                let l_obj = require_object(item, &path)?;
-                reject_unknown_keys(l_obj, RDMA_LINK_KEYS, &path)?;
+            if v.as_str() == Some("auto") {
+                cluster.rdma_links = Vec::new();
+            } else {
+                let arr = v.as_array().ok_or_else(|| {
+                    ConfigError("cluster.rdma_links must be a list or \"auto\"".to_string())
+                })?;
+                let mut links = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    let path = format!("cluster.rdma_links[{idx}]");
+                    let l_obj = require_object(item, &path)?;
+                    reject_unknown_keys(l_obj, RDMA_LINK_KEYS, &path)?;
 
-                let req_field = |key: &str| -> Result<String, ConfigError> {
-                    match l_obj.get(key) {
-                        Some(fv) => require_nonempty_str(fv, &format!("{path}.{key}")),
-                        None => Err(ConfigError(format!(
-                            "{path}.{key} must be a non-empty string"
-                        ))),
-                    }
-                };
-                let req_ip = |key: &str| -> Result<String, ConfigError> {
-                    let s = req_field(key)?;
-                    s.parse::<IpAddr>().map_err(|_| {
-                        ConfigError(format!("{path}.{key} must be a valid IP address"))
-                    })?;
-                    Ok(s)
-                };
+                    let req_field = |key: &str| -> Result<String, ConfigError> {
+                        match l_obj.get(key) {
+                            Some(fv) => require_nonempty_str(fv, &format!("{path}.{key}")),
+                            None => Err(ConfigError(format!(
+                                "{path}.{key} must be a non-empty string"
+                            ))),
+                        }
+                    };
+                    let req_ip = |key: &str| -> Result<String, ConfigError> {
+                        let s = req_field(key)?;
+                        s.parse::<IpAddr>().map_err(|_| {
+                            ConfigError(format!("{path}.{key} must be a valid IP address"))
+                        })?;
+                        Ok(s)
+                    };
 
-                let preferred = match l_obj.get("preferred") {
-                    Some(pv) => pv.as_bool().ok_or_else(|| {
-                        ConfigError(format!("{path}.preferred must be a boolean"))
-                    })?,
-                    None => false,
-                };
+                    let preferred = match l_obj.get("preferred") {
+                        Some(pv) => pv.as_bool().ok_or_else(|| {
+                            ConfigError(format!("{path}.preferred must be a boolean"))
+                        })?,
+                        None => false,
+                    };
 
-                links.push(RdmaLinkConfig {
-                    a: req_field("a")?,
-                    a_dev: req_field("a_dev")?,
-                    a_ip: req_ip("a_ip")?,
-                    b: req_field("b")?,
-                    b_dev: req_field("b_dev")?,
-                    b_ip: req_ip("b_ip")?,
-                    preferred,
-                });
+                    links.push(RdmaLinkConfig {
+                        a: req_field("a")?,
+                        a_dev: req_field("a_dev")?,
+                        a_ip: req_ip("a_ip")?,
+                        b: req_field("b")?,
+                        b_dev: req_field("b_dev")?,
+                        b_ip: req_ip("b_ip")?,
+                        preferred,
+                    });
+                }
+                cluster.rdma_links = links;
             }
-            cluster.rdma_links = links;
         }
         if let Some(v) = obj.get("window_ports") {
             let arr = v
@@ -1881,6 +1885,15 @@ mod tests {
         assert_eq!(cfg_pref.cluster.rdma_links.len(), 2);
         assert!(!cfg_pref.cluster.rdma_links[0].preferred);
         assert!(cfg_pref.cluster.rdma_links[1].preferred);
+        let cfg_auto = validate_config_value(&json!({
+            "cluster": {"rdma_links": "auto"}
+        }))
+        .unwrap();
+        assert!(cfg_auto.cluster.rdma_links.is_empty());
+        assert!(validate_config_value(&json!({
+            "cluster": {"rdma_links": "manual"}
+        }))
+        .is_err());
 
         // recover_hold_s invariant: <= 0.0 || >= hold_max_s
         assert!(validate_config_value(&json!({

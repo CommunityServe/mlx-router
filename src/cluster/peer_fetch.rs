@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
+use crate::cluster::rdma_topology::RdmaTopologyStore;
 use crate::types::{
     BackendSpec, CacheTransport, InternalApi, PeerFetchConfig, PeerFetchResult, RdmaLinkConfig,
     RdmaOffer, RdmaPullResult, TransportMode,
@@ -642,7 +643,7 @@ type QpLockMap = std::sync::Mutex<HashMap<(String, String), Arc<tokio::sync::Mut
 
 /// Direct TB5 RDMA transport implementing `docs/plan-v2.md` §3.3.
 pub struct RdmaTransport {
-    rdma_links: Vec<RdmaLinkConfig>,
+    rdma_topology: Arc<RdmaTopologyStore>,
     _internal: Option<Arc<dyn InternalApi>>,
     api_key: Option<String>,
     cache_transfer_key: Option<String>,
@@ -657,8 +658,20 @@ impl RdmaTransport {
         internal: Option<Arc<dyn InternalApi>>,
         offer_grace_ms: u64,
     ) -> Self {
+        Self::with_topology(
+            Arc::new(RdmaTopologyStore::new(rdma_links)),
+            internal,
+            offer_grace_ms,
+        )
+    }
+
+    pub fn with_topology(
+        rdma_topology: Arc<RdmaTopologyStore>,
+        internal: Option<Arc<dyn InternalApi>>,
+        offer_grace_ms: u64,
+    ) -> Self {
         Self {
-            rdma_links,
+            rdma_topology,
             _internal: internal,
             api_key: None,
             cache_transfer_key: None,
@@ -1307,8 +1320,9 @@ impl CacheTransport for RdmaTransport {
     ) -> PeerFetchResult {
         let t0 = Instant::now();
 
+        let links = self.rdma_topology.links();
         let Some((src_dev, _src_ip, dst_dev, _dst_ip)) =
-            RdmaLinkConfig::match_all_for_pair(&self.rdma_links, &src.box_name, &dst.box_name)
+            RdmaLinkConfig::match_all_for_pair(&links, &src.box_name, &dst.box_name)
                 .into_iter()
                 .next()
                 .map(|(sd, si, dd, di)| {

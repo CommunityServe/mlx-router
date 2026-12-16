@@ -27,6 +27,7 @@ use crate::cluster::peer_fetch::{
     AutoTransport, BackendFailureHook, FetchOutcome, InflightTracker, PeerFetchCoordinator,
     PeerFetchLogFn, RdmaTransport, RelayTransport,
 };
+use crate::cluster::rdma_topology::RdmaTopologyStore;
 use crate::cluster::switcher::{SwitchController, SwitchHost};
 use crate::cluster::watchdog::{ProgressWatchdog, WatchdogHost};
 use crate::config::{resolve_api_key, resolve_backend_api_key, resolve_cache_transfer_key};
@@ -522,9 +523,7 @@ pub struct WiredCluster {
     layout_dir: PathBuf,
     group_names: Vec<String>,
     transport_mode: TransportMode,
-    rdma_link_count: usize,
-    rdma_pairs: Vec<(String, String)>,
-    rdma_link_specs: Vec<Value>,
+    rdma_topology: Arc<RdmaTopologyStore>,
     peer_fetch_enabled: bool,
     peer_fetch_timeout_s: f64,
     mover_enabled: bool,
@@ -587,8 +586,10 @@ impl WiredCluster {
             })
         };
 
-        let rdma = RdmaTransport::new(
-            cluster_cfg.rdma_links.clone(),
+        let rdma_topology = Arc::new(RdmaTopologyStore::new(cluster_cfg.rdma_links.clone()));
+
+        let rdma = RdmaTransport::with_topology(
+            Arc::clone(&rdma_topology),
             Some(Arc::clone(&internal)),
             cluster_cfg.peer_fetch.offer_grace_ms,
         )
@@ -640,7 +641,7 @@ impl WiredCluster {
                 Arc::clone(&switch_host) as Arc<dyn SwitchHost>,
             )
             .with_cache_transfer_key(cache_transfer_key)
-            .with_rdma_links(cluster_cfg.rdma_links.clone()),
+            .with_rdma_topology(Arc::clone(&rdma_topology)),
         );
         switcher.load_switch_n();
 
@@ -683,25 +684,7 @@ impl WiredCluster {
             layout_dir,
             group_names,
             transport_mode: cluster_cfg.peer_fetch.transport,
-            rdma_link_count: cluster_cfg.rdma_links.len(),
-            rdma_pairs: cluster_cfg
-                .rdma_links
-                .iter()
-                .map(|l| (l.a.clone(), l.b.clone()))
-                .collect(),
-            rdma_link_specs: cluster_cfg
-                .rdma_links
-                .iter()
-                .map(|l| {
-                    json!({
-                        "a": l.a,
-                        "a_dev": l.a_dev,
-                        "b": l.b,
-                        "b_dev": l.b_dev,
-                        "preferred": l.preferred,
-                    })
-                })
-                .collect(),
+            rdma_topology,
             peer_fetch_enabled: cluster_cfg.peer_fetch.enabled,
             peer_fetch_timeout_s: cluster_cfg.peer_fetch.timeout_s,
             mover_enabled: cluster_cfg.mover.enabled,
@@ -717,6 +700,11 @@ impl WiredCluster {
             switcher,
             watchdog,
         }))
+    }
+
+    /// Shared live RDMA topology store (updated from agent `/ingest` reports).
+    pub fn rdma_topology(&self) -> Arc<RdmaTopologyStore> {
+        Arc::clone(&self.rdma_topology)
     }
 
     /// Run one bounded startup poll + layout adoption before accepting HTTP traffic.
@@ -810,9 +798,11 @@ impl WiredCluster {
             "transport".into(),
             json!(transport_mode_str(self.transport_mode)),
         );
-        out.insert("rdma_links".into(), json!(self.rdma_link_count));
-        out.insert("rdma_pairs".into(), json!(self.rdma_pairs));
-        out.insert("rdma_link_specs".into(), json!(self.rdma_link_specs));
+        let topo = self.rdma_topology.snapshot();
+        out.insert("rdma_links".into(), json!(topo.links.len()));
+        out.insert("rdma_pairs".into(), json!(topo.link_pairs()));
+        out.insert("rdma_link_specs".into(), json!(topo.link_specs_json()));
+        out.insert("rdma_topology_source".into(), json!(topo.source));
         out.insert("fetch_enabled".into(), json!(self.fetch_enabled()));
         if let Some(boxes) = sw_stats.get("boxes") {
             out.insert("boxes".into(), boxes.clone());
@@ -1206,6 +1196,9 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
     } else {
         None
     };
+    if let (Some(ref disp), Some(ref wired)) = (&display, &wired_cluster) {
+        disp.set_rdma_topology(wired.rdma_topology());
+    }
     let cluster_api: Arc<dyn ClusterApi> = match wired_cluster {
         Some(ref wired) => Arc::clone(wired) as Arc<dyn ClusterApi>,
         None => Arc::new(NoopCluster),

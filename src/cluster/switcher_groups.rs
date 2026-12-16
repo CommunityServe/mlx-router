@@ -255,13 +255,14 @@ impl SwitchController {
 
     pub(super) fn form_payload(&self, g: &SwitchGroup, n: u64, rank: usize, deadline_ms: u64) -> Value {
         let boxes: Vec<String> = g.members.iter().map(|m| self.box_name(m)).collect();
+        let links = self.rdma_topology.links();
         json!({
             "n": n,
             "group": g.name,
             "size": g.size(),
             "rank": rank,
             "coordinator": g.coordinator,
-            "ibv_devices": group_device_matrix(&boxes, &self.rdma_links),
+            "ibv_devices": group_device_matrix(&boxes, &links),
             "deadline_ms": deadline_ms,
         })
     }

@@ -20,6 +20,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use crate::cluster::admission::{AdmissionQueue, ReqKind};
 use crate::cluster::internal::{drained_clean, valid_mode_report};
 use crate::cluster::layout::{resolve_switch_groups, SwitchGroup};
+use crate::cluster::rdma_topology::RdmaTopologyStore;
 use crate::types::{
     unix_now_s, BackendSpec, InternalApi, ModeReport, RdmaLinkConfig, SwitcherConfig,
 };
@@ -363,7 +364,7 @@ pub struct SwitchController {
     members: BTreeMap<String, Vec<String>>,
     leader_name: String,
     groups: Vec<SwitchGroup>,
-    rdma_links: Vec<RdmaLinkConfig>,
+    rdma_topology: Arc<RdmaTopologyStore>,
     internal: Arc<dyn InternalApi>,
     cache_transfer_key: Option<String>,
     admission: Arc<AdmissionQueue>,
@@ -406,7 +407,7 @@ impl SwitchController {
             members,
             leader_name,
             groups,
-            rdma_links: Vec::new(),
+            rdma_topology: Arc::new(RdmaTopologyStore::new(Vec::new())),
             internal,
             cache_transfer_key: None,
             admission,
@@ -439,7 +440,13 @@ impl SwitchController {
 
     /// RDMA cables between boxes, used to build each group's device matrix.
     pub fn with_rdma_links(mut self, links: Vec<RdmaLinkConfig>) -> Self {
-        self.rdma_links = links;
+        self.rdma_topology = Arc::new(RdmaTopologyStore::new(links));
+        self
+    }
+
+    /// Shared live RDMA topology store (hardware-discovered with static fallback).
+    pub fn with_rdma_topology(mut self, store: Arc<RdmaTopologyStore>) -> Self {
+        self.rdma_topology = store;
         self
     }
 
@@ -1800,6 +1807,15 @@ impl SwitchController {
         }
         if group.is_some() && !vals.iter().all(|offset| self.deadline_reaches(*offset)) {
             return Err(("skew".to_string(), json!({"offsets_ms": offsets_map})));
+        }
+        if group.is_some() {
+            let boxes: Vec<String> = targets.iter().map(|b| self.box_of(b)).collect();
+            if let Some(missing) = self.rdma_topology.missing_mesh_pairs(&boxes) {
+                return Err((
+                    "rdma_mesh".to_string(),
+                    json!({"missing_pairs": missing}),
+                ));
+            }
         }
         Ok(())
     }

@@ -2555,3 +2555,171 @@ async fn grouped_noop_auto_respects_hold_and_pin_skips_stay_tp1_calm() {
     rig.ctl.stay_tp1();
     assert_eq!(rig.ctl.stats()["calm_until"], Value::Null);
 }
+
+#[tokio::test]
+async fn live_rdma_topology_gates_incomplete_tp4_and_updates_device_matrix() {
+    use crate::cluster::rdma_topology::RdmaTopologyStore;
+    use crate::types::RdmaPortTopology;
+
+    let port = |dev: &str, local: &str, remote: Option<&str>| RdmaPortTopology {
+        dev: dev.to_string(),
+        local_uuid: local.to_string(),
+        remote_uuid: remote.map(str::to_string),
+        state: Some(if remote.is_some() { "active" } else { "down" }.to_string()),
+        ipv4: None,
+    };
+
+    let dir = TempDir::new().unwrap();
+    std::fs::write(dir.path().join("switch.on"), "").unwrap();
+    std::fs::write(dir.path().join("tp2.max_prompt_tokens"), "4096\n").unwrap();
+    std::fs::write(dir.path().join("tp4.max_prompt_tokens"), "4096\n").unwrap();
+    let ports = [1u16; 4];
+    let boxes: HashMap<String, FakeBox> = NAMES
+        .iter()
+        .map(|n| (n.to_string(), FakeBox::tp1()))
+        .collect();
+    let fake = Arc::new(FakeCluster {
+        layout_dir: dir.path().to_path_buf(),
+        boxes: Mutex::new(boxes),
+        calls: Mutex::new(Vec::new()),
+        gate: Mutex::new(None),
+    });
+    let host = Arc::new(GroupHost::default());
+    let now = Arc::new(Mutex::new(1000.0f64));
+    let clock: Clock = {
+        let now_ref = now.clone();
+        Arc::new(move || *now_ref.lock().unwrap())
+    };
+    let topo = Arc::new(RdmaTopologyStore::with_clock_and_ttl(
+        Vec::new(),
+        clock.clone(),
+        60.0,
+    ));
+
+    // Wire 5 cables: S1-S2, S1-S3, S1-S4, S2-S4, and TWO cables on S3-S4 (missing S2-S3).
+    topo.update_node(
+        "studio1",
+        vec![
+            port("rdma_en2", "U12", Some("U21")),
+            port("rdma_en13", "U13", Some("U31")),
+            port("rdma_en3", "U14", Some("U41")),
+        ],
+    );
+    topo.update_node(
+        "studio2",
+        vec![
+            port("rdma_en2", "U21", Some("U12")),
+            port("rdma_en3", "U24", Some("U42")),
+        ],
+    );
+    topo.update_node(
+        "studio3",
+        vec![
+            port("rdma_en13", "U31", Some("U13")),
+            port("rdma_en4", "U34A", Some("U43A")),
+            port("rdma_en2", "U34B", Some("U43B")),
+        ],
+    );
+    topo.update_node(
+        "studio4",
+        vec![
+            port("rdma_en13", "U41", Some("U14")),
+            port("rdma_en2", "U42", Some("U24")),
+            port("rdma_en4", "U43A", Some("U34A")),
+            port("rdma_en3", "U43B", Some("U34B")),
+        ],
+    );
+
+    let ctl = Arc::new(
+        SwitchController::new(
+            backends_on(ports),
+            dir.path(),
+            group_cfg(),
+            BTreeMap::new(),
+            fake.clone(),
+            Arc::new(AdmissionQueue::default()),
+            host.clone(),
+        )
+        .with_clock(clock)
+        .with_tuning(SwitchTuning {
+            drain_s: 0.2,
+            down_s: 0.3,
+            formation_deadline_ms: 300,
+            ..SwitchTuning::default()
+        })
+        .with_rdma_topology(Arc::clone(&topo)),
+    );
+
+    // Concurrency = 1 wants T4, but S2-S3 is missing -> T4 skipped cleanly, P12+P34 form instead.
+    host.active.store(1, Ordering::SeqCst);
+    within(ctl.tick()).await;
+    *now.lock().unwrap() += HOLD_S + 1.0;
+    within(ctl.tick()).await;
+    let formed = ctl.formed_groups();
+    assert_eq!(formed.len(), 2, "expected P12 and P34 when T4 lacks S2-S3 cable: {formed:?}");
+    assert_eq!(formed[0].0, "P12");
+    assert_eq!(formed[1].0, "P34");
+
+    // P34 form payload must automatically include both discovered wires for S3<->S4.
+    let p34_form = fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|c| c.backend == "S3" && c.cmd == "form")
+        .cloned()
+        .expect("S3 should have formed P34");
+    assert_eq!(
+        p34_form.payload["ibv_devices"],
+        json!([
+            [null, ["rdma_en2", "rdma_en4"]],
+            [["rdma_en3", "rdma_en4"], null]
+        ])
+    );
+
+    // Now move the 2nd S3-S4 cable back to S2-S3 (refreshing all 4 agents, as 1 Hz ingest does).
+    let update_full_mesh = || {
+        topo.update_node(
+            "studio1",
+            vec![
+                port("rdma_en2", "U12", Some("U21")),
+                port("rdma_en13", "U13", Some("U31")),
+                port("rdma_en3", "U14", Some("U41")),
+            ],
+        );
+        topo.update_node(
+            "studio2",
+            vec![
+                port("rdma_en2", "U21", Some("U12")),
+                port("rdma_en3", "U24", Some("U42")),
+                port("rdma_en4", "U23", Some("U32")),
+            ],
+        );
+        topo.update_node(
+            "studio3",
+            vec![
+                port("rdma_en13", "U31", Some("U13")),
+                port("rdma_en4", "U32", Some("U23")),
+                port("rdma_en2", "U34B", Some("U43B")),
+            ],
+        );
+        topo.update_node(
+            "studio4",
+            vec![
+                port("rdma_en13", "U41", Some("U14")),
+                port("rdma_en2", "U42", Some("U24")),
+                port("rdma_en3", "U43B", Some("U34B")),
+            ],
+        );
+    };
+
+    *now.lock().unwrap() += HOLD_S + 1.0;
+    update_full_mesh();
+    within(ctl.tick()).await;
+    *now.lock().unwrap() += HOLD_S + 1.0;
+    update_full_mesh();
+    within(ctl.tick()).await;
+    let formed2 = ctl.formed_groups();
+    assert_eq!(formed2.len(), 1);
+    assert_eq!(formed2[0].0, "T4");
+}

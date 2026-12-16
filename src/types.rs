@@ -184,6 +184,19 @@ pub struct RdmaLinkConfig {
     pub preferred: bool,
 }
 
+/// Per-port Thunderbolt RDMA hardware identity reported by `mlx-router agent`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RdmaPortTopology {
+    pub dev: String,
+    pub local_uuid: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4: Option<String>,
+}
+
 impl RdmaLinkConfig {
     /// Returns `(src_dev, src_ip, dst_dev, dst_ip)` if this link connects `src_box` and `dst_box`.
     pub fn match_pair(&self, src_box: &str, dst_box: &str) -> Option<(&str, &str, &str, &str)> {
