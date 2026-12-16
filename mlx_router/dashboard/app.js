@@ -1621,7 +1621,14 @@
       const mx = (a[0] + b[0]) / 2;
       const my = (a[1] + b[1]) / 2;
       const rate = fmtThroughput(lastTx.gb_per_s, lastTx.mb_per_s, lastTx.bytes_per_s);
-      const pillTxt = lastTx.src + "→" + lastTx.dst + (rate !== "—" ? " · " + rate : "");
+      const dx = b[0] - a[0];
+      const dy = b[1] - a[1];
+      const flowLabel = dx < -1
+        ? lastTx.dst + "←" + lastTx.src
+        : (dx > 1
+          ? lastTx.src + "→" + lastTx.dst
+          : (dy > 1 ? lastTx.src + "↓" + lastTx.dst : (dy < -1 ? lastTx.src + "↑" + lastTx.dst : lastTx.src + "→" + lastTx.dst)));
+      const pillTxt = flowLabel + (rate !== "—" ? " · " + rate : "");
       const pw = Math.min(width - 20, Math.max(96, pillTxt.length * 6.8 + 16));
       ctx.fillStyle = "#0e1a20";
       ctx.fillRect(mx - pw / 2, my - 11, pw, 22);

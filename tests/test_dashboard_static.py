@@ -1340,6 +1340,39 @@ sandbox.window.document = sandbox.document;
   );
   assert(String(meshMulti.title || "").includes("rdma_en2↔rdma_en2") && String(meshMulti.title || "").includes("[preferred]"),
     "dual-wire tooltip must include device names and preferred tag, got: " + meshMulti.title);
+
+  // 9d) Transfer pill arrow follows visual diagram flow (right-to-left renders S1←S2, vertical renders S1↓S3 / S3↑S1).
+  clusterPayload.rdma_links = 2;
+  clusterPayload.rdma_link_specs = [
+    { a: "studio1", a_dev: "rdma_en2", b: "studio2", b_dev: "rdma_en2", preferred: true },
+    { a: "studio1", a_dev: "rdma_en3", b: "studio3", b_dev: "rdma_en3", preferred: false },
+  ];
+  const prevPf = clusterPayload.peer_fetch;
+  clusterPayload.peer_fetch = { last: { src: "S2", dst: "S1", outcome: "imported", transport: "rdma", mb_per_s: 733.3 } };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const meshRtl = byId.get("overview-cluster-body").querySelector(".mesh-canvas");
+  assert(
+    meshRtl._drawStats.fillTexts.some((t) => t.text.includes("S1←S2")),
+    "right-to-left transfer S2->S1 must render S1←S2, got: " + JSON.stringify(meshRtl._drawStats.fillTexts),
+  );
+  clusterPayload.peer_fetch = { last: { src: "S1", dst: "S2", outcome: "imported", transport: "rdma", mb_per_s: 733.3 } };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const meshLtr = byId.get("overview-cluster-body").querySelector(".mesh-canvas");
+  assert(
+    meshLtr._drawStats.fillTexts.some((t) => t.text.includes("S1→S2")),
+    "left-to-right transfer S1->S2 must render S1→S2, got: " + JSON.stringify(meshLtr._drawStats.fillTexts),
+  );
+  clusterPayload.peer_fetch = { last: { src: "S3", dst: "S1", outcome: "imported", transport: "rdma", mb_per_s: 500.0 } };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const meshUp = byId.get("overview-cluster-body").querySelector(".mesh-canvas");
+  assert(
+    meshUp._drawStats.fillTexts.some((t) => t.text.includes("S3↑S1")),
+    "bottom-to-top transfer S3->S1 must render S3↑S1, got: " + JSON.stringify(meshUp._drawStats.fillTexts),
+  );
+  clusterPayload.peer_fetch = prevPf;
   displayNodesOverride = null;
   displayEnabled = prevDispEn;
   delete clusterPayload.rdma_link_specs;
