@@ -337,15 +337,17 @@ pub fn resolve_switch_groups(cfg: &SwitcherConfig) -> Vec<SwitchGroup> {
         .collect()
 }
 
-/// JACCL device matrix for a group: row `i`, column `j` is the RDMA device the box at rank `i`
+/// JACCL device matrix for a group: row `i`, column `j` is the RDMA device (or ordered array of
+/// devices when multiple cables connect the pair, `preferred: true` first) the box at rank `i`
 /// uses to reach rank `j`. `null` on the diagonal and where `rdma_links` has no cable.
 pub fn group_device_matrix(member_boxes: &[String], links: &[RdmaLinkConfig]) -> Value {
     let device = |src: &String, dst: &String| {
-        links
-            .iter()
-            .find_map(|l| l.match_pair(src, dst))
-            .map(|(src_dev, _, _, _)| Value::from(src_dev))
-            .unwrap_or(Value::Null)
+        let matched = RdmaLinkConfig::match_all_for_pair(links, src, dst);
+        match matched.len() {
+            0 => Value::Null,
+            1 => Value::from(matched[0].0),
+            _ => Value::Array(matched.into_iter().map(|(dev, _, _, _)| Value::from(dev)).collect()),
+        }
     };
     let rows = member_boxes.iter().enumerate().map(|(i, src)| {
         let row = member_boxes.iter().enumerate().map(|(j, dst)| {
@@ -1015,8 +1017,13 @@ mod tests {
             b: b.to_string(),
             b_dev: b_dev.to_string(),
             b_ip: "10.0.0.2".to_string(),
+            preferred: false,
         };
+        let mut pref_link = link("studio1", "rdma_en5", "studio2", "rdma_en5");
+        pref_link.preferred = true;
         let links = vec![
+            link("studio1", "rdma_en2", "studio2", "rdma_en2"),
+            pref_link,
             link("studio3", "rdma_en5", "studio4", "rdma_en2"),
             link("studio1", "rdma_en3", "studio3", "rdma_en4"),
         ];
@@ -1024,6 +1031,10 @@ mod tests {
         assert_eq!(
             group_device_matrix(&boxes(&["studio3", "studio4"]), &links),
             json!([[null, "rdma_en5"], ["rdma_en2", null]])
+        );
+        assert_eq!(
+            group_device_matrix(&boxes(&["studio1", "studio2"]), &links),
+            json!([[null, ["rdma_en5", "rdma_en2"]], [["rdma_en5", "rdma_en2"], null]])
         );
         assert_eq!(
             group_device_matrix(&boxes(&["studio1", "studio3", "studio4"]), &links),

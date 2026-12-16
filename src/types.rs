@@ -180,6 +180,8 @@ pub struct RdmaLinkConfig {
     pub b: String,
     pub b_dev: String,
     pub b_ip: String,
+    #[serde(default)]
+    pub preferred: bool,
 }
 
 impl RdmaLinkConfig {
@@ -192,6 +194,33 @@ impl RdmaLinkConfig {
         } else {
             None
         }
+    }
+
+    /// Returns all matching links between `src_box` and `dst_box`, ordered with `preferred: true`
+    /// links first (preserving config order within each tier) and deduplicated by `(src_dev, dst_dev)`.
+    pub fn match_all_for_pair<'a>(
+        links: &'a [RdmaLinkConfig],
+        src_box: &str,
+        dst_box: &str,
+    ) -> Vec<(&'a str, &'a str, &'a str, &'a str)> {
+        let mut preferred = Vec::new();
+        let mut standard = Vec::new();
+        for link in links {
+            if let Some(m) = link.match_pair(src_box, dst_box) {
+                if link.preferred {
+                    preferred.push(m);
+                } else {
+                    standard.push(m);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(preferred.len() + standard.len());
+        for m in preferred.into_iter().chain(standard) {
+            if !out.iter().any(|&(sd, _, dd, _)| sd == m.0 && dd == m.2) {
+                out.push(m);
+            }
+        }
+        out
     }
 }
 

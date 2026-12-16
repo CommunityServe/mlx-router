@@ -97,7 +97,7 @@ const CLUSTER_KEYS: &[&str] = &[
     "switcher",
     "watchdog",
 ];
-const RDMA_LINK_KEYS: &[&str] = &["a", "a_dev", "a_ip", "b", "b_dev", "b_ip"];
+const RDMA_LINK_KEYS: &[&str] = &["a", "a_dev", "a_ip", "b", "b_dev", "b_ip", "preferred"];
 const PEER_FETCH_KEYS: &[&str] = &[
     "enabled",
     "transport",
@@ -238,6 +238,7 @@ pub fn default_config() -> AppConfig {
             b: "studio2".to_string(),
             b_dev: "rdma_en2".to_string(),
             b_ip: "10.254.12.2".to_string(),
+            preferred: false,
         },
         RdmaLinkConfig {
             a: "studio1".to_string(),
@@ -246,6 +247,7 @@ pub fn default_config() -> AppConfig {
             b: "studio3".to_string(),
             b_dev: "rdma_en13".to_string(),
             b_ip: "10.254.13.3".to_string(),
+            preferred: false,
         },
         RdmaLinkConfig {
             a: "studio1".to_string(),
@@ -254,6 +256,7 @@ pub fn default_config() -> AppConfig {
             b: "studio4".to_string(),
             b_dev: "rdma_en13".to_string(),
             b_ip: "10.254.14.4".to_string(),
+            preferred: false,
         },
         RdmaLinkConfig {
             a: "studio2".to_string(),
@@ -262,6 +265,7 @@ pub fn default_config() -> AppConfig {
             b: "studio3".to_string(),
             b_dev: "rdma_en2".to_string(),
             b_ip: "10.254.23.3".to_string(),
+            preferred: false,
         },
         RdmaLinkConfig {
             a: "studio2".to_string(),
@@ -270,6 +274,7 @@ pub fn default_config() -> AppConfig {
             b: "studio4".to_string(),
             b_dev: "rdma_en2".to_string(),
             b_ip: "10.254.24.4".to_string(),
+            preferred: false,
         },
         RdmaLinkConfig {
             a: "studio3".to_string(),
@@ -278,6 +283,7 @@ pub fn default_config() -> AppConfig {
             b: "studio4".to_string(),
             b_dev: "rdma_en4".to_string(),
             b_ip: "10.254.34.4".to_string(),
+            preferred: false,
         },
     ];
 
@@ -1161,6 +1167,13 @@ fn validate_cluster(
                     Ok(s)
                 };
 
+                let preferred = match l_obj.get("preferred") {
+                    Some(pv) => pv.as_bool().ok_or_else(|| {
+                        ConfigError(format!("{path}.preferred must be a boolean"))
+                    })?,
+                    None => false,
+                };
+
                 links.push(RdmaLinkConfig {
                     a: req_field("a")?,
                     a_dev: req_field("a_dev")?,
@@ -1168,6 +1181,7 @@ fn validate_cluster(
                     b: req_field("b")?,
                     b_dev: req_field("b_dev")?,
                     b_ip: req_ip("b_ip")?,
+                    preferred,
                 });
             }
             cluster.rdma_links = links;
@@ -1853,6 +1867,20 @@ mod tests {
             "cluster": {"rdma_links": [{"a": "s1", "a_dev": "d1", "a_ip": "not-an-ip", "b": "s2", "b_dev": "d2", "b_ip": "10.0.0.2"}]}
         }))
         .is_err());
+        assert!(validate_config_value(&json!({
+            "cluster": {"rdma_links": [{"a": "s1", "a_dev": "d1", "a_ip": "10.0.0.1", "b": "s2", "b_dev": "d2", "b_ip": "10.0.0.2", "preferred": "yes"}]}
+        }))
+        .is_err());
+        let cfg_pref = validate_config_value(&json!({
+            "cluster": {"rdma_links": [
+                {"a": "s1", "a_dev": "d1", "a_ip": "10.254.12.1", "b": "s2", "b_dev": "d2", "b_ip": "10.254.12.2"},
+                {"a": "s1", "a_dev": "d5", "a_ip": "10.254.112.1", "b": "s2", "b_dev": "d5", "b_ip": "10.254.112.2", "preferred": true}
+            ]}
+        }))
+        .unwrap();
+        assert_eq!(cfg_pref.cluster.rdma_links.len(), 2);
+        assert!(!cfg_pref.cluster.rdma_links[0].preferred);
+        assert!(cfg_pref.cluster.rdma_links[1].preferred);
 
         // recover_hold_s invariant: <= 0.0 || >= hold_max_s
         assert!(validate_config_value(&json!({
