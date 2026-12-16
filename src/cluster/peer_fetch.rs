@@ -1307,18 +1307,18 @@ impl CacheTransport for RdmaTransport {
     ) -> PeerFetchResult {
         let t0 = Instant::now();
 
-        let Some((src_dev, _src_ip, dst_dev, _dst_ip)) = self
-            .rdma_links
-            .iter()
-            .find_map(|l| l.match_pair(&src.box_name, &dst.box_name))
-            .map(|(sd, si, dd, di)| {
-                (
-                    sd.to_string(),
-                    si.to_string(),
-                    dd.to_string(),
-                    di.to_string(),
-                )
-            })
+        let Some((src_dev, _src_ip, dst_dev, _dst_ip)) =
+            RdmaLinkConfig::match_all_for_pair(&self.rdma_links, &src.box_name, &dst.box_name)
+                .into_iter()
+                .next()
+                .map(|(sd, si, dd, di)| {
+                    (
+                        sd.to_string(),
+                        si.to_string(),
+                        dd.to_string(),
+                        di.to_string(),
+                    )
+                })
         else {
             return make_result(
                 false,
@@ -4151,6 +4151,7 @@ mod tests {
             b: "studio2".to_string(),
             b_dev: "rdma_en2".to_string(),
             b_ip: "10.254.12.2".to_string(),
+            preferred: false,
         }
     }
 

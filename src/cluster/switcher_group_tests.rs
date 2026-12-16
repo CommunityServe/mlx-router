@@ -410,6 +410,7 @@ fn mesh_links() -> Vec<RdmaLinkConfig> {
                 b: format!("studio{b}"),
                 b_dev: format!("rdma_{b}{a}"),
                 b_ip: format!("10.254.{a}{b}.{b}"),
+                preferred: false,
             });
         }
     }
