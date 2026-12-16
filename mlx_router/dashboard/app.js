@@ -1487,8 +1487,9 @@
       }
     }
 
-    // Draw only explicitly configured RDMA mesh edges (never invent edges from node count)
-    const edgesToDraw = [];
+    // Draw only explicitly configured RDMA mesh edges (never invent edges from node count).
+    // Group parallel links between the same pair so multi-wire TB5 bundles render as offset lanes.
+    const edgesByKey = new Map();
     const configuredEdgeSet = new Set();
     if (Array.isArray(rdmaEdges) && rdmaEdges.length > 0) {
       for (const pair of rdmaEdges) {
@@ -1496,11 +1497,49 @@
         const aName = Array.isArray(pair) ? pair[0] : pair.a;
         const bName = Array.isArray(pair) ? pair[1] : pair.b;
         const status = (!Array.isArray(pair) && pair.status) ? String(pair.status) : "unknown";
+        const preferred = Boolean(!Array.isArray(pair) && pair.preferred);
         if (aName && bName && aName !== bName && pos.has(aName) && pos.has(bName)) {
-          const edgeKey = [aName, bName].sort().join("<>");
-          edgesToDraw.push([pos.get(aName), pos.get(bName), edgeKey, status]);
+          const ordered = aName < bName ? [aName, bName] : [bName, aName];
+          const edgeKey = ordered[0] + "<>" + ordered[1];
+          let bucket = edgesByKey.get(edgeKey);
+          if (!bucket) {
+            bucket = { a: pos.get(ordered[0]), b: pos.get(ordered[1]), edgeKey, links: [] };
+            edgesByKey.set(edgeKey, bucket);
+          }
+          bucket.links.push({ status, preferred });
           configuredEdgeSet.add(edgeKey);
         }
+      }
+    }
+
+    const edgesToDraw = [];
+    const multiWireBadges = [];
+    for (const bucket of edgesByKey.values()) {
+      const count = bucket.links.length;
+      const dx = bucket.b[0] - bucket.a[0];
+      const dy = bucket.b[1] - bucket.a[1];
+      const len = Math.hypot(dx, dy) || 1;
+      const nx = -dy / len;
+      const ny = dx / len;
+      const spacing = count > 2 ? 4.0 : 5.0;
+      bucket.links.sort((x, y) => Number(y.preferred) - Number(x.preferred));
+      for (let idx = 0; idx < count; idx += 1) {
+        const offset = count > 1 ? (idx - (count - 1) / 2) * spacing : 0;
+        const aPt = [bucket.a[0] + nx * offset, bucket.a[1] + ny * offset];
+        const bPt = [bucket.b[0] + nx * offset, bucket.b[1] + ny * offset];
+        edgesToDraw.push([aPt, bPt, bucket.edgeKey, bucket.links[idx].status, bucket.links[idx].preferred]);
+      }
+      if (count > 1) {
+        const hasDown = bucket.links.some((l) => l.status === "down");
+        const hasDegraded = bucket.links.some((l) => l.status === "degraded");
+        const allUp = bucket.links.every((l) => l.status === "up");
+        multiWireBadges.push({
+          edgeKey: bucket.edgeKey,
+          mx: (bucket.a[0] + bucket.b[0]) / 2,
+          my: (bucket.a[1] + bucket.b[1]) / 2,
+          count,
+          status: hasDown ? "down" : (hasDegraded ? "degraded" : (allUp ? "up" : "unknown")),
+        });
       }
     }
 
@@ -1513,7 +1552,7 @@
     };
     edgesToDraw.sort((x, y) => edgeRank(x[3], tp4Active || formedEdgeSet.has(x[2])) - edgeRank(y[3], tp4Active || formedEdgeSet.has(y[2])));
 
-    for (const [a, b, edgeKey, status] of edgesToDraw) {
+    for (const [a, b, edgeKey, status, preferred] of edgesToDraw) {
       const activeEdge = tp4Active || formedEdgeSet.has(edgeKey);
       if (status === "down") {
         ctx.strokeStyle = "rgba(255, 93, 93, 0.80)";
@@ -1522,11 +1561,11 @@
         ctx.strokeStyle = "rgba(255, 190, 40, 0.55)";
         ctx.lineWidth = 1.7;
       } else if (activeEdge) {
-        ctx.strokeStyle = "rgba(0, 225, 120, 0.58)";
-        ctx.lineWidth = 2.1;
+        ctx.strokeStyle = preferred ? "rgba(0, 240, 140, 0.78)" : "rgba(0, 225, 120, 0.58)";
+        ctx.lineWidth = preferred ? 2.4 : 2.1;
       } else if (status === "up") {
         ctx.strokeStyle = "rgba(0, 210, 125, 0.28)";
-        ctx.lineWidth = 1.5;
+        ctx.lineWidth = preferred ? 1.9 : 1.5;
       } else {
         ctx.strokeStyle = "#2f3632";
         ctx.lineWidth = 1.4;
@@ -1541,6 +1580,32 @@
     const txOk = isLastTxSuccess(lastTx);
     const txEdgeKey = txOk && lastTx.src && lastTx.dst ? [lastTx.src, lastTx.dst].sort().join("<>") : null;
     const isRdmaTx = txOk && String(lastTx.transport || "rdma").toLowerCase() !== "relay";
+
+    // Draw compact Nx badges on multi-wire pairs (yield midpoint to an active transfer pill on the same edge).
+    for (const badge of multiWireBadges) {
+      if (txEdgeKey && isRdmaTx && txEdgeKey === badge.edgeKey) continue;
+      const activeEdge = tp4Active || formedEdgeSet.has(badge.edgeKey);
+      const txt = badge.count + "×";
+      const bw = 22;
+      const bh = 14;
+      ctx.fillStyle = "#0e1513";
+      ctx.fillRect(badge.mx - bw / 2, badge.my - bh / 2, bw, bh);
+      ctx.strokeStyle = badge.status === "down"
+        ? "rgba(255, 93, 93, 0.85)"
+        : (badge.status === "degraded"
+          ? "rgba(255, 190, 40, 0.75)"
+          : (activeEdge ? "rgba(0, 225, 120, 0.80)" : "rgba(0, 210, 125, 0.45)"));
+      ctx.lineWidth = 1;
+      if (ctx.strokeRect) ctx.strokeRect(badge.mx - bw / 2, badge.my - bh / 2, bw, bh);
+      ctx.fillStyle = badge.status === "down"
+        ? "#ff8b8b"
+        : (badge.status === "degraded" ? "#ffd266" : "#6ff5b3");
+      ctx.font = "600 9px ui-monospace, monospace";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(txt, badge.mx, badge.my + 0.5);
+    }
+
     if (txEdgeKey && isRdmaTx && configuredEdgeSet.has(txEdgeKey)) {
       const a = pos.get(lastTx.src);
       const b = pos.get(lastTx.dst);
@@ -2885,7 +2950,7 @@
     if (rawSpecs) {
       resolvedEdges = [];
       for (const item of rawSpecs) {
-        let a = null, b = null, aBox = null, bBox = null, aDev = null, bDev = null;
+        let a = null, b = null, aBox = null, bBox = null, aDev = null, bDev = null, preferred = false;
         if (Array.isArray(item) && item.length >= 2) {
           aBox = String(item[0]);
           bBox = String(item[1]);
@@ -2898,6 +2963,7 @@
           b = boxToNode.get(bBox) || bBox;
           aDev = item.a_dev ? String(item.a_dev) : null;
           bDev = item.b_dev ? String(item.b_dev) : null;
+          preferred = Boolean(item.preferred);
         }
         if (!a || !b) continue;
         let status = "unknown";
@@ -2915,21 +2981,23 @@
             status = "degraded";
           }
         }
+        const prefTag = preferred ? " [preferred]" : "";
+        const devLabel = aDev && bDev ? " (" + aDev + "↔" + bDev + ")" : "";
         if (status !== "unknown") {
           knownLinkCount += 1;
           if (status === "up") upLinkCount += 1;
           if (status === "down") {
             downLinkCount += 1;
             meshTooltipDown.push(
-              a + "↔" + b + ": DOWN (" +
+              a + "↔" + b + prefTag + ": DOWN (" +
               aBox + ":" + aDev + "=" + (aState || "?") + ", " +
               bBox + ":" + bDev + "=" + (bState || "?") + ")"
             );
           } else {
-            meshTooltipOther.push(a + "↔" + b + ": " + status);
+            meshTooltipOther.push(a + "↔" + b + devLabel + prefTag + ": " + status);
           }
         }
-        resolvedEdges.push({ a, b, status });
+        resolvedEdges.push({ a, b, status, preferred });
       }
     }
     if (knownLinkCount > 0) {

@@ -374,16 +374,24 @@ class FakeElement {
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
   getContext() {
     const el = this;
-    if (!el._drawStats) el._drawStats = { lineTo: 0, stroke: 0, lastY: null, fillRects: [], fillTexts: [], strokes: [] };
+    if (!el._drawStats) el._drawStats = { lineTo: 0, stroke: 0, lastY: null, fillRects: [], fillTexts: [], strokes: [], lines: [] };
+    let curMove = null;
+    let curLine = null;
     const ctx = {
       fillStyle: "",
       strokeStyle: "",
       setTransform() {},
-      clearRect() { el._drawStats.fillRects = []; el._drawStats.fillTexts = []; el._drawStats.strokes = []; },
-      beginPath() {},
-      moveTo() {},
-      lineTo(x, y) { el._drawStats.lineTo += 1; el._drawStats.lastY = y; },
-      stroke() { el._drawStats.stroke += 1; el._drawStats.strokes.push(ctx.strokeStyle); },
+      clearRect() { el._drawStats.fillRects = []; el._drawStats.fillTexts = []; el._drawStats.strokes = []; el._drawStats.lines = []; curMove = null; curLine = null; },
+      beginPath() { curMove = null; curLine = null; },
+      moveTo(x, y) { curMove = [x, y]; },
+      lineTo(x, y) { el._drawStats.lineTo += 1; el._drawStats.lastY = y; curLine = [x, y]; },
+      stroke() {
+        el._drawStats.stroke += 1;
+        el._drawStats.strokes.push(ctx.strokeStyle);
+        if (curMove && curLine) {
+          el._drawStats.lines.push({ x1: curMove[0], y1: curMove[1], x2: curLine[0], y2: curLine[1], strokeStyle: ctx.strokeStyle });
+        }
+      },
       fillRect(x, y, w, h) { el._drawStats.fillRects.push({ x, y, w, h, fillStyle: ctx.fillStyle }); },
       fillText(text, x, y) { el._drawStats.fillTexts.push({ text: String(text), x, y, fillStyle: ctx.fillStyle }); },
       arc() {},
@@ -1306,6 +1314,32 @@ sandbox.window.document = sandbox.document;
   assert(String(meshHealth.title || "").includes("S2↔S4: DOWN"), "mesh canvas tooltip must call out down link, got: " + meshHealth.title);
   const meshStatsTxt = byId.get("overview-cluster-body").textContent;
   assert(meshStatsTxt.includes("1/2 RDMA links (1 down)"), "cluster inline stats must show up/total and down count, got: " + meshStatsTxt);
+
+  // 9c) Multi-wire RDMA pair renders parallel offset lanes + 2× badge with independent per-wire health.
+  clusterPayload.rdma_links = 2;
+  clusterPayload.rdma_link_specs = [
+    { a: "studio1", a_dev: "rdma_en2", b: "studio2", b_dev: "rdma_en2", preferred: true },
+    { a: "studio1", a_dev: "rdma_en4", b: "studio2", b_dev: "rdma_en13", preferred: false },
+  ];
+  displayNodesOverride = [
+    { name: "studio1", state: "live", source: "agent", age: 0, rdma_ports: { rdma_en2: "active", rdma_en4: "down" } },
+    { name: "studio2", state: "live", source: "agent", age: 0, rdma_ports: { rdma_en2: "active", rdma_en13: "down" } },
+  ];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const meshMulti = byId.get("overview-cluster-body").querySelector(".mesh-canvas");
+  const mwLines = meshMulti._drawStats.lines.filter((l) => l.strokeStyle !== "#00c8ff");
+  assert.strictEqual(mwLines.length, 2, "dual-wire pair must stroke 2 lines, got: " + JSON.stringify(mwLines));
+  assert(
+    Math.abs(mwLines[0].x1 - mwLines[1].x1) > 1 || Math.abs(mwLines[0].y1 - mwLines[1].y1) > 1,
+    "dual-wire parallel lanes must be visually offset, got: " + JSON.stringify(mwLines),
+  );
+  assert(
+    meshMulti._drawStats.fillTexts.some((t) => t.text === "2×"),
+    "dual-wire pair must render 2× midpoint badge, got: " + JSON.stringify(meshMulti._drawStats.fillTexts),
+  );
+  assert(String(meshMulti.title || "").includes("rdma_en2↔rdma_en2") && String(meshMulti.title || "").includes("[preferred]"),
+    "dual-wire tooltip must include device names and preferred tag, got: " + meshMulti.title);
   displayNodesOverride = null;
   displayEnabled = prevDispEn;
   delete clusterPayload.rdma_link_specs;

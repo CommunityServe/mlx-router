@@ -698,6 +698,7 @@ impl WiredCluster {
                         "a_dev": l.a_dev,
                         "b": l.b,
                         "b_dev": l.b_dev,
+                        "preferred": l.preferred,
                     })
                 })
                 .collect(),
