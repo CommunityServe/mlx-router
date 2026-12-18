@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use crate::util::{any_true, emit_structured_log, error_chain, join_all};
+use crate::util::{any_true, emit_structured_log, error_chain, join_all, round_dp};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::body::Bytes;
 use hyper::header;
@@ -23,7 +23,7 @@ use tokio::net::TcpStream;
 
 use crate::types::{unix_now_s, BackendSpec, ClusterApi, NoopCluster, PromptCredit};
 use sticky::StickyStore;
-use windows::{Series1h, TrafficRecord, HISTORY_MAX};
+use windows::{TrafficRecord, HISTORY_MAX};
 
 pub const CONNECT_S: f64 = 5.0;
 pub const DOWN_S: f64 = 30.0;
@@ -34,7 +34,7 @@ pub const ACTIVE_S: f64 = 120.0;
 pub const PROMPT_CREDIT_S: f64 = 300.0;
 pub const CONV_PER_KEY: usize = 8;
 
-pub const MEMORY_REFUSAL_REASONS: &[&str] = &["memory_refused", "no_memory", "import_no_room"];
+pub use crate::util::MEMORY_REFUSAL_REASONS;
 
 pub const GENERATION_PATHS: &[&str] = &[
     "/v1/chat/completions",
@@ -59,6 +59,81 @@ pub const CHAT_CACHE_FIELDS: &[&str] = &[
 ];
 
 pub type ClockFn = Arc<dyn Fn() -> f64 + Send + Sync>;
+
+/// Insert `key` as the most recently used entry of `map`, evicting oldest entries above `cap`.
+fn lru_put<V>(map: &mut IndexMap<String, V>, key: &str, val: V, cap: usize) {
+    map.shift_remove(key);
+    map.insert(key.to_string(), val);
+    while map.len() > cap {
+        map.shift_remove_index(0);
+    }
+}
+
+/// Deterministic `<key>.<tip prefix>` branch SID, or a unique one when `taken`.
+fn alloc_branch_sid(key: &str, tip: &str, taken: impl Fn(&str) -> bool) -> String {
+    let det = format!("{key}.{}", &tip[..8.min(tip.len())]);
+    if taken(&det) {
+        format!("{key}.{}", uuid_hex_8())
+    } else {
+        det
+    }
+}
+
+/// Per-backend request counters, serialized in v1 key order.
+#[derive(Default, Clone, Copy)]
+struct Counters {
+    inflight: u64,
+    routed: u64,
+    failed: u64,
+    cut: u64,
+    refused: u64,
+    s2xx: u64,
+    s4xx: u64,
+    s5xx: u64,
+}
+
+impl Counters {
+    fn of(b: &BackendState) -> Self {
+        Self {
+            inflight: b.inflight,
+            routed: b.routed,
+            failed: b.failed,
+            cut: b.cut,
+            refused: b.refused,
+            s2xx: b.s2xx,
+            s4xx: b.s4xx,
+            s5xx: b.s5xx,
+        }
+    }
+
+    fn insert_into(&self, m: &mut Map<String, Value>) {
+        for (k, v) in [
+            ("inflight", self.inflight),
+            ("routed", self.routed),
+            ("failed", self.failed),
+            ("cut", self.cut),
+            ("refused", self.refused),
+            ("s2xx", self.s2xx),
+            ("s4xx", self.s4xx),
+            ("s5xx", self.s5xx),
+        ] {
+            m.insert(k.into(), Value::from(v));
+        }
+    }
+}
+
+impl std::ops::AddAssign for Counters {
+    fn add_assign(&mut self, o: Self) {
+        self.inflight += o.inflight;
+        self.routed += o.routed;
+        self.failed += o.failed;
+        self.cut += o.cut;
+        self.refused += o.refused;
+        self.s2xx += o.s2xx;
+        self.s4xx += o.s4xx;
+        self.s5xx += o.s5xx;
+    }
+}
 
 /// Abstract health prober so tests can inject deterministic health responses without sockets.
 #[async_trait]
@@ -367,10 +442,6 @@ impl RouterCore {
             .is_some_and(|m| m.values().any(|e| e.count > 0))
     }
 
-    pub fn active_sessions_locked(&self, now: f64) -> HashMap<String, usize> {
-        self.session_counts_locked(now).0
-    }
-
     /// Single-pass per-backend `(active_sessions, substantial_active_sessions)` counts.
     /// Substantial counts exclude committed, non-inflight tiny 1-turn one-shots (`count <= 2`,
     /// covering `[user]` and `[system, user]`, with `tokens < 2048`) so utility calls do not
@@ -461,15 +532,7 @@ impl RouterCore {
     }
 
     pub fn active_session_total_locked(&self, now: f64) -> u64 {
-        self.active_sessions_locked(now).values().sum::<usize>() as u64
-    }
-
-    pub fn lightest_locked(
-        &self,
-        candidate_indices: &[usize],
-        now: f64,
-    ) -> Option<usize> {
-        self.lightest_with_widths_locked(candidate_indices, &[], now)
+        self.session_counts_locked(now).0.values().sum::<usize>() as u64
     }
 
     fn lightest_with_widths_locked(
@@ -489,24 +552,6 @@ impl RouterCore {
                 let width = serving_widths.get(idx).copied().unwrap_or(1).max(1);
                 (b.inflight, sub, act, std::cmp::Reverse(width), b.routed)
             })
-    }
-
-    pub fn candidates_locked(
-        &self,
-        skip: &HashSet<String>,
-        strict_live: bool,
-        pin_group: Option<&str>,
-        drained: &HashSet<String>,
-        now: f64,
-    ) -> Vec<usize> {
-        self.candidates_with_admits_locked(
-            skip,
-            strict_live,
-            pin_group,
-            drained,
-            &HashSet::new(),
-            now,
-        )
     }
 
     pub fn candidates_with_admits_locked(
@@ -555,24 +600,6 @@ impl RouterCore {
                 .collect(),
             None => eligible,
         }
-    }
-
-    pub fn pick_locked(
-        &mut self,
-        key: Option<&str>,
-        live_indices: &[usize],
-        now: f64,
-    ) -> (Option<BackendSpec>, Option<BackendSpec>) {
-        let (chosen, prev, _, _) =
-            self.pick_locked_with_claim(key, live_indices, &[], now, true, false);
-        if chosen.is_some() {
-            if let Some(k) = key {
-                if let Some(rec) = self.sessions.get_mut(k) {
-                    rec.confirmed = true;
-                }
-            }
-        }
-        (chosen, prev)
     }
 
     fn pick_locked_with_claim(
@@ -663,11 +690,7 @@ impl RouterCore {
         let mut claim = None;
         let mut before_gen = None;
         if let Some(k) = key {
-            self.table.shift_remove(k);
-            self.table.insert(k.to_string(), chosen_name.clone());
-            while self.table.len() > self.sticky_size {
-                self.table.shift_remove_index(0);
-            }
+            self.set_home(k, &chosen_name);
             let existing = self.sessions.shift_remove(k);
             before_gen = existing.as_ref().map(|r| r.gen);
             let prev_confirmed = existing.filter(|r| r.confirmed);
@@ -680,7 +703,7 @@ impl RouterCore {
                 confirmed: prev_confirmed.is_some(),
                 gen,
             };
-            self.sessions.insert(k.to_string(), rec);
+            lru_put(&mut self.sessions, k, rec, usize::MAX);
             self.prune_sessions_locked(now);
             claim = Some(RouteClaim {
                 prev_confirmed_session: prev_confirmed,
@@ -719,16 +742,28 @@ impl RouterCore {
     }
 
     fn touch_conv_locked(&mut self, key: &str) -> &mut ConvEntry {
-        if !self.convs.contains_key(key) {
-            self.convs.insert(key.to_string(), ConvEntry::default());
-        } else {
-            let entry = self.convs.shift_remove(key).unwrap();
-            self.convs.insert(key.to_string(), entry);
-        }
-        while self.convs.len() > self.sticky_size.max(1) {
-            self.convs.shift_remove_index(0);
-        }
-        self.convs.get_mut(key).unwrap()
+        let entry = self.convs.shift_remove(key).unwrap_or_default();
+        let cap = self.sticky_size.max(1);
+        lru_put(&mut self.convs, key, entry, cap);
+        self.convs.get_mut(key).expect("conv just inserted")
+    }
+
+    fn set_home(&mut self, key: &str, backend: &str) {
+        let cap = self.sticky_size;
+        lru_put(&mut self.table, key, backend.to_string(), cap);
+    }
+
+    /// Confirmed session record for `key` stamped at `now` with a fresh generation.
+    fn put_confirmed_session(&mut self, key: &str, backend: &str, now: f64, count_as_single: bool) {
+        let gen = self.next_session_gen();
+        let rec = SessionRecord {
+            ts: now,
+            backend: backend.to_string(),
+            count_as_single,
+            confirmed: true,
+            gen,
+        };
+        lru_put(&mut self.sessions, key, rec, usize::MAX);
     }
 }
 
@@ -736,46 +771,23 @@ impl RouterCore {
 pub struct InflightGuard {
     router: Arc<Router>,
     backend_name: String,
-    active: bool,
-}
-
-impl InflightGuard {
-    /// Disarm without decrementing (only if caller manually released).
-    pub fn disarm(&mut self) {
-        self.active = false;
-    }
-
-    pub fn backend_name(&self) -> &str {
-        &self.backend_name
-    }
 }
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        if self.active {
-            self.router.release_inflight(&self.backend_name);
-        }
+        self.router.release_inflight(&self.backend_name);
     }
 }
 
 /// RAII guard tracking concurrent active generation requests for TP4 step-down peak detection.
 pub struct GenerationGuard {
     router: Arc<Router>,
-    active: bool,
-}
-
-impl GenerationGuard {
-    /// Disarm without decrementing (only if caller manually ended).
-    pub fn disarm(&mut self) {
-        self.active = false;
-    }
 }
 
 impl Drop for GenerationGuard {
     fn drop(&mut self) {
-        if self.active {
-            self.router.end_generation();
-        }
+        let mut core = self.router.core.lock().expect("router core poisoned");
+        core.generating = core.generating.saturating_sub(1);
     }
 }
 
@@ -865,7 +877,7 @@ impl RouterBuilder {
             sticky_size: self.sticky_size,
             clock: self.clock,
             prober: self.prober,
-            start_time: round3_val(unix_now_s()),
+            start_time: round_dp(unix_now_s(), 3),
             start_mono,
             sticky_store: Mutex::new(None),
             request_log_stats_fn: Mutex::new(None),
@@ -1007,39 +1019,25 @@ impl Router {
             .map_or(tokens, |leader| self.uncached_prompt_tokens(key, sid, &leader.box_name, tokens))
     }
 
+    fn with_backend<R>(&self, name: &str, f: impl FnOnce(&mut BackendState) -> R) -> Option<R> {
+        let mut core = self.core.lock().expect("router core poisoned");
+        core.backend_mut(name).map(f)
+    }
+
     /// Acquire an inflight slot on backend `name` (used by `PeerFetch`/`Mover`).
     pub fn acquire_inflight(&self, name: &str) -> bool {
-        let mut core = self.core.lock().expect("router core poisoned");
-        if let Some(b) = core.backend_mut(name) {
-            b.inflight += 1;
-            true
-        } else {
-            false
-        }
+        self.with_backend(name, |b| b.inflight += 1).is_some()
     }
 
     /// Release an inflight slot on backend `name`.
     pub fn release_inflight(&self, name: &str) -> bool {
-        let mut core = self.core.lock().expect("router core poisoned");
-        if let Some(b) = core.backend_mut(name) {
-            b.inflight = b.inflight.saturating_sub(1);
-            true
-        } else {
-            false
-        }
+        self.with_backend(name, |b| b.inflight = b.inflight.saturating_sub(1))
+            .is_some()
     }
 
     /// RAII inflight guard for `PeerFetch` / `Mover` / cluster tasks.
     pub fn inflight_guard(self: &Arc<Self>, name: &str) -> Option<InflightGuard> {
-        if self.acquire_inflight(name) {
-            Some(InflightGuard {
-                router: Arc::clone(self),
-                backend_name: name.to_string(),
-                active: true,
-            })
-        } else {
-            None
-        }
+        self.acquire_inflight(name).then(|| self.wrap_acquired_inflight(name))
     }
 
     /// Wrap an inflight slot already acquired by `pick_route` into an RAII `InflightGuard`.
@@ -1047,7 +1045,6 @@ impl Router {
         InflightGuard {
             router: Arc::clone(self),
             backend_name: name.to_string(),
-            active: true,
         }
     }
 
@@ -1056,25 +1053,14 @@ impl Router {
         let _ = self.release_inflight(name);
     }
 
-    /// Increment active generation counter and update peak concurrency since last `take_generation_peak`.
-    pub fn begin_generation(&self) {
+    /// RAII guard for active generation concurrency tracking; also updates the peak since the
+    /// last `take_generation_peak`.
+    pub fn generation_guard(self: &Arc<Self>) -> GenerationGuard {
         let mut core = self.core.lock().expect("router core poisoned");
         core.generating = core.generating.saturating_add(1);
         core.generating_peak = core.generating_peak.max(core.generating);
-    }
-
-    /// Decrement active generation counter.
-    pub fn end_generation(&self) {
-        let mut core = self.core.lock().expect("router core poisoned");
-        core.generating = core.generating.saturating_sub(1);
-    }
-
-    /// RAII guard for active generation concurrency tracking.
-    pub fn generation_guard(self: &Arc<Self>) -> GenerationGuard {
-        self.begin_generation();
         GenerationGuard {
             router: Arc::clone(self),
-            active: true,
         }
     }
 
@@ -1152,37 +1138,24 @@ impl Router {
     }
 
     pub fn proxied(&self, name: &str) {
-        let mut core = self.core.lock().expect("router core poisoned");
-        if let Some(b) = core.backend_mut(name) {
-            b.routed += 1;
-        }
+        self.with_backend(name, |b| b.routed += 1);
     }
 
     pub fn status(&self, name: &str, code: u16) {
-        let mut core = self.core.lock().expect("router core poisoned");
-        if let Some(b) = core.backend_mut(name) {
-            if (200..300).contains(&code) {
-                b.s2xx += 1;
-            } else if (400..500).contains(&code) {
-                b.s4xx += 1;
-            } else if (500..600).contains(&code) {
-                b.s5xx += 1;
-            }
-        }
+        self.with_backend(name, |b| match code {
+            200..=299 => b.s2xx += 1,
+            400..=499 => b.s4xx += 1,
+            500..=599 => b.s5xx += 1,
+            _ => {}
+        });
     }
 
     pub fn cut(&self, name: &str) {
-        let mut core = self.core.lock().expect("router core poisoned");
-        if let Some(b) = core.backend_mut(name) {
-            b.cut += 1;
-        }
+        self.with_backend(name, |b| b.cut += 1);
     }
 
     pub fn refused(&self, name: &str) {
-        let mut core = self.core.lock().expect("router core poisoned");
-        if let Some(b) = core.backend_mut(name) {
-            b.refused += 1;
-        }
+        self.with_backend(name, |b| b.refused += 1);
     }
 
     /// Pick a route, updating sticky table + session LRU and incrementing `chosen.inflight`.
@@ -1197,8 +1170,21 @@ impl Router {
         let now = self.now();
         let drained: HashSet<String> = drained_groups.iter().cloned().collect();
         let mut core = self.core.lock().expect("router core poisoned");
-        let live = core.candidates_locked(skip, strict_live, pin_group, &drained, now);
-        core.pick_locked(key, &live, now)
+        let live = core.candidates_with_admits_locked(
+            skip,
+            strict_live,
+            pin_group,
+            &drained,
+            &HashSet::new(),
+            now,
+        );
+        let (chosen, prev, _, _) = core.pick_locked_with_claim(key, &live, &[], now, true, false);
+        if chosen.is_some() {
+            if let Some(rec) = key.and_then(|k| core.sessions.get_mut(k)) {
+                rec.confirmed = true;
+            }
+        }
+        (chosen, prev)
     }
 
     /// Pick a route and take its slot, then judge the pick again with the slot held. `barred`
@@ -1263,9 +1249,10 @@ impl Router {
         cluster: &dyn ClusterApi,
         count_as_single: bool,
     ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, Option<u64>) {
-        let drained: HashSet<String> = self.collect_drained_from(cluster).into_iter().collect();
-        let non_admitting = self.collect_non_admitting_from(cluster);
-        let serving_widths = self.collect_serving_widths_from(cluster);
+        let names = self.backend_names_vec();
+        let drained: HashSet<String> = names.iter().filter(|n| cluster.is_drained(n)).cloned().collect();
+        let non_admitting: HashSet<String> = names.iter().filter(|n| !cluster.admits(n)).cloned().collect();
+        let serving_widths: Vec<u32> = names.iter().map(|n| cluster.serving_width(n).max(1)).collect();
         let strict = strict_live || cluster.switcher_active();
         let allow_rebalance_spill =
             !count_as_single && pin_group.is_none() && cluster.fetch_enabled();
@@ -1289,16 +1276,9 @@ impl Router {
         )
     }
 
-    /// Collect formed TP serving widths per backend index from `ClusterApi` without holding `RouterCore`.
-    fn collect_serving_widths_from(&self, cluster: &dyn ClusterApi) -> Vec<u32> {
-        let names: Vec<String> = {
-            let core = self.core.lock().expect("router core poisoned");
-            core.backends.iter().map(|b| b.spec.name.clone()).collect()
-        };
-        names
-            .into_iter()
-            .map(|n| cluster.serving_width(&n).max(1))
-            .collect()
+    fn backend_names_vec(&self) -> Vec<String> {
+        let core = self.core.lock().expect("router core poisoned");
+        core.backends.iter().map(|b| b.spec.name.clone()).collect()
     }
 
     /// Snapshot of per-backend routing load and admission state for diagnostic `route_move` logs.
@@ -1328,26 +1308,16 @@ impl Router {
 
     /// Collect non-admitting backend names from `ClusterApi` without holding `RouterCore`.
     pub fn collect_non_admitting_from(&self, cluster: &dyn ClusterApi) -> HashSet<String> {
-        let names: Vec<String> = {
-            let core = self.core.lock().expect("router core poisoned");
-            core.backends.iter().map(|b| b.spec.name.clone()).collect()
-        };
-        names
-            .into_iter()
-            .filter(|n| !cluster.admits(n))
-            .collect()
+        let mut names = self.backend_names_vec();
+        names.retain(|n| !cluster.admits(n));
+        names.into_iter().collect()
     }
 
     /// Collect drained backend names from `ClusterApi` without holding `RouterCore`.
     pub fn collect_drained_from(&self, cluster: &dyn ClusterApi) -> Vec<String> {
-        let names: Vec<String> = {
-            let core = self.core.lock().expect("router core poisoned");
-            core.backends.iter().map(|b| b.spec.name.clone()).collect()
-        };
+        let mut names = self.backend_names_vec();
+        names.retain(|n| cluster.is_drained(n));
         names
-            .into_iter()
-            .filter(|n| cluster.is_drained(n))
-            .collect()
     }
 
     /// Read-only lookup of an existing session branch matching `messages` + `variant`.
@@ -1423,18 +1393,10 @@ impl Router {
                 if conv_empty && inflight_empty {
                     key.to_string()
                 } else {
-                    let prefix = &tip[..8.min(tip.len())];
-                    let det = format!("{key}.{prefix}");
-                    let taken = core.convs.get(key).is_some_and(|e| e.sids.contains_key(&det))
-                        || core
-                            .inflight_branches
-                            .get(key)
-                            .is_some_and(|m| m.contains_key(&det));
-                    if !taken {
-                        det
-                    } else {
-                        format!("{key}.{}", uuid_hex_8())
-                    }
+                    alloc_branch_sid(key, &tip, |d| {
+                        core.convs.get(key).is_some_and(|e| e.sids.contains_key(d))
+                            || core.inflight_branches.get(key).is_some_and(|m| m.contains_key(d))
+                    })
                 }
             }
         };
@@ -1503,9 +1465,15 @@ impl Router {
     ) -> String {
         let chain = message_chain(messages, variant);
         let count = chain.len() - 1;
-        let tip = chain[count].clone();
-        let parent_tip = chain[count.saturating_sub(1)].clone();
         let now = self.now();
+        let fresh = SessionEntry {
+            count,
+            tip: chain[count].clone(),
+            parent_tip: chain[count.saturating_sub(1)].clone(),
+            tips: chain,
+            committed_at: Some(now),
+            backend: Some(backend_name.to_string()),
+        };
         let mut core = self.core.lock().expect("router core poisoned");
         let active_inflight: HashSet<String> = core
             .inflight_branches
@@ -1522,156 +1490,68 @@ impl Router {
             let entry = core.touch_conv_locked(key);
             // Commit under `candidate_sid` (the exact SID sent upstream) rather than rematching
             // an ancestor that another concurrent branch may still be running under.
-            let canonical_sid = if !candidate_sid.is_empty() {
-                if let Some(existing) = entry.sids.get(candidate_sid).cloned() {
-                    let extends_existing = existing.count <= count
-                        && chain.get(existing.count).is_some_and(|h| h == &existing.tip);
-                    if extends_existing {
-                        entry.sids.shift_remove(candidate_sid);
-                        entry.sids.insert(
-                            candidate_sid.to_string(),
-                            SessionEntry {
-                                count,
-                                tip,
-                                parent_tip,
-                                tips: chain,
-                                committed_at: Some(now),
-                                backend: Some(backend_name.to_string()),
-                            },
-                        );
-                        candidate_sid.to_string()
-                    } else if existing.tips.get(count).is_some_and(|t| t == &tip) {
-                        // Slow earlier turn of the exact same branch: refresh without regressing.
-                        entry.sids.shift_remove(candidate_sid);
-                        entry.sids.insert(
-                            candidate_sid.to_string(),
-                            SessionEntry {
-                                committed_at: Some(now),
-                                backend: Some(backend_name.to_string()),
-                                ..existing
-                            },
-                        );
-                        candidate_sid.to_string()
-                    } else {
-                        let prefix = &tip[..8.min(tip.len())];
-                        let det = format!("{key}.{prefix}");
-                        let sid = if !entry.sids.contains_key(&det) {
-                            det
-                        } else {
-                            format!("{key}.{}", uuid_hex_8())
-                        };
-                        entry.sids.insert(
-                            sid.clone(),
-                            SessionEntry {
-                                count,
-                                tip,
-                                parent_tip,
-                                tips: chain,
-                                committed_at: Some(now),
-                                backend: Some(backend_name.to_string()),
-                            },
-                        );
-                        sid
-                    }
-                } else {
-                    entry.sids.insert(
-                        candidate_sid.to_string(),
-                        SessionEntry {
-                            count,
-                            tip,
-                            parent_tip,
-                            tips: chain,
-                            committed_at: Some(now),
-                            backend: Some(backend_name.to_string()),
-                        },
-                    );
-                    candidate_sid.to_string()
-                }
-            } else {
-                let matched = continued_session(&entry.sids, &chain)
+            let canonical_sid = if candidate_sid.is_empty() {
+                let matched = continued_session(&entry.sids, &fresh.tips)
                     .filter(|s| !active_inflight.contains(s));
                 let sid = match matched {
-                    Some(s) => {
-                        entry.sids.shift_remove(&s);
-                        s
-                    }
+                    Some(s) => s,
                     None if entry.sids.is_empty() => key.to_string(),
-                    None => {
-                        let prefix = &tip[..8.min(tip.len())];
-                        let det = format!("{key}.{prefix}");
-                        if !entry.sids.contains_key(&det) {
-                            det
-                        } else {
-                            format!("{key}.{}", uuid_hex_8())
-                        }
-                    }
+                    None => alloc_branch_sid(key, &fresh.tip, |d| entry.sids.contains_key(d)),
                 };
-                entry.sids.insert(
-                    sid.clone(),
-                    SessionEntry {
-                        count,
-                        tip,
-                        parent_tip,
-                        tips: chain,
-                        committed_at: Some(now),
-                        backend: Some(backend_name.to_string()),
-                    },
-                );
+                lru_put(&mut entry.sids, &sid, fresh, usize::MAX);
+                sid
+            } else {
+                let cand = || candidate_sid.to_string();
+                let (sid, value) = match entry.sids.get(candidate_sid).cloned() {
+                    None => (cand(), fresh),
+                    Some(e) if e.count <= count && fresh.tips.get(e.count) == Some(&e.tip) => {
+                        (cand(), fresh)
+                    }
+                    // Slow earlier turn of the exact same branch: refresh without regressing.
+                    Some(e) if e.tips.get(count) == Some(&fresh.tip) => {
+                        let refreshed = SessionEntry {
+                            committed_at: fresh.committed_at,
+                            backend: fresh.backend,
+                            ..e
+                        };
+                        (cand(), refreshed)
+                    }
+                    Some(_) => (
+                        alloc_branch_sid(key, &fresh.tip, |d| entry.sids.contains_key(d)),
+                        fresh,
+                    ),
+                };
+                lru_put(&mut entry.sids, &sid, value, usize::MAX);
                 sid
             };
 
             // Retain all currently active branches (within ACTIVE_S or in-flight); only evict
             // expired checkpoints once above CONV_PER_KEY.
-            loop {
-                if entry.sids.len() <= CONV_PER_KEY {
-                    break;
-                }
+            while entry.sids.len() > CONV_PER_KEY {
                 let inactive_idx = entry.sids.iter().position(|(s, se)| {
                     !active_inflight.contains(s)
                         && se.committed_at.is_none_or(|ts| now - ts > ACTIVE_S)
                 });
-                match inactive_idx {
-                    Some(idx) => {
-                        if let Some((evicted, _)) = entry.sids.shift_remove_index(idx) {
-                            entry.prompts.remove(&evicted);
-                        }
-                    }
-                    None => break,
+                let Some(idx) = inactive_idx else { break };
+                if let Some((evicted, _)) = entry.sids.shift_remove_index(idx) {
+                    entry.prompts.remove(&evicted);
                 }
             }
 
             entry.sent = Some(canonical_sid.clone());
-            entry.tagged.shift_remove(&canonical_sid);
-            entry.tagged.insert(canonical_sid.clone(), ());
             let tagged_cap = entry.sids.len().max(CONV_PER_KEY);
-            while entry.tagged.len() > tagged_cap {
-                entry.tagged.shift_remove_index(0);
-            }
+            lru_put(&mut entry.tagged, &canonical_sid, (), tagged_cap);
             canonical_sid
         };
 
         // Ensure sticky table and confirmed session record stay current even if `sessions[key]`
         // was pruned while a long stream ran.
-        core.table.shift_remove(key);
-        core.table.insert(key.to_string(), backend_name.to_string());
-        while core.table.len() > core.sticky_size {
-            core.table.shift_remove_index(0);
-        }
-        let gen = core.next_session_gen();
+        core.set_home(key, backend_name);
         let existing_single = core
             .sessions
-            .shift_remove(key)
+            .get(key)
             .is_some_and(|r| r.count_as_single && r.confirmed);
-        core.sessions.insert(
-            key.to_string(),
-            SessionRecord {
-                ts: now,
-                backend: backend_name.to_string(),
-                count_as_single: existing_single,
-                confirmed: true,
-                gen,
-            },
-        );
+        core.put_confirmed_session(key, backend_name, now, existing_single);
         canonical_sid
     }
 
@@ -1682,24 +1562,9 @@ impl Router {
         {
             let entry = core.touch_conv_locked(key);
             entry.sent = Some(sid.to_string());
-            entry.tagged.shift_remove(sid);
-            entry.tagged.insert(sid.to_string(), ());
-            while entry.tagged.len() > CONV_PER_KEY {
-                entry.tagged.shift_remove_index(0);
-            }
+            lru_put(&mut entry.tagged, sid, (), CONV_PER_KEY);
         }
-        let gen = core.next_session_gen();
-        core.sessions.shift_remove(key);
-        core.sessions.insert(
-            key.to_string(),
-            SessionRecord {
-                ts: now,
-                backend: backend_name.to_string(),
-                count_as_single: true,
-                confirmed: true,
-                gen,
-            },
-        );
+        core.put_confirmed_session(key, backend_name, now, true);
     }
 
     pub fn fetch_sid(&self, key: &str, sid: Option<&str>) -> String {
@@ -1910,28 +1775,13 @@ impl Router {
     pub fn record_key_usage(&self, key: &str, group: &str, usage: Option<&Value>) {
         let mut core = self.core.lock().expect("router core poisoned");
         let prior_tokens = core.key_meta.get(key).and_then(|m| m.tokens);
-        let tokens = if let Some(Value::Object(u)) = usage {
-            let mut sum = 0u64;
-            let mut any = false;
-            let in_tok = u
-                .get("prompt_tokens")
-                .or_else(|| u.get("input_tokens"))
-                .and_then(|v| v.as_u64());
-            let out_tok = u
-                .get("completion_tokens")
-                .or_else(|| u.get("output_tokens"))
-                .and_then(|v| v.as_u64());
-            for tok in [in_tok, out_tok].into_iter().flatten() {
-                sum = sum.saturating_add(tok);
-                any = true;
-            }
-            if any {
-                Some(sum)
-            } else {
-                prior_tokens
-            }
-        } else {
-            prior_tokens
+        let tok = |a: &str, b: &str| {
+            let u = usage?.as_object()?;
+            u.get(a).or_else(|| u.get(b)).and_then(Value::as_u64)
+        };
+        let tokens = match (tok("prompt_tokens", "input_tokens"), tok("completion_tokens", "output_tokens")) {
+            (None, None) => prior_tokens,
+            (a, b) => Some(a.unwrap_or(0).saturating_add(b.unwrap_or(0))),
         };
         let sid = core.export_sid_locked(key);
         let meta = KeyMeta {
@@ -1940,11 +1790,8 @@ impl Router {
             group: group.to_string(),
             sid,
         };
-        core.key_meta.shift_remove(key);
-        core.key_meta.insert(key.to_string(), meta);
-        while core.key_meta.len() > core.sticky_size {
-            core.key_meta.shift_remove_index(0);
-        }
+        let cap = core.sticky_size;
+        lru_put(&mut core.key_meta, key, meta, cap);
         core.key_meta_generation += 1;
     }
 
@@ -1961,20 +1808,21 @@ impl Router {
 
         let mut refused = core.key_refusals.shift_remove(key).unwrap_or_default();
         refused.insert(backend_name.to_string());
-        core.key_refusals.insert(key.to_string(), refused.clone());
-        while core.key_refusals.len() > core.sticky_size {
-            core.key_refusals.shift_remove_index(0);
-        }
+        let cap = core.sticky_size;
+        lru_put(&mut core.key_refusals, key, refused.clone(), cap);
 
-        let live = core.candidates_locked(&refused, true, None, &drained, now);
-        let chosen_idx = core.lightest_locked(&live, now)?;
+        let live = core.candidates_with_admits_locked(
+            &refused,
+            true,
+            None,
+            &drained,
+            &HashSet::new(),
+            now,
+        );
+        let chosen_idx = core.lightest_with_widths_locked(&live, &[], now)?;
         let chosen_spec = core.backends[chosen_idx].spec.clone();
 
-        core.table.shift_remove(key);
-        core.table.insert(key.to_string(), chosen_spec.name.clone());
-        while core.table.len() > core.sticky_size {
-            core.table.shift_remove_index(0);
-        }
+        core.set_home(key, &chosen_spec.name);
         if let Some(mut rec) = core.sessions.shift_remove(key) {
             rec.backend = chosen_spec.name.clone();
             rec.gen = core.next_session_gen();
@@ -2002,26 +1850,9 @@ impl Router {
         };
         let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
-        core.table.shift_remove(k);
-        core.table.insert(k.to_string(), backend_name.to_string());
-        while core.table.len() > core.sticky_size {
-            core.table.shift_remove_index(0);
-        }
-        let gen = core.next_session_gen();
-        let count_as_single = core
-            .sessions
-            .shift_remove(k)
-            .is_none_or(|r| r.count_as_single);
-        core.sessions.insert(
-            k.to_string(),
-            SessionRecord {
-                ts: now,
-                backend: backend_name.to_string(),
-                count_as_single,
-                confirmed: true,
-                gen,
-            },
-        );
+        core.set_home(k, backend_name);
+        let count_as_single = core.sessions.get(k).is_none_or(|r| r.count_as_single);
+        core.put_confirmed_session(k, backend_name, now, count_as_single);
     }
 
     /// Revert a provisional route claim if and only if no concurrent request has updated
@@ -2037,13 +1868,8 @@ impl Router {
             return;
         }
         if let Some(prev) = claim.prev_confirmed_session {
-            core.table.shift_remove(k);
-            core.table.insert(k.to_string(), prev.backend.clone());
-            while core.table.len() > core.sticky_size {
-                core.table.shift_remove_index(0);
-            }
-            core.sessions.shift_remove(k);
-            core.sessions.insert(k.to_string(), prev);
+            core.set_home(k, &prev.backend);
+            lru_put(&mut core.sessions, k, prev, usize::MAX);
         } else if !core.has_inflight_branch_locked(k) {
             core.table.shift_remove(k);
             core.sessions.shift_remove(k);
@@ -2161,14 +1987,7 @@ impl Router {
             let mut gm = Map::new();
             for b in &core.backends {
                 let mut g = Map::new();
-                g.insert("inflight".into(), Value::from(b.inflight));
-                g.insert("routed".into(), Value::from(b.routed));
-                g.insert("failed".into(), Value::from(b.failed));
-                g.insert("cut".into(), Value::from(b.cut));
-                g.insert("refused".into(), Value::from(b.refused));
-                g.insert("s2xx".into(), Value::from(b.s2xx));
-                g.insert("s4xx".into(), Value::from(b.s4xx));
-                g.insert("s5xx".into(), Value::from(b.s5xx));
+                Counters::of(b).insert_into(&mut g);
                 g.insert(
                     "drained".into(),
                     Value::from(drained_set.contains(&b.spec.name)),
@@ -2221,88 +2040,38 @@ impl Router {
         let layout_stats = cluster.layout_stats();
         let cluster_stats = cluster.cluster_stats();
 
-        struct BackendSnap {
-            name: String,
-            at: String,
-            box_name: String,
-            inflight: u64,
-            routed: u64,
-            failed: u64,
-            cut: u64,
-            refused: u64,
-            s2xx: u64,
-            s4xx: u64,
-            s5xx: u64,
-            down: bool,
-            bytes_in: u64,
-            bytes_out: u64,
-            sessions: usize,
-        }
-
-        let (now, keys_n, sess_total, tot_in, tot_out, recs, snaps) = {
+        let (now, keys_n, sess_total, tot_in, tot_out, recs, snaps, sess_by_group) = {
             let now = self.now();
             let mut core = self.core.lock().expect("router core poisoned");
             core.prune_records_locked(now);
             core.prune_sessions_locked(now);
 
-            let recs: Vec<TrafficRecord> = core.records.iter().cloned().collect();
-            let keys_n = core.table.len();
-            let sess_total = core.sessions.len();
-            let mut sess_by_group: HashMap<String, usize> =
-                core.backends.iter().map(|b| (b.spec.name.clone(), 0)).collect();
+            let mut sess_by_group: HashMap<String, usize> = HashMap::new();
             for rec in core.sessions.values() {
-                if let Some(c) = sess_by_group.get_mut(&rec.backend) {
-                    *c += 1;
-                }
+                *sess_by_group.entry(rec.backend.clone()).or_default() += 1;
             }
-
-            let snaps: Vec<BackendSnap> = core
-                .backends
-                .iter()
-                .map(|b| BackendSnap {
-                    name: b.spec.name.clone(),
-                    at: b.spec.addr(),
-                    box_name: b.spec.box_name.clone(),
-                    inflight: b.inflight,
-                    routed: b.routed,
-                    failed: b.failed,
-                    cut: b.cut,
-                    refused: b.refused,
-                    s2xx: b.s2xx,
-                    s4xx: b.s4xx,
-                    s5xx: b.s5xx,
-                    down: b.down_until > now,
-                    bytes_in: b.bytes_in,
-                    bytes_out: b.bytes_out,
-                    sessions: sess_by_group.get(&b.spec.name).copied().unwrap_or(0),
-                })
-                .collect();
-
             (
                 now,
-                keys_n,
-                sess_total,
+                core.table.len(),
+                core.sessions.len(),
                 core.total_bytes_in,
                 core.total_bytes_out,
-                recs,
-                snaps,
+                core.records.iter().cloned().collect::<Vec<TrafficRecord>>(),
+                core.backends.clone(),
+                sess_by_group,
             )
         };
 
-        let reach_results = join_all(snaps.iter().map(|s| async move {
-            let ok = if s.down {
-                false
-            } else {
-                self.reachable(&s.name).await
-            };
-            (s.name.clone(), ok)
+        let reach_results = join_all(snaps.iter().map(|b| async move {
+            let ok = b.down_until <= now && self.reachable(&b.spec.name).await;
+            (b.spec.name.clone(), ok)
         }))
         .await;
         let reach_map: HashMap<String, bool> = reach_results.into_iter().collect();
 
         let mut by_group: HashMap<&str, Vec<TrafficRecord>> = snaps
             .iter()
-            .map(|s| (s.name.as_str(), Vec::new()))
+            .map(|b| (b.spec.name.as_str(), Vec::new()))
             .collect();
         for r in &recs {
             if let Some(bname) = r.backend.as_deref() {
@@ -2313,90 +2082,57 @@ impl Router {
         }
 
         let mut groups = Map::new();
-        for s in &snaps {
-            let down = s.down || !reach_map.get(&s.name).copied().unwrap_or(false);
-            let is_drained = drained.contains(&s.name);
+        let mut totals = Counters::default();
+        for b in &snaps {
+            let name = &b.spec.name;
+            let down = b.down_until > now || !reach_map.get(name).copied().unwrap_or(false);
             let is_borrowed = layout_stats
-                .get(&s.name)
+                .get(name)
                 .and_then(|v| v.get("borrowed"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             let state = if is_borrowed {
                 "borrowed"
-            } else if is_drained {
+            } else if drained.contains(name) {
                 "drained"
             } else if down {
                 "down"
             } else {
                 "serving"
             };
-            let grecs = by_group.get(s.name.as_str()).map(Vec::as_slice).unwrap_or(&[]);
-            let g_windows = windows_for_export(grecs, now);
-            let g_series = windows::summarize_series(grecs, now);
+            let grecs = by_group.get(name.as_str()).map(Vec::as_slice).unwrap_or(&[]);
 
+            let counters = Counters::of(b);
+            totals += counters;
             let mut g = Map::new();
-            g.insert("inflight".into(), Value::from(s.inflight));
-            g.insert("routed".into(), Value::from(s.routed));
-            g.insert("failed".into(), Value::from(s.failed));
-            g.insert("cut".into(), Value::from(s.cut));
-            g.insert("refused".into(), Value::from(s.refused));
-            g.insert("s2xx".into(), Value::from(s.s2xx));
-            g.insert("s4xx".into(), Value::from(s.s4xx));
-            g.insert("s5xx".into(), Value::from(s.s5xx));
+            counters.insert_into(&mut g);
             g.insert("down".into(), Value::from(down));
             g.insert("state".into(), Value::from(state));
-            g.insert("last_error".into(), Value::from(self.last_error(&s.name)));
-            g.insert("at".into(), Value::from(s.at.clone()));
-            g.insert("box".into(), Value::from(s.box_name.clone()));
-            g.insert("sessions".into(), Value::from(s.sessions));
-            g.insert("bytes_in".into(), Value::from(s.bytes_in));
-            g.insert("bytes_out".into(), Value::from(s.bytes_out));
-            g.insert("windows".into(), g_windows);
-            g.insert("series_1h".into(), serde_json::to_value(g_series).unwrap_or(Value::Null));
-            groups.insert(s.name.clone(), Value::Object(g));
+            g.insert("last_error".into(), Value::from(self.last_error(name)));
+            g.insert("at".into(), Value::from(b.spec.addr()));
+            g.insert("box".into(), Value::from(b.spec.box_name.clone()));
+            g.insert(
+                "sessions".into(),
+                Value::from(sess_by_group.get(name).copied().unwrap_or(0)),
+            );
+            g.insert("bytes_in".into(), Value::from(b.bytes_in));
+            g.insert("bytes_out".into(), Value::from(b.bytes_out));
+            g.insert("windows".into(), windows_json(grecs, now));
+            g.insert(
+                "series_1h".into(),
+                serde_json::to_value(windows::summarize_series(grecs, now)).unwrap_or(Value::Null),
+            );
+            groups.insert(name.clone(), Value::Object(g));
         }
 
-        let tot_windows = windows_for_export(&recs, now);
-        let tot_series: Series1h = windows::summarize_series(&recs, now);
         let mut total = Map::new();
-        total.insert(
-            "inflight".into(),
-            Value::from(snaps.iter().map(|s| s.inflight).sum::<u64>()),
-        );
-        total.insert(
-            "routed".into(),
-            Value::from(snaps.iter().map(|s| s.routed).sum::<u64>()),
-        );
-        total.insert(
-            "failed".into(),
-            Value::from(snaps.iter().map(|s| s.failed).sum::<u64>()),
-        );
-        total.insert(
-            "cut".into(),
-            Value::from(snaps.iter().map(|s| s.cut).sum::<u64>()),
-        );
-        total.insert(
-            "refused".into(),
-            Value::from(snaps.iter().map(|s| s.refused).sum::<u64>()),
-        );
-        total.insert(
-            "s2xx".into(),
-            Value::from(snaps.iter().map(|s| s.s2xx).sum::<u64>()),
-        );
-        total.insert(
-            "s4xx".into(),
-            Value::from(snaps.iter().map(|s| s.s4xx).sum::<u64>()),
-        );
-        total.insert(
-            "s5xx".into(),
-            Value::from(snaps.iter().map(|s| s.s5xx).sum::<u64>()),
-        );
+        totals.insert_into(&mut total);
         total.insert("bytes_in".into(), Value::from(tot_in));
         total.insert("bytes_out".into(), Value::from(tot_out));
-        total.insert("windows".into(), tot_windows);
+        total.insert("windows".into(), windows_json(&recs, now));
         total.insert(
             "series_1h".into(),
-            serde_json::to_value(tot_series).unwrap_or(Value::Null),
+            serde_json::to_value(windows::summarize_series(&recs, now)).unwrap_or(Value::Null),
         );
 
         let mut out = Map::new();
@@ -2406,7 +2142,7 @@ impl Router {
         out.insert("start_time".into(), Value::from(self.start_time));
         out.insert(
             "uptime_s".into(),
-            Value::from(round3_val((now - self.start_mono).max(0.0))),
+            Value::from(round_dp((now - self.start_mono).max(0.0), 3)),
         );
         out.insert("total".into(), Value::Object(total));
         out.insert("groups".into(), Value::Object(groups));
@@ -2470,52 +2206,51 @@ impl Router {
     }
 }
 
-// Re-export tiny helper for windows JSON formatting without breaking `windows.rs` cleanliness.
-mod windows_ext {
-    use serde_json::Value;
-    use super::windows::{windows_for, TrafficRecord, WindowSummary};
-    use indexmap::IndexMap;
-
-    pub fn round3_val(v: f64) -> f64 {
-        (v * 1000.0).round() / 1000.0
-    }
-
-    pub fn windows_for_export(recs: &[TrafficRecord], now: f64) -> Value {
-        let map: IndexMap<String, WindowSummary> = windows_for(recs, now);
-        serde_json::to_value(map).unwrap_or(Value::Null)
-    }
+fn windows_json(recs: &[TrafficRecord], now: f64) -> Value {
+    serde_json::to_value(windows::windows_for(recs, now)).unwrap_or(Value::Null)
 }
-use windows_ext::{round3_val, windows_for_export};
 
 // --- HTTP Health & Metrics Helpers ---
+
+/// `GET path` over a fresh HTTP/1.1 connection to `addr`; errors read as `connect: ..` / `health: ..`.
+async fn http1_get(
+    addr: &str,
+    path: &str,
+    bearer: Option<&str>,
+) -> Result<hyper::Response<hyper::body::Incoming>, String> {
+    let stream = TcpStream::connect(addr)
+        .await
+        .map_err(|e| format!("connect: {e}"))?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| format!("health: {}", error_chain(&e)))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut builder = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header(header::HOST, addr)
+        .header(header::CONNECTION, "close");
+    if let Some(key) = bearer.filter(|k| !k.is_empty()) {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {key}"));
+    }
+    let req = builder
+        .body(Empty::<Bytes>::new())
+        .map_err(|e| format!("health: {e}"))?;
+    sender
+        .send_request(req)
+        .await
+        .map_err(|e| format!("health: {}", error_chain(&e)))
+}
 
 /// Probe `GET /health` on `backend` with `timeout`. `Ok` iff status == 200; `Err` says what failed.
 pub async fn probe_health(backend: &BackendSpec, timeout: Duration) -> Result<(), String> {
     if backend.scheme != "http" {
         return Err(format!("unsupported scheme: {}", backend.scheme));
     }
-    let addr = backend.addr();
     let attempt = async {
-        let stream = TcpStream::connect(&addr)
-            .await
-            .map_err(|e| format!("connect: {e}"))?;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|e| format!("health: {}", error_chain(&e)))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let req = Request::builder()
-            .method("GET")
-            .uri("/health")
-            .header(header::HOST, &addr)
-            .header(header::CONNECTION, "close")
-            .body(Empty::<Bytes>::new())
-            .map_err(|e| format!("health: {e}"))?;
-        let resp = sender
-            .send_request(req)
-            .await
-            .map_err(|e| format!("health: {}", error_chain(&e)))?;
+        let resp = http1_get(&backend.addr(), "/health", None).await?;
         let code = resp.status().as_u16();
         if code != 200 {
             return Err(format!("health: HTTP {code}"));
@@ -2535,31 +2270,12 @@ pub async fn fetch_metrics(
     api_key: Option<&str>,
     timeout: Duration,
 ) -> (u16, Vec<u8>, String) {
+    let failed = || (502, Vec::new(), "application/json".to_string());
     if backend.scheme != "http" {
-        return (502, Vec::new(), "application/json".to_string());
+        return failed();
     }
-    let addr = backend.addr();
     let res = tokio::time::timeout(timeout, async {
-        let stream = TcpStream::connect(&addr).await.ok()?;
-        let (mut sender, conn) =
-            hyper::client::conn::http1::handshake(TokioIo::new(stream))
-                .await
-                .ok()?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let mut builder = Request::builder()
-            .method("GET")
-            .uri("/metrics.json")
-            .header(header::HOST, &addr)
-            .header(header::CONNECTION, "close");
-        if let Some(key) = api_key {
-            if !key.is_empty() {
-                builder = builder.header(header::AUTHORIZATION, format!("Bearer {key}"));
-            }
-        }
-        let req = builder.body(Empty::<Bytes>::new()).ok()?;
-        let resp = sender.send_request(req).await.ok()?;
+        let resp = http1_get(&backend.addr(), "/metrics.json", api_key).await.ok()?;
         let status = resp.status().as_u16();
         let ctype = resp
             .headers()
@@ -2567,20 +2283,16 @@ pub async fn fetch_metrics(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("application/json")
             .to_string();
-        let collected = Limited::new(resp.into_body(), 16 * 1024 * 1024)
+        let body = Limited::new(resp.into_body(), 16 * 1024 * 1024)
             .collect()
             .await
             .ok()?
             .to_bytes()
             .to_vec();
-        Some((status, collected, ctype))
+        Some((status, body, ctype))
     })
     .await;
-
-    match res {
-        Ok(Some(tuple)) => tuple,
-        _ => (502, Vec::new(), "application/json".to_string()),
-    }
+    res.ok().flatten().unwrap_or_else(failed)
 }
 
 // --- Hashing, Parsing & Memory-Refusal Helpers ---
@@ -2663,13 +2375,7 @@ pub fn conversation_key_of(req: &Value, msgs: Option<&Value>) -> Option<String> 
         let p = match req.get("prompt") {
             None | Some(Value::Null) => String::new(),
             Some(Value::String(s)) => s.clone(),
-            Some(Value::Bool(b)) => {
-                if *b {
-                    "True".to_string()
-                } else {
-                    "False".to_string()
-                }
-            }
+            Some(Value::Bool(b)) => (if *b { "True" } else { "False" }).to_string(),
             Some(other) => other.to_string(),
         };
         p.chars().take(4096).collect()
@@ -2802,23 +2508,14 @@ fn scan_json_value(s: &str, start: usize, depth: usize) -> Result<usize, String>
                 }
             }
         }
-        b't' => {
-            if bytes[start..].starts_with(b"true") {
-                Ok(start + 4)
-            } else {
-                Err("invalid literal".into())
-            }
-        }
-        b'f' => {
-            if bytes[start..].starts_with(b"false") {
-                Ok(start + 5)
-            } else {
-                Err("invalid literal".into())
-            }
-        }
-        b'n' => {
-            if bytes[start..].starts_with(b"null") {
-                Ok(start + 4)
+        b't' | b'f' | b'n' => {
+            let lit: &[u8] = match bytes[start] {
+                b't' => b"true",
+                b'f' => b"false",
+                _ => b"null",
+            };
+            if bytes[start..].starts_with(lit) {
+                Ok(start + lit.len())
             } else {
                 Err("invalid literal".into())
             }
@@ -2865,105 +2562,73 @@ fn scan_json_value(s: &str, start: usize, depth: usize) -> Result<usize, String>
     }
 }
 
-/// Exact byte scanner preserving raw JSON text & schema key order for `CHAT_CACHE_FIELDS`.
-pub fn raw_cache_variant(body: &[u8]) -> Result<IndexMap<String, String>, String> {
-    let text = std::str::from_utf8(body).map_err(|e| e.to_string())?;
-    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+/// Walk the top-level object of `text`, calling `f(field_name, value_start, value_end)` per field.
+fn for_each_top_level_field(
+    text: &str,
+    mut f: impl FnMut(&str, usize, usize),
+) -> Result<(), String> {
     let bytes = text.as_bytes();
     let mut pos = skip_json_ws(bytes, 0);
-    if pos >= bytes.len() || bytes[pos] != b'{' {
+    if bytes.get(pos) != Some(&b'{') {
         return Err("expected '{'".into());
     }
     pos += 1;
-
-    let mut fields: HashMap<String, String> = HashMap::new();
     loop {
         pos = skip_json_ws(bytes, pos);
-        if pos >= bytes.len() {
-            return Err("unexpected EOF".into());
-        }
-        if bytes[pos] == b'}' {
-            break;
+        match bytes.get(pos) {
+            None => return Err("unexpected EOF".into()),
+            Some(b'}') => return Ok(()),
+            _ => {}
         }
         let key_end = scan_json_string(bytes, pos)?;
         let field_name: String = serde_json::from_str(&text[pos..key_end])
             .map_err(|e| format!("invalid key string: {e}"))?;
         pos = skip_json_ws(bytes, key_end);
-        if pos >= bytes.len() || bytes[pos] != b':' {
+        if bytes.get(pos) != Some(&b':') {
             return Err("expected ':'".into());
         }
         let val_start = skip_json_ws(bytes, pos + 1);
         let val_end = scan_json_value(text, val_start, 0)?;
-        if CHAT_CACHE_FIELDS.contains(&field_name.as_str()) {
-            fields.insert(field_name, text[val_start..val_end].to_string());
-        }
+        f(&field_name, val_start, val_end);
         pos = skip_json_ws(bytes, val_end);
-        if pos >= bytes.len() {
-            return Err("unexpected EOF after value".into());
-        }
-        if bytes[pos] == b',' {
-            pos += 1;
-        } else if bytes[pos] == b'}' {
-            break;
-        } else {
-            return Err("expected ',' or '}'".into());
+        match bytes.get(pos) {
+            None => return Err("unexpected EOF after value".into()),
+            Some(b',') => pos += 1,
+            Some(b'}') => return Ok(()),
+            _ => return Err("expected ',' or '}'".into()),
         }
     }
+}
 
-    let mut out = IndexMap::new();
-    for &field in CHAT_CACHE_FIELDS {
-        if let Some(v) = fields.remove(field) {
-            out.insert(field.to_string(), v);
+/// Exact byte scanner preserving raw JSON text & schema key order for `CHAT_CACHE_FIELDS`.
+pub fn raw_cache_variant(body: &[u8]) -> Result<IndexMap<String, String>, String> {
+    let text = std::str::from_utf8(body).map_err(|e| e.to_string())?;
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    let mut fields: HashMap<&str, &str> = HashMap::new();
+    for_each_top_level_field(text, |name, start, end| {
+        if let Some(&field) = CHAT_CACHE_FIELDS.iter().find(|f| **f == name) {
+            fields.insert(field, &text[start..end]);
         }
-    }
-    Ok(out)
+    })?;
+    Ok(CHAT_CACHE_FIELDS
+        .iter()
+        .filter_map(|f| fields.get(f).map(|v| (f.to_string(), v.to_string())))
+        .collect())
 }
 
 /// Replace top-level JSON string `"model"` values in-place while preserving every other byte
 /// (whitespace, key order, and nested objects like `tools` / `messages` for KV prefix caching).
 pub fn rewrite_top_level_model(body: &[u8], replacement: &str) -> Option<Vec<u8>> {
     let raw_text = std::str::from_utf8(body).ok()?;
-    let bom_len = if raw_text.starts_with('\u{FEFF}') { 3 } else { 0 };
-    let text = &raw_text[bom_len..];
-    let bytes = text.as_bytes();
-    let mut pos = skip_json_ws(bytes, 0);
-    if pos >= bytes.len() || bytes[pos] != b'{' {
-        return None;
-    }
-    pos += 1;
-
+    let text = raw_text.strip_prefix('\u{FEFF}').unwrap_or(raw_text);
+    let bom_len = raw_text.len() - text.len();
     let mut spans: Vec<(usize, usize)> = Vec::new();
-    loop {
-        pos = skip_json_ws(bytes, pos);
-        if pos >= bytes.len() {
-            return None;
+    for_each_top_level_field(text, |name, start, end| {
+        if name == "model" && text.as_bytes().get(start) == Some(&b'"') {
+            spans.push((bom_len + start, bom_len + end));
         }
-        if bytes[pos] == b'}' {
-            break;
-        }
-        let key_end = scan_json_string(bytes, pos).ok()?;
-        let field_name: String = serde_json::from_str(&text[pos..key_end]).ok()?;
-        pos = skip_json_ws(bytes, key_end);
-        if pos >= bytes.len() || bytes[pos] != b':' {
-            return None;
-        }
-        let val_start = skip_json_ws(bytes, pos + 1);
-        let val_end = scan_json_value(text, val_start, 0).ok()?;
-        if field_name == "model" && bytes.get(val_start) == Some(&b'"') {
-            spans.push((bom_len + val_start, bom_len + val_end));
-        }
-        pos = skip_json_ws(bytes, val_end);
-        if pos >= bytes.len() {
-            return None;
-        }
-        if bytes[pos] == b',' {
-            pos += 1;
-        } else if bytes[pos] == b'}' {
-            break;
-        } else {
-            return None;
-        }
-    }
+    })
+    .ok()?;
     if spans.is_empty() {
         return None;
     }
@@ -3060,18 +2725,13 @@ pub fn continued_session(
     None
 }
 
-fn text_is_memory_refusal(text: &str) -> bool {
-    text.contains("does not fit in GPU memory")
-        || (text.contains("requires ~") && text.contains("GPU memory but only"))
-}
-
 fn obj_is_memory_refusal(v: &Value) -> bool {
     let Some(obj) = v.as_object() else {
         return false;
     };
     let err = obj.get("error");
     if let Some(Value::String(s)) = err {
-        return text_is_memory_refusal(s);
+        return crate::util::text_is_memory_refusal(s);
     }
     let target = match err {
         Some(Value::Object(e)) => e,
@@ -3094,7 +2754,7 @@ fn obj_is_memory_refusal(v: &Value) -> bool {
     target
         .get("message")
         .and_then(|m| m.as_str())
-        .map(text_is_memory_refusal)
+        .map(crate::util::text_is_memory_refusal)
         .unwrap_or(false)
 }
 
@@ -3122,7 +2782,7 @@ pub fn is_memory_refusal(body: &[u8], is_stream: bool) -> bool {
         obj_is_memory_refusal(&val)
     } else {
         let text = String::from_utf8_lossy(body);
-        text.contains("\"reason\":\"memory_refused\"") || text_is_memory_refusal(&text)
+        text.contains("\"reason\":\"memory_refused\"") || crate::util::text_is_memory_refusal(&text)
     }
 }
 
