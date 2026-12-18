@@ -6,23 +6,24 @@
 //! server's `POST /ingest` endpoint every second.
 
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::OsString;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use bytes::Bytes;
-use http::{header, Method, Request};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper_util::rt::TokioIo;
+use http::Method;
 use serde_json::{json, Map, Value};
-use tokio::net::TcpStream;
 
 use crate::hw::{local_hardware, normalize_hostname, short_hostname};
 use crate::sampler::Rates;
-use crate::types::RdmaPortTopology;
-use crate::util::{expand_tilde, parse_http_url, read_secret_file};
+use crate::types::{unix_now_s, RdmaPortTopology};
+use crate::util::{
+    build_tls_config, expand_tilde, http_raw_request, parse_http_url, read_secret_file, round_dp,
+    HttpRawErr, HttpRawReq,
+};
 
 const DEFAULT_INTERVAL_S: f64 = 1.0;
 const DEFAULT_METRICS_URL: &str = "http://127.0.0.1:11234/metrics.json";
@@ -73,75 +74,31 @@ impl AgentArgs {
             let s = arg.to_string_lossy();
             match s.as_ref() {
                 "-h" | "--help" => return Err("__HELP__".to_string()),
-                "--router" | "--board" => {
-                    let val = it.next().ok_or_else(|| format!("missing value for {s}"))?;
-                    router = Some(val.to_string_lossy().into_owned());
-                }
-                "--name" => {
-                    let val = it.next().ok_or_else(|| "missing value for --name".to_string())?;
-                    name = Some(val.to_string_lossy().into_owned());
-                }
-                "--key-file" => {
-                    let val = it
-                        .next()
-                        .ok_or_else(|| "missing value for --key-file".to_string())?;
-                    key_file = Some(PathBuf::from(val));
-                }
-                "--metrics" => {
-                    let val = it
-                        .next()
-                        .ok_or_else(|| "missing value for --metrics".to_string())?;
-                    let v = val.to_string_lossy().into_owned();
-                    if v.eq_ignore_ascii_case("none") || v.trim().is_empty() {
-                        metrics = None;
-                    } else {
-                        metrics = Some(v);
-                    }
-                }
-                "--no-metrics" => {
-                    metrics = None;
-                }
-                "--interval" => {
-                    let val = it
-                        .next()
-                        .ok_or_else(|| "missing value for --interval".to_string())?;
-                    let parsed: f64 = val
-                        .to_string_lossy()
-                        .parse()
-                        .map_err(|_| format!("invalid --interval: {}", val.to_string_lossy()))?;
-                    if !parsed.is_finite() || parsed < 0.2 {
-                        return Err("--interval must be a finite number >= 0.2".to_string());
-                    }
-                    interval_s = parsed;
-                }
+                "--no-metrics" => metrics = None,
                 "--once" => once = true,
                 "--dry-run" => dry_run = true,
                 other => {
-                    if let Some(val) = other
-                        .strip_prefix("--router=")
-                        .or_else(|| other.strip_prefix("--board="))
-                    {
-                        router = Some(val.to_string());
-                    } else if let Some(val) = other.strip_prefix("--name=") {
-                        name = Some(val.to_string());
-                    } else if let Some(val) = other.strip_prefix("--key-file=") {
-                        key_file = Some(PathBuf::from(val));
-                    } else if let Some(val) = other.strip_prefix("--metrics=") {
-                        if val.eq_ignore_ascii_case("none") || val.trim().is_empty() {
-                            metrics = None;
-                        } else {
-                            metrics = Some(val.to_string());
+                    let (flag, inline) = other
+                        .split_once('=')
+                        .map_or((other, None), |(flag, v)| (flag, Some(OsString::from(v))));
+                    let mut value = || {
+                        inline
+                            .clone()
+                            .or_else(|| it.next())
+                            .ok_or_else(|| format!("missing value for {flag}"))
+                    };
+                    let text = |v: OsString| v.to_string_lossy().into_owned();
+                    match flag {
+                        "--router" | "--board" => router = Some(text(value()?)),
+                        "--name" => name = Some(text(value()?)),
+                        "--key-file" => key_file = Some(PathBuf::from(value()?)),
+                        "--metrics" => {
+                            metrics = Some(text(value()?)).filter(|v| {
+                                !v.eq_ignore_ascii_case("none") && !v.trim().is_empty()
+                            });
                         }
-                    } else if let Some(val) = other.strip_prefix("--interval=") {
-                        let parsed: f64 = val
-                            .parse()
-                            .map_err(|_| format!("invalid --interval: {val}"))?;
-                        if !parsed.is_finite() || parsed < 0.2 {
-                            return Err("--interval must be a finite number >= 0.2".to_string());
-                        }
-                        interval_s = parsed;
-                    } else {
-                        return Err(format!("unexpected argument: {other}"));
+                        "--interval" => interval_s = parse_interval(&text(value()?))?,
+                        _ => return Err(format!("unexpected argument: {other}")),
                     }
                 }
             }
@@ -185,6 +142,16 @@ impl AgentArgs {
     }
 }
 
+fn parse_interval(raw: &str) -> Result<f64, String> {
+    let parsed: f64 = raw
+        .parse()
+        .map_err(|_| format!("invalid --interval: {raw}"))?;
+    if !parsed.is_finite() || parsed < 0.2 {
+        return Err("--interval must be a finite number >= 0.2".to_string());
+    }
+    Ok(parsed)
+}
+
 pub fn is_valid_node_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 16
@@ -207,75 +174,62 @@ pub fn sanitize_node_name(raw: &str) -> Option<String> {
         })
         .take(16)
         .collect();
-    let trimmed = cleaned.trim_matches('-').to_string();
-    if is_valid_node_name(&trimmed) {
-        Some(trimmed)
-    } else {
-        None
-    }
+    Some(cleaned.trim_matches('-').to_string()).filter(|name| is_valid_node_name(name))
 }
 
 fn default_node_name() -> Result<String, String> {
-    if let Some(ref host) = local_hardware().hostname {
-        if let Some(name) = sanitize_node_name(host) {
-            return Ok(name);
-        }
+    local_hardware()
+        .hostname
+        .as_deref()
+        .and_then(sanitize_node_name)
+        .ok_or_else(|| {
+            "could not derive --name from local hostname; pass --name explicitly".to_string()
+        })
+}
+
+fn read_key_file(path: &Path, label: &str) -> Result<String, String> {
+    let shown = path.display();
+    let key = read_secret_file(Some(&path.to_string_lossy()))
+        .map_err(|e| format!("failed to read {label}{shown}: {e}"))?
+        .unwrap_or_default();
+    if key.len() < 16 {
+        return Err(format!("key in {shown} is shorter than 16 characters"));
     }
-    Err("could not derive --name from local hostname; pass --name explicitly".to_string())
+    Ok(key)
 }
 
 fn resolve_ingest_key(args: &AgentArgs) -> Result<Option<String>, String> {
     if let Some(ref path) = args.key_file {
-        let p_str = path.to_string_lossy();
-        let key = read_secret_file(Some(&p_str))
-            .map_err(|e| format!("failed to read --key-file {}: {e}", path.display()))?
-            .ok_or_else(|| format!("--key-file {} is empty", path.display()))?;
-        if key.len() < 16 {
-            return Err(format!(
-                "key in {} is shorter than 16 characters",
-                path.display()
-            ));
-        }
-        return Ok(Some(key));
+        return read_key_file(path, "--key-file ").map(Some);
     }
     if let Ok(env_key) = std::env::var("MLX_ROUTER_INGEST_KEY") {
-        let trimmed = env_key.trim().to_string();
+        let trimmed = env_key.trim();
         if !trimmed.is_empty() {
             if trimmed.len() < 16 {
                 return Err("MLX_ROUTER_INGEST_KEY is shorter than 16 characters".to_string());
             }
-            return Ok(Some(trimmed));
+            return Ok(Some(trimmed.to_string()));
         }
     }
     let default_path = expand_tilde(DEFAULT_KEY_FILE);
     if default_path.exists() {
-        let p_str = default_path.to_string_lossy();
-        let key = read_secret_file(Some(&p_str))
-            .map_err(|e| format!("failed to read {}: {e}", default_path.display()))?
-            .ok_or_else(|| format!("{} is empty", default_path.display()))?;
-        if key.len() < 16 {
-            return Err(format!(
-                "key in {} is shorter than 16 characters",
-                default_path.display()
-            ));
-        }
-        return Ok(Some(key));
+        return read_key_file(&default_path, "").map(Some);
     }
     Ok(None)
 }
 
-#[inline]
-fn unix_now_s() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
+/// Stdout of a command that ran and exited successfully.
+fn run_stdout(program: impl AsRef<OsStr>, args: &[&str]) -> Option<String> {
+    let out = Command::new(program).args(args).output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// One decimal place; `+ 0.0` turns `-0.0` into `0.0`.
 #[inline]
 fn round1(v: f64) -> f64 {
-    let r = (v * 10.0).round() / 10.0;
-    if r == 0.0 { 0.0 } else { r }
+    round_dp(v, 1) + 0.0
 }
 
 // ---------------------------------------------------------------------------
@@ -462,93 +416,68 @@ mod platform {
             }
         }
 
+        /// [`Self::call`], dropping the connection on failure so the next read reopens it.
+        fn call_or_close(&mut self, request: &SmcKeyData) -> Option<SmcKeyData> {
+            let out = self.call(request);
+            if out.is_none() {
+                self.close();
+            }
+            out
+        }
+
         pub(super) fn read_float(&mut self, key: &str) -> Option<f64> {
-            let code = fourcc(key)?;
             let mut req = SmcKeyData {
-                key: code,
+                key: fourcc(key)?,
                 data8: SMC_READ_KEYINFO,
                 ..SmcKeyData::default()
             };
-            let info = match self.call(&req) {
-                Some(i) => i,
-                None => {
-                    self.close();
-                    return None;
-                }
-            };
+            let info = self.call_or_close(&req)?;
             let type_bytes = info.info.data_type.to_be_bytes();
             if &type_bytes != b"flt " || info.info.size != 4 {
                 return None;
             }
             req.data8 = SMC_READ_BYTES;
             req.info.size = info.info.size;
-            let data = match self.call(&req) {
-                Some(d) => d,
-                None => {
-                    self.close();
-                    return None;
-                }
-            };
+            let data = self.call_or_close(&req)?;
             let val = f32::from_le_bytes([
                 data.bytes[0],
                 data.bytes[1],
                 data.bytes[2],
                 data.bytes[3],
             ]) as f64;
-            if val.is_finite() { Some(val) } else { None }
+            val.is_finite().then_some(val)
         }
 
         pub(super) fn read_watts(&mut self) -> Option<f64> {
-            if let Some(k) = self.power_key {
-                if let Some(v) = self.read_float(k) {
-                    if v > 0.0 && v <= WATTS_MAX {
-                        return Some(v);
-                    }
-                }
-                self.power_key = None;
-            }
-            for &k in POWER_KEYS {
-                if let Some(v) = self.read_float(k) {
-                    if v > 0.0 && v <= WATTS_MAX {
-                        self.power_key = Some(k);
-                        return Some(v);
-                    }
+            // The key that worked last time goes first.
+            let keys = self.power_key.into_iter().chain(POWER_KEYS.iter().copied());
+            for k in keys {
+                if let Some(v) = self.read_float(k).filter(|v| *v > 0.0 && *v <= WATTS_MAX) {
+                    self.power_key = Some(k);
+                    return Some(v);
                 }
             }
+            self.power_key = None;
             None
+        }
+
+        fn read_temp_key(&mut self, key: &str) -> Option<f64> {
+            self.read_float(key)
+                .filter(|v| (10.0..=130.0).contains(v))
         }
 
         pub(super) fn read_gpu_temp(&mut self) -> Option<f64> {
             if self.temp_keys.is_none() {
-                let mut found = Vec::new();
-                for &k in GPU_TEMP_KEYS {
-                    if let Some(v) = self.read_float(k) {
-                        if (10.0..=130.0).contains(&v) {
-                            found.push(k);
-                        }
-                    }
-                }
+                let found = GPU_TEMP_KEYS
+                    .iter()
+                    .copied()
+                    .filter(|k| self.read_temp_key(k).is_some())
+                    .collect();
                 self.temp_keys = Some(found);
             }
             let keys = self.temp_keys.clone().unwrap_or_default();
-            if keys.is_empty() {
-                return None;
-            }
-            let mut sum = 0.0;
-            let mut count = 0usize;
-            for k in keys {
-                if let Some(v) = self.read_float(k) {
-                    if (10.0..=130.0).contains(&v) {
-                        sum += v;
-                        count += 1;
-                    }
-                }
-            }
-            if count > 0 {
-                Some(round1(sum / count as f64))
-            } else {
-                None
-            }
+            let temps: Vec<f64> = keys.iter().filter_map(|k| self.read_temp_key(k)).collect();
+            (!temps.is_empty()).then(|| round1(temps.iter().sum::<f64>() / temps.len() as f64))
         }
     }
 
@@ -577,29 +506,16 @@ mod platform {
     }
 
     pub(super) fn read_gpu_percent() -> Option<f64> {
-        let out = Command::new("/usr/sbin/ioreg")
-            .args(["-r", "-d", "1", "-c", "IOAccelerator"])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let text = String::from_utf8_lossy(&out.stdout);
-        parse_ioreg_gpu_util(&text)
+        let args = ["-r", "-d", "1", "-c", "IOAccelerator"];
+        parse_ioreg_gpu_util(&run_stdout("/usr/sbin/ioreg", &args)?)
     }
 
     static TOTAL_MEM_BYTES: OnceLock<Option<u64>> = OnceLock::new();
 
     fn total_mem_bytes() -> Option<u64> {
         *TOTAL_MEM_BYTES.get_or_init(|| {
-            let out = Command::new("/usr/sbin/sysctl")
-                .args(["-n", "hw.memsize"])
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
-            }
-            String::from_utf8_lossy(&out.stdout).trim().parse::<u64>().ok()
+            let out = run_stdout("/usr/sbin/sysctl", &["-n", "hw.memsize"])?;
+            out.trim().parse::<u64>().ok()
         })
     }
 
@@ -608,12 +524,8 @@ mod platform {
             return (None, None);
         };
         let total_gb = total_bytes as f64 / 1_073_741_824.0;
-        let out = match Command::new("/usr/bin/vm_stat").output() {
-            Ok(o) if o.status.success() => o,
-            _ => return (None, Some(total_gb)),
-        };
-        let text = String::from_utf8_lossy(&out.stdout);
-        let used_gb = parse_vm_stat(&text, total_bytes);
+        let used_gb = run_stdout("/usr/bin/vm_stat", &[])
+            .and_then(|text| parse_vm_stat(&text, total_bytes));
         (used_gb, Some(total_gb))
     }
 }
@@ -645,37 +557,20 @@ mod platform {
     }
 
     fn read_nvidia_smi() -> Option<NvidiaSample> {
-        let out = Command::new("nvidia-smi")
-            .args([
-                "--query-gpu=utilization.gpu,power.draw,temperature.gpu",
-                "--format=csv,noheader,nounits",
-            ])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let line = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .next()?
-            .to_string();
-        let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+        let args = [
+            "--query-gpu=utilization.gpu,power.draw,temperature.gpu",
+            "--format=csv,noheader,nounits",
+        ];
+        let out = run_stdout("nvidia-smi", &args)?;
+        let parts: Vec<&str> = out.lines().next()?.split(',').map(str::trim).collect();
         if parts.len() < 3 {
             return None;
         }
-        let gpu_pct = parts[0].parse::<f64>().ok().filter(|v| v.is_finite());
-        let watts = parts[1]
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && *v > 0.0 && *v <= WATTS_MAX);
-        let temp = parts[2]
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite() && (10.0..=130.0).contains(v));
+        let num = |i: usize| parts[i].parse::<f64>().ok().filter(|v| v.is_finite());
         Some(NvidiaSample {
-            gpu_pct,
-            watts,
-            temp,
+            gpu_pct: num(0),
+            watts: num(1).filter(|v| *v > 0.0 && *v <= WATTS_MAX),
+            temp: num(2).filter(|v| (10.0..=130.0).contains(v)),
         })
     }
 
@@ -749,286 +644,184 @@ mod platform {
 // Parsers & Watches
 // ---------------------------------------------------------------------------
 
+/// The leading run of `s` whose characters satisfy `keep`.
+fn leading(s: &str, keep: impl Fn(char) -> bool) -> &str {
+    &s[..s.find(|c| !keep(c)).unwrap_or(s.len())]
+}
+
+fn leading_digits(s: &str) -> &str {
+    leading(s, |c| c.is_ascii_digit())
+}
+
 pub fn parse_ioreg_gpu_util(text: &str) -> Option<f64> {
-    let needle = "\"Device Utilization %\"";
-    let pos = text.find(needle)?;
-    let after = &text[pos + needle.len()..];
-    let eq = after.find('=')?;
-    let rhs = after[eq + 1..].trim_start();
-    let digits: String = rhs.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    let val: f64 = digits.parse().ok()?;
-    if (0.0..=100.0).contains(&val) {
-        Some(val)
-    } else {
-        None
-    }
+    let (_, after) = text.split_once("\"Device Utilization %\"")?;
+    let (_, rhs) = after.split_once('=')?;
+    let val: f64 = leading_digits(rhs.trim_start()).parse().ok()?;
+    (0.0..=100.0).contains(&val).then_some(val)
 }
 
 pub fn parse_vm_stat(text: &str, total_bytes: u64) -> Option<f64> {
-    let page_marker = "page size of ";
-    let p_idx = text.find(page_marker)?;
-    let p_rest = &text[p_idx + page_marker.len()..];
-    let p_digits: String = p_rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    let page_size: u64 = p_digits.parse().ok()?;
-    if page_size == 0 {
-        return None;
-    }
-
-    let mut spare_pages: u64 = 0;
-    for line in text.lines() {
-        let Some(rest) = line.strip_prefix("Pages ") else {
-            continue;
-        };
-        let Some((label, rhs)) = rest.split_once(':') else {
-            continue;
-        };
-        if matches!(
-            label.trim(),
-            "free" | "inactive" | "speculative" | "purgeable"
-        ) {
-            let digits: String = rhs
-                .trim()
-                .trim_end_matches('.')
-                .chars()
-                .take_while(|c| c.is_ascii_digit())
-                .collect();
-            if let Ok(n) = digits.parse::<u64>() {
-                spare_pages = spare_pages.saturating_add(n);
-            }
-        }
-    }
-    let spare_bytes = spare_pages.saturating_mul(page_size);
-    let used_bytes = total_bytes.saturating_sub(spare_bytes);
+    let (_, header) = text.split_once("page size of ")?;
+    let page_size: u64 = leading_digits(header).parse().ok().filter(|&n| n > 0)?;
+    let spare_pages = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("Pages ")?.split_once(':'))
+        .filter(|(label, _)| {
+            matches!(
+                label.trim(),
+                "free" | "inactive" | "speculative" | "purgeable"
+            )
+        })
+        .filter_map(|(_, rhs)| leading_digits(rhs.trim()).parse::<u64>().ok())
+        .fold(0u64, u64::saturating_add);
+    let used_bytes = total_bytes.saturating_sub(spare_pages.saturating_mul(page_size));
     Some(used_bytes as f64 / 1_073_741_824.0)
 }
 
 pub fn parse_gpu_temp_text(text: &str) -> Option<f64> {
-    let idx = text.find("GPU")?;
-    let after = text[idx + 3..].trim_start();
-    let num_str: String = after
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    if num_str.is_empty() {
+    let (_, after) = text.split_once("GPU")?;
+    let after = after.trim_start();
+    let number = leading(after, |c| c.is_ascii_digit() || c == '.');
+    if !after[number.len()..].trim_start().starts_with("°C") {
         return None;
     }
-    let rest = after[num_str.len()..].trim_start();
-    if !rest.starts_with("°C") && !rest.starts_with("\u{00b0}C") {
+    let val: f64 = number.parse().ok()?;
+    (10.0..=130.0).contains(&val).then_some(val)
+}
+
+fn trimmed(v: Option<&Value>) -> Option<&str> {
+    v.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn clip(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+/// A Latch task's `requirements` and `waitingFor`, joined to jobs by id.
+type LatchTaskMeta<'a> = (Option<&'a Map<String, Value>>, Option<&'a str>);
+
+fn latch_job(job: &Value, tasks: &HashMap<&str, LatchTaskMeta<'_>>) -> Option<Value> {
+    let jo = job.as_object()?;
+    if jo.get("complete").and_then(Value::as_bool) == Some(true) {
         return None;
     }
-    let val: f64 = num_str.parse().ok()?;
-    if val.is_finite() && (10.0..=130.0).contains(&val) {
-        Some(val)
-    } else {
-        None
-    }
+    let name = trimmed(jo.get("name"))?;
+    let task = jo
+        .get("jobID")
+        .and_then(Value::as_str)
+        .and_then(|id| tasks.get(id).copied());
+    let (reqs, waiting) = task.unwrap_or_default();
+    let req = |key: &str| reqs.and_then(|r| r.get(key));
+    let positive = |v: Option<&Value>| v.and_then(Value::as_u64).filter(|&n| n > 0);
+    let text = |v: Option<&str>, max| v.map(|s| json!(clip(s, max)));
+    let fields = [
+        ("name", text(Some(name), 120)),
+        ("state", text(trimmed(jo.get("state")).or(Some("running")), 32)),
+        ("classification", text(trimmed(jo.get("classification")), 32)),
+        ("pid", positive(jo.get("pid")).map(Value::from)),
+        (
+            "elapsed_s",
+            jo.get("elapsedSeconds")
+                .and_then(Value::as_f64)
+                .filter(|e| e.is_finite() && *e >= 0.0)
+                .map(|e| json!(round1(e))),
+        ),
+        ("gpu", req("gpu").and_then(Value::as_bool).map(Value::from)),
+        ("cpu_cores", positive(req("cpuCores")).map(Value::from)),
+        ("memory_mib", positive(req("memoryMiB")).map(Value::from)),
+        ("mode", text(trimmed(req("mode")), 32)),
+        (
+            "blocked_by",
+            text(trimmed(jo.get("blockedBy")).or(waiting), 120),
+        ),
+    ];
+    Some(Value::Object(present(fields)))
+}
+
+/// The `(key, value)` pairs that have a value, in order.
+fn present<const N: usize>(fields: [(&str, Option<Value>); N]) -> Map<String, Value> {
+    fields
+        .into_iter()
+        .filter_map(|(key, value)| Some((key.to_string(), value?)))
+        .collect()
 }
 
 pub fn parse_latch_view(text: &str) -> Option<Value> {
     let doc: Value = serde_json::from_str(text).ok()?;
     let obj = doc.as_object()?;
-    type LatchTaskMeta<'a> = (Option<&'a Map<String, Value>>, Option<&'a str>);
-    let mut task_meta: HashMap<String, LatchTaskMeta<'_>> = HashMap::new();
-    if let Some(tasks) = obj.get("tasks").and_then(Value::as_array) {
-        for t in tasks.iter().take(64) {
-            let Some(to) = t.as_object() else {
-                continue;
-            };
-            let Some(id) = to.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
-                continue;
-            };
-            let reqs = to
+    let list = |key: &str| obj.get(key).and_then(Value::as_array).into_iter().flatten();
+    let tasks: HashMap<&str, LatchTaskMeta<'_>> = list("tasks")
+        .take(64)
+        .filter_map(|task| {
+            let id = task.get("id")?.as_str().filter(|s| !s.is_empty())?;
+            let reqs = task
                 .get("task")
                 .and_then(|inner| inner.get("requirements"))
                 .and_then(Value::as_object);
-            let waiting = to
-                .get("waitingFor")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if reqs.is_some() || waiting.is_some() {
-                task_meta.insert(id.to_string(), (reqs, waiting));
-            }
-        }
-    }
-    let mut jobs = Vec::new();
-    if let Some(arr) = obj.get("jobs").and_then(Value::as_array) {
-        for j in arr {
-            if jobs.len() >= 8 {
-                break;
-            }
-            let Some(jo) = j.as_object() else {
-                continue;
-            };
-            if jo.get("complete").and_then(Value::as_bool) == Some(true) {
-                continue;
-            }
-            let Some(name) = jo
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let state = jo
-                .get("state")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("running");
-            let mut item = Map::new();
-            item.insert("name".into(), json!(name.chars().take(120).collect::<String>()));
-            item.insert("state".into(), json!(state.chars().take(32).collect::<String>()));
-            if let Some(cls) = jo
-                .get("classification")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                item.insert(
-                    "classification".into(),
-                    json!(cls.chars().take(32).collect::<String>()),
-                );
-            }
-            if let Some(pid) = jo.get("pid").and_then(Value::as_u64).filter(|&p| p > 0) {
-                item.insert("pid".into(), json!(pid));
-            }
-            if let Some(elapsed) = jo
-                .get("elapsedSeconds")
-                .and_then(Value::as_f64)
-                .filter(|e| e.is_finite() && *e >= 0.0)
-            {
-                item.insert("elapsed_s".into(), json!(round1(elapsed)));
-            }
-            let task_info = jo
-                .get("jobID")
-                .and_then(Value::as_str)
-                .and_then(|id| task_meta.get(id).copied());
-            if let Some((Some(reqs), _)) = task_info {
-                if let Some(gpu) = reqs.get("gpu").and_then(Value::as_bool) {
-                    item.insert("gpu".into(), json!(gpu));
-                }
-                if let Some(cores) = reqs
-                    .get("cpuCores")
-                    .and_then(Value::as_u64)
-                    .filter(|&c| c > 0)
-                {
-                    item.insert("cpu_cores".into(), json!(cores));
-                }
-                if let Some(mem) = reqs
-                    .get("memoryMiB")
-                    .and_then(Value::as_u64)
-                    .filter(|&m| m > 0)
-                {
-                    item.insert("memory_mib".into(), json!(mem));
-                }
-                if let Some(mode) = reqs
-                    .get("mode")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    item.insert("mode".into(), json!(mode.chars().take(32).collect::<String>()));
-                }
-            }
-            let blocked_by = jo
-                .get("blockedBy")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| task_info.and_then(|(_, w)| w));
-            if let Some(reason) = blocked_by {
-                item.insert(
-                    "blocked_by".into(),
-                    json!(reason.chars().take(120).collect::<String>()),
-                );
-            }
-            jobs.push(Value::Object(item));
-        }
-    }
-    let process_latch = obj
-        .get("processLatch")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(32).collect::<String>());
-    let isolated = obj
-        .get("isolatedTaskRunning")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let gpu_reserved = obj
-        .get("capacity")
-        .and_then(|c| c.get("gpuReserved"))
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+            let waiting = trimmed(task.get("waitingFor"));
+            (reqs.is_some() || waiting.is_some()).then_some((id, (reqs, waiting)))
+        })
+        .collect();
+    let jobs: Vec<Value> = list("jobs")
+        .filter_map(|job| latch_job(job, &tasks))
+        .take(8)
+        .collect();
     Some(json!({
-        "process_latch": process_latch,
-        "isolated": isolated,
-        "gpu_reserved": gpu_reserved,
+        "process_latch": trimmed(obj.get("processLatch")).map(|s| clip(s, 32)),
+        "isolated": obj
+            .get("isolatedTaskRunning")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        "gpu_reserved": obj
+            .get("capacity")
+            .and_then(|c| c.get("gpuReserved"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         "jobs": jobs,
     }))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TpRole {
     pub worker: bool,
     pub follows: Option<String>,
 }
 
+/// `studioN` for a TB5 coordinator address `10.254.x.N:port`.
+fn coordinator_box(addr: &str) -> Option<String> {
+    let host = addr.split(':').next()?;
+    let (_, last) = host.strip_prefix("10.254.")?.split_once('.')?;
+    let last: u8 = last.parse().ok()?;
+    Some(format!("studio{last}"))
+}
+
 pub fn tp_role(commands: &[String], self_name: &str) -> TpRole {
-    for line in commands {
-        let mut parts = line.split_whitespace();
-        let Some(cmd0) = parts.next() else {
-            continue;
-        };
-        let Some(cmd1) = parts.next() else {
-            continue;
-        };
-        if !cmd0.contains("mlx-serve") || cmd1 != "worker" {
-            continue;
-        }
-        let mut follows: Option<String> = None;
+    let worker_role = |line: &String| {
         let tokens: Vec<&str> = line.split_whitespace().collect();
-        for pair in tokens.windows(2) {
-            if pair[0] == "--coordinator" {
-                let host = pair[1].split(':').next().unwrap_or("");
-                let octets: Vec<&str> = host.split('.').collect();
-                if octets.len() == 4 && octets[0] == "10" && octets[1] == "254" {
-                    if let Ok(last) = octets[3].parse::<u8>() {
-                        follows = Some(format!("studio{last}"));
-                    }
-                }
-            }
+        let [program, "worker", ..] = tokens.as_slice() else {
+            return None;
+        };
+        if !program.contains("mlx-serve") {
+            return None;
         }
-        if follows.as_deref() == Some(self_name) {
-            continue;
-        }
-        return TpRole {
+        let follows = tokens
+            .windows(2)
+            .filter(|pair| pair[0] == "--coordinator")
+            .filter_map(|pair| coordinator_box(pair[1]))
+            .next_back();
+        (follows.as_deref() != Some(self_name)).then_some(TpRole {
             worker: true,
             follows,
-        };
-    }
-    TpRole {
-        worker: false,
-        follows: None,
-    }
+        })
+    };
+    commands.iter().find_map(worker_role).unwrap_or_default()
 }
 
 fn process_commands() -> Option<Vec<String>> {
-    let out = Command::new("ps").args(["-Ao", "command"]).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(
-        String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(ToString::to_string)
-            .collect(),
-    )
+    let out = run_stdout("ps", &["-Ao", "command"])?;
+    Some(out.lines().map(ToString::to_string).collect())
 }
 
 struct TpWatch {
@@ -1041,20 +834,14 @@ impl TpWatch {
     fn new(name: String) -> Self {
         Self {
             name,
-            role: TpRole {
-                worker: false,
-                follows: None,
-            },
+            role: TpRole::default(),
             next: 0.0,
         }
     }
 
     fn check(&mut self, now: f64, serving: bool) -> TpRole {
         if serving {
-            return TpRole {
-                worker: false,
-                follows: None,
-            };
+            return TpRole::default();
         }
         if now >= self.next {
             self.next = now + TP_POLL_S;
@@ -1076,17 +863,11 @@ impl CpuLoad {
         let prev = self.prev;
         self.prev = cur;
         let (c, p) = (cur?, prev?);
-        let user = c[0].wrapping_sub(p[0]) & 0xFFFF_FFFF;
-        let system = c[1].wrapping_sub(p[1]) & 0xFFFF_FFFF;
-        let idle = c[2].wrapping_sub(p[2]) & 0xFFFF_FFFF;
-        let nice = c[3].wrapping_sub(p[3]) & 0xFFFF_FFFF;
+        let [user, system, idle, nice]: [u64; 4] =
+            std::array::from_fn(|i| c[i].wrapping_sub(p[i]) & 0xFFFF_FFFF);
         let busy = user + system + nice;
         let total = busy + idle;
-        if total == 0 {
-            None
-        } else {
-            Some(round1(100.0 * busy as f64 / total as f64))
-        }
+        (total != 0).then(|| round1(100.0 * busy as f64 / total as f64))
     }
 
     fn sample(&mut self) -> Option<f64> {
@@ -1094,132 +875,73 @@ impl CpuLoad {
     }
 }
 
+/// `preferred` if it is a file, else the first `name` on `PATH`.
+fn find_bin(preferred: PathBuf, name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let on_path: Vec<PathBuf> = std::env::split_paths(&path_var)
+        .map(|dir| dir.join(name))
+        .collect();
+    std::iter::once(preferred)
+        .chain(on_path)
+        .find(|candidate| candidate.is_file())
+}
+
 fn find_latch_bin() -> Option<PathBuf> {
-    let home_latch = expand_tilde("~/.local/bin/latch");
-    if home_latch.is_file() {
-        return Some(home_latch);
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("latch");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    find_bin(expand_tilde("~/.local/bin/latch"), "latch")
 }
 
-struct TempWatch {
-    value: Option<f64>,
-    at: Option<f64>,
-    next_fallback: f64,
-}
-
-impl TempWatch {
-    fn new() -> Self {
-        Self {
-            value: None,
-            at: None,
-            next_fallback: 0.0,
-        }
-    }
-
-    fn check(&mut self, now: f64, smc: &mut platform::SmcClient) -> Option<f64> {
-        if let Some(v) = smc.read_gpu_temp() {
-            self.value = Some(v);
-            self.at = Some(now);
-            return Some(v);
-        }
-        if now >= self.next_fallback {
-            self.next_fallback = now + TEMP_POLL_S;
-            if let Some(bin) = find_latch_bin() {
-                if let Ok(out) = Command::new(bin).arg("sensors").output() {
-                    if out.status.success() {
-                        if let Some(v) = parse_gpu_temp_text(&String::from_utf8_lossy(&out.stdout))
-                        {
-                            self.value = Some(v);
-                            self.at = Some(now);
-                        }
-                    }
-                }
-            }
-        }
-        match (self.value, self.at) {
-            (Some(v), Some(at)) if now - at <= TEMP_STALE_S => Some(v),
-            _ => None,
-        }
-    }
-}
-
-struct LatchWatch {
-    value: Option<Value>,
+/// A polled value that stays usable for a bounded time after its last good read.
+#[derive(Default)]
+struct Cached<T> {
+    value: T,
     at: Option<f64>,
     next: f64,
 }
 
-impl LatchWatch {
-    fn new() -> Self {
-        Self {
-            value: None,
-            at: None,
-            next: 0.0,
-        }
-    }
-
-    fn check(&mut self, now: f64) -> Option<Value> {
-        if now >= self.next {
-            let Some(bin) = find_latch_bin() else {
-                self.next = now + LATCH_MISSING_BACKOFF_S;
-                return None;
-            };
-            self.next = now + LATCH_POLL_S;
-            if let Ok(out) = Command::new(bin).args(["view", "--json"]).output() {
-                if out.status.success() {
-                    if let Some(parsed) = parse_latch_view(&String::from_utf8_lossy(&out.stdout)) {
-                        self.value = Some(parsed);
-                        self.at = Some(now);
-                    }
-                }
-            }
-        }
-        match (&self.value, self.at) {
-            (Some(v), Some(at)) if now - at <= LATCH_STALE_S => Some(v.clone()),
-            _ => None,
+impl<T: Clone + Default> Cached<T> {
+    fn fresh(&self, now: f64, stale_s: f64) -> T {
+        match self.at {
+            Some(at) if now - at <= stale_s => self.value.clone(),
+            _ => T::default(),
         }
     }
 }
 
-fn find_ibv_devinfo_bin() -> Option<PathBuf> {
-    let sys_bin = PathBuf::from("/usr/bin/ibv_devinfo");
-    if sys_bin.is_file() {
-        return Some(sys_bin);
+fn check_temp(
+    cache: &mut Cached<Option<f64>>,
+    now: f64,
+    smc: &mut platform::SmcClient,
+) -> Option<f64> {
+    if let Some(v) = smc.read_gpu_temp() {
+        (cache.value, cache.at) = (Some(v), Some(now));
+        return Some(v);
     }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("ibv_devinfo");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+    if now >= cache.next {
+        cache.next = now + TEMP_POLL_S;
+        let sensed = find_latch_bin()
+            .and_then(|bin| run_stdout(bin, &["sensors"]))
+            .and_then(|text| parse_gpu_temp_text(&text));
+        if let Some(v) = sensed {
+            (cache.value, cache.at) = (Some(v), Some(now));
         }
     }
-    None
+    cache.fresh(now, TEMP_STALE_S)
 }
 
-fn find_ioreg_bin() -> Option<PathBuf> {
-    let sys_bin = PathBuf::from("/usr/sbin/ioreg");
-    if sys_bin.is_file() {
-        return Some(sys_bin);
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("ioreg");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+fn check_latch(cache: &mut Cached<Option<Value>>, now: f64) -> Option<Value> {
+    if now >= cache.next {
+        let Some(bin) = find_latch_bin() else {
+            cache.next = now + LATCH_MISSING_BACKOFF_S;
+            return None;
+        };
+        cache.next = now + LATCH_POLL_S;
+        let view =
+            run_stdout(bin, &["view", "--json"]).and_then(|text| parse_latch_view(&text));
+        if let Some(view) = view {
+            (cache.value, cache.at) = (Some(view), Some(now));
         }
     }
-    None
+    cache.fresh(now, LATCH_STALE_S)
 }
 
 /// Parse `ibv_devinfo` or `ibv_devinfo -v` stdout into `{ hca_id => normalized_port_state }`,
@@ -1239,166 +961,140 @@ pub fn parse_ibv_devinfo_verbose(
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if let Some(rest) = line.strip_prefix("hca_id:") {
-            let dev = rest.trim();
-            current_dev = if dev.is_empty() {
-                None
-            } else {
-                Some(dev.to_string())
-            };
+            current_dev = Some(rest.trim().to_string()).filter(|dev| !dev.is_empty());
             continue;
         }
         let Some(dev) = current_dev.as_ref() else {
             continue;
         };
         if let Some(rest) = line.strip_prefix("state:") {
-            if let Some(tok) = rest.split_whitespace().next() {
-                let norm = tok
-                    .strip_prefix("PORT_")
-                    .unwrap_or(tok)
-                    .to_ascii_lowercase();
-                if !norm.is_empty() {
-                    ports.entry(dev.clone()).or_insert(norm);
-                }
+            let state = rest
+                .split_whitespace()
+                .next()
+                .map(|tok| tok.strip_prefix("PORT_").unwrap_or(tok).to_ascii_lowercase())
+                .filter(|state| !state.is_empty());
+            if let Some(state) = state {
+                ports.entry(dev.clone()).or_insert(state);
             }
             continue;
         }
-        if line.starts_with("GID[") {
-            if let Some(idx) = line.find("]:") {
-                let gid_val = line[idx + 2..].trim();
-                if let Some(v4_str) = gid_val
-                    .strip_prefix("::ffff:")
-                    .or_else(|| gid_val.strip_prefix("::FFFF:"))
-                {
-                    if let Ok(ip) = v4_str.parse::<std::net::Ipv4Addr>() {
-                        if !ip.is_unspecified() {
-                            ipv4s.entry(dev.clone()).or_insert_with(|| ip.to_string());
-                        }
-                    }
-                }
-            }
+        let gid_ipv4 = line
+            .strip_prefix("GID[")
+            .and_then(|rest| rest.split_once("]:"))
+            .map(|(_, gid)| gid.trim())
+            .and_then(|gid| {
+                gid.strip_prefix("::ffff:")
+                    .or_else(|| gid.strip_prefix("::FFFF:"))
+            })
+            .and_then(|v4| v4.parse::<Ipv4Addr>().ok())
+            .filter(|ip| !ip.is_unspecified());
+        if let Some(ip) = gid_ipv4 {
+            ipv4s.entry(dev.clone()).or_insert_with(|| ip.to_string());
         }
     }
     (ports, ipv4s)
 }
 
 fn extract_ioreg_quoted_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let pat = format!("\"{key}\" = \"");
-    let start = line.find(&pat)? + pat.len();
-    let rest = &line[start..];
-    let end = rest.find('"')?;
-    let val = rest[..end].trim();
+    let (_, rest) = line.split_once(&format!("\"{key}\" = \""))?;
+    let val = rest.split_once('"')?.0.trim();
     (!val.is_empty()).then_some(val)
 }
 
 fn extract_ioreg_node_name(line: &str) -> Option<&str> {
-    let start = line.find("+-o ")? + 4;
-    let rest = &line[start..];
+    let (_, rest) = line.split_once("+-o ")?;
     let end = rest.find("  <class ").or_else(|| rest.find(" <class "))?;
     let name = rest[..end].trim();
     (!name.is_empty()).then_some(name)
 }
 
+/// The child node of a Thunderbolt controller whose properties are being read.
+#[derive(Clone, Copy)]
+enum TbSection {
+    Other,
+    LocalNode,
+    XDomainLink,
+    EthernetInterface,
+}
+
+#[derive(Default)]
+struct PortAcc {
+    rdma_dev: Option<String>,
+    bsd_name: Option<String>,
+    local_uuid: Option<String>,
+    remote_uuid: Option<String>,
+}
+
+impl PortAcc {
+    fn finish(self) -> Option<RdmaPortTopology> {
+        let local_uuid = self.local_uuid?.to_ascii_uppercase();
+        let dev = self
+            .rdma_dev
+            .or_else(|| self.bsd_name.map(|b| format!("rdma_{b}")))?;
+        Some(RdmaPortTopology {
+            dev,
+            local_uuid,
+            remote_uuid: self.remote_uuid.map(|u| u.to_ascii_uppercase()),
+            state: None,
+            ipv4: None,
+        })
+    }
+
+    /// Enter the `<class …>` child node that `line` opens.
+    fn open_child(&mut self, line: &str) -> TbSection {
+        if line.contains("<class IOThunderboltLocalNode,") {
+            return TbSection::LocalNode;
+        }
+        if line.contains("<class IOThunderboltXDomainLink,") {
+            return TbSection::XDomainLink;
+        }
+        if line.contains("<class IOEthernetInterface,") {
+            return TbSection::EthernetInterface;
+        }
+        if line.contains("<class AppleThunderboltRDMAInterface,") && self.rdma_dev.is_none() {
+            self.rdma_dev = extract_ioreg_node_name(line).map(str::to_string);
+        }
+        TbSection::Other
+    }
+
+    /// Take the first value of the property `section` contributes.
+    fn read_property(&mut self, section: TbSection, line: &str) {
+        let (slot, key) = match section {
+            TbSection::LocalNode => (&mut self.local_uuid, "Domain UUID"),
+            TbSection::XDomainLink => (&mut self.remote_uuid, "Domain UUID"),
+            TbSection::EthernetInterface => (&mut self.bsd_name, "BSD Name"),
+            TbSection::Other => return,
+        };
+        if slot.is_none() {
+            *slot = extract_ioreg_quoted_value(line, key).map(str::to_string);
+        }
+    }
+}
+
 /// Parse `ioreg -r -l -c IOThunderboltController` stdout into per-port Thunderbolt RDMA
 /// hardware identities (`dev`, `local_uuid`, `remote_uuid`).
 pub fn parse_ioreg_tb_topology(text: &str) -> Vec<RdmaPortTopology> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Section {
-        Other,
-        LocalNode,
-        XDomainLink,
-        EthernetInterface,
-    }
-
-    #[derive(Default)]
-    struct PortAcc {
-        rdma_dev: Option<String>,
-        bsd_name: Option<String>,
-        local_uuid: Option<String>,
-        remote_uuid: Option<String>,
-    }
-
-    let flush = |acc: PortAcc, out: &mut Vec<RdmaPortTopology>| {
-        let Some(local_uuid) = acc.local_uuid else {
-            return;
-        };
-        let dev = acc
-            .rdma_dev
-            .or_else(|| acc.bsd_name.map(|b| format!("rdma_{b}")));
-        let Some(dev) = dev else {
-            return;
-        };
-        out.push(RdmaPortTopology {
-            dev,
-            local_uuid,
-            remote_uuid: acc.remote_uuid,
-            state: None,
-            ipv4: None,
-        });
-    };
-
     let mut out = Vec::new();
     let mut current: Option<PortAcc> = None;
-    let mut section = Section::Other;
+    let mut section = TbSection::Other;
 
     for line in text.lines() {
         if line.starts_with("+-o ") {
-            if let Some(prev) = current.take() {
-                flush(prev, &mut out);
-            }
-            current = Some(PortAcc::default());
-            section = Section::Other;
+            let previous = current.replace(PortAcc::default());
+            out.extend(previous.and_then(PortAcc::finish));
+            section = TbSection::Other;
             continue;
         }
         let Some(acc) = current.as_mut() else {
             continue;
         };
         if line.contains("+-o ") && line.contains("<class ") {
-            if line.contains("<class IOThunderboltLocalNode,") {
-                section = Section::LocalNode;
-            } else if line.contains("<class IOThunderboltXDomainLink,") {
-                section = Section::XDomainLink;
-            } else if line.contains("<class IOEthernetInterface,") {
-                section = Section::EthernetInterface;
-            } else if line.contains("<class AppleThunderboltRDMAInterface,") {
-                if acc.rdma_dev.is_none() {
-                    if let Some(name) = extract_ioreg_node_name(line) {
-                        acc.rdma_dev = Some(name.to_string());
-                    }
-                }
-                section = Section::Other;
-            } else {
-                section = Section::Other;
-            }
-            continue;
-        }
-        match section {
-            Section::LocalNode => {
-                if acc.local_uuid.is_none() {
-                    if let Some(u) = extract_ioreg_quoted_value(line, "Domain UUID") {
-                        acc.local_uuid = Some(u.to_ascii_uppercase());
-                    }
-                }
-            }
-            Section::XDomainLink => {
-                if acc.remote_uuid.is_none() {
-                    if let Some(u) = extract_ioreg_quoted_value(line, "Domain UUID") {
-                        acc.remote_uuid = Some(u.to_ascii_uppercase());
-                    }
-                }
-            }
-            Section::EthernetInterface => {
-                if acc.bsd_name.is_none() {
-                    if let Some(bsd) = extract_ioreg_quoted_value(line, "BSD Name") {
-                        acc.bsd_name = Some(bsd.to_string());
-                    }
-                }
-            }
-            Section::Other => {}
+            section = acc.open_child(line);
+        } else {
+            acc.read_property(section, line);
         }
     }
-    if let Some(last) = current.take() {
-        flush(last, &mut out);
-    }
+    out.extend(current.and_then(PortAcc::finish));
     out
 }
 
@@ -1414,88 +1110,40 @@ fn merge_rdma_topology(
     ports
 }
 
-struct RdmaWatch {
-    ports: Option<BTreeMap<String, String>>,
-    topology: Option<Vec<RdmaPortTopology>>,
-    at: Option<f64>,
-    next: f64,
-}
+/// Port states by HCA, and the Thunderbolt topology, from the last good poll.
+type RdmaView = (
+    Option<BTreeMap<String, String>>,
+    Option<Vec<RdmaPortTopology>>,
+);
 
-impl RdmaWatch {
-    fn new() -> Self {
-        Self {
-            ports: None,
-            topology: None,
-            at: None,
-            next: 0.0,
+fn check_rdma(cache: &mut Cached<RdmaView>, now: f64) -> RdmaView {
+    if now >= cache.next {
+        let ibv_bin = find_bin(PathBuf::from("/usr/bin/ibv_devinfo"), "ibv_devinfo");
+        let ioreg_bin = find_bin(PathBuf::from("/usr/sbin/ioreg"), "ioreg");
+        if ibv_bin.is_none() && ioreg_bin.is_none() {
+            cache.next = now + RDMA_MISSING_BACKOFF_S;
+            return (None, None);
+        }
+        cache.next = now + RDMA_POLL_S;
+
+        let (states, ipv4s) = ibv_bin
+            .and_then(|bin| run_stdout(&bin, &["-v"]).or_else(|| run_stdout(&bin, &[])))
+            .map(|text| parse_ibv_devinfo_verbose(&text))
+            .unwrap_or_default();
+        let topology = ioreg_bin
+            .and_then(|bin| run_stdout(bin, &["-r", "-l", "-c", "IOThunderboltController"]))
+            .map(|text| parse_ioreg_tb_topology(&text))
+            .filter(|ports| !ports.is_empty())
+            .map(|ports| merge_rdma_topology(ports, &states, &ipv4s));
+
+        if !states.is_empty() {
+            (cache.value.0, cache.at) = (Some(states), Some(now));
+        }
+        if topology.is_some() {
+            (cache.value.1, cache.at) = (topology, Some(now));
         }
     }
-
-    fn check(
-        &mut self,
-        now: f64,
-    ) -> (
-        Option<BTreeMap<String, String>>,
-        Option<Vec<RdmaPortTopology>>,
-    ) {
-        if now >= self.next {
-            let ibv_bin = find_ibv_devinfo_bin();
-            let ioreg_bin = find_ioreg_bin();
-            if ibv_bin.is_none() && ioreg_bin.is_none() {
-                self.next = now + RDMA_MISSING_BACKOFF_S;
-                return (None, None);
-            }
-            self.next = now + RDMA_POLL_S;
-
-            let mut states = BTreeMap::new();
-            let mut ipv4s = BTreeMap::new();
-            let mut got_any = false;
-
-            if let Some(bin) = ibv_bin {
-                let out = Command::new(&bin)
-                    .arg("-v")
-                    .output()
-                    .ok()
-                    .filter(|o| o.status.success())
-                    .or_else(|| Command::new(&bin).output().ok().filter(|o| o.status.success()));
-                if let Some(out) = out {
-                    let (p, ips) =
-                        parse_ibv_devinfo_verbose(&String::from_utf8_lossy(&out.stdout));
-                    if !p.is_empty() {
-                        states = p;
-                        ipv4s = ips;
-                        self.ports = Some(states.clone());
-                        got_any = true;
-                    }
-                }
-            }
-
-            if let Some(bin) = ioreg_bin {
-                if let Ok(out) = Command::new(bin)
-                    .args(["-r", "-l", "-c", "IOThunderboltController"])
-                    .output()
-                {
-                    if out.status.success() {
-                        let parsed =
-                            parse_ioreg_tb_topology(&String::from_utf8_lossy(&out.stdout));
-                        if !parsed.is_empty() {
-                            self.topology =
-                                Some(merge_rdma_topology(parsed, &states, &ipv4s));
-                            got_any = true;
-                        }
-                    }
-                }
-            }
-
-            if got_any {
-                self.at = Some(now);
-            }
-        }
-        match self.at {
-            Some(at) if now - at <= RDMA_STALE_S => (self.ports.clone(), self.topology.clone()),
-            _ => (None, None),
-        }
-    }
+    cache.fresh(now, RDMA_STALE_S)
 }
 
 struct RefusalLog {
@@ -1519,49 +1167,8 @@ impl RefusalLog {
 }
 
 // ---------------------------------------------------------------------------
-// Minimal HTTP/HTTPS client (reuses hyper + tokio-rustls already in Cargo.toml)
+// HTTP/HTTPS calls over the shared no-redirect client
 // ---------------------------------------------------------------------------
-
-fn build_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
-    let mut roots = rustls::RootCertStore::empty();
-    let native = rustls_native_certs::load_native_certs();
-    for cert in native.certs {
-        let _ = roots.add(cert);
-    }
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let cfg = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Arc::new(cfg))
-}
-
-async fn send_http_io<IO>(
-    stream: IO,
-    req: Request<Full<Bytes>>,
-) -> Result<(u16, Bytes), String>
-where
-    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-        .await
-        .map_err(|e| format!("http handshake: {e}"))?;
-    let conn_task = tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let resp = sender
-        .send_request(req)
-        .await
-        .map_err(|e| format!("http send: {e}"))?;
-    let status = resp.status().as_u16();
-    let body = Limited::new(resp.into_body(), MAX_HTTP_BODY_BYTES)
-        .collect()
-        .await
-        .map_err(|e| format!("http body: {e}"))?
-        .to_bytes();
-    conn_task.abort();
-    Ok((status, body))
-}
 
 async fn send_http(
     url: &str,
@@ -1572,64 +1179,55 @@ async fn send_http(
     tls_cfg: &Option<Arc<rustls::ClientConfig>>,
 ) -> Result<(u16, Bytes), String> {
     let parsed = parse_http_url(url)?;
+    let https = parsed.scheme == "https";
     let addr = format!("{}:{}", parsed.host, parsed.port);
-    let host_header = if (parsed.scheme == "http" && parsed.port == 80)
-        || (parsed.scheme == "https" && parsed.port == 443)
-    {
+    let host_hdr = if parsed.port == if https { 443 } else { 80 } {
         parsed.host.clone()
     } else {
         addr.clone()
     };
 
-    let uri: http::Uri = url
-        .parse()
-        .map_err(|_| format!("invalid URL: {url:?}"))?;
+    let uri: http::Uri = url.parse().map_err(|_| format!("invalid URL: {url:?}"))?;
     let path = uri
         .path_and_query()
-        .map(|pq| pq.as_str().to_string())
+        .map(|pq| pq.as_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/".to_string());
+        .unwrap_or("/");
 
-    let mut builder = Request::builder()
-        .method(method)
-        .uri(&path)
-        .header(header::HOST, &host_header)
-        .header(header::CONNECTION, "close");
+    let mut headers = Vec::new();
     if body.is_some() {
-        builder = builder.header(header::CONTENT_TYPE, "application/json");
+        headers.push(("Content-Type", "application/json"));
     }
-    if let Some(key) = api_key {
-        if !key.is_empty() {
-            builder = builder.header("X-Api-Key", key);
-        }
+    if let Some(key) = api_key.filter(|key| !key.is_empty()) {
+        headers.push(("X-Api-Key", key));
     }
-    let payload = body.unwrap_or_default();
-    let req = builder
-        .body(Full::new(payload))
-        .map_err(|e| format!("request build: {e}"))?;
-
-    tokio::time::timeout(timeout, async move {
-        let tcp = TcpStream::connect(&addr)
-            .await
-            .map_err(|e| format!("connect {addr}: {e}"))?;
-        if parsed.scheme == "https" {
-            let cfg = tls_cfg
-                .as_ref()
-                .ok_or_else(|| "TLS client config unavailable".to_string())?;
-            let connector = tokio_rustls::TlsConnector::from(Arc::clone(cfg));
-            let server_name = rustls_pki_types::ServerName::try_from(parsed.host.clone())
-                .map_err(|_| format!("invalid TLS server name: {}", parsed.host))?;
-            let tls_stream = connector
-                .connect(server_name, tcp)
-                .await
-                .map_err(|e| format!("tls connect {addr}: {e}"))?;
-            send_http_io(tls_stream, req).await
-        } else {
-            send_http_io(tcp, req).await
+    let tls = if https {
+        let cfg = tls_cfg
+            .as_ref()
+            .ok_or_else(|| "TLS client config unavailable".to_string())?;
+        Some((cfg, parsed.host.as_str()))
+    } else {
+        None
+    };
+    let request = HttpRawReq {
+        method,
+        path,
+        host_hdr: &host_hdr,
+        headers: &headers,
+        body: body.unwrap_or_default(),
+        max_body_bytes: MAX_HTTP_BODY_BYTES,
+        timeout,
+        connect_timeout: None,
+        nodelay: false,
+        tls,
+    };
+    match http_raw_request(&addr, &request).await {
+        Ok(response) => Ok((response.status, response.body)),
+        Err(HttpRawErr::Timeout | HttpRawErr::ConnectTimeout) => {
+            Err(format!("timeout after {}ms", timeout.as_millis()))
         }
-    })
-    .await
-    .map_err(|_| format!("timeout after {}ms", timeout.as_millis()))?
+        Err(e) => Err(format!("{addr}: {e}")),
+    }
 }
 
 async fn fetch_metrics(
@@ -1693,25 +1291,19 @@ pub async fn run_agent(args: AgentArgs) -> Result<(), String> {
     } else {
         resolve_ingest_key(&args)?
     };
-    let tls_cfg = if args.router.starts_with("https://")
-        || args
-            .metrics
-            .as_deref()
-            .is_some_and(|u| u.starts_with("https://"))
-    {
-        Some(build_tls_config()?)
-    } else {
-        None
-    };
+    let https = |url: &str| url.starts_with("https://");
+    let tls_cfg = (https(&args.router) || args.metrics.as_deref().is_some_and(https))
+        .then(build_tls_config)
+        .transpose()?;
 
     let hw = local_hardware();
     let mut rates = Rates::new();
     let mut tp_watch = TpWatch::new(args.name.clone());
     let mut smc = platform::SmcClient::new();
-    let mut temp_watch = TempWatch::new();
+    let mut temp_cache = Cached::default();
     let mut cpu_load = CpuLoad::default();
-    let mut latch_watch = LatchWatch::new();
-    let mut rdma_watch = RdmaWatch::new();
+    let mut latch_cache = Cached::default();
+    let mut rdma_cache = Cached::default();
     let mut refusals = RefusalLog::new();
     let mut failing = false;
 
@@ -1738,10 +1330,10 @@ pub async fn run_agent(args: AgentArgs) -> Result<(), String> {
         let role = tp_watch.check(now, measured.serving);
         let gpu_pct = platform::read_gpu_percent();
         let watts = smc.read_watts();
-        let temp = temp_watch.check(now, &mut smc);
+        let temp = check_temp(&mut temp_cache, now, &mut smc);
         let cpu = cpu_load.sample();
-        let latch = latch_watch.check(now);
-        let (rdma_ports, rdma_topology) = rdma_watch.check(now);
+        let latch = check_latch(&mut latch_cache, now);
+        let (rdma_ports, rdma_topology) = check_rdma(&mut rdma_cache, now);
 
         let total_gb = total_gb_mem.or(hw.mem_total_gb);
         let mut payload = json!({
@@ -1765,24 +1357,14 @@ pub async fn run_agent(args: AgentArgs) -> Result<(), String> {
             "cpu": cpu,
         });
         if let Some(obj) = payload.as_object_mut() {
-            if let Some(ref chip) = hw.chip {
-                obj.insert("chip".into(), json!(chip));
-            }
-            if let Some(c) = hw.cpu_cores {
-                obj.insert("cpu_cores".into(), json!(c));
-            }
-            if let Some(g) = hw.gpu_cores {
-                obj.insert("gpu_cores".into(), json!(g));
-            }
-            if let Some(l) = latch {
-                obj.insert("latch".into(), l);
-            }
-            if let Some(rp) = rdma_ports {
-                obj.insert("rdma_ports".into(), json!(rp));
-            }
-            if let Some(rt) = rdma_topology {
-                obj.insert("rdma_topology".into(), json!(rt));
-            }
+            obj.extend(present([
+                ("chip", hw.chip.as_ref().map(|chip| json!(chip))),
+                ("cpu_cores", hw.cpu_cores.map(Value::from)),
+                ("gpu_cores", hw.gpu_cores.map(Value::from)),
+                ("latch", latch),
+                ("rdma_ports", rdma_ports.map(|ports| json!(ports))),
+                ("rdma_topology", rdma_topology.map(|ports| json!(ports))),
+            ]));
         }
 
         if args.dry_run {
@@ -1795,19 +1377,15 @@ pub async fn run_agent(args: AgentArgs) -> Result<(), String> {
 
         match post_ingest(&args.router, api_key.as_deref(), &payload, &tls_cfg).await {
             Ok(()) => {
-                if failing {
+                if std::mem::take(&mut failing) {
                     println!("router reachable again");
                 }
-                failing = false;
             }
+            Err(err) if args.once => return Err(err),
             Err(err) => {
-                if args.once {
-                    return Err(err);
-                }
-                if !failing {
+                if !std::mem::replace(&mut failing, true) {
                     eprintln!("report failed: {err}");
                 }
-                failing = true;
             }
         }
 
