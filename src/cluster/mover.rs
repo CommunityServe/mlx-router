@@ -235,6 +235,9 @@ pub trait MoverHost: Send + Sync {
     fn transfer_open(&self, _backend_name: &str) -> bool {
         true
     }
+    fn preimport_open(&self, backend_name: &str) -> bool {
+        self.transfer_open(backend_name)
+    }
     fn snapshot_credit(&self, key: &str, sid: &str, src: &str) -> Option<PromptCredit>;
     fn commit_flip(
         &self,
@@ -1006,7 +1009,14 @@ impl Mover {
         if src_snap.down {
             return Some("moved");
         }
-        if !self.host.transfer_open(&mv.src) || dst.is_some_and(|d| !self.host.transfer_open(&d.spec.name)) {
+        let is_open = |name: &str| {
+            if mv.kind == MoveKind::Preimport {
+                self.host.preimport_open(name)
+            } else {
+                self.host.transfer_open(name)
+            }
+        };
+        if !is_open(&mv.src) || dst.is_some_and(|d| !is_open(&d.spec.name)) {
             return Some("closed");
         }
         if mv.kind.is_evacuation()
@@ -1299,8 +1309,15 @@ impl Mover {
         let (res, last_sid, last_credit) = loop {
             // Both slots are held here. A layout transition reserves a box and then reads its
             // slots, so one that began after this destination was chosen is visible now.
-            let src_open = self.host.transfer_open(&src_spec.name);
-            if !src_open || !self.host.transfer_open(&dst_spec.name) {
+            let is_open = |name: &str| {
+                if mv.kind == MoveKind::Preimport {
+                    self.host.preimport_open(name)
+                } else {
+                    self.host.transfer_open(name)
+                }
+            };
+            let src_open = is_open(&src_spec.name);
+            if !src_open || !is_open(&dst_spec.name) {
                 tried.insert(dst_spec.name.clone());
                 let retarget = src_open && mv.kind.is_evacuation();
                 let Some(next_dst) = retarget.then(|| self.next_target(&mv.src, &tried)).flatten() else {

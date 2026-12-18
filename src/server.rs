@@ -278,6 +278,10 @@ impl MoverHost for ClusterMoverHost {
         !self.switcher_enabled || self.switcher.transfer_open(backend_name)
     }
 
+    fn preimport_open(&self, backend_name: &str) -> bool {
+        !self.switcher_enabled || self.switcher.preimport_open(backend_name)
+    }
+
     fn backends(&self) -> Vec<BackendMoverSnapshot> {
         let specs = self.router.backend_specs();
         let report = self.router.report(&NoopCluster);

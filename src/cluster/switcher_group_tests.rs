@@ -2698,10 +2698,10 @@ async fn manual_step_up_holds_released_subgroup_atomically_and_allows_preimport_
     rig.tick().await;
     assert_eq!(rig.formed(), only("P12", 1));
     assert!(!rig.ctl.admits("S3") && !rig.ctl.admits("S4"));
-    // Verify transfer_open: closed while still draining, open once settled for preimport.
+    // Verify transfer_open stays strict for non-preimport callers while preimport_open permits settled for_form.
     assert!(
-        !rig.ctl.transfer_open("S3"),
-        "transfer must stay closed while S3 is still actively draining"
+        !rig.ctl.transfer_open("S3") && !rig.ctl.preimport_open("S3"),
+        "transfer and preimport must stay closed while S3 is still actively draining"
     );
     let saved_since = {
         let mut inner = rig.ctl.inner.lock().unwrap();
@@ -2709,8 +2709,12 @@ async fn manual_step_up_holds_released_subgroup_atomically_and_allows_preimport_
         r.draining_since.take()
     };
     assert!(
-        rig.ctl.transfer_open("S3"),
-        "preimport transfer must be open for settled for_form reservation"
+        !rig.ctl.transfer_open("S3"),
+        "generic transfer_open must remain closed for for_form reservations"
+    );
+    assert!(
+        rig.ctl.preimport_open("S3"),
+        "preimport_open must allow preimport on settled for_form reservation"
     );
     {
         let mut inner = rig.ctl.inner.lock().unwrap();
@@ -2783,6 +2787,106 @@ async fn form_drain_cancel_keeps_demand_step_down_and_timeout_does_not_block_for
         !rig.ctl.admits("S3"),
         "forced release of P34 must not be blocked by earlier form_drain timeout"
     );
+}
+
+#[tokio::test]
+async fn manual_2xtp2_to_tp4_drains_both_pairs_coordinated_without_leaking_or_livelocking() {
+    // Trigger A: both formed TP2 pairs busy -> pinning TP4 must close admission on all 4 boxes
+    // while keeping both pairs formed until both finish, then step up atomically to T4.
+    let rig = Rig::with_pairs().await;
+    assert_eq!(rig.formed(), pairs(1, 2));
+
+    rig.host.inflight.lock().unwrap().insert("S1".to_string(), 1);
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.ctl.set_manual_mode("tp4").expect("pin tp4");
+    rig.tick().await;
+    assert_eq!(rig.formed(), pairs(1, 2), "both pairs stay formed while draining");
+    assert!(
+        !rig.ctl.admits("S1") && !rig.ctl.admits("S3"),
+        "both P12 and P34 must close admission during coordinated manual TP4 step-up"
+    );
+    assert!(
+        rig.ctl.member_wait_budget(Some("S1"), false).is_some()
+            && rig.ctl.member_wait_budget(Some("S3"), false).is_some(),
+        "new requests wait instead of spilling onto an open sibling pair"
+    );
+
+    // Trigger B: one pair finishes while the other is still busy -> idle pair stays formed and
+    // closed (neither prematurely dissolved to TP1 nor reopened to accept spilled traffic).
+    rig.host.inflight.lock().unwrap().remove("S3");
+    rig.tick().await;
+    assert_eq!(rig.formed(), pairs(1, 2), "idle P34 must not dissolve before busy P12 finishes");
+    assert!(!rig.ctl.admits("S1") && !rig.ctl.admits("S3"));
+
+    // Once P12 finishes, both pairs release atomically with keep_held and T4 forms in one tick.
+    rig.host.inflight.lock().unwrap().clear();
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("T4", 3));
+}
+
+#[tokio::test]
+async fn manual_tp4_reserves_idle_plain_members_and_restores_handoff_across_stale_retry() {
+    // 1. P12 busy + idle plain S3/S4 -> pinning TP4 must close admission on ALL 4 boxes (including
+    //    idle S3/S4) so new traffic cannot land on S3/S4 and cancel P12's drain.
+    let rig = Rig::new();
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P12", 1));
+
+    rig.host.inflight.lock().unwrap().clear();
+    rig.host.inflight.lock().unwrap().insert("S1".to_string(), 1);
+    rig.ctl.set_manual_mode("tp4").expect("pin tp4");
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P12", 1));
+    assert!(
+        !rig.ctl.admits("S1") && !rig.ctl.admits("S3") && !rig.ctl.admits("S4"),
+        "manual TP4 must hold idle plain S3/S4 alongside draining P12"
+    );
+
+    // Finish P12 -> T4 forms atomically.
+    rig.host.inflight.lock().unwrap().clear();
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("T4", 2));
+
+    // 2. Stale retry during T4 -> [P12, P34] handoff must restore the T4 handoff reservation on S1/S2
+    //    between attempt #1 (409 stale) and retry #2 without waking S1 waiters early.
+    rig.host.inflight.lock().unwrap().insert("S1".to_string(), 1);
+    rig.ctl.set_manual_mode("tp2").expect("pin tp2");
+    rig.tick().await;
+    let waiter = rig.spawn_wait(Some("S1"), None, None);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while rig.stat("/member_waiters") != json!(1) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    rig.host.inflight.lock().unwrap().clear();
+    // Force P12 attempt #1 to hit 409 stale on S2 by raising S2's high-water mark before drain.
+    rig.with_box("S2", |b| b.hw = 10);
+    let gate_retry = rig.fake.gate("S1", "form");
+    let tick = rig.spawn_tick();
+    gate_retry.reached().await;
+    assert_eq!(
+        rig.stat("/reserved"),
+        json!(NAMES),
+        "S1/S2 must remain reserved across 409 stale retry #1 -> #2"
+    );
+    assert_eq!(rig.stat("/member_waiters"), json!(1), "S1 waiter must not escape during stale retry");
+    assert!(
+        !rig.ctl.transfer_open("S3") && !rig.ctl.transfer_open("S4"),
+        "generic transfer_open must stay closed on S3/S4 while P12 is forming"
+    );
+    gate_retry.open();
+    within(tick).await.unwrap();
+    assert!(within(waiter).await.unwrap().is_ok());
+    assert_eq!(rig.formed(), pairs(11, 12));
+
+    // 3. Explicit manual mode switch clears form_drain_retry_at so operator retries immediately.
+    rig.ctl.inner.lock().unwrap().form_drain_retry_at.insert("T4".to_string(), 999_999.0);
+    rig.ctl.set_manual_mode("tp4").expect("pin tp4 again");
+    assert!(rig.ctl.inner.lock().unwrap().form_drain_retry_at.is_empty());
 }
 
 #[tokio::test]

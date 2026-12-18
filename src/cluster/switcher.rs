@@ -543,6 +543,7 @@ impl SwitchController {
                 inner.manual_width = next_width;
                 inner.manual_epoch = inner.manual_epoch.saturating_add(1);
                 inner.demand_step_down = None;
+                inner.form_drain_retry_at.clear();
                 if next_width.is_some_and(|w| w > 1) {
                     // Explicit user step-up clears demand calm cooldown (fault backoffs stay intact).
                     inner.calm_until = 0.0;

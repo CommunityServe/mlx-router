@@ -1535,6 +1535,78 @@ async fn handle_request_with_stream(
         None
     };
 
+    let mut finish_admission_503 = |reason: String, wait_ms: f64, total_held_ms: u64| {
+        let err_body = serde_json::to_vec(
+            &serde_json::json!({"error": "no backend reachable", "reason": reason}),
+        )
+        .unwrap_or_default();
+        let total_ms = (state.router.now() - t_req_start) * 1000.0;
+        let client_gone = reason == "client_gone";
+        state.router.record(
+            None,
+            true,
+            None,
+            Some(wait_ms),
+            body_bytes.len() as u64,
+            err_body.len() as u64,
+            None,
+        );
+        let mut entry = build_log_entry(
+            &rid,
+            method.as_str(),
+            &client_ip_str,
+            &ua,
+            ts_start,
+            unix_now_s(),
+            None,
+            None,
+            wait_ms,
+            total_ms,
+            Some(503),
+            true,
+            false,
+            client_gone,
+            body_bytes.len() as u64,
+            err_body.len() as u64,
+            &path,
+            key_hash.as_deref(),
+            None,
+            None,
+            &inflight_snap,
+            false,
+            Some(&reason),
+            None,
+            &mode,
+            n_val,
+            total_held_ms,
+            "none",
+            None,
+        );
+        if let Some(obj) = entry.as_object_mut() {
+            obj.insert(
+                "prompt_tail".into(),
+                tail_str.clone().map(Value::from).unwrap_or(Value::Null),
+            );
+        }
+        finalize_request_record(
+            state.feed.as_ref(),
+            state.stats_store.as_deref(),
+            &rid,
+            entry,
+            &req_meta,
+            None,
+            method == Method::POST,
+        );
+        feed_guard.active = false;
+        Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .header(http::header::RETRY_AFTER, "1")
+            .header(http::header::CONTENT_LENGTH, err_body.len().to_string())
+            .body(full_body(Bytes::from(err_body)))
+            .expect("valid 503")
+    };
+
     // Wait for cluster admission if switching is active (Primary DS4.1 only).
     let mut initial_wait_still_reserved = false;
     let mut held_ms = if is_generation && sidecar_model.is_none() {
@@ -1562,76 +1634,8 @@ async fn handle_request_with_stream(
                 ms
             }
             Err(reason) => {
-                let err_body = serde_json::to_vec(
-                    &serde_json::json!({"error": "no backend reachable", "reason": reason}),
-                )
-                .unwrap_or_default();
                 let dur_ms = (state.router.now() - t_wait) * 1000.0;
-                let total_ms = (state.router.now() - t_req_start) * 1000.0;
-                let client_gone = reason == "client_gone";
-                state.router.record(
-                    None,
-                    true,
-                    None,
-                    Some(dur_ms),
-                    body_bytes.len() as u64,
-                    err_body.len() as u64,
-                    None,
-                );
-                let mut entry = build_log_entry(
-                    &rid,
-                    method.as_str(),
-                    &client_ip_str,
-                    &ua,
-                    ts_start,
-                    unix_now_s(),
-                    None,
-                    None,
-                    dur_ms,
-                    total_ms,
-                    Some(503),
-                    true,
-                    false,
-                    client_gone,
-                    body_bytes.len() as u64,
-                    err_body.len() as u64,
-                    &path,
-                    key_hash.as_deref(),
-                    None,
-                    None,
-                    &inflight_snap,
-                    false,
-                    Some(&reason),
-                    None,
-                    &mode,
-                    n_val,
-                    dur_ms.max(0.0).round() as u64,
-                    "none",
-                    None,
-                );
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert(
-                        "prompt_tail".into(),
-                        tail_str.clone().map(Value::from).unwrap_or(Value::Null),
-                    );
-                }
-                finalize_request_record(
-                    state.feed.as_ref(),
-                    state.stats_store.as_deref(),
-                    &rid,
-                    entry,
-                    &req_meta,
-                    None,
-                    method == Method::POST,
-                );
-                feed_guard.active = false;
-                return Ok(Response::builder()
-                    .status(StatusCode::SERVICE_UNAVAILABLE)
-                    .header(http::header::CONTENT_TYPE, "application/json")
-                    .header(http::header::RETRY_AFTER, "1")
-                    .header(http::header::CONTENT_LENGTH, err_body.len().to_string())
-                    .body(full_body(Bytes::from(err_body)))
-                    .expect("valid 503"));
+                return Ok(finish_admission_503(reason, dur_ms, dur_ms.max(0.0).round() as u64));
             }
         }
     } else {
@@ -1768,110 +1772,42 @@ async fn handle_request_with_stream(
                 }
             }
         } else {
-            if is_generation
-                && skip.is_empty()
-                && !initial_wait_still_reserved
-                && reserved_rewaits < 1
-                && home
-                    .as_deref()
-                    .is_some_and(|h| state.cluster.is_home_reserved(h))
+        if is_generation
+            && skip.is_empty()
+            && !initial_wait_still_reserved
+            && reserved_rewaits < 1
+            && home
+                .as_deref()
+                .is_some_and(|h| state.cluster.is_home_reserved(h))
+        {
+            reserved_rewaits += 1;
+            gen_guard = None;
+            let t_rewait = state.router.now();
+            let (cancel_rx, _cancel_guard) = spawn_client_gone_monitor(peek_stream.as_ref());
+            match state
+                .cluster
+                .wait_admission_for(
+                    home.as_deref(),
+                    prompt_tokens,
+                    uncached_now(),
+                    None,
+                    cancel_rx,
+                    Duration::from_secs(120),
+                )
+                .await
             {
-                reserved_rewaits += 1;
-                gen_guard = None;
-                let t_rewait = state.router.now();
-                let (cancel_rx, _cancel_guard) = spawn_client_gone_monitor(peek_stream.as_ref());
-                match state
-                    .cluster
-                    .wait_admission_for(
-                        home.as_deref(),
-                        prompt_tokens,
-                        uncached_now(),
-                        None,
-                        cancel_rx,
-                        Duration::from_secs(120),
-                    )
-                    .await
-                {
-                    Ok(ms) => {
-                        held_ms = held_ms.saturating_add(ms);
-                        t0 = state.router.now();
-                        continue;
-                    }
-                    Err(reason) => {
-                        let err_body = serde_json::to_vec(
-                            &serde_json::json!({"error": "no backend reachable", "reason": reason}),
-                        )
-                        .unwrap_or_default();
-                        let wait_ms = (state.router.now() - t_rewait) * 1000.0;
-                        let total_ms = (state.router.now() - t_req_start) * 1000.0;
-                        let client_gone = reason == "client_gone";
-                        held_ms = held_ms.saturating_add(wait_ms.max(0.0).round() as u64);
-                        state.router.record(
-                            None,
-                            true,
-                            None,
-                            Some(wait_ms),
-                            body_bytes.len() as u64,
-                            err_body.len() as u64,
-                            None,
-                        );
-                        let mut entry = build_log_entry(
-                            &rid,
-                            method.as_str(),
-                            &client_ip_str,
-                            &ua,
-                            ts_start,
-                            unix_now_s(),
-                            None,
-                            None,
-                            wait_ms,
-                            total_ms,
-                            Some(503),
-                            true,
-                            false,
-                            client_gone,
-                            body_bytes.len() as u64,
-                            err_body.len() as u64,
-                            &path,
-                            key_hash.as_deref(),
-                            None,
-                            None,
-                            &inflight_snap,
-                            false,
-                            Some(&reason),
-                            None,
-                            &mode,
-                            n_val,
-                            held_ms,
-                            "none",
-                            None,
-                        );
-                        if let Some(obj) = entry.as_object_mut() {
-                            obj.insert(
-                                "prompt_tail".into(),
-                                tail_str.clone().map(Value::from).unwrap_or(Value::Null),
-                            );
-                        }
-                        finalize_request_record(
-                            state.feed.as_ref(),
-                            state.stats_store.as_deref(),
-                            &rid,
-                            entry,
-                            &req_meta,
-                            None,
-                            method == Method::POST,
-                        );
-                        feed_guard.active = false;
-                        return Ok(Response::builder()
-                            .status(StatusCode::SERVICE_UNAVAILABLE)
-                            .header(http::header::CONTENT_TYPE, "application/json")
-                            .header(http::header::RETRY_AFTER, "1")
-                            .header(http::header::CONTENT_LENGTH, err_body.len().to_string())
-                            .body(full_body(Bytes::from(err_body)))
-                            .expect("valid 503"));
-                    }
+                Ok(ms) => {
+                    held_ms = held_ms.saturating_add(ms);
+                    t0 = state.router.now();
+                    continue;
+                }
+                Err(reason) => {
+                    let wait_ms = (state.router.now() - t_rewait) * 1000.0;
+                    held_ms = held_ms.saturating_add(wait_ms.max(0.0).round() as u64);
+                    return Ok(finish_admission_503(reason, wait_ms, held_ms));
                 }
             }
+        }
         if key_guard.is_none() {
             if let Some(ref k) = key {
                 state.cluster.begin_key_request(k, is_chat);
@@ -5331,6 +5267,8 @@ mod tests {
         enum Mode {
             /// Race window: home is unreserved right after wait #1, reserved before pick, cleared by wait #2.
             RaceThenClear,
+            /// Race window: home becomes reserved before pick and STAYS reserved after wait #2 -> must cap at 1 re-wait.
+            RaceThenStillReserved,
             /// Race window: home becomes reserved before pick, then wait #2 returns Err("client_gone").
             RaceThenClientGone,
             /// Budget exhausted: home stays reserved immediately after wait #1 -> must NOT re-wait.
@@ -5367,7 +5305,7 @@ mod tests {
                 let c = self.reserved_checks.fetch_add(1, Ordering::SeqCst) + 1;
                 match self.mode {
                     Mode::RaceThenClear => c == 2,
-                    Mode::RaceThenClientGone => c >= 2,
+                    Mode::RaceThenStillReserved | Mode::RaceThenClientGone => c >= 2,
                     Mode::StillReservedAfterInitialWait => true,
                 }
             }
@@ -5378,6 +5316,7 @@ mod tests {
 
         for mode in [
             Mode::RaceThenClear,
+            Mode::RaceThenStillReserved,
             Mode::RaceThenClientGone,
             Mode::StillReservedAfterInitialWait,
         ] {
@@ -5414,9 +5353,13 @@ mod tests {
             let _ = handle.await;
 
             match mode {
-                Mode::RaceThenClear => {
+                Mode::RaceThenClear | Mode::RaceThenStillReserved => {
                     assert_eq!(st, 200);
-                    assert_eq!(cluster.waits.load(Ordering::SeqCst), 2, "must re-wait once on race window");
+                    assert_eq!(
+                        cluster.waits.load(Ordering::SeqCst),
+                        2,
+                        "must re-wait at most once on race window even when home stays reserved"
+                    );
                 }
                 Mode::RaceThenClientGone => {
                     assert_eq!(st, 503, "Err(client_gone) during reserved re-wait must fail closed with 503");
