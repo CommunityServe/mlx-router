@@ -2,46 +2,50 @@
 
 pub mod relay;
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
+use http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
+use tokio::task::JoinHandle;
 
+use crate::feed::tail::{extract_usage, prompt_tail, PROMPT_TAIL_CHARS};
+use crate::feed::{RequestFeed, FEED_DEFAULT_LIMIT, FEED_MAX};
 use crate::router::{
     chat_cache_variant, fetch_metrics, is_memory_refusal, parse_request, rewrite_top_level_model,
-    GenerationGuard, InflightGuard, Router, CONNECT_S, GENERATION_PATHS,
+    GenerationGuard, InflightBranchGuard, InflightGuard, Router, CONNECT_S, GENERATION_PATHS,
 };
 use crate::sidecar::{SidecarInflightGuard, SidecarPool};
 use crate::stats::{HistoryQuery, StatsStore, StatsWindow};
 use crate::types::{unix_now_s, BackendSpec, ClusterApi, DisplayApi, NoopCluster, SamplerApi};
+use crate::util::{error_chain, round_dp};
 use relay::{
-    attach_request_meta, build_buffered_response, build_log_entry, connection_hop_headers,
-    empty_body, extract_normalized_usage_counts, extract_request_meta, full_body, is_hop_header,
-    peek_client_gone, read_buffered_400, start_streaming_relay_with_progress, Buffered400,
-    ProxyBody, RelayProgress,
-    RelayOutcome, RequestMeta, UsageTail, PIN_GROUP_HEADER, REQUEST_ID_HEADER, SESSION_KEY_HEADER,
+    attach_request_meta, build_buffered_response, connection_hop_headers, content_length,
+    empty_body, extract_normalized_usage_counts, extract_request_meta, extract_usage_counts,
+    full_body, is_hop_header, peek_client_gone, read_buffered_400,
+    start_streaming_relay_with_progress, Buffered400, ProxyBody, RelayOutcome, RelayProgress,
+    RequestMeta, UsageTail, PIN_GROUP_HEADER, REQUEST_ID_HEADER, SESSION_KEY_HEADER,
 };
 
-pub const FEED_MAX: usize = 1000;
-pub const FEED_DEFAULT_LIMIT: usize = 200;
-pub const PROMPT_TAIL_CHARS_DEFAULT: usize = 500;
+pub use crate::feed::auth::{check_api_key, metrics_for_caller};
+pub use crate::util::is_loopback_ip;
+
 const MAX_CONTROL_JSON_BYTES: usize = 1048576;
 const CONTROL_BODY_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024 * 1024;
+const ADMISSION_MAX_WAIT: Duration = Duration::from_secs(120);
 
 const DASHBOARD_INDEX_HTML: &[u8] = include_bytes!("../../mlx_router/dashboard/index.html");
 const DASHBOARD_APP_JS: &[u8] = include_bytes!("../../mlx_router/dashboard/app.js");
@@ -53,146 +57,40 @@ static REQ_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 fn next_request_id() -> String {
     let seq = REQ_ID_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = (unix_now_s() * 1_000_000_000.0) as u64;
-    let mut h = Sha256::new();
-    h.update(nanos.to_le_bytes());
-    h.update(seq.to_le_bytes());
-    let digest = h.finalize();
+    let digest = Sha256::new()
+        .chain_update(nanos.to_le_bytes())
+        .chain_update(seq.to_le_bytes())
+        .finalize();
     hex::encode(&digest[..8])
 }
 
-/// Feed, request log, and direct-row boundary wired by V2-U8 (with an in-memory default here).
+/// The request feed behind `/requests.json`; `server::WiredFeed` adds the log and direct rows.
 #[async_trait]
 pub trait FeedApi: Send + Sync {
-    fn begin(&self, rid: &str, row: Value);
-    fn update(&self, rid: &str, patch: Value);
-    fn finish(&self, rid: &str, entry: Value);
-    fn end(&self, rid: &str);
-    fn write_log(&self, entry: &Value);
-    fn request_log_stats(&self) -> Option<Value> {
-        None
-    }
-    async fn requests_report(&self, limit: usize) -> Value;
-    fn extract_prompt_tail(&self, req: Option<&Value>, limit: usize) -> Option<String>;
-}
-
-/// Standalone in-memory `FeedApi` implementation used when V2-U3 is not wired yet.
-pub struct InMemoryFeed {
-    max_size: usize,
-    inner: Mutex<InMemoryFeedInner>,
-}
-
-struct InMemoryFeedInner {
-    inflight: BTreeMap<String, Value>,
-    recent: VecDeque<Value>,
-}
-
-impl InMemoryFeed {
-    pub fn new(max_size: usize) -> Self {
-        Self {
-            max_size,
-            inner: Mutex::new(InMemoryFeedInner {
-                inflight: BTreeMap::new(),
-                recent: VecDeque::with_capacity(max_size.min(1024)),
-            }),
-        }
-    }
-}
-
-impl Default for InMemoryFeed {
-    fn default() -> Self {
-        Self::new(FEED_MAX)
-    }
-}
-
-#[async_trait]
-impl FeedApi for InMemoryFeed {
-    fn begin(&self, rid: &str, row: Value) {
-        let mut inner = self.inner.lock().expect("in-memory feed poisoned");
-        inner.inflight.insert(rid.to_string(), row);
-    }
-
-    fn update(&self, rid: &str, patch: Value) {
-        let mut inner = self.inner.lock().expect("in-memory feed poisoned");
-        if let (Some(Value::Object(row)), Value::Object(p)) = (inner.inflight.get_mut(rid), patch) {
-            for (k, v) in p {
-                row.insert(k, v);
-            }
-        }
-    }
-
-    fn finish(&self, rid: &str, entry: Value) {
-        let mut inner = self.inner.lock().expect("in-memory feed poisoned");
-        inner.inflight.remove(rid);
-        if self.max_size > 0 {
-            if inner.recent.len() >= self.max_size {
-                inner.recent.pop_front();
-            }
-            inner.recent.push_back(entry);
-        }
-    }
-
-    fn end(&self, rid: &str) {
-        let mut inner = self.inner.lock().expect("in-memory feed poisoned");
-        inner.inflight.remove(rid);
-    }
-
+    /// The in-flight rows and recent ring.
+    fn rows(&self) -> &RequestFeed;
     fn write_log(&self, _entry: &Value) {}
-
-    async fn requests_report(&self, limit: usize) -> Value {
-        let now = unix_now_s();
-        let (live, recent) = {
-            let inner = self.inner.lock().expect("in-memory feed poisoned");
-            let mut live: Vec<Value> = inner
-                .inflight
-                .values()
-                .map(|row| {
-                    let mut cloned = row.clone();
-                    if let Some(obj) = cloned.as_object_mut() {
-                        let ts_start = obj.get("ts_start").and_then(|v| v.as_f64()).unwrap_or(now);
-                        let age = ((now - ts_start) * 10.0).round() / 10.0;
-                        obj.insert("age_s".into(), Value::from(age));
-                    }
-                    cloned
-                })
-                .collect();
-            live.sort_by(|a, b| {
-                let ta = a.get("ts_start").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let tb = b.get("ts_start").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                ta.total_cmp(&tb)
-            });
-            let recent: Vec<Value> = inner.recent.iter().rev().take(limit).cloned().collect();
-            (live, recent)
-        };
-        serde_json::json!({
-            "now": (now * 1000.0).round() / 1000.0,
-            "inflight": live,
-            "recent": recent,
-            "seeded": 0,
-            "direct": {},
-        })
+    async fn direct_report(&self) -> Value {
+        json!({})
     }
+}
 
-    fn extract_prompt_tail(&self, req: Option<&Value>, limit: usize) -> Option<String> {
-        let obj = req?.as_object()?;
-        if limit == 0 {
-            return None;
-        }
-        let raw = obj
-            .get("messages")
-            .and_then(|m| m.as_array())
-            .and_then(|arr| arr.last())
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_str())
-            .or_else(|| obj.get("prompt").and_then(|p| p.as_str()))?;
-        let chars: Vec<char> = raw.chars().collect();
-        let start = chars.len().saturating_sub(limit);
-        let tail: String = chars[start..].iter().collect();
-        if tail.is_empty() {
-            None
-        } else {
-            Some(tail)
-        }
+impl FeedApi for RequestFeed {
+    fn rows(&self) -> &RequestFeed {
+        self
     }
+}
+
+async fn requests_report(feed: &dyn FeedApi, limit: usize) -> Value {
+    let now = round_dp(unix_now_s(), 3);
+    let snap = feed.rows().snapshot(limit);
+    json!({
+        "now": now,
+        "inflight": snap.inflight,
+        "recent": snap.recent,
+        "seeded": snap.seeded,
+        "direct": feed.direct_report().await,
+    })
 }
 
 /// Shared state held by the Hyper HTTP/1.1 proxy server.
@@ -215,11 +113,11 @@ impl ProxyState {
             sampler: None,
             display: None,
             cluster: Arc::new(NoopCluster),
-            feed: Arc::new(InMemoryFeed::default()),
+            feed: Arc::new(RequestFeed::default()),
             stats_store: None,
             sidecar: None,
             read_timeout: Duration::from_secs(3600),
-            prompt_tail_chars: PROMPT_TAIL_CHARS_DEFAULT,
+            prompt_tail_chars: PROMPT_TAIL_CHARS,
         }
     }
 
@@ -264,92 +162,29 @@ impl ProxyState {
     }
 }
 
-// --- Auth, URL Path Classification & Helpers ---
-
-pub fn is_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-    }
-}
-
-pub fn check_api_key(offered: Option<&str>, expected: Option<&str>) -> bool {
-    let (Some(a), Some(b)) = (offered, expected) else {
-        return false;
-    };
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    a.as_bytes().ct_eq(b.as_bytes()).into()
-}
-
+/// Loopback callers, or remote callers presenting the router API key.
 pub fn feed_allowed(client_ip: IpAddr, headers: &HeaderMap, api_key: Option<&str>) -> bool {
-    if is_loopback_ip(client_ip) {
-        return true;
-    }
-    let Some(expected) = api_key else {
-        return false;
-    };
-    let bearer = headers
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| {
-            if s.len() >= 7 && s[..7].eq_ignore_ascii_case("bearer ") {
-                Some(s[7..].trim())
-            } else {
-                None
-            }
-        });
-    let x_api_key = headers
-        .get("x-api-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
-    check_api_key(bearer, Some(expected)) || check_api_key(x_api_key, Some(expected))
-}
-
-pub fn metrics_for_caller(data: &[u8], allowed: bool) -> Vec<u8> {
-    if allowed {
-        return data.to_vec();
-    }
-    let Ok(mut val) = serde_json::from_slice::<Value>(data) else {
-        return data.to_vec();
-    };
-    let Some(obj) = val.as_object_mut() else {
-        return data.to_vec();
-    };
-    if obj.remove("recent_requests").is_none() {
-        return data.to_vec();
-    }
-    serde_json::to_vec(obj).unwrap_or_else(|_| data.to_vec())
+    crate::feed::auth::feed_allowed(&client_ip.to_string(), headers, api_key)
 }
 
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
+    let hex = |i: usize| bytes.get(i).and_then(|&b| (b as char).to_digit(16));
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
-                out.push((hi << 4) | lo);
+        match (bytes[i], hex(i + 1), hex(i + 2)) {
+            (b'%', Some(hi), Some(lo)) => {
+                out.push((hi * 16 + lo) as u8);
                 i += 3;
-                continue;
+            }
+            (b, ..) => {
+                out.push(b);
+                i += 1;
             }
         }
-        out.push(bytes[i]);
-        i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
 }
 
 fn posix_normpath(path: &str) -> String {
@@ -363,148 +198,110 @@ fn posix_normpath(path: &str) -> String {
             s => parts.push(s),
         }
     }
-    if parts.is_empty() {
-        "/".to_string()
-    } else {
-        format!("/{}", parts.join("/"))
-    }
+    format!("/{}", parts.join("/"))
 }
 
-fn extract_raw_path(raw_uri: &str) -> &str {
-    let trimmed = if raw_uri.len() >= 7 && raw_uri[..7].eq_ignore_ascii_case("http://") {
-        raw_uri[7..]
-            .find('/')
-            .map(|i| &raw_uri[7 + i..])
-            .unwrap_or("/")
-    } else if raw_uri.len() >= 8 && raw_uri[..8].eq_ignore_ascii_case("https://") {
-        raw_uri[8..]
-            .find('/')
-            .map(|i| &raw_uri[8 + i..])
-            .unwrap_or("/")
-    } else {
-        raw_uri
-    };
-    let no_frag = trimmed.split('#').next().unwrap_or(trimmed);
-    no_frag.split('?').next().unwrap_or(no_frag)
-}
-
-pub fn is_under(raw_uri: &str, root: &str) -> bool {
-    let target = extract_raw_path(raw_uri);
-    let decoded = percent_decode(target).to_ascii_lowercase();
+/// True when `path`, percent-decoded and case-folded, is `root` or below it, either as written or
+/// after dot segments collapse.
+fn is_under(path: &str, root: &str) -> bool {
+    let decoded = percent_decode(path).to_ascii_lowercase();
     let collapsed = format!("/{}", decoded.trim_start_matches('/'));
-    let norm = posix_normpath(&collapsed);
     let root_slash = format!("{root}/");
-    collapsed == root || collapsed.starts_with(&root_slash) || norm == root || norm.starts_with(&root_slash)
+    [posix_normpath(&collapsed), collapsed]
+        .iter()
+        .any(|p| p == root || p.starts_with(&root_slash))
 }
 
-pub fn is_cache_path(raw_uri: &str) -> bool {
-    is_under(raw_uri, "/v1/cache")
-}
-
-pub fn is_internal_path(raw_uri: &str) -> bool {
-    is_under(raw_uri, "/v1/internal")
-}
-
-pub fn is_display_path(raw_uri: &str) -> bool {
-    is_under(raw_uri, "/display") || is_under(raw_uri, "/layout") || is_under(raw_uri, "/ingest")
-}
-
-pub fn is_browser_asset(path: &str) -> bool {
+fn is_browser_asset(path: &str) -> bool {
     matches!(path, "/favicon" | "/robots.txt" | "/dashboard/favicon.ico")
         || path.starts_with("/favicon.")
         || path.starts_with("/apple-touch-icon")
         || path.starts_with("/.well-known/")
 }
 
-fn parse_query_params(raw_uri: &str) -> Vec<(String, String)> {
-    let Some((_, q)) = raw_uri.split_once('?') else {
-        return Vec::new();
-    };
-    let q = q.split('#').next().unwrap_or(q);
-    q.split('&')
+/// First occurrence of `key` in the query string; an empty value counts as absent.
+fn query_param(query: &str, key: &str) -> Option<String> {
+    let decode = |s: &str| percent_decode(&s.replace('+', " "));
+    query
+        .split('&')
         .filter(|p| !p.is_empty())
-        .map(|pair| match pair.split_once('=') {
-            Some((k, v)) => (
-                percent_decode(&k.replace('+', " ")),
-                percent_decode(&v.replace('+', " ")),
-            ),
-            None => (percent_decode(&pair.replace('+', " ")), String::new()),
-        })
-        .collect()
-}
-
-fn query_param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    params
-        .iter()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.as_str())
+        .map(|pair| pair.split_once('=').unwrap_or((pair, "")))
+        .find(|(k, _)| decode(k) == key)
+        .map(|(_, v)| decode(v))
         .filter(|v| !v.is_empty())
 }
 
-fn json_reply(status: StatusCode, body: &[u8]) -> Response<ProxyBody> {
-    Response::builder()
-        .status(status)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .header(http::header::CONTENT_LENGTH, body.len().to_string())
-        .body(full_body(Bytes::copy_from_slice(body)))
-        .expect("valid json reply")
-}
-
-fn json_reply_close(status: StatusCode, body: &[u8]) -> Response<ProxyBody> {
-    Response::builder()
-        .status(status)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .header(http::header::CONTENT_LENGTH, body.len().to_string())
-        .header(http::header::CONNECTION, "close")
-        .body(full_body(Bytes::copy_from_slice(body)))
-        .expect("valid json close reply")
-}
-
-fn json_value_reply(status: StatusCode, val: &Value) -> Response<ProxyBody> {
-    let bytes = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
-    json_reply(status, &bytes)
-}
-
-fn bytes_reply(status: StatusCode, body: &'static [u8], ctype: &'static str) -> Response<ProxyBody> {
-    Response::builder()
-        .status(status)
-        .header(http::header::CONTENT_TYPE, ctype)
-        .header(http::header::CONTENT_LENGTH, body.len().to_string())
-        .body(full_body(Bytes::from_static(body)))
-        .expect("valid static reply")
-}
-
-fn vec_reply(status: StatusCode, body: Vec<u8>, ctype: &str) -> Response<ProxyBody> {
-    let ct_hv = HeaderValue::from_str(ctype)
+fn reply(status: StatusCode, ctype: &str, body: impl Into<Bytes>) -> Response<ProxyBody> {
+    let body = body.into();
+    let ctype = HeaderValue::from_str(ctype)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     Response::builder()
         .status(status)
-        .header(http::header::CONTENT_TYPE, ct_hv)
-        .header(http::header::CONTENT_LENGTH, body.len().to_string())
-        .body(full_body(Bytes::from(body)))
-        .expect("valid vec reply")
+        .header(header::CONTENT_TYPE, ctype)
+        .header(header::CONTENT_LENGTH, body.len())
+        .body(full_body(body))
+        .expect("valid reply")
+}
+
+fn json_reply(status: StatusCode, val: &Value) -> Response<ProxyBody> {
+    let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+    reply(status, "application/json", body)
+}
+
+fn error_reply(status: StatusCode, error: impl serde::Serialize) -> Response<ProxyBody> {
+    json_reply(status, &json!({"error": error}))
+}
+
+fn unauthorized() -> Response<ProxyBody> {
+    error_reply(StatusCode::UNAUTHORIZED, "unauthorized")
+}
+
+fn with_header(
+    mut resp: Response<ProxyBody>,
+    name: HeaderName,
+    value: &'static str,
+) -> Response<ProxyBody> {
+    resp.headers_mut()
+        .insert(name, HeaderValue::from_static(value));
+    resp
+}
+
+fn closing(resp: Response<ProxyBody>) -> Response<ProxyBody> {
+    with_header(resp, header::CONNECTION, "close")
+}
+
+fn empty_reply(status: StatusCode) -> Response<ProxyBody> {
+    let mut resp = Response::new(empty_body());
+    *resp.status_mut() = status;
+    resp
 }
 
 fn not_found_reply() -> Response<ProxyBody> {
-    json_reply(StatusCode::NOT_FOUND, br#"{"error":"not found"}"#)
+    error_reply(StatusCode::NOT_FOUND, "not found")
 }
 
 fn method_not_allowed_reply(allowed: &[&str]) -> Response<ProxyBody> {
-    const BODY: &[u8] = br#"{"error":"method not allowed"}"#;
-    Response::builder()
-        .status(StatusCode::METHOD_NOT_ALLOWED)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .header(http::header::ALLOW, allowed.join(", "))
-        .header(http::header::CONTENT_LENGTH, BODY.len().to_string())
-        .body(full_body(Bytes::from_static(BODY)))
-        .expect("valid 405 reply")
+    let mut resp = error_reply(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    if let Ok(hv) = HeaderValue::from_str(&allowed.join(", ")) {
+        resp.headers_mut().insert(header::ALLOW, hv);
+    }
+    resp
 }
 
 fn route_allowed_methods(path: &str) -> Option<&'static [&'static str]> {
     match path {
-        "/" | "/health" | "/router.json" | "/stats.json" | "/stats/history.json"
-        | "/requests.json" | "/backends.json" | "/metrics.json" | "/dashboard"
-        | "/display/state.json" | "/display/frame.png" | "/display/frame.rgb" => Some(&["GET"]),
+        "/"
+        | "/health"
+        | "/router.json"
+        | "/stats.json"
+        | "/stats/history.json"
+        | "/requests.json"
+        | "/backends.json"
+        | "/metrics.json"
+        | "/dashboard"
+        | "/display/state.json"
+        | "/display/frame.png"
+        | "/display/frame.rgb" => Some(&["GET"]),
         "/display/select" | "/display/mirror" | "/layout" | "/ingest" | "/cluster/mode" => {
             Some(&["POST"])
         }
@@ -513,284 +310,383 @@ fn route_allowed_methods(path: &str) -> Option<&'static [&'static str]> {
     }
 }
 
+/// 405 for a known route, 404 otherwise.
+fn unmatched(path: &str) -> Response<ProxyBody> {
+    route_allowed_methods(path).map_or_else(not_found_reply, method_not_allowed_reply)
+}
+
 fn serve_dashboard(path: &str) -> Response<ProxyBody> {
-    if path == "/dashboard" || path == "/dashboard/" {
-        return bytes_reply(StatusCode::OK, DASHBOARD_INDEX_HTML, "text/html; charset=utf-8");
-    }
-    let Some(raw_rel) = path.strip_prefix("/dashboard/") else {
-        return not_found_reply();
+    let raw = match path {
+        "/dashboard" | "/dashboard/" => "index.html",
+        _ => match path.strip_prefix("/dashboard/") {
+            Some(rel) => rel,
+            None => return not_found_reply(),
+        },
     };
-    if raw_rel.contains('\\') || raw_rel.contains('\0') {
-        return not_found_reply();
-    }
-    let rel = percent_decode(raw_rel);
-    if rel.contains('\\') || rel.contains('\0') || rel.starts_with('/') {
-        return not_found_reply();
-    }
-    if rel
-        .split('/')
-        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    let rel = percent_decode(raw);
+    if [raw, rel.as_str()].iter().any(|s| s.contains(['\\', '\0']))
+        || rel.split('/').any(|seg| matches!(seg, "" | "." | ".."))
     {
         return not_found_reply();
     }
-    match rel.as_str() {
-        "index.html" => bytes_reply(StatusCode::OK, DASHBOARD_INDEX_HTML, "text/html; charset=utf-8"),
-        "app.js" => bytes_reply(
-            StatusCode::OK,
-            DASHBOARD_APP_JS,
-            "application/javascript; charset=utf-8",
-        ),
-        "rgl-core.js" => bytes_reply(
-            StatusCode::OK,
-            DASHBOARD_RGL_CORE_JS,
-            "application/javascript; charset=utf-8",
-        ),
-        "style.css" => bytes_reply(StatusCode::OK, DASHBOARD_STYLE_CSS, "text/css; charset=utf-8"),
-        "favicon.ico" => Response::builder()
-            .status(StatusCode::NO_CONTENT)
-            .body(empty_body())
-            .expect("valid 204"),
-        _ => not_found_reply(),
+    let script = "application/javascript; charset=utf-8";
+    let (body, ctype) = match rel.as_str() {
+        "index.html" => (DASHBOARD_INDEX_HTML, "text/html; charset=utf-8"),
+        "app.js" => (DASHBOARD_APP_JS, script),
+        "rgl-core.js" => (DASHBOARD_RGL_CORE_JS, script),
+        "style.css" => (DASHBOARD_STYLE_CSS, "text/css; charset=utf-8"),
+        "favicon.ico" => return empty_reply(StatusCode::NO_CONTENT),
+        _ => return not_found_reply(),
+    };
+    reply(StatusCode::OK, ctype, body)
+}
+
+/// Collect a body under a size cap and a deadline. The error is the reply status and message.
+async fn collect_body(
+    body: Incoming,
+    max: usize,
+    timeout: Duration,
+) -> Result<Bytes, (StatusCode, &'static str)> {
+    match tokio::time::timeout(timeout, Limited::new(body, max).collect()).await {
+        Ok(Ok(c)) => Ok(c.to_bytes()),
+        Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => {
+            Err((StatusCode::PAYLOAD_TOO_LARGE, "request body too large"))
+        }
+        Ok(Err(_)) => Err((StatusCode::BAD_REQUEST, "failed reading request body")),
+        Err(_) => Err((StatusCode::REQUEST_TIMEOUT, "request body timeout")),
     }
 }
 
 async fn read_json_control_body(
     req: Request<Incoming>,
 ) -> Result<Map<String, Value>, Box<Response<ProxyBody>>> {
-    if req.headers().contains_key(http::header::TRANSFER_ENCODING) {
-        return Err(Box::new(json_reply_close(
-            StatusCode::BAD_REQUEST,
-            br#"{"error":"chunked body not supported"}"#,
-        )));
+    let keep = |msg: &str| Box::new(error_reply(StatusCode::BAD_REQUEST, msg));
+    let close = |status, msg: &str| Box::new(closing(error_reply(status, msg)));
+    if req.headers().contains_key(header::TRANSFER_ENCODING) {
+        return Err(close(StatusCode::BAD_REQUEST, "chunked body not supported"));
     }
-    let cl = req
-        .headers()
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<usize>().ok());
-    let Some(cl) = cl else {
-        return Err(Box::new(json_reply(
-            StatusCode::BAD_REQUEST,
-            br#"{"error":"invalid content length"}"#,
-        )));
-    };
-    if cl == 0 || cl > MAX_CONTROL_JSON_BYTES {
-        if cl > MAX_CONTROL_JSON_BYTES {
-            return Err(Box::new(json_reply_close(
-                StatusCode::BAD_REQUEST,
-                br#"{"error":"invalid content length"}"#,
-            )));
+    match content_length(req.headers()) {
+        Some(cl) if cl > MAX_CONTROL_JSON_BYTES as u64 => {
+            return Err(close(StatusCode::BAD_REQUEST, "invalid content length"));
         }
-        return Err(Box::new(json_reply(
-            StatusCode::BAD_REQUEST,
-            br#"{"error":"invalid content length"}"#,
-        )));
+        Some(1..) => {}
+        _ => return Err(keep("invalid content length")),
     }
-    let collected = match tokio::time::timeout(
+    let bytes = collect_body(
+        req.into_body(),
+        MAX_CONTROL_JSON_BYTES,
         CONTROL_BODY_TIMEOUT,
-        Limited::new(req.into_body(), MAX_CONTROL_JSON_BYTES).collect(),
     )
     .await
-    {
-        Ok(Ok(c)) => c,
-        Ok(Err(_)) => {
-            return Err(Box::new(json_reply_close(
-                StatusCode::BAD_REQUEST,
-                br#"{"error":"invalid json"}"#,
-            )));
-        }
-        Err(_) => {
-            return Err(Box::new(json_reply_close(
-                StatusCode::REQUEST_TIMEOUT,
-                br#"{"error":"request body timeout"}"#,
-            )));
-        }
-    };
-    let bytes = collected.to_bytes();
-    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
-        return Err(Box::new(json_reply(
-            StatusCode::BAD_REQUEST,
-            br#"{"error":"invalid json"}"#,
-        )));
-    };
-    match val {
-        Value::Object(map) => Ok(map),
-        _ => Err(Box::new(json_reply(
-            StatusCode::BAD_REQUEST,
-            br#"{"error":"expected json object"}"#,
-        ))),
+    .map_err(|(status, msg)| match status {
+        StatusCode::REQUEST_TIMEOUT => close(status, msg),
+        _ => close(StatusCode::BAD_REQUEST, "invalid json"),
+    })?;
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err(keep("expected json object")),
+        Err(_) => Err(keep("invalid json")),
     }
 }
 
-fn ingest_key_ok(headers: &HeaderMap, display: &dyn DisplayApi) -> bool {
-    let offered = headers.get("x-api-key").and_then(|v| v.to_str().ok());
-    let expected = display.ingest_key();
-    check_api_key(offered, expected.as_deref())
+/// Read a proxied request body, rejecting chunked uploads and enforcing size and read timeout.
+async fn read_request_body(
+    method: &Method,
+    headers: &HeaderMap,
+    body: Incoming,
+    timeout: Duration,
+) -> Result<Bytes, (StatusCode, &'static str)> {
+    if matches!(*method, Method::POST | Method::PUT | Method::PATCH)
+        && headers.contains_key(header::TRANSFER_ENCODING)
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "chunked request body not supported",
+        ));
+    }
+    if headers.contains_key(header::CONTENT_LENGTH) {
+        match content_length(headers) {
+            None => return Err((StatusCode::BAD_REQUEST, "invalid content length")),
+            Some(cl) if cl > MAX_REQUEST_BODY_BYTES as u64 => {
+                return Err((StatusCode::PAYLOAD_TOO_LARGE, "request body too large"));
+            }
+            Some(_) => {}
+        }
+    }
+    collect_body(body, MAX_REQUEST_BODY_BYTES, timeout).await
 }
 
 async fn handle_display_route(
     req: Request<Incoming>,
     path: &str,
-    params: &[(String, String)],
     client_ip: IpAddr,
     state: &ProxyState,
 ) -> Response<ProxyBody> {
     let Some(display) = state.display.as_ref() else {
         return not_found_reply();
     };
-    let method = req.method().clone();
     let is_feed_caller = feed_allowed(client_ip, req.headers(), state.router.api_key());
 
-    if method == Method::GET {
-        match path {
+    if req.method() == Method::GET {
+        let layout = query_param(req.uri().query().unwrap_or(""), "layout");
+        let layout = layout.as_deref();
+        let frame = match path {
             "/display/state.json" => {
-                let st = display.state(is_feed_caller);
-                return json_value_reply(StatusCode::OK, &st);
+                return json_reply(StatusCode::OK, &display.state(is_feed_caller));
             }
-            "/display/frame.png" => {
-                let layout = query_param(params, "layout");
-                return match display.frame_png(layout) {
-                    Ok(bytes) => vec_reply(StatusCode::OK, bytes, "image/png"),
-                    Err(err) => json_value_reply(
-                        StatusCode::BAD_REQUEST,
-                        &serde_json::json!({"error": err}),
-                    ),
-                };
-            }
-            "/display/frame.rgb" => {
-                let layout = query_param(params, "layout");
-                return match display.frame_rgb(layout) {
-                    Ok(bytes) => vec_reply(StatusCode::OK, bytes, "application/octet-stream"),
-                    Err(err) => json_value_reply(
-                        StatusCode::BAD_REQUEST,
-                        &serde_json::json!({"error": err}),
-                    ),
-                };
-            }
-            _ => {
-                if let Some(allowed) = route_allowed_methods(path) {
-                    return method_not_allowed_reply(allowed);
-                }
-                return not_found_reply();
-            }
-        }
+            "/display/frame.png" => display
+                .frame_png(layout)
+                .map(|b| reply(StatusCode::OK, "image/png", b)),
+            "/display/frame.rgb" => display
+                .frame_rgb(layout)
+                .map(|b| reply(StatusCode::OK, "application/octet-stream", b)),
+            _ => return unmatched(path),
+        };
+        return frame.unwrap_or_else(|err| error_reply(StatusCode::BAD_REQUEST, err));
+    }
+    if req.method() != Method::POST {
+        return unmatched(path);
     }
 
-    if method == Method::POST {
-        match path {
-            "/display/select" | "/layout" => {
-                let authorized = if path == "/display/select" {
-                    is_feed_caller || ingest_key_ok(req.headers(), display.as_ref())
-                } else {
-                    ingest_key_ok(req.headers(), display.as_ref())
-                };
-                if !authorized {
-                    return json_reply(StatusCode::UNAUTHORIZED, br#"{"error":"unauthorized"}"#);
-                }
-                let payload = match read_json_control_body(req).await {
-                    Ok(p) => p,
-                    Err(resp) => return *resp,
-                };
-                let Some(layout) = payload.get("layout").and_then(|v| v.as_str()) else {
-                    return json_reply(
-                        StatusCode::BAD_REQUEST,
-                        br#"{"error":"expected string layout"}"#,
-                    );
-                };
-                return match display.select(layout) {
-                    Ok(res) => json_value_reply(StatusCode::OK, &res),
-                    Err(err) => json_value_reply(
-                        StatusCode::BAD_REQUEST,
-                        &serde_json::json!({"error": err}),
-                    ),
-                };
-            }
-            "/display/mirror" => {
-                if !is_feed_caller {
-                    return json_reply(StatusCode::UNAUTHORIZED, br#"{"error":"unauthorized"}"#);
-                }
-                let payload = match read_json_control_body(req).await {
-                    Ok(p) => p,
-                    Err(resp) => return *resp,
-                };
-                let Some(enabled) = payload.get("enabled").and_then(|v| v.as_bool()) else {
-                    return json_reply(
-                        StatusCode::BAD_REQUEST,
-                        br#"{"error":"expected boolean enabled"}"#,
-                    );
-                };
-                return json_value_reply(StatusCode::OK, &display.set_mirror(enabled));
-            }
-            "/ingest" => {
-                if !ingest_key_ok(req.headers(), display.as_ref()) {
-                    return json_reply(StatusCode::UNAUTHORIZED, br#"{"error":"unauthorized"}"#);
-                }
-                let payload = match read_json_control_body(req).await {
-                    Ok(p) => p,
-                    Err(resp) => return *resp,
-                };
-                return match display.ingest(&Value::Object(payload)) {
-                    Ok(()) => json_reply(StatusCode::OK, br#"{"ok":true}"#),
-                    Err(err) => json_value_reply(
-                        StatusCode::BAD_REQUEST,
-                        &serde_json::json!({"error": err}),
-                    ),
-                };
-            }
-            _ => {
-                if let Some(allowed) = route_allowed_methods(path) {
-                    return method_not_allowed_reply(allowed);
-                }
-                return not_found_reply();
-            }
-        }
+    let has_ingest_key = || {
+        let offered = req.headers().get("x-api-key").and_then(|v| v.to_str().ok());
+        check_api_key(offered, display.ingest_key().as_deref())
+    };
+    let authorized = match path {
+        "/display/select" => is_feed_caller || has_ingest_key(),
+        "/layout" | "/ingest" => has_ingest_key(),
+        "/display/mirror" => is_feed_caller,
+        _ => return unmatched(path),
+    };
+    if !authorized {
+        return unauthorized();
     }
-
-    if let Some(allowed) = route_allowed_methods(path) {
-        method_not_allowed_reply(allowed)
-    } else {
-        not_found_reply()
+    let payload = match read_json_control_body(req).await {
+        Ok(p) => p,
+        Err(resp) => return *resp,
+    };
+    let result = match path {
+        "/ingest" => display
+            .ingest(&Value::Object(payload))
+            .map(|()| json!({"ok": true})),
+        "/display/mirror" => match payload.get("enabled").and_then(Value::as_bool) {
+            Some(enabled) => Ok(display.set_mirror(enabled)),
+            None => Err("expected boolean enabled".to_string()),
+        },
+        _ => match payload.get("layout").and_then(Value::as_str) {
+            Some(layout) => display.select(layout),
+            None => Err("expected string layout".to_string()),
+        },
+    };
+    match result {
+        Ok(val) => json_reply(StatusCode::OK, &val),
+        Err(err) => error_reply(StatusCode::BAD_REQUEST, err),
     }
 }
 
-async fn handle_node_metrics(
-    node: &str,
-    allowed: bool,
-    state: &ProxyState,
-) -> Response<ProxyBody> {
-    if let Some((code, data, ctype)) = state.cluster.node_metrics_override(node).await {
-        let filtered = if code == 200 {
-            metrics_for_caller(&data, allowed)
-        } else {
-            data
-        };
-        return vec_reply(
-            StatusCode::from_u16(code).unwrap_or(StatusCode::OK),
-            filtered,
-            &ctype,
-        );
-    }
+async fn handle_node_metrics(node: &str, allowed: bool, state: &ProxyState) -> Response<ProxyBody> {
+    let (status, data, ctype) = match state.cluster.node_metrics_override(node).await {
+        Some(overridden) => overridden,
+        None => {
+            let Some(backend) = state.router.backend_by_box(node) else {
+                let body = json!({"error": "unknown node", "node": node});
+                return json_reply(StatusCode::NOT_FOUND, &body);
+            };
+            let fetched =
+                fetch_metrics(&backend, state.router.api_key(), Duration::from_secs(2)).await;
+            if fetched.0 == 502 {
+                let body = json!({"error": "down", "node": node});
+                return json_reply(StatusCode::SERVICE_UNAVAILABLE, &body);
+            }
+            fetched
+        }
+    };
+    reply(
+        StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+        &ctype,
+        metrics_for_caller(&data, allowed),
+    )
+}
 
-    let Some(backend) = state.router.backend_by_box(node) else {
-        return json_value_reply(
-            StatusCode::NOT_FOUND,
-            &serde_json::json!({"error": "unknown node", "node": node}),
+async fn history_report(query: &str, state: &ProxyState) -> Response<ProxyBody> {
+    let Some(store) = state.stats_store.as_ref() else {
+        return error_reply(StatusCode::SERVICE_UNAVAILABLE, "stats store disabled");
+    };
+    let window = query_param(query, "window");
+    let Some(window) = StatsWindow::parse(window.as_deref().unwrap_or("7d")) else {
+        return error_reply(
+            StatusCode::BAD_REQUEST,
+            "invalid window; expected one of 5m, 15m, 1h, 8h, 1d, 7d, 30d, 90d, 365d, lifetime",
         );
     };
-    let (status, data, ctype) =
-        fetch_metrics(&backend, state.router.api_key(), Duration::from_secs(2)).await;
-    if status == 502 {
-        return json_value_reply(
-            StatusCode::SERVICE_UNAVAILABLE,
-            &serde_json::json!({"error": "down", "node": node}),
-        );
+    let opt = |k: &str| {
+        query_param(query, k)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+    let flag = |k: &str| {
+        query_param(query, k)
+            .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+    };
+    let query = HistoryQuery {
+        window,
+        model: opt("model"),
+        model_missing: flag("model_missing"),
+        swarm: opt("swarm"),
+        member: opt("member"),
+        member_missing: flag("member_missing"),
+        session: opt("session"),
+        now: unix_now_s(),
+    };
+    match store.query_history(query).await {
+        Ok(report) => json_reply(StatusCode::OK, &report),
+        Err(err) => error_reply(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
-    let filtered = metrics_for_caller(&data, allowed);
-    vec_reply(
-        StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
-        filtered,
-        &ctype,
-    )
+}
+
+/// Answer a locally served GET route, or `None` to proxy it.
+async fn handle_local_get(
+    headers: &HeaderMap,
+    path: &str,
+    query: &str,
+    client_ip: IpAddr,
+    state: &ProxyState,
+) -> Option<Response<ProxyBody>> {
+    let allowed = || feed_allowed(client_ip, headers, state.router.api_key());
+    let need_key = || {
+        let msg = format!("{path} needs the router API key (Authorization: Bearer or x-api-key)");
+        error_reply(StatusCode::UNAUTHORIZED, msg)
+    };
+    Some(match path {
+        "/" => {
+            let resp = with_header(
+                empty_reply(StatusCode::FOUND),
+                header::LOCATION,
+                "/dashboard",
+            );
+            with_header(resp, header::CONTENT_LENGTH, "0")
+        }
+        "/health" => {
+            if state.router.any_healthy().await {
+                json_reply(StatusCode::OK, &json!({"status": "ok"}))
+            } else {
+                let body = json!({"status": "no backend"});
+                json_reply(StatusCode::SERVICE_UNAVAILABLE, &body)
+            }
+        }
+        "/router.json" => {
+            state.cluster.scan_drains();
+            let mut report = state.router.report(state.cluster.as_ref());
+            if let Some(sc) = &state.sidecar {
+                report["sidecar"] = sc.report();
+            }
+            json_reply(StatusCode::OK, &report)
+        }
+        "/stats.json" => json_reply(
+            StatusCode::OK,
+            &state.router.stats(state.cluster.as_ref()).await,
+        ),
+        "/stats/history.json" | "/requests.json" if !allowed() => need_key(),
+        "/stats/history.json" => history_report(query, state).await,
+        "/requests.json" => {
+            let limit = query_param(query, "limit")
+                .and_then(|s| s.parse::<isize>().ok())
+                .map_or(FEED_DEFAULT_LIMIT, |v| {
+                    v.clamp(0, FEED_MAX as isize) as usize
+                });
+            let report = requests_report(state.feed.as_ref(), limit).await;
+            json_reply(StatusCode::OK, &report)
+        }
+        "/backends.json" => match &state.sampler {
+            Some(sampler) => json_reply(StatusCode::OK, &sampler.snapshot()),
+            None => error_reply(StatusCode::SERVICE_UNAVAILABLE, "sampler unavailable"),
+        },
+        "/dashboard" => serve_dashboard(path),
+        _ if path.starts_with("/dashboard/") => serve_dashboard(path),
+        _ if is_browser_asset(path) => empty_reply(StatusCode::NO_CONTENT),
+        "/metrics.json" => {
+            let node = query_param(query, "node")?;
+            handle_node_metrics(&node, allowed(), state).await
+        }
+        _ => return None,
+    })
+}
+
+fn verify_control_post_origin(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+    let text = |name: HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
+    let media_type = text(header::CONTENT_TYPE).map(|ct| {
+        ct.split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    });
+    if media_type.as_deref() != Some("application/json") {
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "expected application/json content-type",
+        ));
+    }
+    let blocked = Err((StatusCode::FORBIDDEN, "cross-origin request blocked"));
+    if let Some(sfs) = headers.get("sec-fetch-site") {
+        let same = sfs.to_str().is_ok_and(|s| {
+            let s = s.trim().to_ascii_lowercase();
+            s == "same-origin" || s == "none"
+        });
+        if !same {
+            return blocked;
+        }
+    }
+    if headers.contains_key(header::ORIGIN) {
+        let authority = text(header::ORIGIN)
+            .map(str::trim)
+            .and_then(|o| {
+                o.strip_prefix("http://")
+                    .or_else(|| o.strip_prefix("https://"))
+            })
+            .map(|rest| rest.trim_end_matches('/'));
+        let host = text(header::HOST).map(str::trim).filter(|h| !h.is_empty());
+        if !matches!((authority, host), (Some(a), Some(h)) if a.eq_ignore_ascii_case(h)) {
+            return blocked;
+        }
+    }
+    Ok(())
+}
+
+async fn handle_cluster_mode(
+    req: Request<Incoming>,
+    client_ip: IpAddr,
+    state: &ProxyState,
+) -> Response<ProxyBody> {
+    if !feed_allowed(client_ip, req.headers(), state.router.api_key()) {
+        return unauthorized();
+    }
+    if let Err((status, msg)) = verify_control_post_origin(req.headers()) {
+        return error_reply(status, msg);
+    }
+    let payload = match read_json_control_body(req).await {
+        Ok(p) => p,
+        Err(resp) => return *resp,
+    };
+    let Some(mode) = payload.get("mode").and_then(Value::as_str) else {
+        return error_reply(StatusCode::BAD_REQUEST, "expected string mode");
+    };
+    match state.cluster.set_cluster_mode(mode) {
+        Ok(res) => json_reply(StatusCode::OK, &res),
+        Err((code, err)) => error_reply(
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+            err,
+        ),
+    }
+}
+
+/// `Bearer <router key>` for a loopback caller that sent no credential of its own.
+fn loopback_bearer(client_ip: IpAddr, api_key: Option<&str>) -> Option<HeaderValue> {
+    let key = api_key.map(str::trim).filter(|k| !k.is_empty())?;
+    if !is_loopback_ip(client_ip) {
+        return None;
+    }
+    HeaderValue::from_str(&format!("Bearer {key}")).ok()
 }
 
 fn build_fetch_auth_headers(
@@ -800,96 +696,432 @@ fn build_fetch_auth_headers(
     router_api_key: Option<&str>,
 ) -> HeaderMap {
     let mut out = HeaderMap::new();
-    let mut has_auth = false;
-    if let Some(auth) = req_headers.get(http::header::AUTHORIZATION) {
-        out.insert(http::header::AUTHORIZATION, auth.clone());
-        has_auth = true;
-    }
-    if let Some(xk) = req_headers.get("x-api-key") {
-        if let Ok(name) = HeaderName::from_bytes(b"x-api-key") {
-            out.insert(name, xk.clone());
-            has_auth = true;
+    for name in ["authorization", "x-api-key"] {
+        if let Some(value) = req_headers.get(name) {
+            out.insert(name, value.clone());
         }
     }
-    if !has_auth && is_loopback_ip(client_ip) {
-        if let Some(key) = router_api_key.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {key}")) {
-                out.insert(http::header::AUTHORIZATION, hv);
-            }
+    if out.is_empty() {
+        if let Some(hv) = loopback_bearer(client_ip, router_api_key) {
+            out.insert(header::AUTHORIZATION, hv);
         }
     }
     if let Ok(hv) = HeaderValue::from_str(rid) {
-        out.insert(HeaderName::from_static("x-ds41-request-id"), hv);
+        out.insert("x-ds41-request-id", hv);
     }
     out
 }
 
-fn is_live_model_alias(model: &str) -> bool {
-    model.trim().eq_ignore_ascii_case("live")
-}
-
-fn resolve_live_primary_model(state: &ProxyState) -> Option<String> {
-    state
-        .sampler
-        .as_ref()
-        .and_then(|s| s.primary_loaded_model())
-        .or_else(|| {
-            state
-                .sidecar
-                .as_ref()
-                .and_then(|sc| sc.primary_model())
-                .map(str::to_string)
-        })
-}
-
-fn sha256_prefix16(key: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(key.as_bytes());
-    hex::encode(&h.finalize()[..8])
-}
-
-struct ClientGoneMonitor {
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for ClientGoneMonitor {
-    fn drop(&mut self) {
-        self.task.abort();
+/// The forwarded request: client headers minus static and `Connection:`-nominated hop headers.
+fn upstream_request(
+    parts: &http::request::Parts,
+    ctx: &RequestLogCtx,
+    addr: &str,
+    client_ip: IpAddr,
+    session: Option<&str>,
+    body: Bytes,
+) -> http::Result<Request<Full<Bytes>>> {
+    let path_and_query = parts
+        .uri
+        .path_and_query()
+        .map_or(ctx.path.as_str(), |pq| pq.as_str());
+    let conn_hops = connection_hop_headers(&parts.headers);
+    let mut req = Request::builder()
+        .method(parts.method.clone())
+        .uri(path_and_query)
+        .header(header::HOST, addr);
+    for (name, value) in &parts.headers {
+        let lower = name.as_str();
+        if !is_hop_header(lower) && !conn_hops.contains(lower) && lower != "x-ds41-request-id" {
+            req = req.header(name, value);
+        }
     }
+    let has_auth = req
+        .headers_ref()
+        .is_some_and(|h| h.contains_key(header::AUTHORIZATION) || h.contains_key("x-api-key"));
+    if !has_auth {
+        if let Some(hv) = loopback_bearer(client_ip, ctx.router.api_key()) {
+            req = req.header(header::AUTHORIZATION, hv);
+        }
+    }
+    if let Some(Ok(hv)) = session.map(HeaderValue::from_str) {
+        req = req.header(SESSION_KEY_HEADER, hv);
+    }
+    if let Ok(hv) = HeaderValue::from_str(&ctx.rid) {
+        req = req.header(REQUEST_ID_HEADER, hv);
+    }
+    if !body.is_empty() || parts.method == Method::POST {
+        req = req.header(header::CONTENT_LENGTH, body.len());
+    }
+    req.body(Full::new(body))
+}
+
+/// Aborts the task on drop unless it was taken.
+struct AbortOnDrop(Option<JoinHandle<()>>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
+type Upstream = (
+    hyper::client::conn::http1::SendRequest<Full<Bytes>>,
+    AbortOnDrop,
+);
+
+/// Dial and HTTP/1.1-handshake a backend. The error is `(router failure, sidecar 502 detail)`.
+async fn connect_backend(addr: &str) -> Result<Upstream, (String, String)> {
+    let dial = TcpStream::connect(addr);
+    let connect_err = match tokio::time::timeout(Duration::from_secs_f64(CONNECT_S), dial).await {
+        Ok(Ok(stream)) => {
+            let _ = stream.set_nodelay(true);
+            let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .map_err(|e| {
+                    let chain = error_chain(&e);
+                    (
+                        format!("http handshake: {chain}"),
+                        format!("handshake failed: {chain}"),
+                    )
+                })?;
+            let task = tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            return Ok((sender, AbortOnDrop(Some(task))));
+        }
+        Ok(Err(e)) => format!("connect: {e}"),
+        Err(_) => format!("connect: timed out after {CONNECT_S}s"),
+    };
+    let detail = format!("connect failed: {connect_err}");
+    Err((connect_err, detail))
 }
 
 fn spawn_client_gone_monitor(
     stream: Option<&Arc<TcpStream>>,
-) -> (
-    Option<tokio::sync::oneshot::Receiver<()>>,
-    Option<ClientGoneMonitor>,
-) {
+) -> (Option<oneshot::Receiver<()>>, Option<AbortOnDrop>) {
     let Some(s) = stream else {
         return (None, None);
     };
+    let (tx, rx) = oneshot::channel();
     if peek_client_gone(s) {
-        let (tx, rx) = tokio::sync::oneshot::channel();
         let _ = tx.send(());
         return (Some(rx), None);
     }
     let s = Arc::clone(s);
-    let (tx, rx) = tokio::sync::oneshot::channel();
     let task = tokio::spawn(async move {
-        let mut tx = Some(tx);
         loop {
             tokio::time::sleep(Duration::from_millis(25)).await;
             if peek_client_gone(&s) {
-                if let Some(sender) = tx.take() {
-                    let _ = sender.send(());
-                }
+                let _ = tx.send(());
                 break;
             }
-            if tx.as_ref().is_some_and(|t| t.is_closed()) {
+            if tx.is_closed() {
                 break;
             }
         }
     });
-    (Some(rx), Some(ClientGoneMonitor { task }))
+    (Some(rx), Some(AbortOnDrop(Some(task))))
+}
+
+/// Resolve `fut`, or `None` if the client hangs up first.
+async fn unless_client_gone<F: std::future::Future>(
+    stream: Option<&Arc<TcpStream>>,
+    fut: F,
+) -> Option<F::Output> {
+    let (rx, _monitor) = spawn_client_gone_monitor(stream);
+    let Some(rx) = rx else {
+        return Some(fut.await);
+    };
+    tokio::select! {
+        biased;
+        res = fut => Some(res),
+        _ = rx => None,
+    }
+}
+
+fn client_disconnected(during: &'static str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::BrokenPipe, during)
+}
+
+/// What is fixed about one proxied request. Dropping it before `log` ran ends the feed row and
+/// cancels energy attribution.
+struct RequestLogCtx {
+    router: Arc<Router>,
+    feed: Arc<dyn FeedApi>,
+    stats_store: Option<Arc<StatsStore>>,
+    rid: String,
+    method: Method,
+    path: String,
+    client: String,
+    ua: String,
+    ts_start: f64,
+    t_req_start: f64,
+    key_hash: Option<String>,
+    prompt_tail: Option<String>,
+    meta: RequestMeta,
+    inflight: BTreeMap<String, u64>,
+    mode: String,
+    n: u64,
+    bytes_in: u64,
+    logged: AtomicBool,
+}
+
+/// What changes while the request is routed.
+struct Trail {
+    t0: f64,
+    held_ms: u64,
+    moved_from: Option<String>,
+    fetch_note: String,
+    fetch_ms: Option<f64>,
+}
+
+/// How one request ended. `group` is the backend that served it, if one was picked.
+#[derive(Default)]
+struct Finish<'a> {
+    status: Option<u16>,
+    group: Option<&'a str>,
+    ttfb_ms: Option<f64>,
+    ttft_ms: Option<f64>,
+    /// Defaults to the time since `Trail::t0`.
+    dur_ms: Option<f64>,
+    bytes_out: u64,
+    is_error: bool,
+    cut: bool,
+    client_gone: bool,
+    refused: bool,
+    reason: Option<&'a str>,
+    usage: Option<&'a Value>,
+    /// Supplies the model name when the request named none.
+    response: Option<&'a UsageTail>,
+}
+
+impl<'a> Finish<'a> {
+    fn error(status: Option<u16>, group: Option<&'a str>) -> Self {
+        Self {
+            status,
+            group,
+            is_error: true,
+            ..Self::default()
+        }
+    }
+
+    fn client_gone(group: &'a str) -> Self {
+        Self {
+            client_gone: true,
+            reason: Some("client_gone"),
+            ..Self::error(None, Some(group))
+        }
+    }
+}
+
+impl RequestLogCtx {
+    fn update_feed(&self, patch: Value) {
+        self.feed.rows().update(&self.rid, patch);
+    }
+
+    /// Count the request against the router, then `log` it.
+    fn finish(&self, trail: &Trail, mut end: Finish<'_>) {
+        let dur_ms = *end
+            .dur_ms
+            .get_or_insert_with(|| (self.router.now() - trail.t0) * 1000.0);
+        self.router.record(
+            end.group,
+            end.is_error,
+            end.ttfb_ms,
+            Some(dur_ms),
+            self.bytes_in,
+            end.bytes_out,
+            None,
+        );
+        self.log(trail, end);
+    }
+
+    /// Write the structured log entry to the feed, request log, and stats store.
+    fn log(&self, trail: &Trail, end: Finish<'_>) {
+        self.logged.store(true, Ordering::Relaxed);
+        let ts_end = unix_now_s();
+        let mut entry = json!({
+            "id": self.rid,
+            "method": self.method.as_str(),
+            "client": self.client,
+            "ua": self.ua,
+            "ts_start": self.ts_start,
+            "ts_end": ts_end,
+            "ttfb_ms": end.ttfb_ms,
+            "ttft_ms": end.ttft_ms,
+            "dur_ms": end.dur_ms,
+            "total_ms": (self.router.now() - self.t_req_start) * 1000.0,
+            "status": end.status,
+            "error": end.is_error,
+            "cut": end.cut,
+            "client_gone": end.client_gone,
+            "bytes_in": self.bytes_in,
+            "bytes_out": end.bytes_out,
+            "path": self.path,
+            "key": self.key_hash,
+            "group": end.group,
+            "moved_from": trail.moved_from,
+            "inflight": self.inflight,
+            "fetch": trail.fetch_note,
+            "fetch_ms": trail.fetch_ms,
+            "mode": self.mode,
+            "N": self.n,
+            "held_ms": trail.held_ms,
+        });
+        if end.refused {
+            entry["refused"] = true.into();
+        }
+        if let Some(reason) = end.reason {
+            entry["reason"] = reason.into();
+        }
+        if end.usage.is_some() {
+            let (prompt, cached, completion) = extract_usage_counts(end.usage);
+            entry["prompt_tokens"] = json!(prompt);
+            entry["cached_tokens"] = json!(cached);
+            entry["completion_tokens"] = json!(completion);
+        }
+        entry["prompt_tail"] = json!(self.prompt_tail);
+
+        let store = self.stats_store.as_deref();
+        let active_wh = store.and_then(|st| st.finish_request_energy(&self.rid, ts_end));
+        let mut meta = self.meta.clone();
+        meta.model = meta
+            .model
+            .or_else(|| end.response.and_then(UsageTail::response_model));
+        attach_request_meta(&mut entry, &meta, active_wh);
+        let normalized = end
+            .usage
+            .map(|u| extract_normalized_usage_counts(&self.path, Some(u)));
+        if let Some((Some(prompt), ..)) = normalized {
+            if self.path == "/v1/messages" || entry["prompt_tokens"].as_u64() != Some(prompt) {
+                entry["stats_prompt_tokens"] = prompt.into();
+            }
+        }
+        let creation = end.usage.and_then(|u| u.get("cache_creation_input_tokens"));
+        if let Some(creation) = creation.and_then(Value::as_u64) {
+            entry["cache_creation_tokens"] = creation.into();
+        }
+        self.feed.rows().finish(&self.rid, entry.clone());
+        if self.method != Method::POST {
+            return;
+        }
+        self.feed.write_log(&entry);
+        let Some(st) = store else {
+            return;
+        };
+        if let Some(mut row) = crate::stats::row_from_log_entry(&entry, active_wh) {
+            if let Some(counts) = normalized {
+                (row.prompt_tokens, row.cached_tokens, row.completion_tokens) = counts;
+            }
+            st.record_request(row);
+        }
+    }
+
+    /// Log and build the router's own 503.
+    fn unavailable(
+        &self,
+        trail: &Trail,
+        dur_ms: Option<f64>,
+        error: &str,
+        reason: Option<&str>,
+        retry_after: Option<&'static str>,
+    ) -> Response<ProxyBody> {
+        let mut body = json!({"error": error});
+        if let Some(reason) = reason {
+            body["reason"] = reason.into();
+        }
+        let resp = json_reply(StatusCode::SERVICE_UNAVAILABLE, &body);
+        self.finish(
+            trail,
+            Finish {
+                dur_ms,
+                bytes_out: body.to_string().len() as u64,
+                client_gone: reason == Some("client_gone"),
+                reason,
+                ..Finish::error(Some(503), None)
+            },
+        );
+        match retry_after {
+            Some(secs) => with_header(resp, header::RETRY_AFTER, secs),
+            None => resp,
+        }
+    }
+
+    /// Relay a fully buffered upstream 400, logging its usage.
+    fn buffered_400(
+        &self,
+        trail: &Trail,
+        backend: &str,
+        headers: &HeaderMap,
+        body: Bytes,
+        refused: bool,
+    ) -> Response<ProxyBody> {
+        self.router.proxied(backend);
+        self.router.status(backend, 400);
+        let ttfb_ms = (self.router.now() - trail.t0) * 1000.0;
+        let usage = extract_usage(&body, Some(false));
+        self.finish(
+            trail,
+            Finish {
+                ttfb_ms: Some(ttfb_ms),
+                dur_ms: Some(ttfb_ms),
+                bytes_out: body.len() as u64,
+                refused,
+                usage: usage.as_ref(),
+                ..Finish::error(Some(400), Some(backend))
+            },
+        );
+        build_buffered_response(StatusCode::BAD_REQUEST, headers, backend, body, false)
+    }
+}
+
+impl Drop for RequestLogCtx {
+    fn drop(&mut self) {
+        if !self.logged.load(Ordering::Relaxed) {
+            self.feed.rows().end(&self.rid);
+            if let Some(st) = &self.stats_store {
+                st.cancel_request(&self.rid);
+            }
+        }
+    }
+}
+
+/// Records `client_gone` when the request ends before upstream headers, whether the peek monitor
+/// saw EOF first or Hyper dropped this future.
+struct PrefillCancelGuard<'a>(Option<(&'a RequestLogCtx, &'a Trail, &'a str)>);
+
+impl PrefillCancelGuard<'_> {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for PrefillCancelGuard<'_> {
+    fn drop(&mut self) {
+        if let Some((ctx, trail, group)) = self.0 {
+            ctx.finish(trail, Finish::client_gone(group));
+        }
+    }
+}
+
+/// Detaches this attempt's serving nodes from power attribution unless the response streams.
+struct StatsNodesGuard<'a>(Option<(&'a StatsStore, &'a str)>);
+
+impl StatsNodesGuard<'_> {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StatsNodesGuard<'_> {
+    fn drop(&mut self) {
+        if let Some((store, rid)) = self.0 {
+            store.discard_request_attempt(rid, unix_now_s());
+        }
+    }
 }
 
 struct KeyRequestGuard {
@@ -903,2172 +1135,6 @@ impl Drop for KeyRequestGuard {
     }
 }
 
-/// Core HTTP request handler invoked by `serve_listener`.
-/// Returning `Err(...)` aborts the TCP connection before headers commit (used for truncated buffered 400).
-pub async fn handle_request(
-    req: Request<Incoming>,
-    client_ip: IpAddr,
-    state: Arc<ProxyState>,
-) -> std::io::Result<Response<ProxyBody>> {
-    handle_request_with_stream(req, client_ip, state, None).await
-}
-
-fn verify_control_post_origin(headers: &HeaderMap) -> Result<(), (StatusCode, &'static [u8])> {
-    let media_type = headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|ct| ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase());
-    if media_type.as_deref() != Some("application/json") {
-        return Err((
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            br#"{"error":"expected application/json content-type"}"#,
-        ));
-    }
-    if let Some(raw_sfs) = headers.get("sec-fetch-site") {
-        let Ok(sfs) = raw_sfs.to_str() else {
-            return Err((
-                StatusCode::FORBIDDEN,
-                br#"{"error":"cross-origin request blocked"}"#,
-            ));
-        };
-        let s = sfs.trim().to_ascii_lowercase();
-        if s != "same-origin" && s != "none" {
-            return Err((
-                StatusCode::FORBIDDEN,
-                br#"{"error":"cross-origin request blocked"}"#,
-            ));
-        }
-    }
-    if let Some(raw_origin) = headers.get(http::header::ORIGIN) {
-        let Ok(origin) = raw_origin.to_str() else {
-            return Err((
-                StatusCode::FORBIDDEN,
-                br#"{"error":"cross-origin request blocked"}"#,
-            ));
-        };
-        let origin_auth = origin
-            .trim()
-            .strip_prefix("http://")
-            .or_else(|| origin.trim().strip_prefix("https://"))
-            .map(|rest| rest.trim_end_matches('/'));
-        let host = headers
-            .get(http::header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim);
-        match (origin_auth, host) {
-            (Some(oa), Some(h)) if !h.is_empty() && oa.eq_ignore_ascii_case(h) => {}
-            _ => {
-                return Err((
-                    StatusCode::FORBIDDEN,
-                    br#"{"error":"cross-origin request blocked"}"#,
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn finalize_request_record(
-    feed: &dyn FeedApi,
-    stats_store: Option<&StatsStore>,
-    rid: &str,
-    mut entry: Value,
-    meta: &RequestMeta,
-    usage: Option<&Value>,
-    is_post: bool,
-) {
-    let ts_end = entry
-        .get("ts_end")
-        .and_then(Value::as_f64)
-        .unwrap_or_else(unix_now_s);
-    let active_wh = stats_store.and_then(|st| st.finish_request_energy(rid, ts_end));
-    attach_request_meta(&mut entry, meta, active_wh);
-    let path_str = entry
-        .get("path")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let norm_counts = if usage.is_some() {
-        Some(extract_normalized_usage_counts(&path_str, usage))
-    } else {
-        None
-    };
-    if let (Some((norm_pt, _, _)), Some(obj)) = (norm_counts, entry.as_object_mut()) {
-        if let Some(npt) = norm_pt {
-            if path_str == "/v1/messages"
-                || obj.get("prompt_tokens").and_then(Value::as_u64) != Some(npt)
-            {
-                obj.insert("stats_prompt_tokens".into(), Value::from(npt));
-            }
-        }
-        if let Some(cc) = usage
-            .and_then(Value::as_object)
-            .and_then(|u| u.get("cache_creation_input_tokens"))
-            .and_then(Value::as_u64)
-        {
-            obj.insert("cache_creation_tokens".into(), Value::from(cc));
-        }
-    }
-    feed.finish(rid, entry.clone());
-    if is_post {
-        feed.write_log(&entry);
-        if let Some(st) = stats_store {
-            if let Some(mut row) = crate::stats::row_from_log_entry(&entry, active_wh) {
-                if let Some((norm_pt, norm_ct, norm_ctok)) = norm_counts {
-                    row.prompt_tokens = norm_pt;
-                    row.cached_tokens = norm_ct;
-                    row.completion_tokens = norm_ctok;
-                }
-                st.record_request(row);
-            }
-        }
-    }
-}
-
-async fn handle_request_with_stream(
-    req: Request<Incoming>,
-    client_ip: IpAddr,
-    state: Arc<ProxyState>,
-    peek_stream: Option<Arc<TcpStream>>,
-) -> std::io::Result<Response<ProxyBody>> {
-    let raw_uri = req.uri().to_string();
-    let method = req.method().clone();
-    if method == Method::CONNECT {
-        return Ok(method_not_allowed_reply(&["GET", "POST", "HEAD"]));
-    }
-    let path = extract_raw_path(&raw_uri).to_string();
-    let params = parse_query_params(&raw_uri);
-
-    // Block /v1/cache* and /v1/internal* unconditionally.
-    if is_cache_path(&raw_uri) || is_internal_path(&raw_uri) {
-        return Ok(not_found_reply());
-    }
-
-    // Router does not expose Prometheus /metrics (only /metrics.json?node=<name>);
-    // return 404 directly so local scrapers (e.g. mlxtop) do not pollute Live & Recent Requests
-    // or router error counters.
-    if is_under(&raw_uri, "/metrics") {
-        return Ok(not_found_reply());
-    }
-
-    // Display routes (/display/*, /layout, /ingest).
-    if is_display_path(&raw_uri) {
-        return Ok(handle_display_route(req, &path, &params, client_ip, &state).await);
-    }
-
-    // Known local GET routes.
-    if method == Method::GET {
-        match path.as_str() {
-            "/" => {
-                return Ok(Response::builder()
-                    .status(StatusCode::FOUND)
-                    .header(http::header::LOCATION, "/dashboard")
-                    .header(http::header::CONTENT_LENGTH, "0")
-                    .body(empty_body())
-                    .expect("valid 302"));
-            }
-            "/health" => {
-                if state.router.any_healthy().await {
-                    return Ok(json_reply(StatusCode::OK, br#"{"status":"ok"}"#));
-                }
-                return Ok(json_reply(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    br#"{"status":"no backend"}"#,
-                ));
-            }
-            "/router.json" => {
-                state.cluster.scan_drains();
-                let mut report = state.router.report(state.cluster.as_ref());
-                if let Some(ref sc) = state.sidecar {
-                    if let Some(obj) = report.as_object_mut() {
-                        obj.insert("sidecar".into(), sc.report());
-                    }
-                }
-                return Ok(json_value_reply(StatusCode::OK, &report));
-            }
-            "/stats.json" => {
-                let stats = state.router.stats(state.cluster.as_ref()).await;
-                return Ok(json_value_reply(StatusCode::OK, &stats));
-            }
-            "/stats/history.json" => {
-                if !feed_allowed(client_ip, req.headers(), state.router.api_key()) {
-                    return Ok(json_reply(
-                        StatusCode::UNAUTHORIZED,
-                        br#"{"error":"/stats/history.json needs the router API key (Authorization: Bearer or x-api-key)"}"#,
-                    ));
-                }
-                let Some(store) = state.stats_store.as_ref() else {
-                    return Ok(json_reply(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        br#"{"error":"stats store disabled"}"#,
-                    ));
-                };
-                let window_raw = query_param(&params, "window").unwrap_or("7d");
-                let Some(window) = StatsWindow::parse(window_raw) else {
-                    return Ok(json_reply(
-                        StatusCode::BAD_REQUEST,
-                        br#"{"error":"invalid window; expected one of 5m, 15m, 1h, 8h, 1d, 7d, 30d, 90d, 365d, lifetime"}"#,
-                    ));
-                };
-                let opt_param = |k: &str| {
-                    query_param(&params, k)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                };
-                let flag_param = |k: &str| {
-                    query_param(&params, k)
-                        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-                        .unwrap_or(false)
-                };
-                let query = HistoryQuery {
-                    window,
-                    model: opt_param("model"),
-                    model_missing: flag_param("model_missing"),
-                    swarm: opt_param("swarm"),
-                    member: opt_param("member"),
-                    member_missing: flag_param("member_missing"),
-                    session: opt_param("session"),
-                    now: unix_now_s(),
-                };
-                return Ok(match store.query_history(query).await {
-                    Ok(report) => json_value_reply(StatusCode::OK, &report),
-                    Err(err) => json_value_reply(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        &serde_json::json!({"error": err}),
-                    ),
-                });
-            }
-            "/requests.json" => {
-                if !feed_allowed(client_ip, req.headers(), state.router.api_key()) {
-                    return Ok(json_reply(
-                        StatusCode::UNAUTHORIZED,
-                        br#"{"error":"/requests.json needs the router API key (Authorization: Bearer or x-api-key)"}"#,
-                    ));
-                }
-                let limit = query_param(&params, "limit")
-                    .and_then(|s| s.parse::<isize>().ok())
-                    .map(|v| v.clamp(0, FEED_MAX as isize) as usize)
-                    .unwrap_or(FEED_DEFAULT_LIMIT);
-                let report = state.feed.requests_report(limit).await;
-                return Ok(json_value_reply(StatusCode::OK, &report));
-            }
-            "/backends.json" => {
-                let Some(sampler) = state.sampler.as_ref() else {
-                    return Ok(json_reply(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        br#"{"error":"sampler unavailable"}"#,
-                    ));
-                };
-                return Ok(json_value_reply(StatusCode::OK, &sampler.snapshot()));
-            }
-            "/dashboard" => return Ok(serve_dashboard("/dashboard")),
-            _ if path.starts_with("/dashboard/") => return Ok(serve_dashboard(&path)),
-            _ if is_browser_asset(&path) => {
-                return Ok(Response::builder()
-                    .status(StatusCode::NO_CONTENT)
-                    .body(empty_body())
-                    .expect("valid 204"));
-            }
-            "/metrics.json" => {
-                if let Some(node) = query_param(&params, "node") {
-                    let allowed = feed_allowed(client_ip, req.headers(), state.router.api_key());
-                    return Ok(handle_node_metrics(node, allowed, &state).await);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    if method == Method::POST && path == "/cluster/mode" {
-        if !feed_allowed(client_ip, req.headers(), state.router.api_key()) {
-            return Ok(json_reply(
-                StatusCode::UNAUTHORIZED,
-                br#"{"error":"unauthorized"}"#,
-            ));
-        }
-        if let Err((status, body)) = verify_control_post_origin(req.headers()) {
-            return Ok(json_reply(status, body));
-        }
-        let payload = match read_json_control_body(req).await {
-            Ok(p) => p,
-            Err(resp) => return Ok(*resp),
-        };
-        let Some(mode) = payload.get("mode").and_then(|v| v.as_str()) else {
-            return Ok(json_reply(
-                StatusCode::BAD_REQUEST,
-                br#"{"error":"expected string mode"}"#,
-            ));
-        };
-        return Ok(match state.cluster.set_cluster_mode(mode) {
-            Ok(res) => json_value_reply(StatusCode::OK, &res),
-            Err((code, err)) => json_value_reply(
-                StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
-                &serde_json::json!({"error": err}),
-            ),
-        });
-    }
-
-    if let Some(allowed) = route_allowed_methods(&path) {
-        if !allowed.iter().any(|&m| m == method.as_str()) {
-            return Ok(method_not_allowed_reply(allowed));
-        }
-    }
-
-    // Capture request entry timestamps before reading the body so total_ms includes upload time.
-    let ts_start = unix_now_s();
-    let t_req_start = state.router.now();
-
-    // Read request body (rejecting chunked POST/PUT/PATCH and enforcing size + read timeout bounds).
-    let (parts, incoming_body) = req.into_parts();
-    if matches!(method, Method::POST | Method::PUT | Method::PATCH)
-        && parts.headers.contains_key(http::header::TRANSFER_ENCODING)
-    {
-        return Ok(json_reply_close(
-            StatusCode::BAD_REQUEST,
-            br#"{"error":"chunked request body not supported"}"#,
-        ));
-    }
-
-    if let Some(cl_hdr) = parts.headers.get(http::header::CONTENT_LENGTH) {
-        let Some(cl) = cl_hdr
-            .to_str()
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-        else {
-            return Ok(json_reply_close(
-                StatusCode::BAD_REQUEST,
-                br#"{"error":"invalid content length"}"#,
-            ));
-        };
-        if cl > MAX_REQUEST_BODY_BYTES {
-            return Ok(json_reply_close(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                br#"{"error":"request body too large"}"#,
-            ));
-        }
-    }
-
-    let body_bytes: Bytes = match tokio::time::timeout(
-        state.read_timeout,
-        Limited::new(incoming_body, MAX_REQUEST_BODY_BYTES).collect(),
-    )
-    .await
-    {
-        Ok(Ok(c)) => c.to_bytes(),
-        Ok(Err(e)) => {
-            if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
-                return Ok(json_reply_close(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    br#"{"error":"request body too large"}"#,
-                ));
-            }
-            return Ok(json_reply_close(
-                StatusCode::BAD_REQUEST,
-                br#"{"error":"failed reading request body"}"#,
-            ));
-        }
-        Err(_) => {
-            return Ok(json_reply_close(
-                StatusCode::REQUEST_TIMEOUT,
-                br#"{"error":"request body timeout"}"#,
-            ));
-        }
-    };
-
-    // Start request tracking in feed.
-    let rid = next_request_id();
-    let ua: String = parts
-        .headers
-        .get(http::header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .chars()
-        .take(64)
-        .collect();
-    let client_ip_str = client_ip.to_string();
-    let inflight_snap = state.router.inflight_snapshot();
-    let (mode, n_val) = state.cluster.layout_mode_n();
-
-    state.feed.begin(
-        &rid,
-        serde_json::json!({
-            "id": rid,
-            "ts_start": ts_start,
-            "method": method.as_str(),
-            "path": path,
-            "phase": "routing",
-            "bytes_in": body_bytes.len() as u64,
-            "group": Value::Null,
-            "key": Value::Null,
-            "client": client_ip_str,
-            "ua": ua,
-        }),
-    );
-
-    struct FeedCleanupGuard {
-        feed: Arc<dyn FeedApi>,
-        stats_store: Option<Arc<StatsStore>>,
-        rid: String,
-        active: bool,
-    }
-    impl Drop for FeedCleanupGuard {
-        fn drop(&mut self) {
-            if self.active {
-                self.feed.end(&self.rid);
-                if let Some(ref st) = self.stats_store {
-                    st.cancel_request(&self.rid);
-                }
-            }
-        }
-    }
-    let mut feed_guard = FeedCleanupGuard {
-        feed: Arc::clone(&state.feed),
-        stats_store: state.stats_store.clone(),
-        rid: rid.clone(),
-        active: true,
-    };
-
-    let (key, messages, mut decoded_req) = if method == Method::POST {
-        parse_request(&body_bytes)
-    } else {
-        (None, None, None)
-    };
-    let mut body_bytes = body_bytes;
-    if method == Method::POST {
-        let wants_live = decoded_req
-            .as_ref()
-            .and_then(|v| v.get("model"))
-            .and_then(Value::as_str)
-            .is_some_and(is_live_model_alias);
-        if wants_live {
-            if let Some(resolved) = resolve_live_primary_model(&state) {
-                if let Some(rewritten) = rewrite_top_level_model(&body_bytes, &resolved) {
-                    body_bytes = Bytes::from(rewritten);
-                    if let Some(obj) = decoded_req.as_mut().and_then(Value::as_object_mut) {
-                        obj.insert("model".into(), Value::String(resolved));
-                    }
-                }
-            }
-        }
-    }
-    let key_hash = key.as_deref().map(sha256_prefix16);
-    let req_meta = extract_request_meta(&parts.headers, decoded_req.as_ref(), key_hash.as_deref());
-    let tail_str = if method == Method::POST {
-        let t = state
-            .feed
-            .extract_prompt_tail(decoded_req.as_ref(), state.prompt_tail_chars);
-        let mut patch = serde_json::json!({"prompt_tail": t});
-        if let Some(obj) = patch.as_object_mut() {
-            if let Some(ref m) = req_meta.model {
-                obj.insert("model".into(), Value::from(m.as_str()));
-            }
-            if let Some(ref sw) = req_meta.swarm {
-                obj.insert("swarm".into(), Value::from(sw.as_str()));
-            }
-            if let Some(ref mb) = req_meta.member {
-                obj.insert("member".into(), Value::from(mb.as_str()));
-            }
-            if let Some(ref r) = req_meta.repo {
-                obj.insert("repo".into(), Value::from(r.as_str()));
-            }
-            if let Some(ref t) = req_meta.conv_title {
-                obj.insert("conv_title".into(), Value::from(t.as_str()));
-            }
-            if let Some(turns) = req_meta.turns {
-                obj.insert("turns".into(), Value::from(turns));
-            }
-            if let Some(req_obj) = decoded_req.as_ref().and_then(Value::as_object) {
-                let max_tok = req_obj
-                    .get("max_tokens")
-                    .or_else(|| req_obj.get("max_completion_tokens"))
-                    .or_else(|| req_obj.get("max_output_tokens"))
-                    .and_then(Value::as_u64)
-                    .filter(|&v| v > 0);
-                if let Some(mt) = max_tok {
-                    obj.insert("max_tokens".into(), Value::from(mt));
-                }
-            }
-            if GENERATION_PATHS.contains(&path.as_str()) && !body_bytes.is_empty() {
-                obj.insert(
-                    "prompt_tokens_est".into(),
-                    Value::from(body_bytes.len().div_ceil(4) as u64),
-                );
-            }
-        }
-        state.feed.update(&rid, patch);
-        t
-    } else {
-        None
-    };
-
-    let pin_group = parts
-        .headers
-        .get(PIN_GROUP_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-
-    if let Some(ref pg) = pin_group {
-        if !state.router.has_backend(pg) {
-            let reply_bytes = br#"{"error":"unknown pinned group"}"#;
-            let dur_ms = (state.router.now() - t_req_start) * 1000.0;
-            let mut entry = build_log_entry(
-                &rid,
-                method.as_str(),
-                &client_ip_str,
-                &ua,
-                ts_start,
-                unix_now_s(),
-                None,
-                None,
-                dur_ms,
-                dur_ms,
-                Some(400),
-                true,
-                false,
-                false,
-                body_bytes.len() as u64,
-                reply_bytes.len() as u64,
-                &path,
-                key_hash.as_deref(),
-                None,
-                None,
-                &inflight_snap,
-                false,
-                Some("unknown pinned group"),
-                None,
-                &mode,
-                n_val,
-                0,
-                "none",
-                None,
-            );
-            if let Some(obj) = entry.as_object_mut() {
-                obj.insert(
-                    "prompt_tail".into(),
-                    tail_str.clone().map(Value::from).unwrap_or(Value::Null),
-                );
-            }
-            finalize_request_record(
-                state.feed.as_ref(),
-                state.stats_store.as_deref(),
-                &rid,
-                entry,
-                &req_meta,
-                None,
-                method == Method::POST,
-            );
-            feed_guard.active = false;
-            return Ok(json_reply(StatusCode::BAD_REQUEST, reply_bytes));
-        }
-    }
-
-    if let Some(ref kh) = key_hash {
-        state.feed.update(&rid, serde_json::json!({"key": kh}));
-    }
-
-    let is_chat = method == Method::POST && path == "/v1/chat/completions";
-    let is_generation = method == Method::POST && GENERATION_PATHS.contains(&path.as_str());
-    let prompt_tokens = if is_generation {
-        body_bytes.len().div_ceil(4)
-    } else {
-        0
-    };
-    let variant = if is_generation {
-        chat_cache_variant(&body_bytes)
-    } else {
-        Default::default()
-    };
-
-    let home = pin_group
-        .clone()
-        .or_else(|| key.as_deref().and_then(|k| state.router.sticky_home(k)));
-    // Judged live on every pick (before admission AND under the held route slot):
-    // re-peeks the current committed branch so concurrent advances cannot authorize stale credit.
-    let uncached_now = || match (is_generation && is_chat, key.as_deref(), messages.as_deref()) {
-        (true, Some(k), Some(msgs)) => match state.router.peek_session(k, msgs, Some(&variant)) {
-            Some(live_sid) => state.router.uncached_for_home(
-                state.cluster.as_ref(),
-                home.as_deref(),
-                k,
-                &live_sid,
-                prompt_tokens,
-            ),
-            None => prompt_tokens,
-        },
-        (true, Some(k), None) => state.router.uncached_for_home(
-            state.cluster.as_ref(),
-            home.as_deref(),
-            k,
-            k,
-            prompt_tokens,
-        ),
-        _ => prompt_tokens,
-    };
-    let uncached_est = uncached_now();
-
-    if method == Method::GET && path == "/v1/models" && pin_group.is_none() {
-        if let Some(ref sc) = state.sidecar {
-            if sc.enabled() {
-                let auth_hdr = parts
-                    .headers
-                    .get(http::header::AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok());
-                if let Some(merged) = sc.merged_models_json(auth_hdr).await {
-                    return Ok(json_value_reply(StatusCode::OK, &merged));
-                }
-            }
-        }
-    }
-
-    let sidecar_model: Option<String> = if method == Method::POST {
-        req_meta.model.as_deref().and_then(|m| {
-            state
-                .sidecar
-                .as_ref()
-                .filter(|sc| sc.is_sidecar_model(m))
-                .map(|_| m.to_string())
-        })
-    } else {
-        None
-    };
-
-    let mut finish_admission_503 = |reason: String, wait_ms: f64, total_held_ms: u64| {
-        let err_body = serde_json::to_vec(
-            &serde_json::json!({"error": "no backend reachable", "reason": reason}),
-        )
-        .unwrap_or_default();
-        let total_ms = (state.router.now() - t_req_start) * 1000.0;
-        let client_gone = reason == "client_gone";
-        state.router.record(
-            None,
-            true,
-            None,
-            Some(wait_ms),
-            body_bytes.len() as u64,
-            err_body.len() as u64,
-            None,
-        );
-        let mut entry = build_log_entry(
-            &rid,
-            method.as_str(),
-            &client_ip_str,
-            &ua,
-            ts_start,
-            unix_now_s(),
-            None,
-            None,
-            wait_ms,
-            total_ms,
-            Some(503),
-            true,
-            false,
-            client_gone,
-            body_bytes.len() as u64,
-            err_body.len() as u64,
-            &path,
-            key_hash.as_deref(),
-            None,
-            None,
-            &inflight_snap,
-            false,
-            Some(&reason),
-            None,
-            &mode,
-            n_val,
-            total_held_ms,
-            "none",
-            None,
-        );
-        if let Some(obj) = entry.as_object_mut() {
-            obj.insert(
-                "prompt_tail".into(),
-                tail_str.clone().map(Value::from).unwrap_or(Value::Null),
-            );
-        }
-        finalize_request_record(
-            state.feed.as_ref(),
-            state.stats_store.as_deref(),
-            &rid,
-            entry,
-            &req_meta,
-            None,
-            method == Method::POST,
-        );
-        feed_guard.active = false;
-        Response::builder()
-            .status(StatusCode::SERVICE_UNAVAILABLE)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .header(http::header::RETRY_AFTER, "1")
-            .header(http::header::CONTENT_LENGTH, err_body.len().to_string())
-            .body(full_body(Bytes::from(err_body)))
-            .expect("valid 503")
-    };
-
-    // Wait for cluster admission if switching is active (Primary DS4.1 only).
-    let mut initial_wait_still_reserved = false;
-    let mut held_ms = if is_generation && sidecar_model.is_none() {
-        state
-            .feed
-            .update(&rid, serde_json::json!({"phase": "queued"}));
-        let t_wait = state.router.now();
-        let (cancel_rx, _cancel_guard) = spawn_client_gone_monitor(peek_stream.as_ref());
-        match state
-            .cluster
-            .wait_admission_for(
-                home.as_deref(),
-                prompt_tokens,
-                uncached_est,
-                None,
-                cancel_rx,
-                Duration::from_secs(120),
-            )
-            .await
-        {
-            Ok(ms) => {
-                initial_wait_still_reserved = ms > 0
-                    && home
-                        .as_deref()
-                        .is_some_and(|h| state.cluster.is_home_reserved(h));
-                ms
-            }
-            Err(reason) => {
-                let dur_ms = (state.router.now() - t_wait) * 1000.0;
-                return Ok(finish_admission_503(reason, dur_ms, dur_ms.max(0.0).round() as u64));
-            }
-        }
-    } else {
-        0
-    };
-
-    if is_generation && sidecar_model.is_none() {
-        if let Some(ref sc) = state.sidecar {
-            if sc.enabled() {
-                let _ = sc
-                    .ensure_primary_available(&state.router, pin_group.as_deref())
-                    .await;
-            }
-        }
-    }
-
-    let mut t0 = state.router.now();
-    let mut skip: HashSet<String> = HashSet::new();
-    let mut sticky_prev: Option<BackendSpec> = None;
-    let mut route_claim = RouteClaimGuard::new(Arc::clone(&state.router), key.clone());
-    let mut first_route = true;
-    let mut last_refusal: Option<(BackendSpec, HeaderMap, Bytes)> = None;
-    let mut can_fetch = is_chat && sidecar_model.is_none();
-    let mut moved_from: Option<String> = None;
-    let mut fetch_note = String::from("none");
-    let mut fetch_ms: Option<f64> = None;
-    let mut gen_guard: Option<GenerationGuard> = if is_generation && sidecar_model.is_none() {
-        Some(state.router.generation_guard())
-    } else {
-        None
-    };
-    let mut key_guard: Option<KeyRequestGuard> = None;
-    let mut recovery_zero_retries: usize = 0;
-    let mut recovery_attempts: usize = 0;
-    let mut reserved_rewaits: usize = 0;
-
-    loop {
-        let mut sidecar_guard: Option<SidecarInflightGuard> = None;
-        let (backend, inflight_guard, prev) = if let Some(ref sc_model) = sidecar_model {
-            let sc = state.sidecar.as_ref().expect("sidecar present");
-            state
-                .feed
-                .update(&rid, serde_json::json!({"phase": "switching"}));
-            match sc
-                .acquire_for_sidecar(
-                    &state.router,
-                    state.cluster.as_ref(),
-                    sc_model,
-                    key.as_deref(),
-                    pin_group.as_deref(),
-                )
-                .await
-            {
-                Ok((spec, sg)) => {
-                    sidecar_guard = Some(sg);
-                    let ig = InflightGuardDisarmer::new(
-                        None,
-                        Arc::clone(&state.router),
-                        spec.name.clone(),
-                    );
-                    (spec, ig, None)
-                }
-                Err(reason) => {
-                    let err_bytes = serde_json::to_vec(
-                        &serde_json::json!({"error": "sidecar unavailable", "reason": reason}),
-                    )
-                    .unwrap_or_default();
-                    let now = state.router.now();
-                    let dur_ms = (now - t0) * 1000.0;
-                    let total_ms = (now - t_req_start) * 1000.0;
-                    state.router.record(
-                        None,
-                        true,
-                        None,
-                        Some(dur_ms),
-                        body_bytes.len() as u64,
-                        err_bytes.len() as u64,
-                        None,
-                    );
-                    let mut entry = build_log_entry(
-                        &rid,
-                        method.as_str(),
-                        &client_ip_str,
-                        &ua,
-                        ts_start,
-                        unix_now_s(),
-                        None,
-                        None,
-                        dur_ms,
-                        total_ms,
-                        Some(503),
-                        true,
-                        false,
-                        false,
-                        body_bytes.len() as u64,
-                        err_bytes.len() as u64,
-                        &path,
-                        key_hash.as_deref(),
-                        None,
-                        None,
-                        &inflight_snap,
-                        false,
-                        Some(&reason),
-                        None,
-                        &mode,
-                        n_val,
-                        held_ms,
-                        "none",
-                        None,
-                    );
-                    if let Some(obj) = entry.as_object_mut() {
-                        obj.insert(
-                            "prompt_tail".into(),
-                            tail_str.clone().map(Value::from).unwrap_or(Value::Null),
-                        );
-                    }
-                    finalize_request_record(
-                        state.feed.as_ref(),
-                        state.stats_store.as_deref(),
-                        &rid,
-                        entry,
-                        &req_meta,
-                        None,
-                        method == Method::POST,
-                    );
-                    feed_guard.active = false;
-                    return Ok(Response::builder()
-                        .status(StatusCode::SERVICE_UNAVAILABLE)
-                        .header(http::header::CONTENT_TYPE, "application/json")
-                        .header(http::header::RETRY_AFTER, "2")
-                        .header(http::header::CONTENT_LENGTH, err_bytes.len().to_string())
-                        .body(full_body(Bytes::from(err_bytes)))
-                        .expect("valid 503"));
-                }
-            }
-        } else {
-        if is_generation
-            && skip.is_empty()
-            && !initial_wait_still_reserved
-            && reserved_rewaits < 1
-            && home
-                .as_deref()
-                .is_some_and(|h| state.cluster.is_home_reserved(h))
-        {
-            reserved_rewaits += 1;
-            gen_guard = None;
-            let t_rewait = state.router.now();
-            let (cancel_rx, _cancel_guard) = spawn_client_gone_monitor(peek_stream.as_ref());
-            match state
-                .cluster
-                .wait_admission_for(
-                    home.as_deref(),
-                    prompt_tokens,
-                    uncached_now(),
-                    None,
-                    cancel_rx,
-                    Duration::from_secs(120),
-                )
-                .await
-            {
-                Ok(ms) => {
-                    held_ms = held_ms.saturating_add(ms);
-                    t0 = state.router.now();
-                    continue;
-                }
-                Err(reason) => {
-                    let wait_ms = (state.router.now() - t_rewait) * 1000.0;
-                    held_ms = held_ms.saturating_add(wait_ms.max(0.0).round() as u64);
-                    return Ok(finish_admission_503(reason, wait_ms, held_ms));
-                }
-            }
-        }
-        if key_guard.is_none() {
-            if let Some(ref k) = key {
-                state.cluster.begin_key_request(k, is_chat);
-                key_guard = Some(KeyRequestGuard {
-                    cluster: Arc::clone(&state.cluster),
-                    key: k.clone(),
-                });
-            }
-        }
-        if is_generation && gen_guard.is_none() {
-            gen_guard = Some(state.router.generation_guard());
-        }
-        let strict_live = last_refusal.is_some();
-        // Cap and credit are read together, before the pick, under the slot, and again once
-        // the branch SID is claimed so a concurrent ancestor claim cannot authorize stale credit.
-        let barred = || {
-            let mut out = if is_generation {
-                let uncached_live = uncached_now();
-                state
-                    .cluster
-                    .barred_backends(home.as_deref(), prompt_tokens, uncached_live, None)
-            } else {
-                Vec::new()
-            };
-            if let Some(ref sc) = state.sidecar {
-                if sc.enabled() {
-                    for name in sc.barred_for_primary() {
-                        if !out.contains(&name) {
-                            out.push(name);
-                        }
-                    }
-                }
-            }
-            out
-        };
-        let (chosen, prev, next_claim, before_gen) = state.router.pick_route_for_request(
-            key.as_deref(),
-            &skip,
-            strict_live,
-            pin_group.as_deref(),
-            state.cluster.as_ref(),
-            &barred,
-            is_chat,
-        );
-        route_claim.chain(next_claim, before_gen);
-        if first_route {
-            sticky_prev = prev.clone();
-            first_route = false;
-        }
-        if moved_from.is_none() {
-            if let (Some(ref sp), Some(ref ch)) = (&sticky_prev, &chosen) {
-                if sp.name != ch.name {
-                    moved_from = Some(sp.name.clone());
-                }
-            }
-        }
-
-        let Some(backend) = chosen else {
-            if let Some((rb, rhdrs, rbody)) = last_refusal {
-                route_claim.revert_now();
-                state.router.proxied(&rb.name);
-                state.router.status(&rb.name, 400);
-                let now = state.router.now();
-                let ttfb_ms = (now - t0) * 1000.0;
-                let dur_ms = ttfb_ms;
-                let total_ms = (now - t_req_start) * 1000.0;
-                state.router.record(
-                    Some(&rb.name),
-                    true,
-                    Some(ttfb_ms),
-                    Some(dur_ms),
-                    body_bytes.len() as u64,
-                    rbody.len() as u64,
-                    None,
-                );
-                let mut utail = UsageTail::new(false);
-                utail.feed(&rbody);
-                let usage = utail.usage();
-                let mut entry = build_log_entry(
-                    &rid,
-                    method.as_str(),
-                    &client_ip_str,
-                    &ua,
-                    ts_start,
-                    unix_now_s(),
-                    Some(ttfb_ms),
-                    None,
-                    dur_ms,
-                    total_ms,
-                    Some(400),
-                    true,
-                    false,
-                    false,
-                    body_bytes.len() as u64,
-                    rbody.len() as u64,
-                    &path,
-                    key_hash.as_deref(),
-                    Some(&rb.name),
-                    None,
-                    &inflight_snap,
-                    true,
-                    None,
-                    usage.as_ref(),
-                    &mode,
-                    n_val,
-                    held_ms,
-                    &fetch_note,
-                    fetch_ms,
-                );
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert(
-                        "prompt_tail".into(),
-                        tail_str.clone().map(Value::from).unwrap_or(Value::Null),
-                    );
-                }
-                finalize_request_record(
-                    state.feed.as_ref(),
-                    state.stats_store.as_deref(),
-                    &rid,
-                    entry,
-                    &req_meta,
-                    usage.as_ref(),
-                    method == Method::POST,
-                );
-                feed_guard.active = false;
-                return Ok(build_buffered_response(
-                    StatusCode::BAD_REQUEST,
-                    &rhdrs,
-                    &rb.name,
-                    rbody,
-                    false,
-                ));
-            }
-
-            let mut failure_reason: Option<String> = None;
-            let mut client_gone = false;
-            if is_generation
-                && pin_group.is_none()
-                && skip.is_empty()
-                && state.cluster.should_hold_recovery()
-            {
-                key_guard = None;
-                gen_guard = None;
-                let (cancel_rx, _cancel_guard) = spawn_client_gone_monitor(peek_stream.as_ref());
-                match state.cluster.wait_recovery(cancel_rx).await {
-                    Ok(ms) => {
-                        held_ms = held_ms.saturating_add(ms);
-                        recovery_attempts += 1;
-                        if ms == 0 {
-                            recovery_zero_retries += 1;
-                        } else {
-                            recovery_zero_retries = 0;
-                        }
-                        if recovery_zero_retries <= 2 && recovery_attempts <= 3 {
-                            t0 = state.router.now();
-                            continue;
-                        }
-                    }
-                    Err(reason) if reason == "no_recovery" => {}
-                    Err(reason) => {
-                        client_gone = reason == "client_gone";
-                        failure_reason = Some(reason);
-                    }
-                }
-            }
-
-            let err_bytes = match failure_reason {
-                Some(ref r) => serde_json::to_vec(
-                    &serde_json::json!({"error": "no backend reachable", "reason": r}),
-                )
-                .unwrap_or_else(|_| br#"{"error":"no backend reachable"}"#.to_vec()),
-                None => br#"{"error":"no backend reachable"}"#.to_vec(),
-            };
-            let now = state.router.now();
-            let dur_ms = (now - t0) * 1000.0;
-            let total_ms = (now - t_req_start) * 1000.0;
-            state.router.record(
-                None,
-                true,
-                None,
-                Some(dur_ms),
-                body_bytes.len() as u64,
-                err_bytes.len() as u64,
-                None,
-            );
-            let mut entry = build_log_entry(
-                &rid,
-                method.as_str(),
-                &client_ip_str,
-                &ua,
-                ts_start,
-                unix_now_s(),
-                None,
-                None,
-                dur_ms,
-                total_ms,
-                Some(503),
-                true,
-                false,
-                client_gone,
-                body_bytes.len() as u64,
-                err_bytes.len() as u64,
-                &path,
-                key_hash.as_deref(),
-                None,
-                moved_from.as_deref(),
-                &inflight_snap,
-                false,
-                failure_reason.as_deref(),
-                None,
-                &mode,
-                n_val,
-                held_ms,
-                &fetch_note,
-                fetch_ms,
-            );
-            if let Some(obj) = entry.as_object_mut() {
-                obj.insert(
-                    "prompt_tail".into(),
-                    tail_str.clone().map(Value::from).unwrap_or(Value::Null),
-                );
-            }
-            finalize_request_record(
-                state.feed.as_ref(),
-                state.stats_store.as_deref(),
-                &rid,
-                entry,
-                &req_meta,
-                None,
-                method == Method::POST,
-            );
-            feed_guard.active = false;
-
-            let mut rb = Response::builder()
-                .status(StatusCode::SERVICE_UNAVAILABLE)
-                .header(http::header::CONTENT_TYPE, "application/json")
-                .header(http::header::CONTENT_LENGTH, err_bytes.len().to_string());
-            if is_generation {
-                rb = rb.header(http::header::RETRY_AFTER, "1");
-            }
-            return Ok(rb
-                .body(full_body(Bytes::from(err_bytes)))
-                .expect("valid 503"));
-        };
-
-        // RAII inflight guard for the slot already acquired by pick_route_with_cluster!
-        let inflight_guard = InflightGuardDisarmer::new(
-            Some(state.router.wrap_acquired_inflight(&backend.name)),
-            Arc::clone(&state.router),
-            backend.name.clone(),
-        );
-        (backend, inflight_guard, prev)
-        };
-        // After admission and route pick, resolve/allocate the branch ID and hold an RAII
-        // in-flight branch guard that releases automatically on retry, refusal, error, or EOF.
-        let (session_id, mut branch_guard): (Option<String>, Option<crate::router::InflightBranchGuard>) = if sidecar_model.is_some() {
-            (key.clone(), None)
-        } else {
-        match (
-            is_chat,
-            key.as_deref(),
-            messages.as_deref(),
-        ) {
-            (true, Some(k), Some(msgs)) => {
-                let (sid, g) =
-                    state
-                        .router
-                        .claim_branch_for_backend(k, msgs, Some(&variant), &backend.name);
-                (Some(sid), Some(g))
-            }
-            (true, Some(k), None) => {
-                let g = state.router.acquire_inflight_branch(k, k, &backend.name);
-                (Some(k.to_string()), Some(g))
-            }
-            (_, Some(k), _) => (Some(k.to_string()), None),
-            _ => (None, None),
-        }
-        };
-        // Re-check prompt cap against the actual claimed SID under both the held route slot and
-        // branch guard so a concurrent branch claiming the ancestor cannot authorize stale credit.
-        if is_generation && is_chat && sidecar_model.is_none() {
-            if let (Some(k), Some(sid)) = (key.as_deref(), session_id.as_deref()) {
-                let uncached_claimed = state.router.uncached_for_home(
-                    state.cluster.as_ref(),
-                    home.as_deref(),
-                    k,
-                    sid,
-                    prompt_tokens,
-                );
-                if state
-                    .cluster
-                    .barred_backends(home.as_deref(), prompt_tokens, uncached_claimed, None)
-                    .contains(&backend.name)
-                {
-                    drop(branch_guard);
-                    drop(inflight_guard);
-                    route_claim.revert_now();
-                    skip.insert(backend.name.clone());
-                    continue;
-                }
-            }
-        }
-
-        // Peer KV-cache fetch when moving sticky key off a previous backend.
-        if can_fetch {
-            if let (Some(k), Some(ref src)) = (key.as_deref(), &prev) {
-                if src.name != backend.name && state.cluster.fetch_enabled() {
-                    let sid = state.router.fetch_sid_for_messages(
-                        k,
-                        session_id.as_deref(),
-                        messages.as_deref(),
-                        Some(&variant),
-                        Some(&src.name),
-                    );
-                    let credit = state.router.prompt_credit(k, &sid, &src.box_name);
-                    let auth_hdrs = build_fetch_auth_headers(
-                        &parts.headers,
-                        &rid,
-                        client_ip,
-                        state.router.api_key(),
-                    );
-                    let (mut fetch_cancel_rx, _fetch_monitor_guard) =
-                        spawn_client_gone_monitor(peek_stream.as_ref());
-                    let fetch_res = tokio::select! {
-                        biased;
-                        res = state.cluster.peer_fetch(k, &sid, src, &backend, &auth_hdrs) => Some(res),
-                        _ = async {
-                            if let Some(rx) = fetch_cancel_rx.as_mut() {
-                                let _ = rx.await;
-                            } else {
-                                std::future::pending::<()>().await;
-                            }
-                        }, if fetch_cancel_rx.is_some() => None,
-                    };
-                    drop(_fetch_monitor_guard);
-                    let Some(maybe_res) = fetch_res else {
-                        let now = state.router.now();
-                        let dur_ms = (now - t0) * 1000.0;
-                        let total_ms = (now - t_req_start) * 1000.0;
-                        state.router.record(
-                            Some(&backend.name),
-                            true,
-                            None,
-                            Some(dur_ms),
-                            body_bytes.len() as u64,
-                            0,
-                            None,
-                        );
-                        let mut entry = build_log_entry(
-                            &rid,
-                            method.as_str(),
-                            &client_ip_str,
-                            &ua,
-                            ts_start,
-                            unix_now_s(),
-                            None,
-                            None,
-                            dur_ms,
-                            total_ms,
-                            None,
-                            true,
-                            false,
-                            true,
-                            body_bytes.len() as u64,
-                            0,
-                            &path,
-                            key_hash.as_deref(),
-                            Some(&backend.name),
-                            moved_from.as_deref(),
-                            &inflight_snap,
-                            false,
-                            Some("client_gone"),
-                            None,
-                            &mode,
-                            n_val,
-                            held_ms,
-                            "cancelled",
-                            None,
-                        );
-                        if let Some(obj) = entry.as_object_mut() {
-                            obj.insert(
-                                "prompt_tail".into(),
-                                tail_str.clone().map(Value::from).unwrap_or(Value::Null),
-                            );
-                        }
-                        finalize_request_record(
-                            state.feed.as_ref(),
-                            state.stats_store.as_deref(),
-                            &rid,
-                            entry,
-                            &req_meta,
-                            None,
-                            method == Method::POST,
-                        );
-                        feed_guard.active = false;
-                        drop(inflight_guard);
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::BrokenPipe,
-                            "client disconnected during peer fetch",
-                        ));
-                    };
-                    if let Some(res) = maybe_res {
-                        fetch_ms = Some(res.total_ms);
-                        if res.ok {
-                            fetch_note = "imported".to_string();
-                            if let Some(cr) = credit {
-                                state.router.remember_imported_prompt(
-                                    k,
-                                    &sid,
-                                    &src.box_name,
-                                    &backend.box_name,
-                                    cr,
-                                );
-                            }
-                        } else if res.outcome.starts_with("skipped:") {
-                            fetch_note = res.outcome.clone();
-                        } else {
-                            fetch_note = format!("failed:{}", res.stage.as_deref().unwrap_or("fetch"));
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(ref src) = prev {
-            if src.name != backend.name {
-                let (live_mode, live_n) = state.cluster.layout_mode_n();
-                let snap = state.router.route_debug_snapshot(state.cluster.as_ref());
-                crate::util::emit_structured_log(&serde_json::json!({
-                    "ts": unix_now_s(),
-                    "event": "route_move",
-                    "rid": rid,
-                    "key": key_hash,
-                    "src": src.name,
-                    "dst": backend.name,
-                    "fetch": fetch_note,
-                    "fetch_ms": fetch_ms,
-                    "held_ms": held_ms,
-                    "mode": live_mode,
-                    "N": live_n,
-                    "src_admits": state.cluster.admits(&src.name),
-                    "src_reserved": state.cluster.is_home_reserved(&src.name),
-                    "snapshot": snap,
-                }));
-            }
-        }
-        can_fetch = false;
-
-        // Connect to backend with CONNECT_S timeout.
-        if backend.scheme != "http" {
-            state
-                .router
-                .failed(&backend.name, format!("unsupported scheme: {}", backend.scheme));
-            skip.insert(backend.name.clone());
-            drop(inflight_guard);
-            continue;
-        }
-
-        let addr = backend.addr();
-        let connect_res = tokio::time::timeout(
-            Duration::from_secs_f64(CONNECT_S),
-            TcpStream::connect(&addr),
-        )
-        .await;
-        let connected = match connect_res {
-            Ok(dialed) => dialed.map_err(|e| format!("connect: {e}")),
-            Err(_) => Err(format!("connect: timed out after {CONNECT_S}s")),
-        };
-        let stream = match connected {
-            Ok(s) => {
-                let _ = s.set_nodelay(true);
-                s
-            }
-            Err(error) => {
-                if sidecar_model.is_some() {
-                    drop(sidecar_guard);
-                    drop(inflight_guard);
-                    let err_bytes = serde_json::to_vec(
-                        &serde_json::json!({"error": format!("sidecar {} connect failed: {error}", backend.name)}),
-                    )
-                    .unwrap_or_default();
-                    return Ok(json_reply(StatusCode::BAD_GATEWAY, &err_bytes));
-                }
-                state.router.failed(&backend.name, error);
-                skip.insert(backend.name.clone());
-                drop(inflight_guard);
-                continue;
-            }
-        };
-
-        let handshake = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await;
-        let (mut sender, conn) = match handshake {
-            Ok(parts) => parts,
-            Err(e) => {
-                if sidecar_model.is_some() {
-                    drop(sidecar_guard);
-                    drop(inflight_guard);
-                    let err_bytes = serde_json::to_vec(
-                        &serde_json::json!({"error": format!("sidecar {} handshake failed: {}", backend.name, crate::util::error_chain(&e))}),
-                    )
-                    .unwrap_or_default();
-                    return Ok(json_reply(StatusCode::BAD_GATEWAY, &err_bytes));
-                }
-                state
-                    .router
-                    .failed(&backend.name, format!("http handshake: {}", crate::util::error_chain(&e)));
-                skip.insert(backend.name.clone());
-                drop(inflight_guard);
-                continue;
-            }
-        };
-        struct ConnAbortGuard {
-            handle: Option<tokio::task::JoinHandle<()>>,
-        }
-        impl ConnAbortGuard {
-            fn take(mut self) -> Option<tokio::task::JoinHandle<()>> {
-                self.handle.take()
-            }
-        }
-        impl Drop for ConnAbortGuard {
-            fn drop(&mut self) {
-                if let Some(h) = self.handle.take() {
-                    h.abort();
-                }
-            }
-        }
-        let upstream_conn_guard = ConnAbortGuard {
-            handle: Some(tokio::spawn(async move {
-                let _ = conn.await;
-            })),
-        };
-
-        // Build outgoing request headers (stripping static + RFC 9110 dynamic Connection hop headers).
-        let path_and_query = parts
-            .uri
-            .path_and_query()
-            .map(|pq| pq.as_str())
-            .unwrap_or(path.as_str());
-        let conn_hops = connection_hop_headers(&parts.headers);
-        let mut req_builder = Request::builder()
-            .method(method.clone())
-            .uri(path_and_query)
-            .header(http::header::HOST, &addr);
-
-        let mut has_auth = false;
-        for (hk, hv) in &parts.headers {
-            let lower = hk.as_str().to_ascii_lowercase();
-            if is_hop_header(&lower) || conn_hops.contains(&lower) || lower == "x-ds41-request-id" {
-                continue;
-            }
-            if lower == "authorization" || lower == "x-api-key" {
-                has_auth = true;
-            }
-            req_builder = req_builder.header(hk, hv);
-        }
-
-        if !has_auth && is_loopback_ip(client_ip) {
-            if let Some(api_key) = state.router.api_key() {
-                if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {api_key}")) {
-                    req_builder = req_builder.header(http::header::AUTHORIZATION, hv);
-                }
-            }
-        }
-
-        if let (Some(k), true) = (key.as_deref(), is_chat) {
-            let sid = session_id.as_deref().unwrap_or(k);
-            if let Ok(hv) = HeaderValue::from_str(sid) {
-                req_builder = req_builder.header(SESSION_KEY_HEADER, hv);
-            }
-        }
-
-        if let Ok(hv) = HeaderValue::from_str(&rid) {
-            req_builder = req_builder.header(REQUEST_ID_HEADER, hv);
-        }
-        state
-            .feed
-            .update(&rid, serde_json::json!({"group": backend.name, "phase": "prefilling"}));
-
-        if !body_bytes.is_empty() {
-            req_builder = req_builder.header(http::header::CONTENT_LENGTH, body_bytes.len().to_string());
-        } else if method == Method::POST {
-            req_builder = req_builder.header(http::header::CONTENT_LENGTH, "0");
-        }
-
-        let out_req = match req_builder.body(Full::new(body_bytes.clone())) {
-            Ok(r) => r,
-            Err(_) => {
-                drop(inflight_guard);
-                return Ok(json_reply_close(
-                    StatusCode::BAD_REQUEST,
-                    br#"{"error":"invalid request"}"#,
-                ));
-            }
-        };
-
-        // Upstream request sent; durable checkpoint + demand commit happens in on_finish on 2xx.
-
-        // Wait for upstream response headers with read_timeout, cancelling immediately if client disconnects.
-        // Guard records `client_gone: true` both if `peek_client_gone` fires first AND if Hyper drops
-        // this request future directly on client TCP EOF.
-        struct PrefillCancelGuard<F: FnOnce()> {
-            on_cancel: Option<F>,
-        }
-        impl<F: FnOnce()> PrefillCancelGuard<F> {
-            fn disarm(&mut self) {
-                self.on_cancel = None;
-            }
-        }
-        impl<F: FnOnce()> Drop for PrefillCancelGuard<F> {
-            fn drop(&mut self) {
-                if let Some(f) = self.on_cancel.take() {
-                    f();
-                }
-            }
-        }
-
-        let record_prefill_client_gone = {
-            let router_c = Arc::clone(&state.router);
-            let feed_c = Arc::clone(&state.feed);
-            let stats_store_c = state.stats_store.clone();
-            let req_meta_c = req_meta.clone();
-            let rid_c = rid.clone();
-            let method_str = method.as_str().to_string();
-            let client_ip_c = client_ip_str.clone();
-            let ua_c = ua.clone();
-            let path_c = path.clone();
-            let key_hash_c = key_hash.clone();
-            let backend_name = backend.name.clone();
-            let moved_from_c = moved_from.clone();
-            let inflight_snap_c = inflight_snap.clone();
-            let mode_c = mode.clone();
-            let fetch_note_c = fetch_note.clone();
-            let tail_str_c = tail_str.clone();
-            let bytes_in_len = body_bytes.len() as u64;
-            let is_post = method == Method::POST;
-            move || {
-                let now = router_c.now();
-                let dur_ms = (now - t0) * 1000.0;
-                let total_ms = (now - t_req_start) * 1000.0;
-                router_c.record(
-                    Some(&backend_name),
-                    true,
-                    None,
-                    Some(dur_ms),
-                    bytes_in_len,
-                    0,
-                    None,
-                );
-                let mut entry = build_log_entry(
-                    &rid_c,
-                    &method_str,
-                    &client_ip_c,
-                    &ua_c,
-                    ts_start,
-                    unix_now_s(),
-                    None,
-                    None,
-                    dur_ms,
-                    total_ms,
-                    None,
-                    true,
-                    false,
-                    true,
-                    bytes_in_len,
-                    0,
-                    &path_c,
-                    key_hash_c.as_deref(),
-                    Some(&backend_name),
-                    moved_from_c.as_deref(),
-                    &inflight_snap_c,
-                    false,
-                    Some("client_gone"),
-                    None,
-                    &mode_c,
-                    n_val,
-                    held_ms,
-                    &fetch_note_c,
-                    fetch_ms,
-                );
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert(
-                        "prompt_tail".into(),
-                        tail_str_c.map(Value::from).unwrap_or(Value::Null),
-                    );
-                }
-                finalize_request_record(
-                    feed_c.as_ref(),
-                    stats_store_c.as_deref(),
-                    &rid_c,
-                    entry,
-                    &req_meta_c,
-                    None,
-                    is_post,
-                );
-            }
-        };
-        // Attach serving nodes for power attribution ONLY after branch-cap, connect, and HTTP
-        // handshake have succeeded; RAII guard detaches automatically if this attempt retries.
-        struct StatsNodesGuard {
-            store: Option<Arc<StatsStore>>,
-            rid: String,
-            armed: bool,
-        }
-        impl StatsNodesGuard {
-            fn disarm(&mut self) {
-                self.armed = false;
-            }
-        }
-        impl Drop for StatsNodesGuard {
-            fn drop(&mut self) {
-                if self.armed {
-                    if let Some(ref st) = self.store {
-                        st.discard_request_attempt(&self.rid, unix_now_s());
-                    }
-                }
-            }
-        }
-        let mut stats_nodes_guard = StatsNodesGuard {
-            store: state.stats_store.clone(),
-            rid: rid.clone(),
-            armed: false,
-        };
-        if let Some(ref st) = state.stats_store {
-            let mut nodes = state.cluster.serving_nodes(&backend.name);
-            if nodes.is_empty() && !backend.box_name.is_empty() {
-                nodes.push(backend.box_name.clone());
-            }
-            st.attach_request_nodes(&rid, nodes, unix_now_s());
-            stats_nodes_guard.armed = true;
-        }
-
-        let mut prefill_cancel_guard = PrefillCancelGuard {
-            on_cancel: Some(record_prefill_client_gone),
-        };
-
-        let (mut prefill_cancel_rx, _prefill_monitor_guard) =
-            spawn_client_gone_monitor(peek_stream.as_ref());
-        let resp_res = tokio::select! {
-            biased;
-            res = tokio::time::timeout(state.read_timeout, sender.send_request(out_req)) => Some(res),
-            _ = async {
-                if let Some(rx) = prefill_cancel_rx.as_mut() {
-                    let _ = rx.await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            }, if prefill_cancel_rx.is_some() => None,
-        };
-        let Some(resp_res) = resp_res else {
-            // Client disconnected while waiting for upstream headers (e.g. during slow prefill).
-            drop(sender);
-            feed_guard.active = false;
-            drop(prefill_cancel_guard);
-            drop(inflight_guard);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "client disconnected before upstream headers",
-            ));
-        };
-        prefill_cancel_guard.disarm();
-        drop(_prefill_monitor_guard);
-        let upstream_resp = match resp_res {
-            Ok(Ok(r)) => r,
-            Err(_) => {
-                // Read timeout -> 504
-                let err_bytes = serde_json::to_vec(
-                    &serde_json::json!({"error": format!("group {}: read timeout", backend.name)}),
-                )
-                .unwrap_or_default();
-                state.router.status(&backend.name, 504);
-                let now = state.router.now();
-                let dur_ms = (now - t0) * 1000.0;
-                let total_ms = (now - t_req_start) * 1000.0;
-                state.router.record(
-                    Some(&backend.name),
-                    true,
-                    None,
-                    Some(dur_ms),
-                    body_bytes.len() as u64,
-                    err_bytes.len() as u64,
-                    None,
-                );
-                let mut entry = build_log_entry(
-                    &rid,
-                    method.as_str(),
-                    &client_ip_str,
-                    &ua,
-                    ts_start,
-                    unix_now_s(),
-                    None,
-                    None,
-                    dur_ms,
-                    total_ms,
-                    Some(504),
-                    true,
-                    false,
-                    false,
-                    body_bytes.len() as u64,
-                    err_bytes.len() as u64,
-                    &path,
-                    key_hash.as_deref(),
-                    Some(&backend.name),
-                    moved_from.as_deref(),
-                    &inflight_snap,
-                    false,
-                    None,
-                    None,
-                    &mode,
-                    n_val,
-                    held_ms,
-                    &fetch_note,
-                    fetch_ms,
-                );
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert(
-                        "prompt_tail".into(),
-                        tail_str.clone().map(Value::from).unwrap_or(Value::Null),
-                    );
-                }
-                finalize_request_record(
-                    state.feed.as_ref(),
-                    state.stats_store.as_deref(),
-                    &rid,
-                    entry,
-                    &req_meta,
-                    None,
-                    method == Method::POST,
-                );
-                feed_guard.active = false;
-                drop(inflight_guard);
-                return Ok(json_reply(StatusCode::GATEWAY_TIMEOUT, &err_bytes));
-            }
-            Ok(Err(e)) => {
-                // Upstream IO/HTTP error after request sent -> 502 (never replay!)
-                let err_bytes = serde_json::to_vec(
-                    &serde_json::json!({"error": format!("group {}: {e}", backend.name)}),
-                )
-                .unwrap_or_default();
-                state.router.status(&backend.name, 502);
-                let now = state.router.now();
-                let dur_ms = (now - t0) * 1000.0;
-                let total_ms = (now - t_req_start) * 1000.0;
-                state.router.record(
-                    Some(&backend.name),
-                    true,
-                    None,
-                    Some(dur_ms),
-                    body_bytes.len() as u64,
-                    err_bytes.len() as u64,
-                    None,
-                );
-                let mut entry = build_log_entry(
-                    &rid,
-                    method.as_str(),
-                    &client_ip_str,
-                    &ua,
-                    ts_start,
-                    unix_now_s(),
-                    None,
-                    None,
-                    dur_ms,
-                    total_ms,
-                    Some(502),
-                    true,
-                    false,
-                    false,
-                    body_bytes.len() as u64,
-                    err_bytes.len() as u64,
-                    &path,
-                    key_hash.as_deref(),
-                    Some(&backend.name),
-                    moved_from.as_deref(),
-                    &inflight_snap,
-                    false,
-                    None,
-                    None,
-                    &mode,
-                    n_val,
-                    held_ms,
-                    &fetch_note,
-                    fetch_ms,
-                );
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert(
-                        "prompt_tail".into(),
-                        tail_str.clone().map(Value::from).unwrap_or(Value::Null),
-                    );
-                }
-                finalize_request_record(
-                    state.feed.as_ref(),
-                    state.stats_store.as_deref(),
-                    &rid,
-                    entry,
-                    &req_meta,
-                    None,
-                    method == Method::POST,
-                );
-                feed_guard.active = false;
-                drop(inflight_guard);
-                return Ok(json_reply(StatusCode::BAD_GATEWAY, &err_bytes));
-            }
-        };
-
-        let status = upstream_resp.status();
-        let (up_parts, up_body) = upstream_resp.into_parts();
-
-        // Special handling for 400 (non-HEAD): buffer completely to check memory refusal vs truncated 400.
-        if status == StatusCode::BAD_REQUEST && method != Method::HEAD {
-            match read_buffered_400(up_parts.headers, up_body, state.read_timeout).await {
-                Buffered400::Truncated => {
-                    state.router.proxied(&backend.name);
-                    state.router.status(&backend.name, 400);
-                    state.router.cut(&backend.name);
-                    let now = state.router.now();
-                    let dur_ms = (now - t0) * 1000.0;
-                    let total_ms = (now - t_req_start) * 1000.0;
-                    state.router.record(
-                        Some(&backend.name),
-                        true,
-                        None,
-                        Some(dur_ms),
-                        body_bytes.len() as u64,
-                        0,
-                        None,
-                    );
-                    let mut entry = build_log_entry(
-                        &rid,
-                        method.as_str(),
-                        &client_ip_str,
-                        &ua,
-                        ts_start,
-                        unix_now_s(),
-                        None,
-                        None,
-                        dur_ms,
-                        total_ms,
-                        None,
-                        true,
-                        true,
-                        false,
-                        body_bytes.len() as u64,
-                        0,
-                        &path,
-                        key_hash.as_deref(),
-                        Some(&backend.name),
-                        moved_from.as_deref(),
-                        &inflight_snap,
-                        false,
-                        None,
-                        None,
-                        &mode,
-                        n_val,
-                        held_ms,
-                        &fetch_note,
-                        fetch_ms,
-                    );
-                    if let Some(obj) = entry.as_object_mut() {
-                        obj.insert(
-                            "prompt_tail".into(),
-                            tail_str.clone().map(Value::from).unwrap_or(Value::Null),
-                        );
-                    }
-                    finalize_request_record(
-                        state.feed.as_ref(),
-                        state.stats_store.as_deref(),
-                        &rid,
-                        entry,
-                        &req_meta,
-                        None,
-                        method == Method::POST,
-                    );
-                    feed_guard.active = false;
-                    drop(inflight_guard);
-                    // Return Err BEFORE headers commit so hyper aborts the TCP socket immediately.
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "upstream 400 body truncated before headers committed",
-                    ));
-                }
-                Buffered400::Complete { headers, body } => {
-                    if is_memory_refusal(&body, false) {
-                        state.router.refused(&backend.name);
-                        last_refusal = Some((backend.clone(), headers, body));
-                        skip.insert(backend.name.clone());
-                        drop(inflight_guard);
-                        continue;
-                    }
-                    state.router.proxied(&backend.name);
-                    state.router.status(&backend.name, 400);
-                    let now = state.router.now();
-                    let ttfb_ms = (now - t0) * 1000.0;
-                    let dur_ms = ttfb_ms;
-                    let total_ms = (now - t_req_start) * 1000.0;
-                    state.router.record(
-                        Some(&backend.name),
-                        true,
-                        Some(ttfb_ms),
-                        Some(dur_ms),
-                        body_bytes.len() as u64,
-                        body.len() as u64,
-                        None,
-                    );
-                    let mut utail = UsageTail::new(false);
-                    utail.feed(&body);
-                    let usage = utail.usage();
-                    let mut entry = build_log_entry(
-                        &rid,
-                        method.as_str(),
-                        &client_ip_str,
-                        &ua,
-                        ts_start,
-                        unix_now_s(),
-                        Some(ttfb_ms),
-                        None,
-                        dur_ms,
-                        total_ms,
-                        Some(400),
-                        true,
-                        false,
-                        false,
-                        body_bytes.len() as u64,
-                        body.len() as u64,
-                        &path,
-                        key_hash.as_deref(),
-                        Some(&backend.name),
-                        moved_from.as_deref(),
-                        &inflight_snap,
-                        false,
-                        None,
-                        usage.as_ref(),
-                        &mode,
-                        n_val,
-                        held_ms,
-                        &fetch_note,
-                        fetch_ms,
-                    );
-                    if let Some(obj) = entry.as_object_mut() {
-                        obj.insert(
-                            "prompt_tail".into(),
-                            tail_str.clone().map(Value::from).unwrap_or(Value::Null),
-                        );
-                    }
-                    finalize_request_record(
-                        state.feed.as_ref(),
-                        state.stats_store.as_deref(),
-                        &rid,
-                        entry,
-                        &req_meta,
-                        usage.as_ref(),
-                        method == Method::POST,
-                    );
-                    feed_guard.active = false;
-                    drop(inflight_guard);
-                    return Ok(build_buffered_response(
-                        StatusCode::BAD_REQUEST,
-                        &headers,
-                        &backend.name,
-                        body,
-                        false,
-                    ));
-                }
-            }
-        }
-
-        // All other status codes: stream through RelayBody!
-        state.router.proxied(&backend.name);
-        state.router.status(&backend.name, status.as_u16());
-
-        let router_c = Arc::clone(&state.router);
-        let cluster_c = Arc::clone(&state.cluster);
-        let feed_c = Arc::clone(&state.feed);
-        let stats_store_c = state.stats_store.clone();
-        let mut req_meta_c = req_meta.clone();
-        let backend_c = backend.clone();
-        let key_c = key.clone();
-        let key_hash_c = key_hash.clone();
-        let sid_c = session_id.clone();
-        let messages_c = messages.clone();
-        let variant_c = variant.clone();
-        let rid_c = rid.clone();
-        let method_str = method.as_str().to_string();
-        let path_c = path.clone();
-        let client_ip_c = client_ip_str.clone();
-        let ua_c = ua.clone();
-        let tail_str_c = tail_str.clone();
-        let moved_from_c = moved_from.clone();
-        let fetch_note_c = fetch_note.clone();
-        let bytes_in_len = body_bytes.len() as u64;
-        let is_post = method == Method::POST;
-        let status_u16 = status.as_u16();
-        // Transfer ownership of feed_guard, branch_guard, route_claim, inflight_guard, gen_guard, and key_guard into the streaming finalizer!
-        feed_guard.active = false;
-        stats_nodes_guard.disarm();
-        let held_branch = branch_guard.take();
-        let mut held_route_claim = route_claim;
-        let held_inflight = inflight_guard.take();
-        let held_gen = gen_guard.take();
-        let held_key = key_guard.take();
-        let mut held_sidecar = sidecar_guard.take();
-
-        let on_finish = Box::new(move |outcome: RelayOutcome| {
-            let usage = outcome.tail.usage();
-            let stream_refused =
-                (200..300).contains(&status_u16) && outcome.tail.is_stream && outcome.tail.has_refusal();
-            if let Some(ref mut sg) = held_sidecar {
-                if (200..300).contains(&status_u16) && !outcome.was_cut && !stream_refused {
-                    sg.mark_succeeded();
-                }
-            } else if stream_refused {
-                router_c.refused(&backend_c.name);
-                let drained = router_c.collect_drained_from(cluster_c.as_ref());
-                if router_c
-                    .rehome_after_refusal(key_c.as_deref(), &backend_c.name, &drained)
-                    .is_some()
-                {
-                    held_route_claim.disarm();
-                }
-            } else {
-                let mut committed_sid = sid_c.clone();
-                if (200..300).contains(&status_u16) && !outcome.was_cut {
-                    if let Some(ref k) = key_c {
-                        router_c.clear_refusals(Some(k));
-                        if is_chat {
-                            if let Some(ref msgs) = messages_c {
-                                let cand = sid_c.as_deref().unwrap_or(k.as_str());
-                                let canonical = router_c.commit_session_branch(
-                                    k,
-                                    cand,
-                                    msgs,
-                                    Some(&variant_c),
-                                    &backend_c.name,
-                                );
-                                committed_sid = Some(canonical);
-                            } else if let Some(ref sid) = sid_c {
-                                router_c.commit_non_msg_chat_tag(k, sid, &backend_c.name);
-                            }
-                            if let Some(ref sid) = committed_sid {
-                                router_c.remember_prompt(k, sid, &backend_c.box_name, prompt_tokens);
-                            }
-                        } else {
-                            router_c.confirm_route_claim(Some(k), &backend_c.name);
-                        }
-                    }
-                    held_route_claim.disarm();
-                }
-                if let Some(ref k) = key_c {
-                    router_c.record_key_usage(k, &backend_c.name, usage.as_ref());
-                }
-            }
-
-            let is_err = status_u16 >= 400 || outcome.was_cut || stream_refused;
-            router_c.record(
-                Some(&backend_c.name),
-                is_err,
-                outcome.ttfb_ms,
-                Some(outcome.duration_ms),
-                bytes_in_len,
-                outcome.bytes_out,
-                None,
-            );
-
-            let total_ms = (router_c.now() - t_req_start) * 1000.0;
-            let mut entry = build_log_entry(
-                &rid_c,
-                &method_str,
-                &client_ip_c,
-                &ua_c,
-                ts_start,
-                unix_now_s(),
-                outcome.ttfb_ms,
-                outcome.ttft_ms,
-                outcome.duration_ms,
-                total_ms,
-                Some(status_u16),
-                is_err,
-                outcome.was_cut,
-                outcome.client_gone,
-                bytes_in_len,
-                outcome.bytes_out,
-                &path_c,
-                key_hash_c.as_deref(),
-                Some(&backend_c.name),
-                moved_from_c.as_deref(),
-                &inflight_snap,
-                stream_refused,
-                None,
-                usage.as_ref(),
-                &mode,
-                n_val,
-                held_ms,
-                &fetch_note_c,
-                fetch_ms,
-            );
-            if let Some(obj) = entry.as_object_mut() {
-                obj.insert(
-                    "prompt_tail".into(),
-                    tail_str_c.map(Value::from).unwrap_or(Value::Null),
-                );
-            }
-            if req_meta_c.model.is_none() {
-                req_meta_c.model = outcome.tail.response_model();
-            }
-            finalize_request_record(
-                feed_c.as_ref(),
-                stats_store_c.as_deref(),
-                &rid_c,
-                entry,
-                &req_meta_c,
-                usage.as_ref(),
-                is_post,
-            );
-            drop(held_branch);
-            drop(held_route_claim);
-            drop(held_inflight);
-            drop(held_gen);
-            drop(held_key);
-            drop(held_sidecar);
-        });
-
-        let feed_progress = Arc::clone(&state.feed);
-        let rid_progress = rid.clone();
-        let on_progress = Box::new(move |p: RelayProgress| {
-            let mut patch = serde_json::Map::new();
-            patch.insert("phase".into(), Value::from(p.phase));
-            patch.insert("generated_tokens".into(), Value::from(p.generated_tokens));
-            patch.insert("bytes_out".into(), Value::from(p.bytes_out));
-            if let Some(ttft) = p.ttft_ms {
-                patch.insert("ttft_ms".into(), Value::from((ttft * 10.0).round() / 10.0));
-            }
-            if let Some(tps) = p.decode_tps {
-                patch.insert("decode_tps".into(), Value::from(tps));
-            }
-            if let Some(pt) = p.prompt_tokens {
-                patch.insert("prompt_tokens".into(), Value::from(pt));
-            }
-            if let Some(ct) = p.cached_tokens {
-                patch.insert("cached_tokens".into(), Value::from(ct));
-            }
-            if let Some(mdl) = p.model {
-                patch.insert("model".into(), Value::from(mdl));
-            }
-            feed_progress.update(&rid_progress, Value::Object(patch));
-        });
-
-        let response = start_streaming_relay_with_progress(
-            Arc::clone(&state.router),
-            backend,
-            &up_parts.headers,
-            up_body,
-            upstream_conn_guard.take(),
-            state.read_timeout,
-            t0,
-            status,
-            method == Method::HEAD,
-            Some(on_progress),
-            on_finish,
-        );
-        return Ok(response);
-    }
-}
-
 struct RouteClaimGuard {
     router: Arc<Router>,
     key: Option<String>,
@@ -3076,14 +1142,6 @@ struct RouteClaimGuard {
 }
 
 impl RouteClaimGuard {
-    fn new(router: Arc<Router>, key: Option<String>) -> Self {
-        Self {
-            router,
-            key,
-            claim: None,
-        }
-    }
-
     fn chain(&mut self, next: Option<crate::router::RouteClaim>, before_gen: Option<u64>) {
         self.claim = crate::router::RouteClaim::chain(self.claim.take(), next, before_gen);
     }
@@ -3104,23 +1162,883 @@ impl Drop for RouteClaimGuard {
     }
 }
 
-struct InflightGuardDisarmer {
-    guard: Option<InflightGuard>,
-    _router: Arc<Router>,
-    _name: String,
+fn resolve_live_primary_model(state: &ProxyState) -> Option<String> {
+    state
+        .sampler
+        .as_ref()
+        .and_then(|s| s.primary_loaded_model())
+        .or_else(|| {
+            state
+                .sidecar
+                .as_ref()
+                .and_then(|sc| sc.primary_model())
+                .map(str::to_string)
+        })
 }
 
-impl InflightGuardDisarmer {
-    fn new(guard: Option<InflightGuard>, router: Arc<Router>, name: String) -> Self {
-        Self {
-            guard,
-            _router: router,
-            _name: name,
+async fn wait_admission(
+    state: &ProxyState,
+    peek: Option<&Arc<TcpStream>>,
+    home: Option<&str>,
+    prompt_tokens: usize,
+    uncached: usize,
+) -> Result<u64, String> {
+    let (cancel_rx, _monitor) = spawn_client_gone_monitor(peek);
+    state
+        .cluster
+        .wait_admission_for(
+            home,
+            prompt_tokens,
+            uncached,
+            None,
+            cancel_rx,
+            ADMISSION_MAX_WAIT,
+        )
+        .await
+}
+
+fn progress_patch(p: RelayProgress) -> Value {
+    let mut patch = json!({
+        "phase": p.phase,
+        "generated_tokens": p.generated_tokens,
+        "bytes_out": p.bytes_out,
+    });
+    let optional = [
+        ("ttft_ms", p.ttft_ms.map(|t| Value::from(round_dp(t, 1)))),
+        ("decode_tps", p.decode_tps.map(Value::from)),
+        ("prompt_tokens", p.prompt_tokens.map(Value::from)),
+        ("cached_tokens", p.cached_tokens.map(Value::from)),
+        ("model", p.model.map(Value::from)),
+    ];
+    for (name, value) in optional {
+        if let Some(value) = value {
+            patch[name] = value;
+        }
+    }
+    patch
+}
+
+/// The `prompt_tail` and identity fields a POST adds to its in-flight feed row.
+fn inflight_patch(ctx: &RequestLogCtx, decoded: Option<&Value>) -> Value {
+    let mut patch = json!({"prompt_tail": ctx.prompt_tail});
+    let without_session = RequestMeta {
+        session_id: None,
+        ..ctx.meta.clone()
+    };
+    attach_request_meta(&mut patch, &without_session, None);
+    let max_tokens = decoded
+        .and_then(|req| {
+            ["max_tokens", "max_completion_tokens", "max_output_tokens"]
+                .iter()
+                .find_map(|k| req.get(*k))
+        })
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0);
+    if let Some(max_tokens) = max_tokens {
+        patch["max_tokens"] = max_tokens.into();
+    }
+    if GENERATION_PATHS.contains(&ctx.path.as_str()) && ctx.bytes_in > 0 {
+        patch["prompt_tokens_est"] = ctx.bytes_in.div_ceil(4).into();
+    }
+    patch
+}
+
+/// Core HTTP request handler invoked by `serve_listener`.
+/// Returning `Err(...)` aborts the TCP connection before headers commit (used for truncated buffered 400).
+pub async fn handle_request(
+    req: Request<Incoming>,
+    client_ip: IpAddr,
+    state: Arc<ProxyState>,
+) -> std::io::Result<Response<ProxyBody>> {
+    handle_request_with_stream(req, client_ip, state, None).await
+}
+
+async fn handle_request_with_stream(
+    req: Request<Incoming>,
+    client_ip: IpAddr,
+    state: Arc<ProxyState>,
+    peek_stream: Option<Arc<TcpStream>>,
+) -> std::io::Result<Response<ProxyBody>> {
+    let method = req.method().clone();
+    if method == Method::CONNECT {
+        return Ok(method_not_allowed_reply(&["GET", "POST", "HEAD"]));
+    }
+    let path = req.uri().path().to_string();
+
+    // /v1/cache* and /v1/internal* are never exposed. The router has no Prometheus /metrics, and a
+    // local 404 keeps scrapers (e.g. mlxtop) out of Live & Recent Requests and error counters.
+    if ["/v1/cache", "/v1/internal", "/metrics"]
+        .iter()
+        .any(|root| is_under(&path, root))
+    {
+        return Ok(not_found_reply());
+    }
+    if ["/display", "/layout", "/ingest"]
+        .iter()
+        .any(|root| is_under(&path, root))
+    {
+        return Ok(handle_display_route(req, &path, client_ip, &state).await);
+    }
+    if method == Method::GET {
+        let query = req.uri().query().unwrap_or("").to_string();
+        let local = handle_local_get(req.headers(), &path, &query, client_ip, &state).await;
+        if let Some(resp) = local {
+            return Ok(resp);
+        }
+    }
+    if method == Method::POST && path == "/cluster/mode" {
+        return Ok(handle_cluster_mode(req, client_ip, &state).await);
+    }
+    if let Some(allowed) = route_allowed_methods(&path) {
+        if !allowed.iter().any(|&m| m == method.as_str()) {
+            return Ok(method_not_allowed_reply(allowed));
+        }
+    }
+    proxy_request(req, path, client_ip, state, peek_stream).await
+}
+
+async fn proxy_request(
+    req: Request<Incoming>,
+    path: String,
+    client_ip: IpAddr,
+    state: Arc<ProxyState>,
+    peek_stream: Option<Arc<TcpStream>>,
+) -> std::io::Result<Response<ProxyBody>> {
+    let method = req.method().clone();
+    let peek = peek_stream.as_ref();
+    // Capture entry timestamps before reading the body so total_ms includes upload time.
+    let ts_start = unix_now_s();
+    let t_req_start = state.router.now();
+
+    let (parts, incoming) = req.into_parts();
+    let read = read_request_body(&method, &parts.headers, incoming, state.read_timeout).await;
+    let mut body_bytes = match read {
+        Ok(bytes) => bytes,
+        Err((status, msg)) => return Ok(closing(error_reply(status, msg))),
+    };
+    let received_len = body_bytes.len() as u64;
+    let is_post = method == Method::POST;
+
+    let (key, messages, mut decoded_req) = if is_post {
+        parse_request(&body_bytes)
+    } else {
+        (None, None, None)
+    };
+    let wants_live = decoded_req
+        .as_ref()
+        .and_then(|v| v.get("model"))
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("live"));
+    if wants_live {
+        if let Some(resolved) = resolve_live_primary_model(&state) {
+            if let Some(rewritten) = rewrite_top_level_model(&body_bytes, &resolved) {
+                body_bytes = Bytes::from(rewritten);
+                if let Some(obj) = decoded_req.as_mut().and_then(Value::as_object_mut) {
+                    obj.insert("model".into(), Value::String(resolved));
+                }
+            }
+        }
+    }
+    let key_hash = key
+        .as_deref()
+        .map(|k| hex::encode(&Sha256::digest(k.as_bytes())[..8]));
+    let (mode, n) = state.cluster.layout_mode_n();
+    let ctx = RequestLogCtx {
+        router: Arc::clone(&state.router),
+        feed: Arc::clone(&state.feed),
+        stats_store: state.stats_store.clone(),
+        rid: next_request_id(),
+        method: method.clone(),
+        path,
+        client: client_ip.to_string(),
+        ua: parts
+            .headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .chars()
+            .take(64)
+            .collect(),
+        ts_start,
+        t_req_start,
+        meta: extract_request_meta(&parts.headers, decoded_req.as_ref(), key_hash.as_deref()),
+        key_hash,
+        prompt_tail: decoded_req
+            .as_ref()
+            .filter(|_| is_post)
+            .and_then(|r| prompt_tail(r, state.prompt_tail_chars)),
+        inflight: state.router.inflight_snapshot(),
+        mode,
+        n,
+        bytes_in: body_bytes.len() as u64,
+        logged: AtomicBool::new(false),
+    };
+    ctx.feed.rows().begin(
+        &ctx.rid,
+        json!({
+            "id": ctx.rid,
+            "ts_start": ts_start,
+            "method": method.as_str(),
+            "path": ctx.path,
+            "phase": "routing",
+            "bytes_in": received_len,
+            "group": null,
+            "key": ctx.key_hash,
+            "client": ctx.client,
+            "ua": ctx.ua,
+        }),
+    );
+    if is_post {
+        ctx.update_feed(inflight_patch(&ctx, decoded_req.as_ref()));
+    }
+    let mut trail = Trail {
+        t0: t_req_start,
+        held_ms: 0,
+        moved_from: None,
+        fetch_note: "none".to_string(),
+        fetch_ms: None,
+    };
+
+    let pin_group = parts
+        .headers
+        .get(PIN_GROUP_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    if pin_group
+        .as_deref()
+        .is_some_and(|pg| !state.router.has_backend(pg))
+    {
+        let reason = "unknown pinned group";
+        let resp = error_reply(StatusCode::BAD_REQUEST, reason);
+        ctx.log(
+            &trail,
+            Finish {
+                dur_ms: Some((state.router.now() - t_req_start) * 1000.0),
+                bytes_out: json!({"error": reason}).to_string().len() as u64,
+                reason: Some(reason),
+                ..Finish::error(Some(400), None)
+            },
+        );
+        return Ok(resp);
+    }
+
+    let is_chat = is_post && ctx.path == "/v1/chat/completions";
+    let is_generation = is_post && GENERATION_PATHS.contains(&ctx.path.as_str());
+    let prompt_tokens = if is_generation {
+        body_bytes.len().div_ceil(4)
+    } else {
+        0
+    };
+    let variant = if is_generation {
+        chat_cache_variant(&body_bytes)
+    } else {
+        Default::default()
+    };
+
+    let home = pin_group
+        .clone()
+        .or_else(|| key.as_deref().and_then(|k| state.router.sticky_home(k)));
+    let uncached_on_home = |k: &str, sid: &str| {
+        state.router.uncached_for_home(
+            state.cluster.as_ref(),
+            home.as_deref(),
+            k,
+            sid,
+            prompt_tokens,
+        )
+    };
+    // Judged live on every pick (before admission AND under the held route slot):
+    // re-peeks the current committed branch so concurrent advances cannot authorize stale credit.
+    let uncached_now = || match (is_chat, key.as_deref(), messages.as_deref()) {
+        (true, Some(k), Some(msgs)) => match state.router.peek_session(k, msgs, Some(&variant)) {
+            Some(live_sid) => uncached_on_home(k, &live_sid),
+            None => prompt_tokens,
+        },
+        (true, Some(k), None) => uncached_on_home(k, k),
+        _ => prompt_tokens,
+    };
+    let uncached_est = uncached_now();
+
+    if method == Method::GET && ctx.path == "/v1/models" && pin_group.is_none() {
+        if let Some(sc) = state.sidecar.as_ref().filter(|sc| sc.enabled()) {
+            let auth_hdr = parts
+                .headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok());
+            if let Some(merged) = sc.merged_models_json(auth_hdr).await {
+                return Ok(json_reply(StatusCode::OK, &merged));
+            }
         }
     }
 
-    fn take(mut self) -> Option<InflightGuard> {
-        self.guard.take()
+    let sidecar_model: Option<String> = ctx.meta.model.clone().filter(|m| {
+        is_post
+            && state
+                .sidecar
+                .as_ref()
+                .is_some_and(|sc| sc.is_sidecar_model(m))
+    });
+    let primary_generation = is_generation && sidecar_model.is_none();
+
+    // Wait for cluster admission if switching is active (Primary DS4.1 only).
+    let mut initial_wait_still_reserved = false;
+    if primary_generation {
+        ctx.update_feed(json!({"phase": "queued"}));
+        let t_wait = state.router.now();
+        match wait_admission(&state, peek, home.as_deref(), prompt_tokens, uncached_est).await {
+            Ok(ms) => {
+                trail.held_ms = ms;
+                initial_wait_still_reserved = ms > 0
+                    && home
+                        .as_deref()
+                        .is_some_and(|h| state.cluster.is_home_reserved(h));
+            }
+            Err(reason) => {
+                let dur_ms = (state.router.now() - t_wait) * 1000.0;
+                trail.held_ms = dur_ms.max(0.0).round() as u64;
+                return Ok(ctx.unavailable(
+                    &trail,
+                    Some(dur_ms),
+                    "no backend reachable",
+                    Some(&reason),
+                    Some("1"),
+                ));
+            }
+        }
+        if let Some(sc) = state.sidecar.as_ref().filter(|sc| sc.enabled()) {
+            let _ = sc
+                .ensure_primary_available(&state.router, pin_group.as_deref())
+                .await;
+        }
+    }
+
+    trail.t0 = state.router.now();
+    let mut skip: HashSet<String> = HashSet::new();
+    let mut first_prev: Option<Option<BackendSpec>> = None;
+    let mut route_claim = RouteClaimGuard {
+        router: Arc::clone(&state.router),
+        key: key.clone(),
+        claim: None,
+    };
+    let mut last_refusal: Option<(BackendSpec, HeaderMap, Bytes)> = None;
+    let mut can_fetch = is_chat && sidecar_model.is_none();
+    let mut gen_guard: Option<GenerationGuard> =
+        primary_generation.then(|| state.router.generation_guard());
+    let mut key_guard: Option<KeyRequestGuard> = None;
+    let mut recovery_zero_retries: usize = 0;
+    let mut recovery_attempts: usize = 0;
+    let mut reserved_rewaits: usize = 0;
+
+    loop {
+        let mut sidecar_guard: Option<SidecarInflightGuard> = None;
+        let (backend, inflight_guard, prev): (BackendSpec, Option<InflightGuard>, _) =
+            if let Some(sc_model) = &sidecar_model {
+                let sc = state.sidecar.as_ref().expect("sidecar present");
+                ctx.update_feed(json!({"phase": "switching"}));
+                let acquired = sc
+                    .acquire_for_sidecar(
+                        &state.router,
+                        state.cluster.as_ref(),
+                        sc_model,
+                        key.as_deref(),
+                        pin_group.as_deref(),
+                    )
+                    .await;
+                match acquired {
+                    Ok((spec, guard)) => {
+                        sidecar_guard = Some(guard);
+                        (spec, None, None)
+                    }
+                    Err(reason) => {
+                        return Ok(ctx.unavailable(
+                            &trail,
+                            None,
+                            "sidecar unavailable",
+                            Some(&reason),
+                            Some("2"),
+                        ));
+                    }
+                }
+            } else {
+                if is_generation
+                    && skip.is_empty()
+                    && !initial_wait_still_reserved
+                    && reserved_rewaits < 1
+                    && home
+                        .as_deref()
+                        .is_some_and(|h| state.cluster.is_home_reserved(h))
+                {
+                    reserved_rewaits += 1;
+                    gen_guard = None;
+                    let t_rewait = state.router.now();
+                    let uncached = uncached_now();
+                    match wait_admission(&state, peek, home.as_deref(), prompt_tokens, uncached)
+                        .await
+                    {
+                        Ok(ms) => {
+                            trail.held_ms = trail.held_ms.saturating_add(ms);
+                            trail.t0 = state.router.now();
+                            continue;
+                        }
+                        Err(reason) => {
+                            let wait_ms = (state.router.now() - t_rewait) * 1000.0;
+                            trail.held_ms = trail
+                                .held_ms
+                                .saturating_add(wait_ms.max(0.0).round() as u64);
+                            return Ok(ctx.unavailable(
+                                &trail,
+                                Some(wait_ms),
+                                "no backend reachable",
+                                Some(&reason),
+                                Some("1"),
+                            ));
+                        }
+                    }
+                }
+                if key_guard.is_none() {
+                    if let Some(k) = &key {
+                        state.cluster.begin_key_request(k, is_chat);
+                        key_guard = Some(KeyRequestGuard {
+                            cluster: Arc::clone(&state.cluster),
+                            key: k.clone(),
+                        });
+                    }
+                }
+                if is_generation && gen_guard.is_none() {
+                    gen_guard = Some(state.router.generation_guard());
+                }
+                let strict_live = last_refusal.is_some();
+                // Cap and credit are read together, before the pick, under the slot, and again once
+                // the branch SID is claimed so a concurrent ancestor claim cannot authorize stale
+                // credit.
+                let barred = || {
+                    let mut out = if is_generation {
+                        let uncached = uncached_now();
+                        state.cluster.barred_backends(
+                            home.as_deref(),
+                            prompt_tokens,
+                            uncached,
+                            None,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+                    if let Some(sc) = state.sidecar.as_ref().filter(|sc| sc.enabled()) {
+                        for name in sc.barred_for_primary() {
+                            if !out.contains(&name) {
+                                out.push(name);
+                            }
+                        }
+                    }
+                    out
+                };
+                let (chosen, prev, next_claim, before_gen) = state.router.pick_route_for_request(
+                    key.as_deref(),
+                    &skip,
+                    strict_live,
+                    pin_group.as_deref(),
+                    state.cluster.as_ref(),
+                    &barred,
+                    is_chat,
+                );
+                route_claim.chain(next_claim, before_gen);
+                let origin = first_prev.get_or_insert_with(|| prev.clone());
+                if trail.moved_from.is_none() {
+                    trail.moved_from = origin
+                        .as_ref()
+                        .zip(chosen.as_ref())
+                        .filter(|(from, to)| from.name != to.name)
+                        .map(|(from, _)| from.name.clone());
+                }
+
+                let Some(backend) = chosen else {
+                    if let Some((refuser, headers, body)) = last_refusal {
+                        route_claim.revert_now();
+                        trail.moved_from = None;
+                        return Ok(ctx.buffered_400(&trail, &refuser.name, &headers, body, true));
+                    }
+
+                    let mut failure_reason: Option<String> = None;
+                    if is_generation
+                        && pin_group.is_none()
+                        && skip.is_empty()
+                        && state.cluster.should_hold_recovery()
+                    {
+                        key_guard = None;
+                        gen_guard = None;
+                        let (cancel_rx, _monitor) = spawn_client_gone_monitor(peek);
+                        match state.cluster.wait_recovery(cancel_rx).await {
+                            Ok(ms) => {
+                                trail.held_ms = trail.held_ms.saturating_add(ms);
+                                recovery_attempts += 1;
+                                recovery_zero_retries = if ms == 0 {
+                                    recovery_zero_retries + 1
+                                } else {
+                                    0
+                                };
+                                if recovery_zero_retries <= 2 && recovery_attempts <= 3 {
+                                    trail.t0 = state.router.now();
+                                    continue;
+                                }
+                            }
+                            Err(reason) if reason == "no_recovery" => {}
+                            Err(reason) => failure_reason = Some(reason),
+                        }
+                    }
+                    return Ok(ctx.unavailable(
+                        &trail,
+                        None,
+                        "no backend reachable",
+                        failure_reason.as_deref(),
+                        is_generation.then_some("1"),
+                    ));
+                };
+
+                // RAII inflight guard for the slot already acquired by pick_route_with_cluster!
+                let guard = state.router.wrap_acquired_inflight(&backend.name);
+                (backend, Some(guard), prev)
+            };
+
+        // After admission and route pick, resolve/allocate the branch ID and hold an RAII
+        // in-flight branch guard that releases automatically on retry, refusal, error, or EOF.
+        let chat_branch = is_chat && sidecar_model.is_none();
+        let (session_id, branch_guard): (Option<String>, Option<InflightBranchGuard>) =
+            match (key.as_deref().filter(|_| chat_branch), messages.as_deref()) {
+                (Some(k), Some(msgs)) => {
+                    let (sid, guard) = state.router.claim_branch_for_backend(
+                        k,
+                        msgs,
+                        Some(&variant),
+                        &backend.name,
+                    );
+                    (Some(sid), Some(guard))
+                }
+                (Some(k), None) => {
+                    let guard = state.router.acquire_inflight_branch(k, k, &backend.name);
+                    (Some(k.to_string()), Some(guard))
+                }
+                _ => (key.clone(), None),
+            };
+        // Re-check prompt cap against the actual claimed SID under both the held route slot and
+        // branch guard so a concurrent branch claiming the ancestor cannot authorize stale credit.
+        if let (Some(k), Some(sid), true) = (key.as_deref(), session_id.as_deref(), chat_branch) {
+            let uncached = uncached_on_home(k, sid);
+            if state
+                .cluster
+                .barred_backends(home.as_deref(), prompt_tokens, uncached, None)
+                .contains(&backend.name)
+            {
+                drop(branch_guard);
+                drop(inflight_guard);
+                route_claim.revert_now();
+                skip.insert(backend.name.clone());
+                continue;
+            }
+        }
+
+        // Peer KV-cache fetch when moving sticky key off a previous backend.
+        if let (true, Some(k), Some(src)) = (can_fetch, key.as_deref(), prev.as_ref()) {
+            if src.name != backend.name && state.cluster.fetch_enabled() {
+                let sid = state.router.fetch_sid_for_messages(
+                    k,
+                    session_id.as_deref(),
+                    messages.as_deref(),
+                    Some(&variant),
+                    Some(&src.name),
+                );
+                let credit = state.router.prompt_credit(k, &sid, &src.box_name);
+                let auth_hdrs = build_fetch_auth_headers(
+                    &parts.headers,
+                    &ctx.rid,
+                    client_ip,
+                    state.router.api_key(),
+                );
+                let fetch = state.cluster.peer_fetch(k, &sid, src, &backend, &auth_hdrs);
+                let Some(fetched) = unless_client_gone(peek, fetch).await else {
+                    trail.fetch_note = "cancelled".to_string();
+                    ctx.finish(&trail, Finish::client_gone(&backend.name));
+                    drop(inflight_guard);
+                    return Err(client_disconnected("client disconnected during peer fetch"));
+                };
+                if let Some(res) = fetched {
+                    trail.fetch_ms = Some(res.total_ms);
+                    trail.fetch_note = if res.ok {
+                        if let Some(cr) = credit {
+                            state.router.remember_imported_prompt(
+                                k,
+                                &sid,
+                                &src.box_name,
+                                &backend.box_name,
+                                cr,
+                            );
+                        }
+                        "imported".to_string()
+                    } else if res.outcome.starts_with("skipped:") {
+                        res.outcome
+                    } else {
+                        format!("failed:{}", res.stage.as_deref().unwrap_or("fetch"))
+                    };
+                }
+            }
+        }
+        if let Some(src) = prev.as_ref().filter(|src| src.name != backend.name) {
+            let (live_mode, live_n) = state.cluster.layout_mode_n();
+            let snapshot = state.router.route_debug_snapshot(state.cluster.as_ref());
+            crate::util::emit_structured_log(&json!({
+                "ts": unix_now_s(),
+                "event": "route_move",
+                "rid": ctx.rid,
+                "key": ctx.key_hash,
+                "src": src.name,
+                "dst": backend.name,
+                "fetch": trail.fetch_note,
+                "fetch_ms": trail.fetch_ms,
+                "held_ms": trail.held_ms,
+                "mode": live_mode,
+                "N": live_n,
+                "src_admits": state.cluster.admits(&src.name),
+                "src_reserved": state.cluster.is_home_reserved(&src.name),
+                "snapshot": snapshot,
+            }));
+        }
+        can_fetch = false;
+
+        if backend.scheme != "http" {
+            let reason = format!("unsupported scheme: {}", backend.scheme);
+            state.router.failed(&backend.name, reason);
+            skip.insert(backend.name.clone());
+            drop(inflight_guard);
+            continue;
+        }
+        let addr = backend.addr();
+        let (mut sender, mut upstream_conn) = match connect_backend(&addr).await {
+            Ok(upstream) => upstream,
+            Err((failure, detail)) => {
+                if sidecar_model.is_some() {
+                    drop(sidecar_guard);
+                    drop(inflight_guard);
+                    let msg = format!("sidecar {} {detail}", backend.name);
+                    return Ok(error_reply(StatusCode::BAD_GATEWAY, msg));
+                }
+                state.router.failed(&backend.name, failure);
+                skip.insert(backend.name.clone());
+                drop(inflight_guard);
+                continue;
+            }
+        };
+
+        let session = session_id.as_deref().filter(|_| is_chat);
+        let built = upstream_request(&parts, &ctx, &addr, client_ip, session, body_bytes.clone());
+        ctx.update_feed(json!({"group": backend.name, "phase": "prefilling"}));
+        let Ok(out_req) = built else {
+            drop(inflight_guard);
+            let resp = error_reply(StatusCode::BAD_REQUEST, "invalid request");
+            return Ok(closing(resp));
+        };
+
+        // Upstream request sent; durable checkpoint + demand commit happens in on_finish on 2xx.
+        // Attach serving nodes for power attribution ONLY after branch-cap, connect, and HTTP
+        // handshake have succeeded; RAII guard detaches automatically if this attempt retries.
+        let stats_nodes = StatsNodesGuard(state.stats_store.as_deref().map(|st| {
+            let mut nodes = state.cluster.serving_nodes(&backend.name);
+            if nodes.is_empty() && !backend.box_name.is_empty() {
+                nodes.push(backend.box_name.clone());
+            }
+            st.attach_request_nodes(&ctx.rid, nodes, unix_now_s());
+            (st, ctx.rid.as_str())
+        }));
+        let prefill_cancel = PrefillCancelGuard(Some((&ctx, &trail, &backend.name)));
+
+        // Wait for upstream response headers with read_timeout, cancelling immediately if client
+        // disconnects.
+        let send = tokio::time::timeout(state.read_timeout, sender.send_request(out_req));
+        let Some(resp_res) = unless_client_gone(peek, send).await else {
+            drop(sender);
+            drop(prefill_cancel);
+            drop(inflight_guard);
+            return Err(client_disconnected(
+                "client disconnected before upstream headers",
+            ));
+        };
+        prefill_cancel.disarm();
+
+        let failure = match resp_res {
+            Ok(Ok(r)) => Ok(r),
+            Err(_) => Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                format!("group {}: read timeout", backend.name),
+            )),
+            // Upstream IO/HTTP error after request sent: never replay.
+            Ok(Err(e)) => Err((
+                StatusCode::BAD_GATEWAY,
+                format!("group {}: {e}", backend.name),
+            )),
+        };
+        let upstream_resp = match failure {
+            Ok(r) => r,
+            Err((status, msg)) => {
+                let body = json!({"error": msg});
+                state.router.status(&backend.name, status.as_u16());
+                ctx.finish(
+                    &trail,
+                    Finish {
+                        bytes_out: body.to_string().len() as u64,
+                        ..Finish::error(Some(status.as_u16()), Some(&backend.name))
+                    },
+                );
+                drop(inflight_guard);
+                return Ok(json_reply(status, &body));
+            }
+        };
+
+        let status = upstream_resp.status();
+        let (up_parts, up_body) = upstream_resp.into_parts();
+
+        // Special handling for 400 (non-HEAD): buffer completely to check memory refusal vs
+        // truncated 400.
+        if status == StatusCode::BAD_REQUEST && method != Method::HEAD {
+            match read_buffered_400(up_parts.headers, up_body, state.read_timeout).await {
+                Buffered400::Truncated => {
+                    state.router.proxied(&backend.name);
+                    state.router.status(&backend.name, 400);
+                    state.router.cut(&backend.name);
+                    let cut = Finish {
+                        cut: true,
+                        ..Finish::error(None, Some(&backend.name))
+                    };
+                    ctx.finish(&trail, cut);
+                    drop(inflight_guard);
+                    // Return Err BEFORE headers commit so hyper aborts the TCP socket immediately.
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "upstream 400 body truncated before headers committed",
+                    ));
+                }
+                Buffered400::Complete { headers, body } => {
+                    if is_memory_refusal(&body, false) {
+                        state.router.refused(&backend.name);
+                        skip.insert(backend.name.clone());
+                        last_refusal = Some((backend, headers, body));
+                        drop(inflight_guard);
+                        continue;
+                    }
+                    let resp = ctx.buffered_400(&trail, &backend.name, &headers, body, false);
+                    drop(inflight_guard);
+                    return Ok(resp);
+                }
+            }
+        }
+
+        // All other status codes: stream through RelayBody!
+        state.router.proxied(&backend.name);
+        state.router.status(&backend.name, status.as_u16());
+        stats_nodes.disarm();
+
+        let feed_progress = Arc::clone(&ctx.feed);
+        let rid_progress = ctx.rid.clone();
+        let on_progress = Box::new(move |p: RelayProgress| {
+            feed_progress
+                .rows()
+                .update(&rid_progress, progress_patch(p));
+        });
+
+        // Ownership of ctx, the branch, route claim, inflight, generation, key, and sidecar guards
+        // moves into the streaming finalizer.
+        let cluster = Arc::clone(&state.cluster);
+        let served = backend.clone();
+        let t0 = trail.t0;
+        let status_u16 = status.as_u16();
+        let on_finish = Box::new(move |outcome: RelayOutcome| {
+            let router = &ctx.router;
+            let usage = outcome.tail.usage();
+            let ok = (200..300).contains(&status_u16);
+            let stream_refused = ok && outcome.tail.is_stream && outcome.tail.has_refusal();
+            if let Some(guard) = sidecar_guard.as_mut() {
+                if ok && !outcome.was_cut && !stream_refused {
+                    guard.mark_succeeded();
+                }
+            } else if stream_refused {
+                router.refused(&served.name);
+                let drained = router.collect_drained_from(cluster.as_ref());
+                if router
+                    .rehome_after_refusal(key.as_deref(), &served.name, &drained)
+                    .is_some()
+                {
+                    route_claim.disarm();
+                }
+            } else {
+                let mut committed_sid = session_id.clone();
+                if ok && !outcome.was_cut {
+                    if let Some(k) = &key {
+                        router.clear_refusals(Some(k));
+                        if is_chat {
+                            if let Some(msgs) = &messages {
+                                let cand = session_id.as_deref().unwrap_or(k);
+                                committed_sid = Some(router.commit_session_branch(
+                                    k,
+                                    cand,
+                                    msgs,
+                                    Some(&variant),
+                                    &served.name,
+                                ));
+                            } else if let Some(sid) = &session_id {
+                                router.commit_non_msg_chat_tag(k, sid, &served.name);
+                            }
+                            if let Some(sid) = &committed_sid {
+                                router.remember_prompt(k, sid, &served.box_name, prompt_tokens);
+                            }
+                        } else {
+                            router.confirm_route_claim(Some(k), &served.name);
+                        }
+                    }
+                    route_claim.disarm();
+                }
+                if let Some(k) = &key {
+                    router.record_key_usage(k, &served.name, usage.as_ref());
+                }
+            }
+
+            ctx.finish(
+                &trail,
+                Finish {
+                    status: Some(status_u16),
+                    group: Some(&served.name),
+                    ttfb_ms: outcome.ttfb_ms,
+                    ttft_ms: outcome.ttft_ms,
+                    dur_ms: Some(outcome.duration_ms),
+                    bytes_out: outcome.bytes_out,
+                    is_error: status_u16 >= 400 || outcome.was_cut || stream_refused,
+                    cut: outcome.was_cut,
+                    client_gone: outcome.client_gone,
+                    refused: stream_refused,
+                    reason: None,
+                    usage: usage.as_ref(),
+                    response: Some(&outcome.tail),
+                },
+            );
+            drop(branch_guard);
+            drop(route_claim);
+            drop(inflight_guard);
+            drop(gen_guard);
+            drop(key_guard);
+            drop(sidecar_guard);
+        });
+
+        return Ok(start_streaming_relay_with_progress(
+            Arc::clone(&state.router),
+            backend,
+            &up_parts.headers,
+            up_body,
+            upstream_conn.0.take(),
+            state.read_timeout,
+            t0,
+            status,
+            method == Method::HEAD,
+            Some(on_progress),
+            on_finish,
+        ));
     }
 }
 
@@ -3132,16 +2050,9 @@ pub async fn serve_listener(
 ) -> std::io::Result<()> {
     let mut conns = tokio::task::JoinSet::new();
 
-    loop {
-        if *shutdown.borrow() {
-            break;
-        }
+    while !*shutdown.borrow() {
         tokio::select! {
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() {
-                    break;
-                }
-            }
+            _ = shutdown.changed() => {}
             Some(_) = conns.join_next(), if !conns.is_empty() => {}
             accept_res = listener.accept() => {
                 match accept_res {
@@ -3206,11 +2117,7 @@ pub async fn serve_listener(
                         // briefly instead of terminating the entire router process.
                         tokio::select! {
                             _ = tokio::time::sleep(Duration::from_millis(50)) => {}
-                            _ = shutdown.changed() => {
-                                if *shutdown.borrow() {
-                                    break;
-                                }
-                            }
+                            _ = shutdown.changed() => {}
                         }
                     }
                 }
@@ -3221,16 +2128,11 @@ pub async fn serve_listener(
         while conns.try_join_next().is_some() {}
     }
 
-    // Drain active connections briefly on shutdown.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while !conns.is_empty() {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            conns.abort_all();
-            break;
-        }
-        let _ = tokio::time::timeout(deadline - now, conns.join_next()).await;
-    }
+    // Drain active connections briefly on shutdown; dropping the set aborts stragglers.
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while conns.join_next().await.is_some() {}
+    })
+    .await;
 
     Ok(())
 }
@@ -3251,6 +2153,7 @@ pub async fn spawn_test_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use crate::router::test_support::{make_spec, StaticProber};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -4014,7 +2917,7 @@ mod tests {
         let feed_json = serde_json::from_slice::<Value>(&raw).unwrap();
         assert!(!feed_json["recent"].as_array().unwrap().is_empty());
         assert_eq!(feed_json["recent"][0]["path"], "/metrics.json");
-        assert_eq!(feed_json["recent"][1]["prompt_tail"], "timeout-test");
+        assert_eq!(feed_json["recent"][1]["prompt_tail"], "[user] timeout-test");
 
         let stats = router.stats(&NoopCluster).await;
         assert_eq!(stats["groups"]["A"]["refused"], 1);
