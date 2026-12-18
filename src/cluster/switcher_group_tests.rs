@@ -2863,30 +2863,82 @@ async fn manual_tp4_reserves_idle_plain_members_and_restores_handoff_across_stal
     }
 
     rig.host.inflight.lock().unwrap().clear();
-    // Force P12 attempt #1 to hit 409 stale on S2 by raising S2's high-water mark before drain.
-    rig.with_box("S2", |b| b.hw = 10);
-    let gate_retry = rig.fake.gate("S1", "form");
+    // Gate P12's drain on S2, THEN raise S2's high-water mark so P12 attempt #1 hits 409 stale
+    // (after T4 has already released cleanly). Then gate attempt #1's post-abort poll and retry #2's
+    // preflight ("mode" on S1) strictly AFTER drop(held) and BEFORE retry #2's reserve_for.
+    let gate_stale = rig.fake.gate("S2", "drain");
     let tick = rig.spawn_tick();
-    gate_retry.reached().await;
+    gate_stale.reached().await;
+    rig.with_box("S2", |b| b.hw = 10);
+    let gate_abort_poll = rig.fake.gate("S1", "mode");
+    gate_stale.open();
+    gate_abort_poll.reached().await;
+    let gate_preflight2 = rig.fake.gate("S1", "mode");
+    gate_abort_poll.open();
+    gate_preflight2.reached().await;
+    tokio::task::yield_now().await;
     assert_eq!(
         rig.stat("/reserved"),
         json!(NAMES),
-        "S1/S2 must remain reserved across 409 stale retry #1 -> #2"
+        "S1/S2 must remain reserved between stale attempt #1 drop(held) and retry #2 reserve_for"
     );
-    assert_eq!(rig.stat("/member_waiters"), json!(1), "S1 waiter must not escape during stale retry");
+    assert_eq!(
+        rig.stat("/member_waiters"),
+        json!(1),
+        "S1 waiter must not escape during stale retry gap"
+    );
     assert!(
         !rig.ctl.transfer_open("S3") && !rig.ctl.transfer_open("S4"),
         "generic transfer_open must stay closed on S3/S4 while P12 is forming"
     );
-    gate_retry.open();
+    gate_preflight2.open();
     within(tick).await.unwrap();
     assert!(within(waiter).await.unwrap().is_ok());
     assert_eq!(rig.formed(), pairs(11, 12));
 
-    // 3. Explicit manual mode switch clears form_drain_retry_at so operator retries immediately.
-    rig.ctl.inner.lock().unwrap().form_drain_retry_at.insert("T4".to_string(), 999_999.0);
+    // 3. Explicit manual mode switch clears both form_drain_retry_at and release_retry_at.
+    {
+        let mut inner = rig.ctl.inner.lock().unwrap();
+        inner.form_drain_retry_at.insert("T4".to_string(), 999_999.0);
+        inner.release_retry_at.insert("P12".to_string(), 999_999.0);
+    }
     rig.ctl.set_manual_mode("tp4").expect("pin tp4 again");
     assert!(rig.ctl.inner.lock().unwrap().form_drain_retry_at.is_empty());
+    assert!(rig.ctl.inner.lock().unwrap().release_retry_at.is_empty());
+}
+
+#[tokio::test]
+async fn wider_step_up_pre_holds_sibling_before_release_await_and_checks_formed_member_poll() {
+    // 1. Idle 2xTP2 -> TP4 must reserve P34 BEFORE awaiting P12's POST /v1/tp1 so no traffic
+    //    can land on S3 mid-release.
+    let rig = Rig::with_pairs().await;
+    assert_eq!(rig.formed(), pairs(1, 2));
+    rig.ctl.set_manual_mode("tp4").expect("pin tp4");
+    let gate_tp1 = rig.fake.gate("S1", "tp1");
+    let tick = rig.spawn_tick();
+    gate_tp1.reached().await;
+    assert!(
+        !rig.ctl.admits("S3") && !rig.ctl.admits("S4"),
+        "P34 must already be reserved before awaiting P12 release"
+    );
+    assert_eq!(rig.stat("/reserved"), json!(NAMES));
+    gate_tp1.open();
+    within(tick).await.unwrap();
+    assert_eq!(rig.formed(), only("T4", 3));
+
+    // 2. Transient poll failure on a formed member (formed_polls = [false], below miss_limit)
+    //    must stop Auto from dissolving healthy 2xTP2 into stranded 4xTP1.
+    let rig2 = Rig::with_pairs().await;
+    rig2.host.active.store(1, Ordering::Relaxed);
+    rig2.tick().await;
+    rig2.advance(HOLD_S + 1.0);
+    rig2.with_box("S2", |b| b.formed_polls = vec![false]);
+    rig2.tick().await;
+    assert_eq!(
+        rig2.formed(),
+        pairs(1, 2),
+        "2xTP2 must stay formed when S2 has a transient poll failure (T4 would be blocked)"
+    );
 }
 
 #[tokio::test]

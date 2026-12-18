@@ -1628,9 +1628,10 @@ async fn handle_request_with_stream(
             .await
         {
             Ok(ms) => {
-                initial_wait_still_reserved = home
-                    .as_deref()
-                    .is_some_and(|h| state.cluster.is_home_reserved(h));
+                initial_wait_still_reserved = ms > 0
+                    && home
+                        .as_deref()
+                        .is_some_and(|h| state.cluster.is_home_reserved(h));
                 ms
             }
             Err(reason) => {
