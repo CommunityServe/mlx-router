@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
@@ -13,7 +13,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, ToSql};
-use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
@@ -340,11 +339,15 @@ impl GapTelemetry {
     }
 }
 
+const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+const BACKFILL_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Thread-safe, bounded-memory SQLite WAL stats store backed by a dedicated writer/reader actor.
 pub struct StatsStore {
     tx: Mutex<Option<SyncSender<DbMsg>>>,
     live: Mutex<LivePowerState>,
     worker: Mutex<Option<JoinHandle<Result<(), String>>>>,
+    done_rx: Mutex<Option<mpsc::Receiver<Result<(), String>>>>,
     electricity_usd_per_kwh: f64,
     telemetry: Arc<GapTelemetry>,
     shutting_down: Arc<AtomicBool>,
@@ -388,15 +391,21 @@ impl StatsStore {
         let tel_c = Arc::clone(&telemetry);
         let sd_c = Arc::clone(&shutting_down);
         let (tx, rx) = mpsc::sync_channel::<DbMsg>(DB_CHANNEL_CAP);
+        let (done_tx, done_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let handle = thread::Builder::new()
             .name("mlx-router-stats-db".to_string())
-            .spawn(move || run_db_actor(conn, rx, tel_c, sd_c))
+            .spawn(move || {
+                let res = run_db_actor(conn, rx, tel_c, sd_c);
+                let _ = done_tx.try_send(res.clone());
+                res
+            })
             .map_err(|e| format!("failed spawning stats db thread: {e}"))?;
 
         Ok(Arc::new(Self {
             tx: Mutex::new(Some(tx)),
             live: Mutex::new(LivePowerState::default()),
             worker: Mutex::new(Some(handle)),
+            done_rx: Mutex::new(Some(done_rx)),
             electricity_usd_per_kwh,
             telemetry,
             shutting_down,
@@ -794,19 +803,48 @@ impl StatsStore {
             .map_err(|e| format!("stats query join error: {e}"))?
     }
 
-    /// Signal bounded shutdown, close the channel, and join the DB worker,
+    /// Signal bounded shutdown, close the channel, and join the DB worker with a deadline,
     /// returning an error if SQLite could not commit remaining queued writes or gap metadata.
     pub fn shutdown_checked(&self) -> Result<(), String> {
         self.shutting_down.store(true, Ordering::Release);
         // Closing the sender signals EOF after queued writes drain, so join can never deadlock.
         let _ = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
-        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            match handle.join() {
-                Ok(res) => return res,
-                Err(_) => return Err("stats db worker thread panicked".to_string()),
+        let handle_opt = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let done_opt = self.done_rx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(handle) = handle_opt else {
+            return Ok(());
+        };
+        if let Some(done_rx) = done_opt {
+            match done_rx.recv_timeout(SHUTDOWN_JOIN_TIMEOUT) {
+                Ok(res) => {
+                    let _ = handle.join();
+                    return res;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let msg = format!(
+                        "stats db worker shutdown timed out after {}s (detached)",
+                        SHUTDOWN_JOIN_TIMEOUT.as_secs()
+                    );
+                    self.telemetry.record_backfill_incomplete(&msg);
+                    emit_structured_log(&json!({
+                        "event": "stats_db_shutdown_timeout",
+                        "error": msg,
+                    }));
+                    // Detach handle so a hung blocking read syscall cannot stall process exit forever.
+                    return Err(msg);
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return match handle.join() {
+                        Ok(res) => res,
+                        Err(_) => Err("stats db worker thread panicked".to_string()),
+                    };
+                }
             }
         }
-        Ok(())
+        match handle.join() {
+            Ok(res) => res,
+            Err(_) => Err("stats db worker thread panicked".to_string()),
+        }
     }
 
     /// Close the channel and join the DB worker cleanly, logging any terminal flush failure.
@@ -1010,10 +1048,6 @@ fn open_and_init_db(path: Option<&Path>) -> Result<Connection, String> {
 
     migrate_requests_schema(&mut conn)?;
 
-    if let Some(p) = path {
-        recover_legacy_spool_if_present(&mut conn, p)?;
-    }
-
     Ok(conn)
 }
 
@@ -1060,331 +1094,6 @@ fn ensure_private_file_0600(path: &Path) -> Result<(), String> {
 
 #[cfg(not(unix))]
 fn ensure_private_file_0600(_path: &Path) -> Result<(), String> {
-    Ok(())
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum LegacySpoolRecord {
-    Request(Box<LegacySpoolRequest>),
-    Power(LegacySpoolPower),
-    Coverage(LegacySpoolCoverage),
-}
-
-#[derive(Deserialize)]
-struct LegacySpoolRequest {
-    id: String,
-    ts_start: f64,
-    ts_end: f64,
-    method: String,
-    path: String,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    swarm: Option<String>,
-    #[serde(default)]
-    member: Option<String>,
-    #[serde(default)]
-    session_id: Option<String>,
-    #[serde(default)]
-    sticky_key: Option<String>,
-    #[serde(default)]
-    ua: Option<String>,
-    #[serde(default)]
-    group_name: Option<String>,
-    #[serde(default)]
-    mode: Option<String>,
-    #[serde(default)]
-    status: Option<i64>,
-    #[serde(default)]
-    is_error: bool,
-    #[serde(default)]
-    prompt_tokens: Option<u64>,
-    #[serde(default)]
-    cached_tokens: Option<u64>,
-    #[serde(default)]
-    completion_tokens: Option<u64>,
-    #[serde(default)]
-    ttfb_ms: Option<f64>,
-    #[serde(default)]
-    ttft_ms: Option<f64>,
-    #[serde(default)]
-    dur_ms: Option<f64>,
-    #[serde(default)]
-    total_ms: Option<f64>,
-    #[serde(default)]
-    bytes_in: u64,
-    #[serde(default)]
-    bytes_out: u64,
-    #[serde(default)]
-    active_wh: Option<f64>,
-    #[serde(default)]
-    prompt_tokens_incomplete: bool,
-    #[serde(default)]
-    from_backfill: bool,
-}
-
-#[derive(Deserialize)]
-struct LegacySpoolPower {
-    minute_ts: i64,
-    node: String,
-    watts_ws: f64,
-    measured_s: f64,
-    active_wh: f64,
-    idle_wh: f64,
-    total_wh: f64,
-}
-
-#[derive(Deserialize)]
-struct LegacySpoolCoverage {
-    minute_ts: i64,
-    measured_s: f64,
-}
-
-fn sha256_file_streaming(path: &Path) -> Result<String, String> {
-    let mut f = File::open(path).map_err(|e| format!("open {} for hash failed: {e}", path.display()))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = f
-            .read(&mut buf)
-            .map_err(|e| format!("read {} for hash failed: {e}", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex::encode(hasher.finalize()))
-}
-
-fn applied_spools_table_exists(conn: &Connection) -> Result<bool, String> {
-    let exists: Option<i64> = conn
-        .query_row(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'applied_spools'",
-            [],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(|e| format!("check applied_spools table error: {e}"))?;
-    Ok(exists.is_some())
-}
-
-/// One-time streaming, O(1)-RAM recovery of any legacy `.spool.jsonl` or `.spool.jsonl.replaying`
-/// file left behind by an earlier pre-redesign build on this branch. Never creates new spool files.
-fn recover_legacy_spool_if_present(conn: &mut Connection, db_path: &Path) -> Result<(), String> {
-    let mut spool_os = OsString::from(db_path.as_os_str());
-    spool_os.push(".spool.jsonl");
-    let spool_path = PathBuf::from(spool_os);
-    let mut rep_os = OsString::from(spool_path.as_os_str());
-    rep_os.push(".replaying");
-    let replaying_path = PathBuf::from(rep_os);
-
-    let has_applied_spools = applied_spools_table_exists(conn)?;
-
-    for src in [replaying_path, spool_path] {
-        let meta = match std::fs::metadata(&src) {
-            Ok(m) if m.len() > 0 => m,
-            Ok(_) => {
-                let _ = std::fs::remove_file(&src);
-                continue;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(format!("stat legacy spool {}: {e}", src.display())),
-        };
-
-        // 1. Streaming SHA-256 check against old `applied_spools` table (prevents double-applying
-        //    a `.replaying` file committed by the previous build before unlink).
-        let batch_hash = sha256_file_streaming(&src)?;
-        if has_applied_spools {
-            let already_applied: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM applied_spools WHERE batch_id = ?1",
-                    params![batch_hash],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(|e| format!("query applied_spools error: {e}"))?;
-            if already_applied.is_some() {
-                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&src) {
-                    let _ = f.set_len(0);
-                }
-                let _ = std::fs::remove_file(&src);
-                continue;
-            }
-        }
-
-        let canon = std::fs::canonicalize(&src).unwrap_or_else(|_| src.clone());
-        let sig_key = format!("legacy_spool_recovered:{}", canon.to_string_lossy());
-        let file_sig = file_backfill_sig(&meta);
-        let already_meta: Option<String> = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = ?1",
-                params![sig_key],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| format!("legacy spool meta query error: {e}"))?;
-        if already_meta.as_deref() == Some(file_sig.as_str()) {
-            let _ = std::fs::remove_file(&src);
-            continue;
-        }
-
-        // 2. Stream line-by-line directly into ONE SQLite transaction (strictly O(1) memory).
-        let file = File::open(&src)
-            .map_err(|e| format!("open legacy spool {}: {e}", src.display()))?;
-        let mut reader = BufReader::new(file);
-        let mut line_buf = Vec::new();
-        let mut skipped_records: u64 = 0;
-
-        let tx = conn
-            .transaction()
-            .map_err(|e| format!("legacy spool begin tx error: {e}"))?;
-        {
-            let mut req_stmt = tx
-                .prepare_cached(
-                    "INSERT OR REPLACE INTO requests (
-                        id, ts_start, ts_end, method, path, model, swarm, member, session_id, sticky_key,
-                        ua, group_name, mode, status, is_error, prompt_tokens, cached_tokens,
-                        completion_tokens, ttfb_ms, ttft_ms, dur_ms, total_ms, bytes_in, bytes_out,
-                        active_wh, prompt_tokens_incomplete, provenance
-                    ) VALUES (
-                        ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10,
-                        ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                        ?18, ?19, ?20, ?21, ?22, ?23, ?24,
-                        ?25, ?26, ?27
-                    )",
-                )
-                .map_err(|e| format!("legacy spool req prepare error: {e}"))?;
-            let mut pwr_stmt = tx
-                .prepare_cached(
-                    "INSERT INTO power_minutes (
-                        minute_ts, node, watts_sum, measured_s, active_wh, idle_wh, total_wh
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                    ON CONFLICT(minute_ts, node) DO UPDATE SET
-                        watts_sum = watts_sum + excluded.watts_sum,
-                        measured_s = MIN(60.0, measured_s + excluded.measured_s),
-                        active_wh = active_wh + excluded.active_wh,
-                        idle_wh = idle_wh + excluded.idle_wh,
-                        total_wh = total_wh + excluded.total_wh",
-                )
-                .map_err(|e| format!("legacy spool pwr prepare error: {e}"))?;
-            let mut cov_stmt = tx
-                .prepare_cached(
-                    "INSERT INTO power_minute_coverage (minute_ts, measured_s)
-                     VALUES (?1, ?2)
-                     ON CONFLICT(minute_ts) DO UPDATE SET
-                         measured_s = MIN(60.0, measured_s + excluded.measured_s)",
-                )
-                .map_err(|e| format!("legacy spool cov prepare error: {e}"))?;
-
-            loop {
-                match read_capped_line(&mut reader, &mut line_buf, MAX_BACKFILL_LINE_BYTES, None)
-                    .map_err(|e| format!("read legacy spool {}: {e}", src.display()))?
-                {
-                    None => break,
-                    Some(false) => {
-                        skipped_records += 1;
-                        continue;
-                    }
-                    Some(true) => {}
-                }
-                let Ok(text) = std::str::from_utf8(&line_buf) else {
-                    skipped_records += 1;
-                    continue;
-                };
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                match serde_json::from_str::<LegacySpoolRecord>(trimmed) {
-                    Ok(LegacySpoolRecord::Request(r)) => {
-                        let prov = if r.from_backfill { "backfill" } else { "live" };
-                        req_stmt
-                            .execute(params![
-                                r.id,
-                                r.ts_start,
-                                r.ts_end,
-                                r.method,
-                                r.path,
-                                r.model,
-                                r.swarm,
-                                r.member,
-                                r.session_id,
-                                r.sticky_key,
-                                r.ua,
-                                r.group_name,
-                                r.mode,
-                                r.status,
-                                if r.is_error { 1i64 } else { 0i64 },
-                                r.prompt_tokens.map(|v| v as i64),
-                                r.cached_tokens.map(|v| v as i64),
-                                r.completion_tokens.map(|v| v as i64),
-                                r.ttfb_ms,
-                                r.ttft_ms,
-                                r.dur_ms,
-                                r.total_ms,
-                                r.bytes_in as i64,
-                                r.bytes_out as i64,
-                                r.active_wh,
-                                if r.prompt_tokens_incomplete { 1i64 } else { 0i64 },
-                                prov,
-                            ])
-                            .map_err(|e| format!("legacy spool req insert error: {e}"))?;
-                    }
-                    Ok(LegacySpoolRecord::Power(p)) => {
-                        pwr_stmt
-                            .execute(params![
-                                p.minute_ts,
-                                p.node,
-                                p.watts_ws,
-                                p.measured_s.min(60.0),
-                                p.active_wh,
-                                p.idle_wh,
-                                p.total_wh,
-                            ])
-                            .map_err(|e| format!("legacy spool pwr insert error: {e}"))?;
-                    }
-                    Ok(LegacySpoolRecord::Coverage(c)) => {
-                        cov_stmt
-                            .execute(params![c.minute_ts, c.measured_s.min(60.0)])
-                            .map_err(|e| format!("legacy spool cov insert error: {e}"))?;
-                    }
-                    Err(_) => {
-                        skipped_records += 1;
-                    }
-                }
-            }
-        }
-        if skipped_records > 0 {
-            write_gap_meta_tx(
-                &tx,
-                skipped_records,
-                0,
-                None,
-                unix_now_s().max(0.0) as u64,
-            )
-            .map_err(|e| format!("legacy spool gap meta error: {e}"))?;
-        }
-        if has_applied_spools {
-            tx.execute(
-                "INSERT OR IGNORE INTO applied_spools (batch_id, applied_at) VALUES (?1, ?2)",
-                params![batch_hash, unix_now_s()],
-            )
-            .map_err(|e| format!("legacy spool applied_spools insert error: {e}"))?;
-        }
-        tx.execute(
-            "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
-            params![sig_key, file_sig],
-        )
-        .map_err(|e| format!("legacy spool meta update error: {e}"))?;
-        tx.commit()
-            .map_err(|e| format!("legacy spool commit error: {e}"))?;
-
-        if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&src) {
-            let _ = f.set_len(0);
-        }
-        let _ = std::fs::remove_file(&src);
-    }
     Ok(())
 }
 
@@ -1577,7 +1286,23 @@ fn run_db_actor(
     let mut logged_gap_reqs: u64 = 0;
     let mut logged_gap_pwr: u64 = 0;
 
-    while let Ok(mut msg) = rx.recv() {
+    loop {
+        let needs_retry = !pending_backfill.is_empty()
+            || telemetry
+                .unpersisted_backfill_incomplete
+                .load(Ordering::Acquire);
+        let first_msg = if needs_retry && !shutting_down.load(Ordering::Acquire) {
+            match rx.recv_timeout(BACKFILL_RETRY_INTERVAL) {
+                Ok(m) => Some(m),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(m) => Some(m),
+                Err(_) => break,
+            }
+        };
         if shutting_down.load(Ordering::Acquire) && !shutdown_busy_lowered {
             let _ = conn.busy_timeout(Duration::from_millis(100));
             shutdown_busy_lowered = true;
@@ -1591,37 +1316,39 @@ fn run_db_actor(
         let mut query_opt: Option<PendingQuery> = None;
         let mut batch_msgs = 0usize;
 
-        loop {
-            batch_msgs += 1;
-            match msg {
-                DbMsg::InsertRequest(r) => reqs.push(*r),
-                DbMsg::UpsertPower(deltas, cov_deltas, b10_deltas) => {
-                    power_delta_count += deltas.len() as u64;
-                    for p in deltas {
-                        merge_power_delta(&mut power_map, p);
+        if let Some(mut msg) = first_msg {
+            loop {
+                batch_msgs += 1;
+                match msg {
+                    DbMsg::InsertRequest(r) => reqs.push(*r),
+                    DbMsg::UpsertPower(deltas, cov_deltas, b10_deltas) => {
+                        power_delta_count += deltas.len() as u64;
+                        for p in deltas {
+                            merge_power_delta(&mut power_map, p);
+                        }
+                        for c in cov_deltas {
+                            merge_coverage_delta(&mut cov_map, c);
+                        }
+                        for b in b10_deltas {
+                            merge_power_10s_delta(&mut b10_map, b);
+                        }
                     }
-                    for c in cov_deltas {
-                        merge_coverage_delta(&mut cov_map, c);
+                    DbMsg::BackfillJsonl(p) => {
+                        if !pending_backfill.contains(&p) {
+                            pending_backfill.push(p);
+                        }
                     }
-                    for b in b10_deltas {
-                        merge_power_10s_delta(&mut b10_map, b);
+                    DbMsg::Query(q) => {
+                        query_opt = Some(*q);
                     }
                 }
-                DbMsg::BackfillJsonl(p) => {
-                    if !pending_backfill.contains(&p) {
-                        pending_backfill.push(p);
-                    }
+                if query_opt.is_some() || batch_msgs >= MAX_TX_BATCH_MSGS {
+                    break;
                 }
-                DbMsg::Query(q) => {
-                    query_opt = Some(*q);
+                match rx.try_recv() {
+                    Ok(next) => msg = next,
+                    Err(_) => break,
                 }
-            }
-            if query_opt.is_some() || batch_msgs >= MAX_TX_BATCH_MSGS {
-                break;
-            }
-            match rx.try_recv() {
-                Ok(next) => msg = next,
-                Err(_) => break,
             }
         }
 
@@ -1647,7 +1374,18 @@ fn run_db_actor(
             if power_delta_count > 0 {
                 telemetry.record_dropped_power(power_delta_count, err_msg);
             }
-            if let Some(pq) = query_opt {
+            // Retry persisting any unpersisted backfill_incomplete marker on idle/tick recovery.
+        if pending_backfill.is_empty()
+            && telemetry
+                .unpersisted_backfill_incomplete
+                .load(Ordering::Acquire)
+        {
+            if let Err(err) = persist_unpersisted_gaps(&mut conn, &telemetry) {
+                telemetry.record_write_error(&err.to_string());
+            }
+        }
+
+        if let Some(pq) = query_opt {
                 let _ = pq.reply.send(Err(format!("stats db shutting down: {err_msg}")));
             }
             continue;
@@ -2078,6 +1816,9 @@ fn import_jsonl_backfill(
         .transaction()
         .map_err(|e| format!("backfill begin tx error: {e}"))?;
     {
+        let mut rename_old_stmt = tx
+            .prepare("UPDATE OR IGNORE requests SET id = ?2 WHERE id = ?1")
+            .map_err(|e| format!("backfill old-id rename prepare error: {e}"))?;
         let mut find_old_stmt = tx
             .prepare("SELECT active_wh FROM requests WHERE id = ?1")
             .map_err(|e| format!("backfill old-id lookup prepare error: {e}"))?;
@@ -2203,14 +1944,19 @@ fn import_jsonl_backfill(
                         row.sticky_key.as_deref(),
                     );
                     if old_id != row.id {
-                        if let Ok(Some(old_wh)) = find_old_stmt
-                            .query_row(params![&old_id], |r| r.get::<_, Option<f64>>(0))
-                            .optional()
-                        {
-                            if row.active_wh.is_none() {
-                                row.active_wh = old_wh;
+                        let moved = rename_old_stmt
+                            .execute(params![&old_id, &row.id])
+                            .map_err(|e| format!("backfill old-id rename error: {e}"))?;
+                        if moved == 0 {
+                            if let Ok(Some(old_wh)) = find_old_stmt
+                                .query_row(params![&old_id], |r| r.get::<_, Option<f64>>(0))
+                                .optional()
+                            {
+                                if row.active_wh.is_none() {
+                                    row.active_wh = old_wh;
+                                }
+                                let _ = del_old_stmt.execute(params![&old_id]);
                             }
-                            let _ = del_old_stmt.execute(params![&old_id]);
                         }
                     }
                 }
@@ -4617,112 +4363,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_spool_file_recovered_once_on_open() {
-        let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("stats.db");
-        let m0 = 1_800_000_000i64;
-        let mut spool_os = OsString::from(db_path.as_os_str());
-        spool_os.push(".spool.jsonl");
-        let spool_path = PathBuf::from(spool_os);
-        std::fs::write(
-            &spool_path,
-            format!(
-                r#"{{"kind":"power","minute_ts":{m0},"node":"studio1","watts_ws":36000.0,"measured_s":60.0,"active_wh":10.0,"idle_wh":0.0,"total_wh":10.0}}"#
-            ) + "\n",
-        )
-        .unwrap();
-
-        let store = StatsStore::open(Some(&db_path), 0.15).unwrap();
-        let rep = store
-            .query_history_blocking(HistoryQuery {
-                window: StatsWindow::H1,
-                model: None,
-                model_missing: false,
-                swarm: None,
-                member: None,
-                member_missing: false,
-                session: None,
-                now: m0 as f64 + 65.0,
-            })
-            .unwrap();
-        assert!((rep["summary"]["cluster_total_wh"].as_f64().unwrap() - 10.0).abs() < 1e-6);
-        assert!(!spool_path.exists());
-        store.shutdown();
-    }
-
-    #[test]
-    fn legacy_spool_skips_already_applied_spools_and_preserves_request_fields() {
-        let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("stats.db");
-        let m0 = 1_800_000_000i64;
-        let mut spool_os = OsString::from(db_path.as_os_str());
-        spool_os.push(".spool.jsonl");
-        let spool_path = PathBuf::from(spool_os);
-        let mut rep_os = OsString::from(spool_path.as_os_str());
-        rep_os.push(".replaying");
-        let replaying_path = PathBuf::from(rep_os);
-
-        // 1. Pre-create DB with old `applied_spools` table and an already-committed 10 Wh delta
-        let replaying_payload = format!(
-            r#"{{"kind":"power","minute_ts":{m0},"node":"studio1","watts_ws":36000.0,"measured_s":60.0,"active_wh":10.0,"idle_wh":0.0,"total_wh":10.0}}"#
-        ) + "\n";
-        std::fs::write(&replaying_path, &replaying_payload).unwrap();
-        let replaying_hash = sha256_file_streaming(&replaying_path).unwrap();
-
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                "CREATE TABLE applied_spools (batch_id TEXT PRIMARY KEY, applied_at REAL NOT NULL);
-                 CREATE TABLE power_minutes (minute_ts INTEGER NOT NULL, node TEXT NOT NULL, watts_sum REAL NOT NULL, measured_s REAL NOT NULL, active_wh REAL NOT NULL, idle_wh REAL NOT NULL, total_wh REAL NOT NULL, PRIMARY KEY (minute_ts, node));",
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO applied_spools (batch_id, applied_at) VALUES (?1, 1.0)",
-                params![replaying_hash],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO power_minutes (minute_ts, node, watts_sum, measured_s, active_wh, idle_wh, total_wh) VALUES (?1, 'studio1', 36000.0, 60.0, 10.0, 0.0, 10.0)",
-                params![m0],
-            )
-            .unwrap();
-        }
-
-        // 2. Also write a .spool.jsonl with a persisted failed /v1/messages RequestStatsRow
-        std::fs::write(
-            &spool_path,
-            concat!(
-                r#"{"kind":"request","id":"sp-err-1","ts_start":1800000010.0,"ts_end":1800000012.0,"method":"POST","path":"/v1/messages","model":"claude-x","swarm":"sw1","member":"m1","session_id":null,"sticky_key":"sk-1","ua":"omp","group_name":"T4","mode":"tp4","status":500,"is_error":true,"prompt_tokens":1700,"cached_tokens":500,"completion_tokens":40,"bytes_in":100,"bytes_out":200,"active_wh":0.05,"prompt_tokens_incomplete":false,"from_backfill":false}"#,
-                "\n"
-            ),
-        )
-        .unwrap();
-
-        let store = StatsStore::open(Some(&db_path), 0.15).unwrap();
-        let rep = store
-            .query_history_blocking(HistoryQuery {
-                window: StatsWindow::H1,
-                model: None,
-                model_missing: false,
-                swarm: None,
-                member: None,
-                member_missing: false,
-                session: Some("sk-1".to_string()),
-                now: m0 as f64 + 65.0,
-            })
-            .unwrap();
-        // Power must stay 10.0 Wh (NOT 20.0 Wh!)
-        assert!((rep["summary"]["cluster_total_wh"].as_f64().unwrap() - 10.0).abs() < 1e-6);
-        // Request must keep is_error=true, sticky_key='sk-1', normalized prompt_tokens=1700 (NOT 2200!)
-        assert_eq!(rep["summary"]["requests"], 1);
-        assert_eq!(rep["summary"]["errors"], 1);
-        assert_eq!(rep["summary"]["prompt_tokens"], 1700);
-        assert!(!replaying_path.exists());
-        assert!(!spool_path.exists());
-        store.shutdown();
-    }
-
-    #[test]
     fn discard_request_attempt_settles_concurrent_peer_before_clearing_refused_request() {
         let store = StatsStore::open(None, 0.15).unwrap();
         let t0 = 1_800_000_000.0;
@@ -4871,5 +4511,63 @@ mod tests {
         assert_eq!(rep["summary"]["prompt_tokens"], 2000);
         assert!((rep["summary"]["attributed_active_wh"].as_f64().unwrap() - 0.07).abs() < 1e-6);
         store.shutdown();
+    }
+
+    #[test]
+    fn legacy_v1_id_migration_preserves_live_messages_columns_in_place() {
+        let dir = TempDir::new().unwrap();
+        let log_cur = dir.path().join("req.jsonl");
+        let db_path = dir.path().join("stats.db");
+        let line = concat!(
+            r#"{"ts_start":1794594000.0,"ts_end":1794594001.0,"model":"claude-x","status":200,"error":false,"bytes_in":100,"bytes_out":200,"path":"/v1/messages","key":"k-msg","prompt_tokens":1000,"cached_tokens":500,"completion_tokens":40}"#,
+            "\n"
+        );
+        let old_id = legacy_v1_id(
+            1_794_594_000.0,
+            1_794_594_001.0,
+            "/v1/messages",
+            100,
+            200,
+            Some("k-msg"),
+        );
+        {
+            let conn = open_and_init_db(Some(&db_path)).unwrap();
+            conn.execute(
+                "INSERT INTO requests (id, ts_start, ts_end, method, path, model, status, is_error, prompt_tokens, cached_tokens, completion_tokens, bytes_in, bytes_out, active_wh, prompt_tokens_incomplete, provenance)
+                 VALUES (?1, 1794594000.0, 1794594001.0, 'POST', '/v1/messages', 'claude-x', 200, 0, 1700, 500, 40, 100, 200, 0.09, 0, 'live')",
+                params![old_id],
+            )
+            .unwrap();
+        }
+        std::fs::write(&log_cur, line).unwrap();
+
+        let store = StatsStore::open(Some(&db_path), 0.15).unwrap();
+        store.schedule_backfill(&log_cur);
+        let _ = store
+            .query_history_blocking(HistoryQuery {
+                window: StatsWindow::Lifetime,
+                model: None,
+                model_missing: false,
+                swarm: None,
+                member: None,
+                member_missing: false,
+                session: None,
+                now: 1_795_000_000.0,
+            })
+            .unwrap();
+        store.shutdown();
+
+        let conn = Connection::open(&db_path).unwrap();
+        let (pt, inc, prov, wh): (i64, i64, String, f64) = conn
+            .query_row(
+                "SELECT prompt_tokens, prompt_tokens_incomplete, provenance, active_wh FROM requests",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(pt, 1700);
+        assert_eq!(inc, 0);
+        assert_eq!(prov, "live");
+        assert!((wh - 0.09).abs() < 1e-6);
     }
 }
