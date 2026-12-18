@@ -11,19 +11,19 @@
 //!   so DS4.1 keeps the remaining Studios warm with zero ping-pong.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use http::{Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full, Limited};
+use http::Method;
 use hyper::body::Bytes;
-use hyper_util::rt::TokioIo;
 use serde_json::{json, Value};
-use tokio::net::TcpStream;
 
 use crate::router::{Router, CONNECT_S};
 use crate::types::{unix_now_s, BackendSpec, ClusterApi, SidecarConfig};
-use crate::util::{emit_structured_log, parse_http_url};
+use crate::util::{
+    emit_structured_log, http_raw_request, join_all, parse_http_url, round_dp, HttpRawErr,
+    HttpRawReq, HttpRawResp,
+};
 
 const UNLOAD_TIMEOUT: Duration = Duration::from_secs(20);
 const MODELS_FETCH_TIMEOUT: Duration = Duration::from_secs(3);
@@ -47,8 +47,9 @@ const SIDECAR_SCALE_OUT_INFLIGHT: u64 = 2;
 /// concurrent requests and the Sidecar box has been idle >= `idle_reclaim_s`.
 const PRIMARY_PRESSURE_INFLIGHT: u64 = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum EngineOwner {
+    #[default]
     Primary,
     SwitchingToSidecar,
     Sidecar,
@@ -69,10 +70,10 @@ impl EngineOwner {
 struct BoxEntry {
     primary: BackendSpec,
     sidecar: BackendSpec,
-    switch_lock: Arc<tokio::sync::Mutex<()>>,
+    switch_lock: tokio::sync::Mutex<()>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct BoxState {
     owner: EngineOwner,
     sidecar_inflight: u64,
@@ -81,18 +82,7 @@ struct BoxState {
     last_error: Option<String>,
 }
 
-impl Default for BoxState {
-    fn default() -> Self {
-        Self {
-            owner: EngineOwner::Primary,
-            sidecar_inflight: 0,
-            last_sidecar_activity: 0.0,
-            loaded_models: HashSet::new(),
-            last_error: None,
-        }
-    }
-}
-
+#[derive(Default)]
 struct PoolState {
     boxes: BTreeMap<String, BoxState>,
     /// Sticky conversation key -> box name for sidecar models.
@@ -123,7 +113,7 @@ impl SidecarInflightGuard {
 impl Drop for SidecarInflightGuard {
     fn drop(&mut self) {
         let now = unix_now_s();
-        let mut st = self.pool.state.lock().expect("sidecar pool lock poisoned");
+        let mut st = self.pool.lock();
         if let Some(bs) = st.boxes.get_mut(&self.backend_name) {
             bs.sidecar_inflight = bs.sidecar_inflight.saturating_sub(1);
             bs.last_sidecar_activity = now;
@@ -131,13 +121,11 @@ impl Drop for SidecarInflightGuard {
                 bs.loaded_models.insert(self.model.clone());
             }
         }
-        if self.succeeded {
-            if let Some(ref k) = self.sticky_key {
-                if st.sticky.len() >= 4096 {
-                    st.sticky.clear();
-                }
-                st.sticky.insert(k.clone(), self.backend_name.clone());
+        if let (true, Some(k)) = (self.succeeded, &self.sticky_key) {
+            if st.sticky.len() >= 4096 {
+                st.sticky.clear();
             }
+            st.sticky.insert(k.clone(), self.backend_name.clone());
         }
     }
 }
@@ -160,7 +148,7 @@ impl SidecarPool {
         api_key: Option<String>,
     ) -> Result<Arc<Self>, String> {
         let mut entries = BTreeMap::new();
-        let mut box_states = BTreeMap::new();
+        let mut boxes = BTreeMap::new();
         let mut order = Vec::new();
 
         for spec in primary_specs {
@@ -168,43 +156,33 @@ impl SidecarPool {
                 continue;
             };
             let parsed = parse_http_url(raw_url)?;
-            let sidecar_spec = BackendSpec {
-                name: spec.name.clone(),
+            let sidecar = BackendSpec {
                 url: raw_url.clone(),
                 scheme: parsed.scheme,
                 host: parsed.host,
                 port: parsed.port,
-                box_name: spec.box_name.clone(),
-                mem_total_gb: spec.mem_total_gb,
-                chip: spec.chip.clone(),
-                cpu_cores: spec.cpu_cores,
-                gpu_cores: spec.gpu_cores,
+                ..spec.clone()
             };
-            entries.insert(
-                spec.name.clone(),
-                BoxEntry {
-                    primary: spec.clone(),
-                    sidecar: sidecar_spec,
-                    switch_lock: Arc::new(tokio::sync::Mutex::new(())),
-                },
-            );
-            box_states.insert(spec.name.clone(), BoxState::default());
+            let entry = BoxEntry {
+                primary: spec.clone(),
+                sidecar,
+                switch_lock: tokio::sync::Mutex::new(()),
+            };
+            entries.insert(spec.name.clone(), entry);
+            boxes.insert(spec.name.clone(), BoxState::default());
             order.push(spec.name.clone());
         }
 
-        let mut model_match = HashSet::new();
-        for m in &cfg.models {
-            let trimmed = m.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            model_match.insert(trimmed.to_ascii_lowercase());
-            if let Some((_, tail)) = trimmed.rsplit_once('/') {
-                if !tail.is_empty() {
-                    model_match.insert(tail.to_ascii_lowercase());
-                }
-            }
-        }
+        let model_match = cfg
+            .models
+            .iter()
+            .map(|m| m.trim().to_ascii_lowercase())
+            .filter(|m| !m.is_empty())
+            .flat_map(|m| {
+                let tail = m.rsplit_once('/').map(|(_, tail)| tail.to_string());
+                std::iter::once(m).chain(tail.filter(|t| !t.is_empty()))
+            })
+            .collect();
 
         Ok(Arc::new(Self {
             cfg,
@@ -213,13 +191,26 @@ impl SidecarPool {
             order,
             entries,
             state: Mutex::new(PoolState {
-                boxes: box_states,
-                sticky: HashMap::new(),
-                flips_to_sidecar: 0,
-                flips_to_primary: 0,
-                flip_failures: 0,
+                boxes,
+                ..PoolState::default()
             }),
         }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, PoolState> {
+        self.state.lock().expect("sidecar pool lock poisoned")
+    }
+
+    fn ordered_entries(&self) -> impl Iterator<Item = (&String, &BoxEntry)> {
+        self.order
+            .iter()
+            .filter_map(|n| Some((n, self.entries.get(n)?)))
+    }
+
+    fn entry(&self, backend_name: &str) -> Result<&BoxEntry, String> {
+        self.entries
+            .get(backend_name)
+            .ok_or_else(|| format!("no sidecar configured for {backend_name}"))
     }
 
     pub fn enabled(&self) -> bool {
@@ -228,8 +219,7 @@ impl SidecarPool {
 
     /// Configured primary model ID, if non-empty.
     pub fn primary_model(&self) -> Option<&str> {
-        let m = self.cfg.primary_model.trim();
-        if m.is_empty() { None } else { Some(m) }
+        Some(self.cfg.primary_model.trim()).filter(|m| !m.is_empty())
     }
 
     /// Probe every configured sidecar's `/v1/models` on router startup so a router restart
@@ -238,36 +228,22 @@ impl SidecarPool {
         if !self.enabled() {
             return;
         }
-        let mut tasks = Vec::with_capacity(self.order.len());
-        for name in &self.order {
-            let Some(entry) = self.entries.get(name) else {
-                continue;
-            };
-            let name = name.clone();
-            let spec = entry.sidecar.clone();
-            let api_key = self.api_key.clone();
-            tasks.push(tokio::spawn(async move {
-                let loaded = probe_loaded_models(&spec, api_key.as_deref()).await;
-                (name, loaded)
-            }));
-        }
+        let auth = bearer(self.api_key.as_deref());
+        let auth = auth.as_deref();
+        let probes = self.ordered_entries().map(|(name, entry)| async move {
+            (name, probe_loaded_models(&entry.sidecar, auth).await)
+        });
         let now = unix_now_s();
-        for task in tasks {
-            let Ok((name, loaded)) = task.await else {
-                continue;
-            };
+        for (name, loaded) in join_all(probes).await {
             if loaded.is_empty() {
                 continue;
             }
-            {
-                let mut st = self.state.lock().expect("sidecar pool lock poisoned");
-                if let Some(bs) = st.boxes.get_mut(&name) {
-                    if bs.owner == EngineOwner::Primary && bs.sidecar_inflight == 0 {
-                        bs.owner = EngineOwner::Sidecar;
-                        bs.loaded_models = loaded.iter().cloned().collect();
-                        bs.last_sidecar_activity = now;
-                        bs.last_error = None;
-                    }
+            if let Some(bs) = self.lock().boxes.get_mut(name) {
+                if bs.owner == EngineOwner::Primary && bs.sidecar_inflight == 0 {
+                    bs.owner = EngineOwner::Sidecar;
+                    bs.loaded_models = loaded.iter().cloned().collect();
+                    bs.last_sidecar_activity = now;
+                    bs.last_error = None;
                 }
             }
             emit_structured_log(&json!({
@@ -285,28 +261,25 @@ impl SidecarPool {
             return false;
         }
         let lower = model.trim().to_ascii_lowercase();
-        if self.model_match.contains(&lower) {
-            return true;
-        }
-        if let Some((_, tail)) = lower.rsplit_once('/') {
-            return self.model_match.contains(tail);
-        }
-        false
+        self.model_match.contains(&lower)
+            || lower
+                .rsplit_once('/')
+                .is_some_and(|(_, tail)| self.model_match.contains(tail))
     }
 
     /// True whenever a box is currently owned by the sidecar or mid-switch (must be barred from
     /// Primary DS4.1 routing, SwitchController TP2/TP4 formation, and Mover).
     pub fn is_sidecar_owned(&self, backend_name: &str) -> bool {
-        let st = self.state.lock().expect("sidecar pool lock poisoned");
-        st.boxes
+        self.lock()
+            .boxes
             .get(backend_name)
             .is_some_and(|bs| bs.owner != EngineOwner::Primary)
     }
 
     /// All backend names currently unavailable to Primary DS4.1 because they are sidecar-owned or switching.
     pub fn barred_for_primary(&self) -> Vec<String> {
-        let st = self.state.lock().expect("sidecar pool lock poisoned");
-        st.boxes
+        self.lock()
+            .boxes
             .iter()
             .filter(|(_, bs)| bs.owner != EngineOwner::Primary)
             .map(|(name, _)| name.clone())
@@ -333,31 +306,22 @@ impl SidecarPool {
         }
 
         // Fast path: check already-Sidecar boxes without acquiring any switch lock.
-        if let Some((spec, guard)) = self.try_pick_warm_sidecar(model, sticky_key, false) {
-            return Ok((spec, guard));
+        if let Some(warm) = self.try_pick_warm_sidecar(model, sticky_key, false) {
+            return Ok(warm);
         }
 
         // Scale-out guard: when at least one Sidecar box already exists, keep at least half of the
         // cluster (rounded up, e.g. >= 2 of 4 boxes) on Primary DS4.1 rather than letting a sidecar
         // burst evict warm DS4.1 caches down to a single node.
         let (sidecar_count, primary_count) = {
-            let st = self.state.lock().expect("sidecar pool lock poisoned");
-            let sc = st
-                .boxes
-                .values()
-                .filter(|bs| {
-                    matches!(
-                        bs.owner,
-                        EngineOwner::Sidecar | EngineOwner::SwitchingToSidecar
-                    )
-                })
-                .count();
-            let pr = st
-                .boxes
-                .values()
-                .filter(|bs| bs.owner == EngineOwner::Primary)
-                .count();
-            (sc, pr)
+            let st = self.lock();
+            let count = |wanted: fn(EngineOwner) -> bool| {
+                st.boxes.values().filter(|bs| wanted(bs.owner)).count()
+            };
+            (
+                count(|o| matches!(o, EngineOwner::Sidecar | EngineOwner::SwitchingToSidecar)),
+                count(|o| o == EngineOwner::Primary),
+            )
         };
         let total_boxes = self.order.len();
         let min_primary_keep = if total_boxes <= 1 {
@@ -381,19 +345,16 @@ impl SidecarPool {
                 .await
             {
                 Ok(res) => return Ok(res),
-                Err(e) => {
-                    last_err = Some(e);
-                }
+                Err(e) => last_err = Some(e),
             }
         }
 
         // Fallback: if no Primary box could flip (all DS4.1 boxes busy), reuse the least-loaded
         // existing Sidecar box even if above the scale-out threshold.
-        if let Some((spec, guard)) = self.try_pick_warm_sidecar(model, sticky_key, true) {
-            return Ok((spec, guard));
-        }
-
-        Err(last_err.unwrap_or_else(|| "no idle box available to load sidecar model".to_string()))
+        self.try_pick_warm_sidecar(model, sticky_key, true)
+            .ok_or_else(|| {
+                last_err.unwrap_or_else(|| "no idle box available to load sidecar model".to_string())
+            })
     }
 
     /// Ensure at least one Primary box is available for a DS4.1 request:
@@ -417,55 +378,51 @@ impl SidecarPool {
             return Ok(());
         }
 
-        let now = unix_now_s();
-        let reclaim_candidate: Option<String> = {
-            let st = self.state.lock().expect("sidecar pool lock poisoned");
-            let primary_names: Vec<&String> = st
-                .boxes
-                .iter()
-                .filter(|(_, bs)| bs.owner == EngineOwner::Primary)
-                .map(|(n, _)| n)
-                .collect();
-
-            let need_reclaim = if primary_names.is_empty() {
-                true
-            } else {
-                let mut total_primary_inflight: u64 = 0;
-                let mut any_primary_under_pressure = false;
-                for n in &primary_names {
-                    let inf = router.inflight_of(&[(*n).clone()]);
-                    total_primary_inflight = total_primary_inflight.saturating_add(inf);
-                    if inf >= PRIMARY_PRESSURE_INFLIGHT {
-                        any_primary_under_pressure = true;
-                    }
-                }
-                any_primary_under_pressure
-                    || total_primary_inflight >= primary_names.len() as u64
-            };
-
-            if !need_reclaim {
-                None
-            } else {
-                let require_idle_window = !primary_names.is_empty();
-                st.boxes
-                    .iter()
-                    .filter(|(_, bs)| bs.owner == EngineOwner::Sidecar && bs.sidecar_inflight == 0)
-                    .filter(|(_, bs)| {
-                        !require_idle_window
-                            || (now - bs.last_sidecar_activity) >= self.cfg.idle_reclaim_s
-                    })
-                    .min_by(|(_, a), (_, b)| {
-                        a.last_sidecar_activity
-                            .total_cmp(&b.last_sidecar_activity)
-                    })
-                    .map(|(n, _)| n.clone())
-            }
-        };
-
-        if let Some(name) = reclaim_candidate {
+        if let Some(name) = self.reclaim_candidate(router) {
             let _ = self.reclaim_box_to_primary(&name).await;
         }
         Ok(())
+    }
+
+    fn reclaim_candidate(&self, router: &Router) -> Option<String> {
+        let now = unix_now_s();
+        let st = self.lock();
+        let inflight: Vec<u64> = st
+            .boxes
+            .iter()
+            .filter(|(_, bs)| bs.owner == EngineOwner::Primary)
+            .map(|(name, _)| router.inflight_of(std::slice::from_ref(name)))
+            .collect();
+        let need_reclaim = inflight.is_empty()
+            || inflight.iter().any(|&n| n >= PRIMARY_PRESSURE_INFLIGHT)
+            || inflight.iter().fold(0_u64, |sum, &n| sum.saturating_add(n)) >= inflight.len() as u64;
+        if !need_reclaim {
+            return None;
+        }
+        let require_idle_window = !inflight.is_empty();
+        st.boxes
+            .iter()
+            .filter(|(_, bs)| bs.owner == EngineOwner::Sidecar && bs.sidecar_inflight == 0)
+            .filter(|(_, bs)| {
+                !require_idle_window || (now - bs.last_sidecar_activity) >= self.cfg.idle_reclaim_s
+            })
+            .min_by(|(_, a), (_, b)| a.last_sidecar_activity.total_cmp(&b.last_sidecar_activity))
+            .map(|(name, _)| name.clone())
+    }
+
+    fn guard(
+        self: &Arc<Self>,
+        backend_name: &str,
+        model: &str,
+        sticky_key: Option<&str>,
+    ) -> SidecarInflightGuard {
+        SidecarInflightGuard {
+            pool: Arc::clone(self),
+            backend_name: backend_name.to_string(),
+            model: model.to_string(),
+            sticky_key: sticky_key.map(String::from),
+            succeeded: false,
+        }
     }
 
     fn try_pick_warm_sidecar(
@@ -475,48 +432,36 @@ impl SidecarPool {
         allow_overloaded: bool,
     ) -> Option<(BackendSpec, SidecarInflightGuard)> {
         let now = unix_now_s();
-        let mut st = self.state.lock().expect("sidecar pool lock poisoned");
+        let mut st = self.lock();
+        let sticky_box = sticky_key.and_then(|k| st.sticky.get(k));
 
-        let sticky_box = sticky_key.and_then(|k| st.sticky.get(k).cloned());
-
-        // Candidate Sidecar boxes
-        let mut warm: Vec<(u8, u64, usize, String)> = Vec::new();
-        for (idx, name) in self.order.iter().enumerate() {
-            let Some(bs) = st.boxes.get(name) else {
-                continue;
-            };
-            if bs.owner != EngineOwner::Sidecar {
-                continue;
-            }
-            if !allow_overloaded && bs.sidecar_inflight >= SIDECAR_SCALE_OUT_INFLIGHT {
-                continue;
-            }
-            let is_sticky = sticky_box.as_deref() == Some(name.as_str());
-            let has_model = bs.loaded_models.contains(model);
-            let tier = match (is_sticky, has_model) {
-                (true, true) => 0,
-                (false, true) => 1,
-                (true, false) => 2,
-                (false, false) => 3,
-            };
-            warm.push((tier, bs.sidecar_inflight, idx, name.clone()));
-        }
-
-        warm.sort_by_key(|(tier, inf, idx, _)| (*tier, *inf, *idx));
-        let chosen_name = warm.into_iter().next().map(|(_, _, _, n)| n)?;
-        let spec = self.entries.get(&chosen_name)?.sidecar.clone();
-        if let Some(bs) = st.boxes.get_mut(&chosen_name) {
+        // Prefer a box that already has the model, then the sticky box, then the least loaded.
+        let (_, chosen) = self
+            .order
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, name)| {
+                let bs = st.boxes.get(name)?;
+                let full = !allow_overloaded && bs.sidecar_inflight >= SIDECAR_SCALE_OUT_INFLIGHT;
+                if bs.owner != EngineOwner::Sidecar || full {
+                    return None;
+                }
+                let rank = (
+                    !bs.loaded_models.contains(model),
+                    sticky_box != Some(name),
+                    bs.sidecar_inflight,
+                    idx,
+                );
+                Some((rank, name))
+            })
+            .min()?;
+        let spec = self.entries.get(chosen)?.sidecar.clone();
+        if let Some(bs) = st.boxes.get_mut(chosen) {
             bs.sidecar_inflight += 1;
             bs.last_sidecar_activity = now;
         }
-        let guard = SidecarInflightGuard {
-            pool: Arc::clone(self),
-            backend_name: chosen_name,
-            model: model.to_string(),
-            sticky_key: sticky_key.map(String::from),
-            succeeded: false,
-        };
-        Some((spec, guard))
+        drop(st);
+        Some((spec, self.guard(chosen, model, sticky_key)))
     }
 
     fn rank_primary_candidates_for_flip(
@@ -531,68 +476,52 @@ impl SidecarPool {
         let (_, key_meta) = router.key_meta_snapshot();
         let now = unix_now_s();
 
-        // Accumulate sticky KV cache weight per Primary box:
-        // - recent_hot: tokens touched within SCALE_OUT_PROTECT_AGE_S (120s)
-        // - hot_tokens: tokens touched within FLIP_HOT_AGE_S (5m)
-        // - warm_tokens: tokens touched within FLIP_WARM_AGE_S (30m)
-        let mut recent_hot_by_box: HashMap<String, u64> = HashMap::new();
-        let mut hot_by_box: HashMap<String, u64> = HashMap::new();
-        let mut warm_by_box: HashMap<String, u64> = HashMap::new();
+        // Sticky KV tokens per Primary box touched within the [protect, hot, warm] windows.
+        let mut cached: HashMap<String, [u64; 3]> = HashMap::new();
         for (k, home) in sticky_table {
             let Some(m) = key_meta.get(&k) else {
                 continue;
             };
             let age = (now - m.last).max(0.0);
-            let tok = m.tokens.unwrap_or(1);
-            if age <= SCALE_OUT_PROTECT_AGE_S {
-                *recent_hot_by_box.entry(home.clone()).or_insert(0) += tok;
-            }
-            if age <= FLIP_HOT_AGE_S {
-                *hot_by_box.entry(home.clone()).or_insert(0) += tok;
-            }
-            if age <= FLIP_WARM_AGE_S {
-                *warm_by_box.entry(home).or_insert(0) += tok;
+            let windows = [SCALE_OUT_PROTECT_AGE_S, FLIP_HOT_AGE_S, FLIP_WARM_AGE_S];
+            for (total, window) in cached.entry(home).or_default().iter_mut().zip(windows) {
+                if age <= window {
+                    *total += m.tokens.unwrap_or(1);
+                }
             }
         }
 
-        let st = self.state.lock().expect("sidecar pool lock poisoned");
+        let st = self.lock();
 
         // Prefer zero-inflight healthy Primary boxes with the least hot/warm cached KV tokens,
         // breaking ties by higher-numbered Studio first (S4 > S3 > S2 > S1) so S1 (cluster leader)
         // stays on DS4.1 longest.
-        let mut ranked: Vec<(u64, u64, std::cmp::Reverse<usize>, String)> = Vec::new();
-        for (idx, name) in self.order.iter().enumerate() {
-            let Some(bs) = st.boxes.get(name) else {
-                continue;
-            };
-            if bs.owner != EngineOwner::Primary {
-                continue;
-            }
-            if cluster.is_drained(name) {
-                continue;
-            }
-            let down = groups
-                .and_then(|g| g.get(name))
-                .and_then(|b| b.get("down"))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            if down {
-                continue;
-            }
-            let inf = router.inflight_of(std::slice::from_ref(name));
-            if inf > 0 {
-                continue;
-            }
-            let recent_hot = recent_hot_by_box.get(name).copied().unwrap_or(0);
-            if protect_hot_sessions && recent_hot >= SCALE_OUT_PROTECT_TOKENS {
-                continue;
-            }
-            let hot = hot_by_box.get(name).copied().unwrap_or(0);
-            let warm = warm_by_box.get(name).copied().unwrap_or(0);
-            ranked.push((hot, warm, std::cmp::Reverse(idx), name.clone()));
-        }
-        ranked.sort_by_key(|(hot, warm, rev_idx, _)| (*hot, *warm, *rev_idx));
-        ranked.into_iter().map(|(_, _, _, n)| n).collect()
+        let mut ranked: Vec<_> = self
+            .order
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, name)| {
+                let down = groups
+                    .and_then(|g| g.get(name))
+                    .and_then(|b| b.get("down"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if st.boxes.get(name)?.owner != EngineOwner::Primary
+                    || cluster.is_drained(name)
+                    || down
+                    || router.inflight_of(std::slice::from_ref(name)) > 0
+                {
+                    return None;
+                }
+                let [recent_hot, hot, warm] = cached.get(name).copied().unwrap_or_default();
+                if protect_hot_sessions && recent_hot >= SCALE_OUT_PROTECT_TOKENS {
+                    return None;
+                }
+                Some(((hot, warm, std::cmp::Reverse(idx)), name.clone()))
+            })
+            .collect();
+        ranked.sort_by_key(|(rank, _)| *rank);
+        ranked.into_iter().map(|(_, name)| name).collect()
     }
 
     async fn acquire_specific_sidecar(
@@ -603,19 +532,12 @@ impl SidecarPool {
         model: &str,
         sticky_key: Option<&str>,
     ) -> Result<(BackendSpec, SidecarInflightGuard), String> {
-        let entry = self
-            .entries
-            .get(backend_name)
-            .ok_or_else(|| format!("no sidecar configured for {backend_name}"))?;
-        let lock = Arc::clone(&entry.switch_lock);
-        let primary_spec = entry.primary.clone();
-        let sidecar_spec = entry.sidecar.clone();
-
-        let _switch_guard = lock.lock().await;
+        let entry = self.entry(backend_name)?;
+        let _switch_guard = entry.switch_lock.lock().await;
 
         // Re-check under the per-box switch lock.
         let needs_flip = {
-            let mut st = self.state.lock().expect("sidecar pool lock poisoned");
+            let mut st = self.lock();
             let bs = st
                 .boxes
                 .get_mut(backend_name)
@@ -637,29 +559,31 @@ impl SidecarPool {
             }
         };
 
-        if !needs_flip {
-            return Ok((
-                sidecar_spec,
-                SidecarInflightGuard {
-                    pool: Arc::clone(self),
-                    backend_name: backend_name.to_string(),
-                    model: model.to_string(),
-                    sticky_key: sticky_key.map(String::from),
-                    succeeded: false,
-                },
-            ));
+        if needs_flip {
+            self.flip_to_sidecar(router, cluster, backend_name, &entry.primary, model)
+                .await?;
         }
+        Ok((
+            entry.sidecar.clone(),
+            self.guard(backend_name, model, sticky_key),
+        ))
+    }
 
+    /// Drain, evacuate and unload a box marked `SwitchingToSidecar`, claiming one inflight slot.
+    async fn flip_to_sidecar(
+        &self,
+        router: &Router,
+        cluster: &dyn ClusterApi,
+        backend_name: &str,
+        primary: &BackendSpec,
+        model: &str,
+    ) -> Result<(), String> {
         // Wait briefly for any in-flight DS4.1 request on this box to finish.
         let deadline = tokio::time::Instant::now() + DRAIN_WAIT_MAX;
         while router.inflight_of(&[backend_name.to_string()]) > 0 {
             if tokio::time::Instant::now() >= deadline {
-                let mut st = self.state.lock().expect("sidecar pool lock poisoned");
-                if let Some(bs) = st.boxes.get_mut(backend_name) {
-                    bs.owner = EngineOwner::Primary;
-                    bs.last_error = Some("primary busy during drain".to_string());
-                }
-                st.flip_failures += 1;
+                let error = "primary busy during drain";
+                self.record_flip_failure(backend_name, EngineOwner::Primary, error);
                 return Err(format!("box {backend_name} primary remained busy"));
             }
             tokio::time::sleep(DRAIN_POLL).await;
@@ -680,107 +604,84 @@ impl SidecarPool {
         }
 
         // Fail-closed: unload Primary DS4.1 model BEFORE allowing Sidecar to touch GPU RAM.
-        let unload_body = json!({ "model": self.cfg.primary_model }).to_string();
-        match post_json(
-            &primary_spec,
+        let body = json!({ "model": self.cfg.primary_model });
+        if let Err(msg) = self.unload(primary, "primary unload", &body).await {
+            self.record_flip_failure(backend_name, EngineOwner::Primary, &msg);
+            emit_structured_log(&json!({
+                "event": "sidecar_flip_failed",
+                "backend": backend_name,
+                "target": "sidecar",
+                "error": msg,
+            }));
+            return Err(msg);
+        }
+
+        let now = unix_now_s();
+        let mut st = self.lock();
+        if let Some(bs) = st.boxes.get_mut(backend_name) {
+            bs.owner = EngineOwner::Sidecar;
+            bs.sidecar_inflight += 1;
+            bs.last_sidecar_activity = now;
+            bs.last_error = None;
+        }
+        st.flips_to_sidecar += 1;
+        emit_structured_log(&json!({
+            "event": "sidecar_flip",
+            "backend": backend_name,
+            "from": "primary",
+            "to": "sidecar",
+            "model": model,
+        }));
+        Ok(())
+    }
+
+    /// `POST /v1/unload-model`; anything but 2xx or 404 is a refusal.
+    async fn unload(&self, spec: &BackendSpec, what: &str, body: &Value) -> Result<(), String> {
+        let auth = bearer(self.api_key.as_deref());
+        let response = admin_request(
+            spec,
             "/v1/unload-model",
-            &unload_body,
-            self.api_key.as_deref(),
+            auth.as_deref(),
+            Some(body),
             UNLOAD_TIMEOUT,
         )
         .await
-        {
-            Ok((status, _)) if status.is_success() || status == StatusCode::NOT_FOUND => {
-                let now = unix_now_s();
-                let mut st = self.state.lock().expect("sidecar pool lock poisoned");
-                if let Some(bs) = st.boxes.get_mut(backend_name) {
-                    bs.owner = EngineOwner::Sidecar;
-                    bs.sidecar_inflight += 1;
-                    bs.last_sidecar_activity = now;
-                    bs.last_error = None;
-                }
-                st.flips_to_sidecar += 1;
-                emit_structured_log(&json!({
-                    "event": "sidecar_flip",
-                    "backend": backend_name,
-                    "from": "primary",
-                    "to": "sidecar",
-                    "model": model,
-                }));
-                Ok((
-                    sidecar_spec,
-                    SidecarInflightGuard {
-                        pool: Arc::clone(self),
-                        backend_name: backend_name.to_string(),
-                        model: model.to_string(),
-                        sticky_key: sticky_key.map(String::from),
-                        succeeded: false,
-                    },
-                ))
-            }
-            Ok((status, body)) => {
-                let msg = format!(
-                    "primary unload returned {}: {}",
-                    status.as_u16(),
-                    String::from_utf8_lossy(&body)
-                );
-                let mut st = self.state.lock().expect("sidecar pool lock poisoned");
-                if let Some(bs) = st.boxes.get_mut(backend_name) {
-                    bs.owner = EngineOwner::Primary;
-                    bs.last_error = Some(msg.clone());
-                }
-                st.flip_failures += 1;
-                emit_structured_log(&json!({
-                    "event": "sidecar_flip_failed",
-                    "backend": backend_name,
-                    "target": "sidecar",
-                    "error": msg,
-                }));
-                Err(msg)
-            }
-            Err(err) => {
-                let msg = format!("primary unload failed: {err}");
-                let mut st = self.state.lock().expect("sidecar pool lock poisoned");
-                if let Some(bs) = st.boxes.get_mut(backend_name) {
-                    bs.owner = EngineOwner::Primary;
-                    bs.last_error = Some(msg.clone());
-                }
-                st.flip_failures += 1;
-                emit_structured_log(&json!({
-                    "event": "sidecar_flip_failed",
-                    "backend": backend_name,
-                    "target": "sidecar",
-                    "error": msg,
-                }));
-                Err(msg)
-            }
+        .map_err(|e| format!("{what} failed: {e}"))?;
+        match response.status {
+            200..=299 | 404 => Ok(()),
+            status => Err(format!(
+                "{what} returned {status}: {}",
+                String::from_utf8_lossy(&response.body)
+            )),
         }
     }
 
-    pub async fn reclaim_box_to_primary(&self, backend_name: &str) -> Result<(), String> {
-        let entry = self
-            .entries
-            .get(backend_name)
-            .ok_or_else(|| format!("no sidecar configured for {backend_name}"))?;
-        let lock = Arc::clone(&entry.switch_lock);
-        let sidecar_spec = entry.sidecar.clone();
+    /// Roll a box back to `owner` after a failed switch.
+    fn record_flip_failure(&self, backend_name: &str, owner: EngineOwner, error: &str) {
+        let mut st = self.lock();
+        if let Some(bs) = st.boxes.get_mut(backend_name) {
+            bs.owner = owner;
+            bs.last_error = Some(error.to_string());
+        }
+        st.flip_failures += 1;
+    }
 
-        let _switch_guard = lock.lock().await;
+    pub async fn reclaim_box_to_primary(&self, backend_name: &str) -> Result<(), String> {
+        let entry = self.entry(backend_name)?;
+        let _switch_guard = entry.switch_lock.lock().await;
 
         {
-            let mut st = self.state.lock().expect("sidecar pool lock poisoned");
+            let mut st = self.lock();
             let bs = st
                 .boxes
                 .get_mut(backend_name)
                 .ok_or_else(|| format!("missing sidecar state for {backend_name}"))?;
             match bs.owner {
                 EngineOwner::Primary => return Ok(()),
-                EngineOwner::Sidecar => {
-                    if bs.sidecar_inflight > 0 {
-                        return Err(format!("box {backend_name} sidecar busy"));
-                    }
-                    bs.owner = EngineOwner::SwitchingToPrimary;
+                EngineOwner::Sidecar if bs.sidecar_inflight > 0 => {
+                    return Err(format!("box {backend_name} sidecar busy"));
                 }
+                EngineOwner::Sidecar => bs.owner = EngineOwner::SwitchingToPrimary,
                 EngineOwner::SwitchingToSidecar | EngineOwner::SwitchingToPrimary => {
                     return Err(format!("box {backend_name} mid-switch"));
                 }
@@ -789,45 +690,15 @@ impl SidecarPool {
 
         // Unload every configured sidecar model with if_idle: true before giving GPU back to Primary.
         for model in &self.cfg.models {
-            let body = json!({ "model": model, "if_idle": true }).to_string();
-            match post_json(
-                &sidecar_spec,
-                "/v1/unload-model",
-                &body,
-                self.api_key.as_deref(),
-                UNLOAD_TIMEOUT,
-            )
-            .await
-            {
-                Ok((status, _)) if status.is_success() || status == StatusCode::NOT_FOUND => {}
-                Ok((status, resp_body)) => {
-                    let msg = format!(
-                        "sidecar unload {model} returned {}: {}",
-                        status.as_u16(),
-                        String::from_utf8_lossy(&resp_body)
-                    );
-                    let mut st = self.state.lock().expect("sidecar pool lock poisoned");
-                    if let Some(bs) = st.boxes.get_mut(backend_name) {
-                        bs.owner = EngineOwner::Sidecar;
-                        bs.last_error = Some(msg.clone());
-                    }
-                    st.flip_failures += 1;
-                    return Err(msg);
-                }
-                Err(err) => {
-                    let msg = format!("sidecar unload {model} failed: {err}");
-                    let mut st = self.state.lock().expect("sidecar pool lock poisoned");
-                    if let Some(bs) = st.boxes.get_mut(backend_name) {
-                        bs.owner = EngineOwner::Sidecar;
-                        bs.last_error = Some(msg.clone());
-                    }
-                    st.flip_failures += 1;
-                    return Err(msg);
-                }
+            let body = json!({ "model": model, "if_idle": true });
+            let what = format!("sidecar unload {model}");
+            if let Err(msg) = self.unload(&entry.sidecar, &what, &body).await {
+                self.record_flip_failure(backend_name, EngineOwner::Sidecar, &msg);
+                return Err(msg);
             }
         }
 
-        let mut st = self.state.lock().expect("sidecar pool lock poisoned");
+        let mut st = self.lock();
         if let Some(bs) = st.boxes.get_mut(backend_name) {
             bs.owner = EngineOwner::Primary;
             bs.loaded_models.clear();
@@ -844,74 +715,72 @@ impl SidecarPool {
         Ok(())
     }
 
+    /// The first `/v1/models` document any box's `engine` answers, in configured order.
+    async fn first_models(
+        &self,
+        engine: fn(&BoxEntry) -> &BackendSpec,
+        auth: Option<&str>,
+    ) -> Option<Value> {
+        for (_, entry) in self.ordered_entries() {
+            if let Some(models) = fetch_models(engine(entry), auth).await {
+                return Some(models);
+            }
+        }
+        None
+    }
+
     /// Merge `/v1/models` from one healthy Primary and one healthy Sidecar, deduplicated by `id`.
     pub async fn merged_models_json(&self, auth_header: Option<&str>) -> Option<Value> {
         if !self.enabled() {
             return None;
         }
-        let primary_specs: Vec<BackendSpec> = self
-            .order
-            .iter()
-            .filter_map(|n| self.entries.get(n).map(|e| e.primary.clone()))
-            .collect();
-        let sidecar_specs: Vec<BackendSpec> = self
-            .order
-            .iter()
-            .filter_map(|n| self.entries.get(n).map(|e| e.sidecar.clone()))
-            .collect();
+        let auth = auth_header
+            .map(String::from)
+            .or_else(|| bearer(self.api_key.as_deref()));
+        let primary = self.first_models(|e| &e.primary, auth.as_deref()).await;
+        let sidecar = self.first_models(|e| &e.sidecar, auth.as_deref()).await;
 
-        let primary_json = fetch_first_models(&primary_specs, auth_header, self.api_key.as_deref()).await;
-        let sidecar_json = fetch_first_models(&sidecar_specs, auth_header, self.api_key.as_deref()).await;
-
-        let mut merged: Vec<Value> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
-
-        for src in [primary_json, sidecar_json].into_iter().flatten() {
-            if let Some(arr) = src.get("data").and_then(|v| v.as_array()) {
-                for item in arr {
-                    if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                        if seen.insert(id.to_string()) {
-                            merged.push(item.clone());
-                        }
-                    }
-                }
-            }
-        }
-        if merged.is_empty() {
-            return None;
-        }
-        Some(json!({
-            "object": "list",
-            "data": merged,
-        }))
+        let merged: Vec<Value> = [primary, sidecar]
+            .iter()
+            .flatten()
+            .filter_map(|source| source.get("data")?.as_array())
+            .flatten()
+            .filter(|item| {
+                item.get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| seen.insert(id.to_string()))
+            })
+            .cloned()
+            .collect();
+        (!merged.is_empty()).then(|| json!({ "object": "list", "data": merged }))
     }
 
     /// Live status snapshot for `/router.json`.
     pub fn report(&self) -> Value {
         let now = unix_now_s();
-        let st = self.state.lock().expect("sidecar pool lock poisoned");
-        let mut boxes = serde_json::Map::new();
-        for name in &self.order {
-            if let Some(bs) = st.boxes.get(name) {
-                let mut loaded: Vec<String> = bs.loaded_models.iter().cloned().collect();
+        let st = self.lock();
+        let boxes: serde_json::Map<String, Value> = self
+            .order
+            .iter()
+            .filter_map(|name| {
+                let bs = st.boxes.get(name)?;
+                let mut loaded: Vec<&String> = bs.loaded_models.iter().collect();
                 loaded.sort();
-                let idle_s = if bs.owner == EngineOwner::Sidecar && bs.sidecar_inflight == 0 && bs.last_sidecar_activity > 0.0 {
-                    Some(((now - bs.last_sidecar_activity).max(0.0) * 10.0).round() / 10.0)
-                } else {
-                    None
-                };
-                boxes.insert(
-                    name.clone(),
-                    json!({
-                        "owner": bs.owner.as_str(),
-                        "sidecar_inflight": bs.sidecar_inflight,
-                        "loaded_models": loaded,
-                        "idle_s": idle_s,
-                        "last_error": bs.last_error,
-                    }),
-                );
-            }
-        }
+                let idle = bs.owner == EngineOwner::Sidecar
+                    && bs.sidecar_inflight == 0
+                    && bs.last_sidecar_activity > 0.0;
+                let idle_s = idle.then(|| round_dp((now - bs.last_sidecar_activity).max(0.0), 1));
+                let report = json!({
+                    "owner": bs.owner.as_str(),
+                    "sidecar_inflight": bs.sidecar_inflight,
+                    "loaded_models": loaded,
+                    "idle_s": idle_s,
+                    "last_error": bs.last_error,
+                });
+                Some((name.clone(), report))
+            })
+            .collect();
         json!({
             "enabled": self.enabled(),
             "models": self.cfg.models,
@@ -925,165 +794,84 @@ impl SidecarPool {
     }
 }
 
-async fn probe_loaded_models(spec: &BackendSpec, api_key: Option<&str>) -> Vec<String> {
-    let Ok((status, body)) =
-        get_json(spec, "/v1/models", None, api_key, MODELS_FETCH_TIMEOUT).await
-    else {
-        return Vec::new();
-    };
-    if !status.is_success() {
-        return Vec::new();
-    }
-    let Ok(val) = serde_json::from_slice::<Value>(&body) else {
-        return Vec::new();
-    };
-    let Some(arr) = val.get("data").and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
-    let mut loaded = Vec::new();
-    for item in arr {
-        let is_loaded = item.get("loaded").and_then(|v| v.as_bool()).unwrap_or(false)
-            || item
-                .get("bytes_resident")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0)
-                > 0;
-        if is_loaded {
-            if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                loaded.push(id.to_string());
-            }
-        }
-    }
-    loaded
+fn bearer(api_key: Option<&str>) -> Option<String> {
+    api_key.map(|key| format!("Bearer {key}"))
 }
 
-async fn fetch_first_models(
-    specs: &[BackendSpec],
-    auth_header: Option<&str>,
-    api_key: Option<&str>,
-) -> Option<Value> {
-    for spec in specs {
-        if let Ok((status, body)) =
-            get_json(spec, "/v1/models", auth_header, api_key, MODELS_FETCH_TIMEOUT).await
-        {
-            if status.is_success() {
-                if let Ok(val) = serde_json::from_slice::<Value>(&body) {
-                    return Some(val);
-                }
-            }
-        }
-    }
-    None
+async fn probe_loaded_models(spec: &BackendSpec, auth: Option<&str>) -> Vec<String> {
+    let models = fetch_models(spec, auth).await.unwrap_or_default();
+    models["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["loaded"] == true || item["bytes_resident"].as_u64().unwrap_or(0) > 0)
+        .filter_map(|item| item["id"].as_str().map(String::from))
+        .collect()
 }
 
-async fn get_json(
+async fn fetch_models(spec: &BackendSpec, auth: Option<&str>) -> Option<Value> {
+    let response = admin_request(spec, "/v1/models", auth, None, MODELS_FETCH_TIMEOUT)
+        .await
+        .ok()?;
+    if !(200..300).contains(&response.status) {
+        return None;
+    }
+    serde_json::from_slice(&response.body).ok()
+}
+
+/// One engine admin call without redirects: `GET`, or `POST` when a JSON `body` is given.
+async fn admin_request(
     spec: &BackendSpec,
     path: &str,
-    auth_header: Option<&str>,
-    api_key: Option<&str>,
+    auth: Option<&str>,
+    body: Option<&Value>,
     timeout: Duration,
-) -> Result<(StatusCode, Bytes), String> {
+) -> Result<HttpRawResp, String> {
     let addr = spec.addr();
-    let stream = tokio::time::timeout(Duration::from_secs_f64(CONNECT_S), TcpStream::connect(&addr))
-        .await
-        .map_err(|_| format!("connect timeout to {addr}"))?
-        .map_err(|e| format!("connect to {addr}: {e}"))?;
-    let _ = stream.set_nodelay(true);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .map_err(|e| format!("handshake {addr}: {e}"))?;
-    let conn_task = tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let mut rb = Request::builder()
-        .method(Method::GET)
-        .uri(path)
-        .header(http::header::HOST, &addr);
-    if let Some(ah) = auth_header {
-        rb = rb.header(http::header::AUTHORIZATION, ah);
-    } else if let Some(key) = api_key {
-        rb = rb.header(http::header::AUTHORIZATION, format!("Bearer {key}"));
+    let method = if body.is_some() {
+        Method::POST
+    } else {
+        Method::GET
+    };
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if body.is_some() {
+        headers.push(("content-type", "application/json"));
     }
-    let req = rb
-        .body(Full::new(Bytes::new()))
-        .map_err(|e| format!("build request: {e}"))?;
-
-    let res = tokio::time::timeout(timeout, async {
-        let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
-        let status = resp.status();
-        let body = Limited::new(resp.into_body(), MAX_ADMIN_BODY_BYTES)
-            .collect()
-            .await
-            .map_err(|e| e.to_string())?
-            .to_bytes();
-        Ok::<_, String>((status, body))
-    })
-    .await;
-    conn_task.abort();
-    match res {
-        Ok(r) => r,
-        Err(_) => Err(format!("timeout GET {path} on {addr}")),
+    if let Some(auth) = auth {
+        headers.push(("authorization", auth));
     }
-}
-
-async fn post_json(
-    spec: &BackendSpec,
-    path: &str,
-    body_str: &str,
-    api_key: Option<&str>,
-    timeout: Duration,
-) -> Result<(StatusCode, Bytes), String> {
-    let addr = spec.addr();
-    let stream = tokio::time::timeout(Duration::from_secs_f64(CONNECT_S), TcpStream::connect(&addr))
+    let connect = Duration::from_secs_f64(CONNECT_S);
+    let request = HttpRawReq {
+        method: method.clone(),
+        path,
+        host_hdr: &addr,
+        headers: &headers,
+        body: body.map_or_else(Bytes::new, |b| Bytes::from(b.to_string())),
+        max_body_bytes: MAX_ADMIN_BODY_BYTES,
+        timeout: connect + timeout,
+        connect_timeout: Some(connect),
+        nodelay: true,
+        tls: None,
+    };
+    http_raw_request(&addr, &request)
         .await
-        .map_err(|_| format!("connect timeout to {addr}"))?
-        .map_err(|e| format!("connect to {addr}: {e}"))?;
-    let _ = stream.set_nodelay(true);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-        .await
-        .map_err(|e| format!("handshake {addr}: {e}"))?;
-    let conn_task = tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let bytes = Bytes::from(body_str.as_bytes().to_vec());
-    let mut rb = Request::builder()
-        .method(Method::POST)
-        .uri(path)
-        .header(http::header::HOST, &addr)
-        .header(http::header::CONTENT_TYPE, "application/json")
-        .header(http::header::CONTENT_LENGTH, bytes.len().to_string());
-    if let Some(key) = api_key {
-        rb = rb.header(http::header::AUTHORIZATION, format!("Bearer {key}"));
-    }
-    let req = rb
-        .body(Full::new(bytes))
-        .map_err(|e| format!("build request: {e}"))?;
-
-    let res = tokio::time::timeout(timeout, async {
-        let resp = sender.send_request(req).await.map_err(|e| e.to_string())?;
-        let status = resp.status();
-        let body = Limited::new(resp.into_body(), MAX_ADMIN_BODY_BYTES)
-            .collect()
-            .await
-            .map_err(|e| e.to_string())?
-            .to_bytes();
-        Ok::<_, String>((status, body))
-    })
-    .await;
-    conn_task.abort();
-    match res {
-        Ok(r) => r,
-        Err(_) => Err(format!("timeout POST {path} on {addr}")),
-    }
+        .map_err(|e| match e {
+            HttpRawErr::ConnectTimeout => format!("connect timeout to {addr}"),
+            HttpRawErr::Connect(e) => format!("connect to {addr}: {e}"),
+            HttpRawErr::Handshake(e) => format!("handshake {addr}: {e}"),
+            HttpRawErr::Build(e) => format!("build request: {e}"),
+            HttpRawErr::Timeout => format!("timeout {method} {path} on {addr}"),
+            HttpRawErr::Tls(e) | HttpRawErr::Send(e) | HttpRawErr::Body(e) => e,
+        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::NoopCluster;
-    use http::Response;
+    use http::{Request, Response, StatusCode};
+    use http_body_util::{BodyExt, Full};
+    use hyper_util::rt::TokioIo;
     use hyper::body::Incoming;
     use hyper::service::service_fn;
     use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};

@@ -3,18 +3,19 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use bytes::Bytes;
-use crate::util::join_all;
-use http::{Request, header};
-use http_body_util::{BodyExt, Empty, Limited};
-use hyper_util::rt::TokioIo;
+use http::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::net::TcpStream;
 
 use crate::types::{BackendSpec, NodeMetrics, RawProgressCounters, SamplerApi, unix_now_s};
+use crate::util::{
+    HttpRawErr, HttpRawReq, HttpRawResp, http_raw_request, join_all, lock_unpoisoned as lock,
+    round_dp,
+};
 
 /// Live-rate sliding window duration in seconds (matches `pixoticker/board/agent.py`).
 pub const WINDOW_S: f64 = 8.0;
@@ -23,6 +24,7 @@ pub const WINDOW_S: f64 = 8.0;
 pub const WINDOW_5M_S: f64 = 300.0;
 
 const MAX_METRICS_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PROPS_BODY_BYTES: usize = 512 * 1024;
 const MODELS_REFRESH_S: f64 = 60.0;
 
 const TTFT_HIST_KEYS: &[&str] = &[
@@ -35,10 +37,10 @@ const TTFT_HIST_KEYS: &[&str] = &[
 /// Clock function type for deterministic unit testing.
 type ClockFn = Arc<dyn Fn() -> f64 + Send + Sync>;
 
+type Fetched = (bool, Option<Value>, String);
+
 /// Fetcher function type for deterministic unit testing.
-type FetchFuture<'a> = std::pin::Pin<
-    Box<dyn std::future::Future<Output = (bool, Option<Value>, String)> + Send + 'a>,
->;
+type FetchFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Fetched> + Send + 'a>>;
 type FetcherFn = Arc<dyn for<'a> Fn(&'a BackendSpec, Option<&'a str>) -> FetchFuture<'a> + Send + Sync>;
 type PropsFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Option<Value>> + Send + 'a>>;
@@ -46,135 +48,58 @@ type PropsFetcherFn =
     Arc<dyn for<'a> Fn(&'a BackendSpec, Option<&'a str>) -> PropsFuture<'a> + Send + Sync>;
 
 fn clean_model_name(raw: Option<&str>) -> Option<String> {
-    let s = raw?.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let cleaned: String = s.chars().filter(|c| !c.is_control()).take(128).collect();
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned)
-    }
+    let cleaned: String = raw?.trim().chars().filter(|c| !c.is_control()).take(128).collect();
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 fn extract_model_from_models_json(val: &Value) -> Option<String> {
     let data = val.get("data").and_then(Value::as_array)?;
-    let mut first_id: Option<String> = None;
-    for item in data {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        let Some(id) = clean_model_name(obj.get("id").and_then(Value::as_str)) else {
-            continue;
-        };
-        let is_loaded = obj.get("loaded").and_then(Value::as_bool) == Some(true)
-            || obj
-                .get("state")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.eq_ignore_ascii_case("ready"));
-        if is_loaded {
-            return Some(id);
-        }
-        if first_id.is_none() {
-            first_id = Some(id);
-        }
-    }
-    first_id
+    let id = |item: &Value| clean_model_name(item.get("id").and_then(Value::as_str));
+    let is_loaded = |item: &&Value| {
+        item["loaded"] == true
+            || item["state"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("ready"))
+    };
+    data.iter()
+        .filter(is_loaded)
+        .find_map(id)
+        .or_else(|| data.iter().find_map(id))
 }
 
 fn extract_model_from_props_json(val: &Value) -> Option<String> {
-    let obj = val.as_object()?;
     clean_model_name(
-        obj.get("default_generation_settings")
-            .and_then(Value::as_object)
-            .and_then(|d| d.get("model"))
+        val.pointer("/default_generation_settings/model")
             .and_then(Value::as_str)
-            .or_else(|| obj.get("model_alias").and_then(Value::as_str))
-            .or_else(|| obj.get("model").and_then(Value::as_str)),
+            .or_else(|| val.get("model_alias").and_then(Value::as_str))
+            .or_else(|| val.get("model").and_then(Value::as_str)),
     )
 }
 
-#[inline]
 fn json_num(val: Option<&Value>) -> Option<f64> {
-    match val {
-        Some(Value::Number(n)) => n.as_f64().filter(|f| f.is_finite()),
-        _ => None,
-    }
+    val.and_then(Value::as_f64).filter(|f| f.is_finite())
 }
 
-#[inline]
-fn json_int_or_zero(val: Option<&Value>) -> i64 {
-    match json_num(val) {
-        Some(f) => {
-            let t = f.trunc();
-            if t >= i64::MIN as f64 && t <= i64::MAX as f64 {
-                t as i64
-            } else {
-                0
-            }
-        }
-        None => 0,
-    }
-}
-
-#[inline]
 fn json_opt_i64(val: Option<&Value>) -> Option<i64> {
-    json_num(val).and_then(|f| {
-        let t = f.trunc();
-        if t >= i64::MIN as f64 && t <= i64::MAX as f64 {
-            Some(t as i64)
-        } else {
-            None
-        }
-    })
+    json_num(val)
+        .map(f64::trunc)
+        .filter(|t| *t >= i64::MIN as f64 && *t <= i64::MAX as f64)
+        .map(|t| t as i64)
 }
 
-#[inline]
-fn round_to(val: f64, factor: f64) -> f64 {
-    let r = (val * factor).round() / factor;
-    if r == 0.0 { 0.0 } else { r }
+fn json_int_or_zero(val: Option<&Value>) -> i64 {
+    json_opt_i64(val).unwrap_or(0)
 }
 
-#[inline]
-fn round1(val: f64) -> f64 {
-    round_to(val, 10.0)
+/// [`round_dp`] that never yields `-0.0`.
+fn rounded(val: f64, dp: i32) -> f64 {
+    round_dp(val, dp) + 0.0
 }
 
-#[inline]
-fn round2(val: f64) -> f64 {
-    round_to(val, 100.0)
-}
-
-#[inline]
-fn round3(val: f64) -> f64 {
-    round_to(val, 1000.0)
-}
-
-#[inline]
-fn round4(val: f64) -> f64 {
-    round_to(val, 10000.0)
-}
-
-#[inline]
 fn obj_num(obj: Option<&Map<String, Value>>, key: &str) -> Option<f64> {
-    obj.and_then(|m| json_num(m.get(key)))
+    json_num(obj.and_then(|m| m.get(key)))
 }
 
-#[inline]
-fn hist_sum(histograms: Option<&Map<String, Value>>, key: &str) -> Option<f64> {
-    histograms
-        .and_then(|h| h.get(key))
-        .and_then(Value::as_object)
-        .and_then(|o| json_num(o.get("sum")))
-}
-
-#[inline]
-fn hist_count(histograms: Option<&Map<String, Value>>, key: &str) -> Option<f64> {
-    histograms
-        .and_then(|h| h.get(key))
-        .and_then(Value::as_object)
-        .and_then(|o| json_num(o.get("count")))
+fn hist_num(histograms: Option<&Map<String, Value>>, key: &str, field: &str) -> Option<f64> {
+    json_num(histograms.and_then(|h| h.get(key)).and_then(|o| o.get(field)))
 }
 
 /// Ordered `f64` wrapper for histogram bucket `le` boundaries (never NaN; supports `+Inf`).
@@ -183,7 +108,7 @@ struct BucketLe(f64);
 
 impl PartialEq for BucketLe {
     fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
+        self.cmp(other) == Ordering::Equal
     }
 }
 
@@ -201,170 +126,115 @@ impl Ord for BucketLe {
     }
 }
 
+type Buckets = BTreeMap<BucketLe, f64>;
+
 fn parse_le(raw: &Value, scale_ms: f64) -> Option<f64> {
-    match raw {
-        Value::Null => Some(f64::INFINITY),
-        Value::String(s) => {
-            let trimmed = s.trim().to_ascii_lowercase();
-            if matches!(trimmed.as_str(), "+inf" | "inf" | "infinity") {
-                return Some(f64::INFINITY);
-            }
-            let f: f64 = trimmed.parse().ok()?;
-            if f.is_infinite() && f.is_sign_positive() {
-                Some(f64::INFINITY)
-            } else if f.is_finite() {
-                Some(f * scale_ms)
-            } else {
-                None
-            }
-        }
-        Value::Number(n) => {
-            let f = n.as_f64()?;
-            if f.is_infinite() && f.is_sign_positive() {
-                Some(f64::INFINITY)
-            } else if f.is_finite() {
-                Some(f * scale_ms)
-            } else {
-                None
-            }
-        }
-        _ => None,
+    let le: f64 = match raw {
+        Value::Null => return Some(f64::INFINITY),
+        Value::String(s) => s.trim().parse().ok()?,
+        Value::Number(n) => n.as_f64()?,
+        _ => return None,
+    };
+    if le == f64::INFINITY {
+        return Some(le);
     }
+    le.is_finite().then_some(le * scale_ms)
 }
 
+fn parse_buckets(raw: Option<&Value>, scale_ms: f64) -> Buckets {
+    let pairs: Vec<(Option<f64>, Option<f64>)> = match raw {
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(le, n)| (parse_le(&json!(le), scale_ms), json_num(Some(n))))
+            .collect(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| match item {
+                Value::Object(obj) => (
+                    obj.get("le").and_then(|v| parse_le(v, scale_ms)),
+                    json_num(obj.get("count")),
+                ),
+                Value::Array(pair) if pair.len() >= 2 => {
+                    (parse_le(&pair[0], scale_ms), json_num(Some(&pair[1])))
+                }
+                _ => (None, None),
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    pairs
+        .into_iter()
+        .filter_map(|(le, n)| Some((BucketLe(le?), n?)))
+        .collect()
+}
+
+/// Buckets, count and sum of the first TTFT histogram that carries any of them.
 fn parse_ttft_histogram(
     histograms: Option<&Map<String, Value>>,
-) -> (Option<BTreeMap<BucketLe, f64>>, Option<f64>, Option<f64>) {
-    let Some(hist_map) = histograms else {
-        return (None, None, None);
-    };
-
+) -> (Buckets, Option<f64>, Option<f64>) {
+    let inf = BucketLe(f64::INFINITY);
     for &key in TTFT_HIST_KEYS {
-        let Some(h) = hist_map.get(key).and_then(Value::as_object) else {
+        let Some(h) = histograms.and_then(|m| m.get(key)).and_then(Value::as_object) else {
             continue;
         };
         let scale_ms = if key.ends_with("_seconds") { 1000.0 } else { 1.0 };
-        let mut buckets: BTreeMap<BucketLe, f64> = BTreeMap::new();
-
-        match h.get("buckets") {
-            Some(Value::Object(raw_buckets)) => {
-                for (k, v) in raw_buckets {
-                    let le = parse_le(&Value::String(k.clone()), scale_ms);
-                    let cnt = json_num(Some(v));
-                    if let (Some(le_v), Some(cnt_v)) = (le, cnt) {
-                        buckets.insert(BucketLe(le_v), cnt_v);
-                    }
-                }
-            }
-            Some(Value::Array(raw_buckets)) => {
-                for item in raw_buckets {
-                    let (le, cnt) = match item {
-                        Value::Object(obj) => (
-                            obj.get("le").and_then(|v| parse_le(v, scale_ms)),
-                            json_num(obj.get("count")),
-                        ),
-                        Value::Array(pair) if pair.len() >= 2 => (
-                            parse_le(&pair[0], scale_ms),
-                            json_num(Some(&pair[1])),
-                        ),
-                        _ => (None, None),
-                    };
-                    if let (Some(le_v), Some(cnt_v)) = (le, cnt) {
-                        buckets.insert(BucketLe(le_v), cnt_v);
-                    }
-                }
-            }
-            _ => {}
+        let mut buckets = parse_buckets(h.get("buckets"), scale_ms);
+        let sum = json_num(h.get("sum"));
+        let count = json_num(h.get("count")).or_else(|| buckets.get(&inf).copied());
+        if let Some(c) = count.filter(|_| !buckets.is_empty()) {
+            buckets.entry(inf).or_insert(c);
         }
-
-        let mut count = json_num(h.get("count"));
-        let hsum = json_num(h.get("sum"));
-
-        if count.is_none() {
-            count = buckets.get(&BucketLe(f64::INFINITY)).copied();
+        if !buckets.is_empty() || count.is_some() || sum.is_some() {
+            return (buckets, count, sum);
         }
-        if !buckets.is_empty() && !buckets.contains_key(&BucketLe(f64::INFINITY)) {
-            if let Some(c) = count {
-                buckets.insert(BucketLe(f64::INFINITY), c);
-            }
-        }
-        if buckets.is_empty() && count.is_none() && hsum.is_none() {
-            continue;
-        }
-        let buckets_opt = if buckets.is_empty() { None } else { Some(buckets) };
-        return (buckets_opt, count, hsum);
     }
-
-    (None, None, None)
+    Default::default()
 }
 
-fn histogram_quantile(
-    base_buckets: Option<&BTreeMap<BucketLe, f64>>,
-    cur_buckets: Option<&BTreeMap<BucketLe, f64>>,
-    base_count: Option<f64>,
-    cur_count: Option<f64>,
-    q: f64,
-) -> Option<f64> {
-    let (Some(base_b), Some(cur_b)) = (base_buckets, cur_buckets) else {
-        return None;
-    };
+fn histogram_quantile(base: &Window5mSample, cur: &Window5mSample, q: f64) -> Option<f64> {
+    let (base_b, cur_b) = (&base.ttft_buckets, &cur.ttft_buckets);
     if base_b.is_empty() || cur_b.is_empty() {
         return None;
     }
+    let deltas: Vec<(f64, f64)> = cur_b
+        .iter()
+        .map(|(le, &v)| (le.0, (v - base_b.get(le).copied().unwrap_or(0.0)).max(0.0)))
+        .collect();
 
-    let mut deltas: Vec<(f64, f64)> = Vec::with_capacity(cur_b.len());
-    for (&le, &cur_v) in cur_b {
-        let base_v = base_b.get(&le).copied().unwrap_or(0.0);
-        deltas.push((le.0, (cur_v - base_v).max(0.0)));
-    }
-    if deltas.is_empty() {
-        return None;
-    }
-
-    let inf_key = BucketLe(f64::INFINITY);
-    let total = if let (Some(&cur_inf), Some(&base_inf)) = (cur_b.get(&inf_key), base_b.get(&inf_key)) {
-        (cur_inf - base_inf).max(0.0)
-    } else if let (Some(cc), Some(bc)) = (cur_count, base_count) {
-        (cc - bc).max(0.0)
-    } else {
-        deltas
-            .iter()
-            .map(|&(_, c)| c)
-            .fold(0.0_f64, f64::max)
+    let inf = BucketLe(f64::INFINITY);
+    let total = match (
+        cur_b.get(&inf).copied(),
+        base_b.get(&inf).copied(),
+        cur.ttft_count,
+        base.ttft_count,
+    ) {
+        (Some(c), Some(b), ..) | (_, _, Some(c), Some(b)) => (c - b).max(0.0),
+        _ => deltas.iter().fold(0.0, |max, &(_, c)| f64::max(max, c)),
     };
     if total <= 0.0 {
         return None;
     }
 
     let target = q * total;
-    let mut prev_le = 0.0;
-    let mut prev_c = 0.0;
+    let (mut prev_le, mut prev_c) = (0.0, 0.0);
     for (le, c) in deltas {
         if c >= target {
             if le.is_infinite() {
-                return if prev_le > 0.0 || prev_c > 0.0 {
-                    Some(round2(prev_le))
-                } else {
-                    None
-                };
+                return (prev_le > 0.0 || prev_c > 0.0).then(|| rounded(prev_le, 2));
             }
             let bucket_count = c - prev_c;
             if bucket_count <= 0.0 {
-                return Some(round2(le));
+                return Some(rounded(le, 2));
             }
             let frac = (target - prev_c) / bucket_count;
-            return Some(round2(prev_le + (le - prev_le) * frac));
+            return Some(rounded(prev_le + (le - prev_le) * frac, 2));
         }
         if !le.is_infinite() {
             prev_le = le;
         }
         prev_c = c;
     }
-    if prev_le > 0.0 {
-        Some(round2(prev_le))
-    } else {
-        None
-    }
+    (prev_le > 0.0).then(|| rounded(prev_le, 2))
 }
 
 /// Output of [`Rates::update`], matching `mlx_router/sampler.py` `Rates.update()`.
@@ -399,10 +269,9 @@ struct RatePoint {
 pub struct Rates {
     prev: Option<RatePoint>,
     window: Vec<RatePoint>,
-    last_dec: Option<f64>,
-    last_pre: Option<f64>,
-    dec_at: Option<f64>,
-    pre_at: Option<f64>,
+    /// Last non-zero completed `(tokens/s, observed at)`.
+    last_dec: Option<(f64, f64)>,
+    last_pre: Option<(f64, f64)>,
 }
 
 impl Rates {
@@ -414,130 +283,120 @@ impl Rates {
         let Some(m) = metrics else {
             self.prev = None;
             self.window.clear();
-            let (dec_last, pre_last, dec_last_age, pre_last_age) = self.last_fields(now);
-            return RateSample {
-                dec: None,
-                pre: None,
-                dec_last,
-                pre_last,
-                dec_last_age,
-                pre_last_age,
-                running: None,
-                serving: false,
-            };
+            return self.sample(now, None, None, None);
         };
 
         let g = m.get("gauges").and_then(Value::as_object);
         let c = m.get("counters").and_then(Value::as_object);
         let h = m.get("histograms").and_then(Value::as_object);
+        let gauge = |key| obj_num(g, key).unwrap_or(0.0);
 
         let cur = RatePoint {
             t: now,
             start: obj_num(g, "process_start_time_seconds"),
-            gen: obj_num(g, "generation_tokens_live").unwrap_or(0.0),
-            pl: obj_num(g, "prefill_tokens_live").unwrap_or(0.0),
+            gen: gauge("generation_tokens_live"),
+            pl: gauge("prefill_tokens_live"),
             gen_total: obj_num(c, "generation_tokens_total").unwrap_or(0.0),
             pre_total: obj_num(c, "prefill_tokens_total").unwrap_or(0.0),
-            dec_s: hist_sum(h, "decode_time_seconds").unwrap_or(0.0),
-            pre_s: hist_sum(h, "prefill_time_seconds").unwrap_or(0.0),
+            dec_s: hist_num(h, "decode_time_seconds", "sum").unwrap_or(0.0),
+            pre_s: hist_num(h, "prefill_time_seconds", "sum").unwrap_or(0.0),
         };
 
-        let mut prev = self.prev.replace(cur.clone());
-        if let Some(ref p) = prev {
-            if p.start != cur.start {
-                prev = None;
-                self.window.clear();
-            }
+        let prev = self.prev.replace(cur.clone());
+        if prev.as_ref().is_some_and(|p| p.start != cur.start) {
+            self.window.clear();
         }
 
-        let req_running = obj_num(g, "requests_running").unwrap_or(0.0);
-        let req_prefilling_opt = obj_num(g, "requests_prefilling");
-        let req_prefilling = req_prefilling_opt.unwrap_or(0.0);
-        let active = req_running + req_prefilling;
-
-        if active != 0.0 {
+        if gauge("requests_running") + gauge("requests_prefilling") != 0.0 {
             self.window.push(cur.clone());
             self.window.retain(|s| now - s.t <= WINDOW_S);
         } else {
             self.window.clear();
         }
 
-        if let Some(ref p) = prev {
-            if let Some(dec) = Self::average(cur.gen_total - p.gen_total, cur.dec_s - p.dec_s) {
-                if dec != 0.0 {
-                    self.last_dec = Some(dec);
-                    self.dec_at = Some(now);
+        if let Some(p) = prev.filter(|p| p.start == cur.start) {
+            let completed = |last: &mut Option<(f64, f64)>, dn: f64, dt: f64| {
+                let rate = if dt > 0.0 && dn > 0.0 { rounded(dn / dt, 1) } else { 0.0 };
+                if rate != 0.0 {
+                    *last = Some((rate, now));
                 }
-            }
-            if let Some(pre) = Self::average(cur.pre_total - p.pre_total, cur.pre_s - p.pre_s) {
-                if pre != 0.0 {
-                    self.last_pre = Some(pre);
-                    self.pre_at = Some(now);
-                }
-            }
+            };
+            completed(&mut self.last_dec, cur.gen_total - p.gen_total, cur.dec_s - p.dec_s);
+            completed(&mut self.last_pre, cur.pre_total - p.pre_total, cur.pre_s - p.pre_s);
         }
 
-        let pre = if req_prefilling_opt == Some(0.0) {
+        let pre = if obj_num(g, "requests_prefilling") == Some(0.0) {
             0.0
         } else {
             self.rate(|s| s.pl)
         };
-        let dec = self.rate(|s| s.gen);
-        let (dec_last, pre_last, dec_last_age, pre_last_age) = self.last_fields(now);
-
-        RateSample {
-            dec: Some(dec),
-            pre: Some(pre),
-            dec_last,
-            pre_last,
-            dec_last_age,
-            pre_last_age,
-            running: json_opt_i64(g.and_then(|o| o.get("requests_running"))),
-            serving: true,
-        }
+        let running = json_opt_i64(g.and_then(|o| o.get("requests_running")));
+        self.sample(now, Some(self.rate(|s| s.gen)), Some(pre), running)
     }
 
-    fn last_fields(&self, now: f64) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>) {
-        let age = |at: Option<f64>| at.map(|t| round1((now - t).max(0.0)));
-        (self.last_dec, self.last_pre, age(self.dec_at), age(self.pre_at))
+    /// Live rates (`None` when not serving) joined with the last completed rates and their ages.
+    fn sample(
+        &self,
+        now: f64,
+        dec: Option<f64>,
+        pre: Option<f64>,
+        running: Option<i64>,
+    ) -> RateSample {
+        let age = |last: Option<(f64, f64)>| last.map(|(_, at)| rounded((now - at).max(0.0), 1));
+        RateSample {
+            dec,
+            pre,
+            dec_last: self.last_dec.map(|(rate, _)| rate),
+            pre_last: self.last_pre.map(|(rate, _)| rate),
+            dec_last_age: age(self.last_dec),
+            pre_last_age: age(self.last_pre),
+            running,
+            serving: dec.is_some(),
+        }
     }
 
     fn rate(&self, field: fn(&RatePoint) -> f64) -> f64 {
-        let w = &self.window;
-        if w.len() <= 1 {
-            return 0.0;
-        }
-        let span = w[w.len() - 1].t - w[0].t;
+        let span = match self.window.as_slice() {
+            [first, .., last] => last.t - first.t,
+            _ => 0.0,
+        };
         if span <= 0.0 {
             return 0.0;
         }
-        let grown: f64 = w
+        let grown: f64 = self
+            .window
             .windows(2)
             .map(|pair| (field(&pair[1]) - field(&pair[0])).max(0.0))
             .sum();
-        round1(grown / span)
-    }
-
-    fn average(dn: f64, dt: f64) -> Option<f64> {
-        if dt > 0.0 && dn > 0.0 {
-            Some(round1(dn / dt))
-        } else {
-            None
-        }
+        rounded(grown / span, 1)
     }
 }
 
+/// Monotonic values of one read; any of them falling means the backend restarted.
 #[derive(Debug, Clone)]
 struct CumulativeSnapshot {
     start: Option<f64>,
     counters: BTreeMap<String, f64>,
-    dec_s: Option<f64>,
-    dec_c: Option<f64>,
-    pre_s: Option<f64>,
-    pre_c: Option<f64>,
-    ttft_buckets: Option<BTreeMap<BucketLe, f64>>,
-    ttft_count: Option<f64>,
-    ttft_sum: Option<f64>,
+    hist_totals: [Option<f64>; 6],
+    ttft_buckets: Buckets,
+}
+
+impl CumulativeSnapshot {
+    fn restarted_since(&self, prev: &Self) -> bool {
+        let fell = |(cur, prev): (&Option<f64>, &Option<f64>)| {
+            matches!((cur, prev), (Some(c), Some(p)) if c < p)
+        };
+        prev.start != self.start
+            || self
+                .counters
+                .iter()
+                .any(|(k, v)| prev.counters.get(k).is_some_and(|p| v < p))
+            || self.hist_totals.iter().zip(&prev.hist_totals).any(fell)
+            || self
+                .ttft_buckets
+                .iter()
+                .any(|(le, v)| prev.ttft_buckets.get(le).is_some_and(|p| v < p))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -546,11 +405,11 @@ struct Window5mSample {
     requests: Option<f64>,
     hits: Option<f64>,
     queries: Option<f64>,
-    ttft_buckets: Option<BTreeMap<BucketLe, f64>>,
+    ttft_buckets: Buckets,
     ttft_count: Option<f64>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 struct Window5mSummary {
     ttft_p50_ms: Option<f64>,
     ttft_p90_ms: Option<f64>,
@@ -558,26 +417,38 @@ struct Window5mSummary {
     requests: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 struct LatestMetrics {
     decode_tps: Option<f64>,
     prefill_tps: Option<f64>,
     running: i64,
     waiting: i64,
     prefilling: i64,
-    prefill_tokens_live: Option<i64>,
-    prefill_tokens_expected: Option<i64>,
-    prefill_last: Option<f64>,
-    prefill_last_age: Option<f64>,
     memory_gb: Option<f64>,
     gpu_pct: Option<f64>,
     ttft_p50_ms: Option<f64>,
     ttft_p90_ms: Option<f64>,
     cache_hit_rate: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefill_tokens_live: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefill_tokens_expected: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefill_last: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefill_last_age: Option<f64>,
 }
 
-#[derive(Debug, Clone)]
+fn push_capped<T>(queue: &mut VecDeque<T>, cap: usize, value: T) {
+    if queue.len() >= cap {
+        queue.pop_front();
+    }
+    queue.push_back(value);
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
 struct SeriesRing {
+    #[serde(skip)]
     cap: usize,
     t: VecDeque<f64>,
     decode_tps: VecDeque<Option<f64>>,
@@ -589,114 +460,49 @@ struct SeriesRing {
 }
 
 impl SeriesRing {
-    fn new(cap: usize) -> Self {
-        let cap = cap.max(1);
-        Self {
-            cap,
-            t: VecDeque::with_capacity(cap),
-            decode_tps: VecDeque::with_capacity(cap),
-            prefill_tps: VecDeque::with_capacity(cap),
-            running: VecDeque::with_capacity(cap),
-            waiting: VecDeque::with_capacity(cap),
-            memory_gb: VecDeque::with_capacity(cap),
-            gpu_pct: VecDeque::with_capacity(cap),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn push(
-        &mut self,
-        now: f64,
-        decode_tps: Option<f64>,
-        prefill_tps: Option<f64>,
-        running: i64,
-        waiting: i64,
-        memory_gb: Option<f64>,
-        gpu_pct: Option<f64>,
-    ) {
-        if self.t.len() >= self.cap {
-            self.t.pop_front();
-            self.decode_tps.pop_front();
-            self.prefill_tps.pop_front();
-            self.running.pop_front();
-            self.waiting.pop_front();
-            self.memory_gb.pop_front();
-            self.gpu_pct.pop_front();
-        }
-        self.t.push_back(now);
-        self.decode_tps.push_back(decode_tps);
-        self.prefill_tps.push_back(prefill_tps);
-        self.running.push_back(running);
-        self.waiting.push_back(waiting);
-        self.memory_gb.push_back(memory_gb);
-        self.gpu_pct.push_back(gpu_pct);
-    }
-
-    fn to_json(&self) -> Value {
-        json!({
-            "t": self.t,
-            "decode_tps": self.decode_tps,
-            "prefill_tps": self.prefill_tps,
-            "running": self.running,
-            "waiting": self.waiting,
-            "memory_gb": self.memory_gb,
-            "gpu_pct": self.gpu_pct,
-        })
+    fn push(&mut self, now: f64, latest: &LatestMetrics, prefill_tps: Option<f64>) {
+        let cap = self.cap;
+        push_capped(&mut self.t, cap, now);
+        push_capped(&mut self.decode_tps, cap, latest.decode_tps);
+        push_capped(&mut self.prefill_tps, cap, prefill_tps);
+        push_capped(&mut self.running, cap, latest.running);
+        push_capped(&mut self.waiting, cap, latest.waiting);
+        push_capped(&mut self.memory_gb, cap, latest.memory_gb);
+        push_capped(&mut self.gpu_pct, cap, latest.gpu_pct);
     }
 }
 
 fn clean_session_id(val: Option<&Value>) -> Option<String> {
     match val? {
-        Value::String(s) => {
-            let t = s.trim();
-            if t.is_empty() {
-                None
-            } else {
-                Some(t.chars().filter(|c| !c.is_control()).take(64).collect())
-            }
-        }
+        Value::String(s) => Some(s.trim())
+            .filter(|t| !t.is_empty())
+            .map(|t| t.chars().filter(|c| !c.is_control()).take(64).collect()),
         Value::Number(n) => Some(n.to_string()),
         _ => None,
     }
 }
 
 fn positive_i64(val: Option<&Value>) -> Option<i64> {
-    let n = json_num(val)?;
-    if n.is_finite() && n > 0.0 {
-        Some(n.round() as i64)
-    } else {
-        None
-    }
+    json_num(val).filter(|n| *n > 0.0).map(|n| n.round() as i64)
 }
 
 fn non_neg_f64(val: Option<&Value>) -> Option<f64> {
-    let n = json_num(val)?;
-    if n.is_finite() && n >= 0.0 {
-        Some(n)
-    } else {
-        None
-    }
+    json_num(val).filter(|n| *n >= 0.0)
 }
 
-fn extract_session_memory_bytes(sobj: &serde_json::Map<String, Value>) -> Option<u64> {
-    if let Some(b) = non_neg_f64(
-        sobj.get("memory_bytes")
-            .or_else(|| sobj.get("state_bytes"))
-            .or_else(|| sobj.get("kv_bytes"))
-            .or_else(|| sobj.get("kv_cache_bytes")),
-    ) {
-        return Some(b.round() as u64);
-    }
-    if let Some(mb) = non_neg_f64(
-        sobj.get("memory_mib")
-            .or_else(|| sobj.get("memory_mb"))
-            .or_else(|| sobj.get("kv_mib"))
-            .or_else(|| sobj.get("kv_mb"))
-            .or_else(|| sobj.get("kv_cache_mb")),
-    ) {
-        return Some((mb * 1024.0 * 1024.0).round() as u64);
-    }
-    None
+/// Value of the first of `keys` present in `obj`.
+fn first_of<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().find_map(|k| obj.get(*k))
+}
+
+fn extract_session_memory_bytes(sobj: &Map<String, Value>) -> Option<u64> {
+    let num = |keys: &[&str]| non_neg_f64(first_of(sobj, keys));
+    num(&["memory_bytes", "state_bytes", "kv_bytes", "kv_cache_bytes"])
+        .or_else(|| {
+            num(&["memory_mib", "memory_mb", "kv_mib", "kv_mb", "kv_cache_mb"])
+                .map(|mb| mb * 1024.0 * 1024.0)
+        })
+        .map(|bytes| bytes.round() as u64)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -728,7 +534,51 @@ struct SessionSummary {
     client: String,
 }
 
-#[derive(Debug)]
+impl SessionSummary {
+    fn parse(sobj: &Map<String, Value>) -> Self {
+        let get = |keys: &[&str]| first_of(sobj, keys);
+        let text = |key| sobj.get(key).and_then(Value::as_str);
+        let int = |key| json_int_or_zero(sobj.get(key));
+        Self {
+            id: clean_session_id(get(&["id", "request_id"])),
+            router_id: clean_session_id(sobj.get("router_id")),
+            model: clean_model_name(text("model")),
+            phase: text("phase").unwrap_or("").to_string(),
+            context_tokens: int("context_tokens"),
+            cached_tokens: int("cached_tokens"),
+            generated_tokens: int("generated_tokens"),
+            max_context: positive_i64(get(&[
+                "max_context",
+                "max_context_tokens",
+                "context_length",
+                "context_window",
+            ])),
+            max_tokens: positive_i64(get(&["max_tokens", "max_completion_tokens"])),
+            elapsed_s: non_neg_f64(get(&["elapsed_s", "elapsed_seconds"])).or_else(|| {
+                non_neg_f64(sobj.get("elapsed_ms")).map(|ms| (ms / 100.0).round() / 10.0)
+            }),
+            speed_tps: non_neg_f64(get(&["speed_tps", "decode_tps", "gen_tps", "tok_per_s"]))
+                .map(|v| round_dp(v, 1)),
+            memory_bytes: extract_session_memory_bytes(sobj),
+            prefill_done: non_neg_f64(get(&[
+                "prefill_done",
+                "prefilled_tokens",
+                "prefill_tokens_done",
+                "prefill_tokens_live",
+            ]))
+            .map(|v| v.round() as i64),
+            prefill_total: positive_i64(get(&[
+                "prefill_total",
+                "prefill_tokens_expected",
+                "prefill_tokens_total",
+                "uncached_tokens",
+            ])),
+            client: text("client").unwrap_or("").to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 struct BackendState {
     name: String,
     at: String,
@@ -751,11 +601,8 @@ struct BackendState {
     prev_cumulative: Option<CumulativeSnapshot>,
     window_5m: Window5mSummary,
     sessions: Vec<SessionSummary>,
-    last_nm_mem_gb: Option<f64>,
-    last_nm_gpu_pct: Option<f64>,
-    last_nm_busy: bool,
-    last_rates_dec: Option<f64>,
-    last_rates_pre: Option<f64>,
+    /// Unrounded form of `latest.memory_gb`.
+    raw_mem_gb: Option<f64>,
     raw_progress: Option<RawProgressCounters>,
 }
 
@@ -769,123 +616,56 @@ impl BackendState {
             chip: spec.chip.clone(),
             cpu_cores: spec.cpu_cores,
             gpu_cores: spec.gpu_cores,
-            model: None,
-            max_context: None,
-            props_fetched: false,
-            models_fetched_at: None,
-            rates: Rates::new(),
-            ok: false,
-            note: String::new(),
-            fetched_at: None,
-            latest: LatestMetrics::default(),
-            series: SeriesRing::new(history),
-            win_samples: VecDeque::new(),
-            prev_cumulative: None,
-            window_5m: Window5mSummary::default(),
-            sessions: Vec::new(),
-            last_nm_mem_gb: None,
-            last_nm_gpu_pct: None,
-            last_nm_busy: false,
-            last_rates_dec: None,
-            last_rates_pre: None,
-            raw_progress: None,
+            series: SeriesRing {
+                cap: history.max(1),
+                ..SeriesRing::default()
+            },
+            ..Self::default()
         }
     }
 
-    fn check_restart_and_update_5m(&mut self, m: &Value, now: f64) {
+    fn update_window_5m(&mut self, m: &Value, now: f64) {
         let g = m.get("gauges").and_then(Value::as_object);
-        let c = m.get("counters").and_then(Value::as_object);
         let h = m.get("histograms").and_then(Value::as_object);
-
-        let start_time = obj_num(g, "process_start_time_seconds");
-        let mut counters_num = BTreeMap::new();
-        if let Some(cmap) = c {
-            for (k, v) in cmap {
-                if let Some(nv) = json_num(Some(v)) {
-                    counters_num.insert(k.clone(), nv);
-                }
-            }
-        }
-
+        let counters: BTreeMap<String, f64> = m
+            .get("counters")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(k, v)| Some((k.clone(), json_num(Some(v))?)))
+            .collect();
         let (ttft_buckets, ttft_count, ttft_sum) = parse_ttft_histogram(h);
-
-        let cur_cum = CumulativeSnapshot {
-            start: start_time,
-            counters: counters_num.clone(),
-            dec_s: hist_sum(h, "decode_time_seconds"),
-            dec_c: hist_count(h, "decode_time_seconds"),
-            pre_s: hist_sum(h, "prefill_time_seconds"),
-            pre_c: hist_count(h, "prefill_time_seconds"),
+        let sample = Window5mSample {
+            t: now,
+            requests: counters.get("requests_total").copied().or(ttft_count),
+            hits: counters.get("prefix_cache_hits_total").copied(),
+            queries: counters.get("prefix_cache_queries_total").copied(),
             ttft_buckets: ttft_buckets.clone(),
             ttft_count,
-            ttft_sum,
+        };
+        let cumulative = CumulativeSnapshot {
+            start: obj_num(g, "process_start_time_seconds"),
+            counters,
+            hist_totals: [
+                hist_num(h, "decode_time_seconds", "sum"),
+                hist_num(h, "decode_time_seconds", "count"),
+                hist_num(h, "prefill_time_seconds", "sum"),
+                hist_num(h, "prefill_time_seconds", "count"),
+                ttft_count,
+                ttft_sum,
+            ],
+            ttft_buckets,
         };
 
-        let mut restarted = false;
-        if let Some(ref prev) = self.prev_cumulative {
-            if prev.start != cur_cum.start {
-                restarted = true;
-            } else {
-                for (k, &v) in &counters_num {
-                    if let Some(&pv) = prev.counters.get(k) {
-                        if v < pv {
-                            restarted = true;
-                            break;
-                        }
-                    }
-                }
-                if !restarted {
-                    let scalar_pairs = [
-                        (prev.dec_s, cur_cum.dec_s),
-                        (prev.dec_c, cur_cum.dec_c),
-                        (prev.pre_s, cur_cum.pre_s),
-                        (prev.pre_c, cur_cum.pre_c),
-                        (prev.ttft_count, cur_cum.ttft_count),
-                        (prev.ttft_sum, cur_cum.ttft_sum),
-                    ];
-                    for (pv_opt, cv_opt) in scalar_pairs {
-                        if let (Some(pv), Some(cv)) = (pv_opt, cv_opt) {
-                            if cv < pv {
-                                restarted = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if !restarted {
-                    if let (Some(prev_b), Some(cur_b)) =
-                        (&prev.ttft_buckets, &cur_cum.ttft_buckets)
-                    {
-                        for (le, &cv) in cur_b {
-                            if let Some(&pv) = prev_b.get(le) {
-                                if cv < pv {
-                                    restarted = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        self.prev_cumulative = Some(cur_cum);
-        if restarted {
+        let prev = self.prev_cumulative.as_ref();
+        if prev.is_some_and(|prev| cumulative.restarted_since(prev)) {
             self.win_samples.clear();
             self.props_fetched = false;
             self.models_fetched_at = None;
             self.model = None;
         }
+        self.prev_cumulative = Some(cumulative);
 
-        let req_total = counters_num.get("requests_total").copied().or(ttft_count);
-        let sample = Window5mSample {
-            t: now,
-            requests: req_total,
-            hits: counters_num.get("prefix_cache_hits_total").copied(),
-            queries: counters_num.get("prefix_cache_queries_total").copied(),
-            ttft_buckets,
-            ttft_count,
-        };
         self.win_samples.push_back(sample);
         while self
             .win_samples
@@ -895,55 +675,20 @@ impl BackendState {
             self.win_samples.pop_front();
         }
 
-        if self.win_samples.len() < 2 {
-            self.window_5m = Window5mSummary::default();
-            return;
-        }
-
-        let base = &self.win_samples[0];
-        let cur = &self.win_samples[self.win_samples.len() - 1];
-
-        let requests = match (cur.requests, base.requests) {
-            (Some(cr), Some(br)) => {
-                let d = (cr - br).max(0.0).trunc();
-                if d <= u64::MAX as f64 { d as u64 } else { u64::MAX }
-            }
-            _ => 0,
-        };
-
-        let cache_hit_rate = match (cur.hits, base.hits, cur.queries, base.queries) {
-            (Some(ch), Some(bh), Some(cq), Some(bq)) => {
-                let dq = cq - bq;
-                let dh = ch - bh;
-                if dq > 0.0 {
-                    Some(round4((dh / dq).clamp(0.0, 1.0)))
-                } else {
-                    None
+        self.window_5m = match (self.win_samples.front(), self.win_samples.back()) {
+            (Some(base), Some(cur)) if self.win_samples.len() >= 2 => {
+                let delta = |cur: Option<f64>, base: Option<f64>| Some(cur? - base?);
+                Window5mSummary {
+                    ttft_p50_ms: histogram_quantile(base, cur, 0.50),
+                    ttft_p90_ms: histogram_quantile(base, cur, 0.90),
+                    cache_hit_rate: delta(cur.hits, base.hits)
+                        .zip(delta(cur.queries, base.queries))
+                        .filter(|&(_, queries)| queries > 0.0)
+                        .map(|(hits, queries)| rounded((hits / queries).clamp(0.0, 1.0), 4)),
+                    requests: delta(cur.requests, base.requests).map_or(0, |d| d.max(0.0) as u64),
                 }
             }
-            _ => None,
-        };
-
-        let p50 = histogram_quantile(
-            base.ttft_buckets.as_ref(),
-            cur.ttft_buckets.as_ref(),
-            base.ttft_count,
-            cur.ttft_count,
-            0.50,
-        );
-        let p90 = histogram_quantile(
-            base.ttft_buckets.as_ref(),
-            cur.ttft_buckets.as_ref(),
-            base.ttft_count,
-            cur.ttft_count,
-            0.90,
-        );
-
-        self.window_5m = Window5mSummary {
-            ttft_p50_ms: p50,
-            ttft_p90_ms: p90,
-            cache_hit_rate,
-            requests,
+            _ => Window5mSummary::default(),
         };
     }
 
@@ -955,319 +700,163 @@ impl BackendState {
     }
 
     fn merge_hardware(&mut self, hw: &crate::hw::HardwareInfo) {
-        if self.mem_total_gb.is_none() {
-            if let Some(gb) = hw.mem_total_gb.filter(|v| v.is_finite() && *v > 0.0) {
-                self.mem_total_gb = Some(gb);
-            }
-        }
-        if self.chip.is_none() {
-            if let Some(ref c) = hw.chip {
-                self.chip = Some(c.clone());
-            }
-        }
-        if self.cpu_cores.is_none() {
-            if let Some(c) = hw.cpu_cores.filter(|&n| n > 0) {
-                self.cpu_cores = Some(c);
-            }
-        }
-        if self.gpu_cores.is_none() {
-            if let Some(g) = hw.gpu_cores.filter(|&n| n > 0) {
-                self.gpu_cores = Some(g);
-            }
-        }
+        let mem = hw.mem_total_gb.filter(|v| v.is_finite() && *v > 0.0);
+        self.mem_total_gb = self.mem_total_gb.or(mem);
+        self.chip = self.chip.take().or_else(|| hw.chip.clone());
+        self.cpu_cores = self.cpu_cores.or(hw.cpu_cores.filter(|&n| n > 0));
+        self.gpu_cores = self.gpu_cores.or(hw.gpu_cores.filter(|&n| n > 0));
     }
 
     fn apply_success(&mut self, m: &Value, now: f64) {
         let was_ok = self.ok;
         let g = m.get("gauges").and_then(Value::as_object);
         let c = m.get("counters").and_then(Value::as_object);
-        let rates_res = self.rates.update(Some(m), now);
-        self.check_restart_and_update_5m(m, now);
+        let rates = self.rates.update(Some(m), now);
+        self.update_window_5m(m, now);
         if !was_ok {
             self.props_fetched = false;
             self.models_fetched_at = None;
         }
-        let metrics_hw = crate::hw::extract_hardware_from_json(m);
-        self.merge_hardware(&metrics_hw);
+        self.merge_hardware(&crate::hw::extract_hardware_from_json(m));
 
-        let running = json_int_or_zero(g.and_then(|o| o.get("requests_running")));
-        let waiting = json_int_or_zero(g.and_then(|o| o.get("requests_waiting")));
-        let prefilling = json_int_or_zero(g.and_then(|o| o.get("requests_prefilling")));
-
-        let raw_mem_gb = obj_num(g, "memory_gb")
-            .or_else(|| obj_num(g, "memory_mb").map(|mb| mb / 1024.0));
-        let mem_gb_snapshot = raw_mem_gb.map(round3);
-        let gpu_pct = obj_num(g, "gpu_utilization_pct");
+        let gauge = |key| g.and_then(|o| o.get(key));
+        let running = json_int_or_zero(gauge("requests_running"));
+        let waiting = json_int_or_zero(gauge("requests_waiting"));
+        let prefilling = json_int_or_zero(gauge("requests_prefilling"));
+        let tokens = |key| non_neg_f64(gauge(key)).map(|v| v.round() as i64);
+        let count = |v: i64| v.max(0) as u64;
 
         self.ok = true;
         self.note.clear();
         self.fetched_at = Some(now);
-        self.last_rates_dec = rates_res.dec;
-        self.last_rates_pre = rates_res.pre;
-        self.last_nm_mem_gb = raw_mem_gb;
-        self.last_nm_gpu_pct = gpu_pct;
-        self.last_nm_busy = running > 0 || prefilling > 0;
+        self.raw_mem_gb = obj_num(g, "memory_gb")
+            .or_else(|| obj_num(g, "memory_mb").map(|mb| mb / 1024.0));
 
-        let running_u64 = running.max(0) as u64;
-        let waiting_u64 = waiting.max(0) as u64;
-        let prefilling_u64 = prefilling.max(0) as u64;
-        let gen_total = json_int_or_zero(c.and_then(|o| o.get("generation_tokens_total"))).max(0) as u64;
-        let pre_total = json_int_or_zero(c.and_then(|o| o.get("prefill_tokens_total"))).max(0) as u64;
-        let gen_live = json_int_or_zero(g.and_then(|o| o.get("generation_tokens_live"))).max(0) as u64;
-        let pre_live = json_int_or_zero(g.and_then(|o| o.get("prefill_tokens_live"))).max(0) as u64;
-
+        let progress = [
+            (c, "generation_tokens_total"),
+            (c, "prefill_tokens_total"),
+            (g, "generation_tokens_live"),
+            (g, "prefill_tokens_live"),
+        ];
         self.raw_progress = Some(RawProgressCounters {
             fetched_at: now,
-            inflight: running_u64.saturating_add(waiting_u64),
-            prefilling: prefilling_u64,
-            progress_sum: gen_total
-                .saturating_add(pre_total)
-                .saturating_add(gen_live)
-                .saturating_add(pre_live),
+            inflight: count(running).saturating_add(count(waiting)),
+            prefilling: count(prefilling),
+            progress_sum: progress.into_iter().fold(0_u64, |sum, (obj, key)| {
+                sum.saturating_add(count(json_int_or_zero(obj.and_then(|o| o.get(key)))))
+            }),
         });
 
-        let pre_live_opt = non_neg_f64(g.and_then(|o| o.get("prefill_tokens_live"))).map(|v| v.round() as i64);
-        let pre_expected_opt = non_neg_f64(g.and_then(|o| o.get("prefill_tokens_expected"))).map(|v| v.round() as i64);
-        // Sub-second prefills complete between 1 Hz polls so gauges.requests_prefilling stays 0;
-        // record the completed counter/histogram burst into series.prefill_tps on the tick it lands.
-        let series_pre_tps = match rates_res.pre {
-            Some(v) if v > 0.0 => Some(v),
-            _ if rates_res.pre_last_age == Some(0.0)
-                && rates_res.pre_last.is_some_and(|v| v > 0.0) =>
-            {
-                rates_res.pre_last
-            }
-            other => other,
-        };
-
         self.latest = LatestMetrics {
-            decode_tps: rates_res.dec,
-            prefill_tps: rates_res.pre,
+            decode_tps: rates.dec,
+            prefill_tps: rates.pre,
             running,
             waiting,
             prefilling,
-            prefill_tokens_live: pre_live_opt,
-            prefill_tokens_expected: pre_expected_opt,
-            prefill_last: rates_res.pre_last,
-            prefill_last_age: rates_res.pre_last_age,
-            memory_gb: mem_gb_snapshot,
-            gpu_pct,
+            memory_gb: self.raw_mem_gb.map(|gb| rounded(gb, 3)),
+            gpu_pct: obj_num(g, "gpu_utilization_pct"),
             ttft_p50_ms: self.window_5m.ttft_p50_ms,
             ttft_p90_ms: self.window_5m.ttft_p90_ms,
             cache_hit_rate: self.window_5m.cache_hit_rate,
+            prefill_tokens_live: tokens("prefill_tokens_live"),
+            prefill_tokens_expected: tokens("prefill_tokens_expected"),
+            prefill_last: rates.pre_last,
+            prefill_last_age: rates.pre_last_age,
         };
-        self.series.push(
-            now,
-            rates_res.dec,
-            series_pre_tps,
-            running,
-            waiting,
-            mem_gb_snapshot,
-            gpu_pct,
-        );
+        // Sub-second prefills complete between 1 Hz polls so gauges.requests_prefilling stays 0;
+        // record the completed counter/histogram burst into series.prefill_tps on the tick it lands.
+        let burst = rates
+            .pre_last
+            .filter(|v| *v > 0.0 && rates.pre_last_age == Some(0.0));
+        let series_pre = rates.pre.filter(|v| *v > 0.0).or(burst).or(rates.pre);
+        self.series.push(now, &self.latest, series_pre);
 
-        let mut sessions = Vec::new();
-        let mut live_model = clean_model_name(m.get("model").and_then(Value::as_str));
+        self.sessions = m
+            .get("sessions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+            .map(SessionSummary::parse)
+            .collect();
         let top_max_ctx = positive_i64(
             m.get("max_context")
                 .or_else(|| m.get("max_context_tokens"))
                 .or_else(|| m.get("context_length"))
-                .or_else(|| g.and_then(|o| o.get("max_context_tokens"))),
+                .or_else(|| gauge("max_context_tokens")),
         );
-        if let Some(mc) = top_max_ctx {
-            self.max_context = Some(mc);
+        self.max_context = top_max_ctx
+            .or(self.max_context)
+            .or_else(|| self.sessions.iter().find_map(|s| s.max_context));
+        let live_model = clean_model_name(m.get("model").and_then(Value::as_str))
+            .or_else(|| self.sessions.iter().find_map(|s| s.model.clone()));
+        if live_model.is_some() {
+            self.model = live_model;
         }
-        if let Some(raw_sessions) = m.get("sessions").and_then(Value::as_array) {
-            for s in raw_sessions {
-                let Some(sobj) = s.as_object() else {
-                    continue;
-                };
-                let smodel = clean_model_name(sobj.get("model").and_then(Value::as_str));
-                if live_model.is_none() {
-                    live_model = smodel.clone();
-                }
-                let elapsed_s = non_neg_f64(
-                    sobj.get("elapsed_s").or_else(|| sobj.get("elapsed_seconds")),
-                )
-                .or_else(|| {
-                    non_neg_f64(sobj.get("elapsed_ms")).map(|ms| (ms / 100.0).round() / 10.0)
-                });
-                let speed_tps = non_neg_f64(
-                    sobj.get("speed_tps")
-                        .or_else(|| sobj.get("decode_tps"))
-                        .or_else(|| sobj.get("gen_tps"))
-                        .or_else(|| sobj.get("tok_per_s")),
-                )
-                .map(|v| (v * 10.0).round() / 10.0);
-                let max_context = positive_i64(
-                    sobj.get("max_context")
-                        .or_else(|| sobj.get("max_context_tokens"))
-                        .or_else(|| sobj.get("context_length"))
-                        .or_else(|| sobj.get("context_window")),
-                );
-                let prefill_done = non_neg_f64(
-                    sobj.get("prefill_done")
-                        .or_else(|| sobj.get("prefilled_tokens"))
-                        .or_else(|| sobj.get("prefill_tokens_done"))
-                        .or_else(|| sobj.get("prefill_tokens_live")),
-                )
-                .map(|v| v.round() as i64);
-                let prefill_total = positive_i64(
-                    sobj.get("prefill_total")
-                        .or_else(|| sobj.get("prefill_tokens_expected"))
-                        .or_else(|| sobj.get("prefill_tokens_total"))
-                        .or_else(|| sobj.get("uncached_tokens")),
-                );
-                if self.max_context.is_none() && max_context.is_some() {
-                    self.max_context = max_context;
-                }
-                sessions.push(SessionSummary {
-                    id: clean_session_id(sobj.get("id").or_else(|| sobj.get("request_id"))),
-                    router_id: clean_session_id(sobj.get("router_id")),
-                    model: smodel,
-                    phase: sobj
-                        .get("phase")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                    context_tokens: json_int_or_zero(sobj.get("context_tokens")),
-                    cached_tokens: json_int_or_zero(sobj.get("cached_tokens")),
-                    generated_tokens: json_int_or_zero(sobj.get("generated_tokens")),
-                    max_context,
-                    max_tokens: positive_i64(
-                        sobj.get("max_tokens").or_else(|| sobj.get("max_completion_tokens")),
-                    ),
-                    elapsed_s,
-                    speed_tps,
-                    memory_bytes: extract_session_memory_bytes(sobj),
-                    prefill_done,
-                    prefill_total,
-                    client: sobj
-                        .get("client")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_string(),
-                });
-            }
-        }
-        if let Some(lm) = live_model {
-            self.model = Some(lm);
-        }
-        self.sessions = sessions;
     }
 
     fn apply_failure(&mut self, note: String, now: f64) {
-        let rates_res = self.rates.update(None, now);
+        let rates = self.rates.update(None, now);
         self.ok = false;
         self.note = note;
-        self.last_rates_dec = rates_res.dec;
-        self.last_rates_pre = rates_res.pre;
-        self.last_nm_mem_gb = None;
-        self.last_nm_gpu_pct = None;
-        self.last_nm_busy = false;
+        self.raw_mem_gb = None;
         self.raw_progress = None;
         self.latest = LatestMetrics {
-            decode_tps: None,
-            prefill_tps: None,
-            running: 0,
-            waiting: 0,
-            prefilling: 0,
-            prefill_tokens_live: None,
-            prefill_tokens_expected: None,
-            prefill_last: rates_res.pre_last,
-            prefill_last_age: rates_res.pre_last_age,
-            memory_gb: None,
-            gpu_pct: None,
+            prefill_last: rates.pre_last,
+            prefill_last_age: rates.pre_last_age,
             ttft_p50_ms: self.window_5m.ttft_p50_ms,
             ttft_p90_ms: self.window_5m.ttft_p90_ms,
             cache_hit_rate: self.window_5m.cache_hit_rate,
+            ..LatestMetrics::default()
         };
-        self.series.push(now, None, None, 0, 0, None, None);
+        self.series.push(now, &self.latest, None);
         self.sessions.clear();
     }
 
     fn to_snapshot_json(&self) -> Value {
-        let mut obj = serde_json::Map::new();
-        obj.insert("at".into(), json!(self.at));
-        obj.insert("box".into(), json!(self.box_name));
-        obj.insert("ok".into(), json!(self.ok));
-        obj.insert("note".into(), json!(self.note));
-        obj.insert("fetched_at".into(), json!(self.fetched_at));
-        if let Some(mem_total) = self.mem_total_gb {
-            obj.insert("mem_total_gb".into(), json!(mem_total));
-        }
-        if let Some(ref chip) = self.chip {
-            obj.insert("chip".into(), json!(chip));
-        }
-        if let Some(c) = self.cpu_cores {
-            obj.insert("cpu_cores".into(), json!(c));
-        }
-        if let Some(g) = self.gpu_cores {
-            obj.insert("gpu_cores".into(), json!(g));
-        }
-        if let Some(ref model) = self.model {
-            obj.insert("model".into(), json!(model));
-        }
-        if let Some(max_ctx) = self.max_context {
-            obj.insert("max_context".into(), json!(max_ctx));
-        }
-        let mut latest_obj = serde_json::json!({
-            "decode_tps": self.latest.decode_tps,
-            "prefill_tps": self.latest.prefill_tps,
-            "running": self.latest.running,
-            "waiting": self.latest.waiting,
-            "prefilling": self.latest.prefilling,
-            "memory_gb": self.latest.memory_gb,
-            "gpu_pct": self.latest.gpu_pct,
-            "ttft_p50_ms": self.latest.ttft_p50_ms,
-            "ttft_p90_ms": self.latest.ttft_p90_ms,
-            "cache_hit_rate": self.latest.cache_hit_rate,
-        });
-        if let Some(lm) = latest_obj.as_object_mut() {
-            if let Some(v) = self.latest.prefill_tokens_live {
-                lm.insert("prefill_tokens_live".into(), json!(v));
-            }
-            if let Some(v) = self.latest.prefill_tokens_expected {
-                lm.insert("prefill_tokens_expected".into(), json!(v));
-            }
-            if let Some(v) = self.latest.prefill_last {
-                lm.insert("prefill_last".into(), json!(v));
-            }
-            if let Some(v) = self.latest.prefill_last_age {
-                lm.insert("prefill_last_age".into(), json!(v));
-            }
-        }
-        obj.insert("latest".into(), latest_obj);
-        obj.insert("series".into(), self.series.to_json());
-        obj.insert(
-            "window_5m".into(),
-            json!({
-                "ttft_p50_ms": self.window_5m.ttft_p50_ms,
-                "ttft_p90_ms": self.window_5m.ttft_p90_ms,
-                "cache_hit_rate": self.window_5m.cache_hit_rate,
-                "requests": self.window_5m.requests,
-            }),
-        );
-        obj.insert("sessions".into(), json!(self.sessions));
-        Value::Object(obj)
+        let head = [
+            ("at", json!(self.at)),
+            ("box", json!(self.box_name)),
+            ("ok", json!(self.ok)),
+            ("note", json!(self.note)),
+            ("fetched_at", json!(self.fetched_at)),
+        ];
+        let known = [
+            ("mem_total_gb", json!(self.mem_total_gb)),
+            ("chip", json!(self.chip)),
+            ("cpu_cores", json!(self.cpu_cores)),
+            ("gpu_cores", json!(self.gpu_cores)),
+            ("model", json!(self.model)),
+            ("max_context", json!(self.max_context)),
+        ];
+        let tail = [
+            ("latest", json!(self.latest)),
+            ("series", json!(self.series)),
+            ("window_5m", json!(self.window_5m)),
+            ("sessions", json!(self.sessions)),
+        ];
+        let fields = head
+            .into_iter()
+            .chain(known.into_iter().filter(|(_, v)| !v.is_null()))
+            .chain(tail);
+        Value::Object(fields.map(|(k, v)| (k.to_string(), v)).collect())
     }
 
     fn to_node_metrics(&self, now: f64) -> NodeMetrics {
-        let (decode_last, prefill_last, decode_last_age, prefill_last_age) =
-            self.rates.last_fields(now);
+        let last = self.rates.sample(now, None, None, None);
         NodeMetrics {
             fetched_at: self.fetched_at,
             ok: self.ok,
-            gpu_pct: self.last_nm_gpu_pct,
-            mem_gb: self.last_nm_mem_gb,
+            gpu_pct: self.latest.gpu_pct,
+            mem_gb: self.raw_mem_gb,
             mem_total_gb: self.mem_total_gb,
-            decode_tps: self.last_rates_dec,
-            prefill_tps: self.last_rates_pre,
-            decode_last,
-            prefill_last,
-            decode_last_age,
-            prefill_last_age,
-            busy: self.last_nm_busy,
+            decode_tps: self.latest.decode_tps,
+            prefill_tps: self.latest.prefill_tps,
+            decode_last: last.dec_last,
+            prefill_last: last.pre_last,
+            decode_last_age: last.dec_last_age,
+            prefill_last_age: last.pre_last_age,
+            busy: self.latest.running > 0 || self.latest.prefilling > 0,
         }
     }
 }
@@ -1286,134 +875,101 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
-const MAX_PROPS_BODY_BYTES: usize = 512 * 1024;
+fn failed(note: impl Into<String>) -> Fetched {
+    (false, None, note.into())
+}
 
-async fn http_fetch_json_path_io<IO>(
-    stream: IO,
-    path: &str,
-    host_header: &str,
-    api_key: Option<&str>,
-    max_bytes: usize,
-) -> (bool, Option<Value>, String)
-where
-    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = match hyper::client::conn::http1::handshake(io).await {
-        Ok(parts) => parts,
-        Err(_) => return (false, None, "server unreachable".to_string()),
-    };
-    let conn_task = tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let mut builder = Request::builder()
-        .method("GET")
-        .uri(path)
-        .header(header::HOST, host_header)
-        .header(header::CONNECTION, "close");
-    if let Some(key) = api_key {
-        if !key.is_empty() {
-            builder = builder.header(header::AUTHORIZATION, format!("Bearer {key}"));
-        }
+fn get_request<'a>(
+    path: &'a str,
+    host_hdr: &'a str,
+    headers: &'a [(&'a str, &'a str)],
+    max_body_bytes: usize,
+) -> HttpRawReq<'a> {
+    HttpRawReq {
+        method: Method::GET,
+        path,
+        host_hdr,
+        headers,
+        body: Bytes::new(),
+        max_body_bytes,
+        // `sample_slot` owns the deadline.
+        timeout: Duration::from_secs_f64(crate::util::MAX_SAFE_DURATION_SECS),
+        connect_timeout: None,
+        nodelay: false,
+        tls: None,
     }
-    let req = match builder.body(Empty::<Bytes>::new()) {
-        Ok(r) => r,
-        Err(_) => {
-            conn_task.abort();
-            return (false, None, "fetch error".to_string());
-        }
-    };
+}
 
-    let resp = match sender.send_request(req).await {
-        Ok(r) => r,
-        Err(_) => {
-            conn_task.abort();
-            return (false, None, "server unreachable".to_string());
-        }
-    };
+fn bearer(api_key: Option<&str>) -> Option<String> {
+    api_key.filter(|k| !k.is_empty()).map(|k| format!("Bearer {k}"))
+}
 
-    let status = resp.status().as_u16();
-    if status != 200 {
-        conn_task.abort();
-        let note = if status == 502 {
-            "server unreachable".to_string()
-        } else {
-            format!("{path} answered {status}")
-        };
-        return (false, None, note);
+fn decode_json(path: &str, response: Result<HttpRawResp, HttpRawErr>) -> Fetched {
+    let response = match response {
+        Ok(r) => r,
+        Err(HttpRawErr::Build(_)) => return failed("fetch error"),
+        Err(HttpRawErr::Body(_)) => return failed("invalid response"),
+        Err(_) => return failed("server unreachable"),
+    };
+    match response.status {
+        200 => {}
+        502 => return failed("server unreachable"),
+        status => return failed(format!("{path} answered {status}")),
     }
-
-    let body = match Limited::new(resp.into_body(), max_bytes).collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(_) => {
-            conn_task.abort();
-            return (false, None, "invalid response".to_string());
-        }
-    };
-    conn_task.abort();
-
-    match serde_json::from_slice::<Value>(&body) {
+    match serde_json::from_slice::<Value>(&response.body) {
         Ok(val) if val.is_object() => (true, Some(val), String::new()),
-        Ok(_) => (false, None, "invalid json".to_string()),
-        Err(_) => (false, None, "invalid json".to_string()),
+        _ => failed("invalid json"),
     }
 }
 
 #[cfg(test)]
-async fn http_fetch_metrics_io<IO>(
-    stream: IO,
-    host_header: &str,
-    api_key: Option<&str>,
-) -> (bool, Option<Value>, String)
+async fn http_fetch_metrics_io<IO>(stream: IO, host_header: &str, api_key: Option<&str>) -> Fetched
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    http_fetch_json_path_io(
-        stream,
-        "/metrics.json",
-        host_header,
-        api_key,
-        MAX_METRICS_BODY_BYTES,
-    )
-    .await
+    let auth = bearer(api_key);
+    let headers: Vec<_> = auth.iter().map(|v| ("authorization", v.as_str())).collect();
+    let request = get_request("/metrics.json", host_header, &headers, MAX_METRICS_BODY_BYTES);
+    decode_json(request.path, crate::util::http_raw_on_io(stream, &request).await)
 }
 
-async fn http_fetch_metrics(
+async fn http_get_json(
     backend: &BackendSpec,
+    path: &str,
     api_key: Option<&str>,
-) -> (bool, Option<Value>, String) {
+    max_body_bytes: usize,
+) -> Fetched {
     if backend.scheme != "http" {
-        return (false, None, "https not supported".to_string());
+        return failed("https not supported");
     }
     let addr = backend.addr();
-    let stream = match TcpStream::connect(&addr).await {
-        Ok(s) => s,
-        Err(_) => return (false, None, "server unreachable".to_string()),
-    };
-    http_fetch_json_path_io(stream, "/metrics.json", &addr, api_key, MAX_METRICS_BODY_BYTES).await
+    let auth = bearer(api_key);
+    let headers: Vec<_> = auth.iter().map(|v| ("authorization", v.as_str())).collect();
+    let request = get_request(path, &addr, &headers, max_body_bytes);
+    decode_json(path, http_raw_request(&addr, &request).await)
 }
 
-async fn http_fetch_props(backend: &BackendSpec, api_key: Option<&str>) -> Option<Value> {
-    if backend.scheme != "http" {
-        return None;
-    }
-    let addr = backend.addr();
-    let stream = TcpStream::connect(&addr).await.ok()?;
-    let (ok, val, _) =
-        http_fetch_json_path_io(stream, "/props", &addr, api_key, MAX_PROPS_BODY_BYTES).await;
-    if ok { val } else { None }
+async fn http_fetch_metrics(backend: &BackendSpec, api_key: Option<&str>) -> Fetched {
+    http_get_json(backend, "/metrics.json", api_key, MAX_METRICS_BODY_BYTES).await
 }
 
-async fn http_fetch_models(backend: &BackendSpec, api_key: Option<&str>) -> Option<Value> {
-    if backend.scheme != "http" {
-        return None;
+/// Fetcher for the optional `/props` and `/v1/models` documents.
+fn document_fetcher(path: &'static str) -> PropsFetcherFn {
+    Arc::new(move |spec, key| {
+        Box::pin(async move { http_get_json(spec, path, key, MAX_PROPS_BODY_BYTES).await.1 })
+    })
+}
+
+/// The first item flagged healthy, else the first item.
+fn healthy_or_first<T>(items: impl Iterator<Item = (bool, T)>) -> Option<T> {
+    let mut fallback = None;
+    for (healthy, item) in items {
+        if healthy {
+            return Some(item);
+        }
+        fallback.get_or_insert(item);
     }
-    let addr = backend.addr();
-    let stream = TcpStream::connect(&addr).await.ok()?;
-    let (ok, val, _) =
-        http_fetch_json_path_io(stream, "/v1/models", &addr, api_key, MAX_PROPS_BODY_BYTES).await;
-    if ok { val } else { None }
+    fallback
 }
 
 /// Polls backend `/metrics.json` endpoints and computes live rates, 5m windows, and watchdog progress.
@@ -1436,22 +992,15 @@ impl BackendSampler {
         interval_s: f64,
         history: usize,
     ) -> Arc<Self> {
-        let fetcher: FetcherFn =
-            Arc::new(|spec, key| Box::pin(http_fetch_metrics(spec, key)));
-        let props_fetcher: PropsFetcherFn =
-            Arc::new(|spec, key| Box::pin(http_fetch_props(spec, key)));
-        let models_fetcher: PropsFetcherFn =
-            Arc::new(|spec, key| Box::pin(http_fetch_models(spec, key)));
-        let clock: ClockFn = Arc::new(unix_now_s);
         Self::new_with_all_hooks(
             backends,
             api_key,
             interval_s,
             history,
-            fetcher,
-            Some(props_fetcher),
-            Some(models_fetcher),
-            clock,
+            Arc::new(|spec, key| Box::pin(http_fetch_metrics(spec, key))),
+            Some(document_fetcher("/props")),
+            Some(document_fetcher("/v1/models")),
+            Arc::new(unix_now_s),
             true,
         )
     }
@@ -1485,7 +1034,6 @@ impl BackendSampler {
         } else {
             0.1
         };
-        let history = history.max(1);
         let mut slots = Vec::with_capacity(backends.len());
         let mut by_name = HashMap::with_capacity(backends.len());
         let mut by_box: HashMap<String, Vec<usize>> = HashMap::new();
@@ -1522,6 +1070,10 @@ impl BackendSampler {
         })
     }
 
+    fn interval(&self) -> Duration {
+        crate::util::safe_duration_secs(self.interval_s, 0.05, crate::util::MAX_SAFE_DURATION_SECS)
+    }
+
     /// Spawns the periodic background polling loop until `shutdown` becomes `true`.
     pub fn start(
         self: &Arc<Self>,
@@ -1529,41 +1081,21 @@ impl BackendSampler {
     ) -> tokio::task::JoinHandle<()> {
         let sampler = Arc::clone(self);
         tokio::spawn(async move {
-            let interval = crate::util::safe_duration_secs(
-                sampler.interval_s,
-                0.05,
-                crate::util::MAX_SAFE_DURATION_SECS,
-            );
-            loop {
-                if *shutdown.borrow() {
-                    break;
+            let interval = sampler.interval();
+            let poll = async {
+                loop {
+                    let started = tokio::time::Instant::now();
+                    sampler.sample_once().await;
+                    tokio::time::sleep(interval.saturating_sub(started.elapsed())).await;
                 }
-                let t0 = tokio::time::Instant::now();
-                tokio::select! {
-                    biased;
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() {
-                            break;
-                        }
-                    }
-                    _ = sampler.sample_once() => {}
-                }
-                if *shutdown.borrow() {
-                    break;
-                }
-                let elapsed = t0.elapsed();
-                if elapsed < interval {
-                    let remaining = interval - elapsed;
-                    tokio::select! {
-                        biased;
-                        _ = shutdown.changed() => {
-                            if *shutdown.borrow() {
-                                break;
-                            }
-                        }
-                        _ = tokio::time::sleep(remaining) => {}
-                    }
-                }
+            };
+            let stop = async {
+                let _ = shutdown.wait_for(|stop| *stop).await;
+            };
+            tokio::select! {
+                biased;
+                _ = stop => {}
+                _ = poll => {}
             }
         })
     }
@@ -1574,100 +1106,79 @@ impl BackendSampler {
         if self.slots.is_empty() {
             return;
         }
-        let sample_now = (self.clock)();
-        let timeout_dur = crate::util::safe_duration_secs(
-            self.interval_s,
-            0.05,
-            crate::util::MAX_SAFE_DURATION_SECS,
-        );
+        let now = (self.clock)();
+        let timeout = self.interval();
+        join_all(self.slots.iter().map(|slot| self.sample_slot(slot, now, timeout))).await;
+    }
 
-        let futs = self.slots.iter().map(|slot| async move {
-            if slot
-                .in_flight
-                .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
-                .is_err()
-            {
-                let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.apply_failure("timeout".to_string(), sample_now);
-                return;
-            }
-            let _guard = InFlightGuard(&slot.in_flight);
+    async fn sample_slot(&self, slot: &BackendSlot, now: f64, timeout: Duration) {
+        if slot
+            .in_flight
+            .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+            .is_err()
+        {
+            lock(&slot.state).apply_failure("timeout".to_string(), now);
+            return;
+        }
+        let _guard = InFlightGuard(&slot.in_flight);
+        let key = self.api_key.as_deref();
+        let res = tokio::time::timeout(timeout, (self.fetcher)(&slot.spec, key)).await;
 
-            let res = tokio::time::timeout(
-                timeout_dur,
-                (self.fetcher)(&slot.spec, self.api_key.as_deref()),
-            )
-            .await;
-
-            let (mut need_props, need_models) = {
-                let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-                match res {
-                    Ok((true, Some(payload), _)) => {
-                        st.apply_success(&payload, sample_now);
-                        let props = !st.props_fetched && st.has_missing_hardware();
-                        let models_stale = st
-                            .models_fetched_at
-                            .is_none_or(|t| (sample_now - t).abs() >= MODELS_REFRESH_S);
-                        let models = self.models_fetcher.is_some()
-                            && models_stale
-                            && (st.model.is_none() || st.sessions.is_empty());
-                        (props, models)
-                    }
-                    Ok((_, _, note)) => {
-                        st.apply_failure(note, sample_now);
-                        (false, false)
-                    }
-                    Err(_) => {
-                        st.apply_failure("timeout".to_string(), sample_now);
-                        (false, false)
-                    }
-                }
-            };
-
-            if need_models {
-                if let Some(ref mf) = self.models_fetcher {
-                    let models_timeout = timeout_dur.min(std::time::Duration::from_secs(2));
-                    let models_val = tokio::time::timeout(
-                        models_timeout,
-                        mf(&slot.spec, self.api_key.as_deref()),
+        let (mut need_props, need_models) = {
+            let mut st = lock(&slot.state);
+            match res {
+                Ok((true, Some(payload), _)) => {
+                    st.apply_success(&payload, now);
+                    let models_stale = st
+                        .models_fetched_at
+                        .is_none_or(|t| (now - t).abs() >= MODELS_REFRESH_S);
+                    (
+                        !st.props_fetched && st.has_missing_hardware(),
+                        models_stale && (st.model.is_none() || st.sessions.is_empty()),
                     )
-                    .await
-                    .ok()
-                    .flatten();
-                    let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(model) = models_val.as_ref().and_then(extract_model_from_models_json) {
-                        st.model = Some(model);
-                    } else if st.model.is_none() && !st.props_fetched {
-                        need_props = true;
-                    }
-                    st.models_fetched_at = Some(sample_now);
+                }
+                other => {
+                    let note = other.map_or_else(|_| "timeout".to_string(), |(_, _, note)| note);
+                    st.apply_failure(note, now);
+                    return;
                 }
             }
+        };
+        let limit = timeout.min(Duration::from_secs(2));
 
-            if need_props {
-                if let Some(ref pf) = self.props_fetcher {
-                    let props_timeout = timeout_dur.min(std::time::Duration::from_secs(2));
-                    let props_val = tokio::time::timeout(
-                        props_timeout,
-                        pf(&slot.spec, self.api_key.as_deref()),
-                    )
-                    .await
-                    .ok()
-                    .flatten();
-                    let mut st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(val) = props_val {
-                        let hw = crate::hw::extract_hardware_from_json(&val);
-                        st.merge_hardware(&hw);
-                        if st.model.is_none() {
-                            st.model = extract_model_from_props_json(&val);
-                        }
-                    }
-                    st.props_fetched = true;
+        if let Some(fetch) = self.models_fetcher.as_ref().filter(|_| need_models) {
+            let models = tokio::time::timeout(limit, fetch(&slot.spec, key))
+                .await
+                .ok()
+                .flatten();
+            let mut st = lock(&slot.state);
+            if let Some(model) = models.as_ref().and_then(extract_model_from_models_json) {
+                st.model = Some(model);
+            } else if st.model.is_none() && !st.props_fetched {
+                need_props = true;
+            }
+            st.models_fetched_at = Some(now);
+        }
+
+        if let Some(fetch) = self.props_fetcher.as_ref().filter(|_| need_props) {
+            let props = tokio::time::timeout(limit, fetch(&slot.spec, key))
+                .await
+                .ok()
+                .flatten();
+            let mut st = lock(&slot.state);
+            if let Some(val) = props {
+                st.merge_hardware(&crate::hw::extract_hardware_from_json(&val));
+                if st.model.is_none() {
+                    st.model = extract_model_from_props_json(&val);
                 }
             }
-        });
+            st.props_fetched = true;
+        }
+    }
 
-        join_all(futs).await;
+    fn state(&self, backend_name: &str) -> Option<MutexGuard<'_, BackendState>> {
+        let &idx = self.by_name.get(backend_name)?;
+        Some(lock(&self.slots[idx].state))
     }
 
     /// Directly ingests a sample for deterministic unit tests.
@@ -1678,13 +1189,9 @@ impl BackendSampler {
         note: String,
         now: f64,
     ) {
-        let Some(&idx) = self.by_name.get(backend_name) else {
+        let Some(mut st) = self.state(backend_name) else {
             return;
         };
-        let mut st = self.slots[idx]
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
         match metrics {
             Some(ref payload) => st.apply_success(payload, now),
             None => st.apply_failure(note, now),
@@ -1695,72 +1202,41 @@ impl BackendSampler {
 impl SamplerApi for BackendSampler {
     fn snapshot(&self) -> Value {
         let now = (self.clock)();
-        let mut backends_out = Map::with_capacity(self.slots.len());
-        for slot in &self.slots {
-            let (name, entry) = {
-                let st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
+        let backends: Map<String, Value> = self
+            .slots
+            .iter()
+            .map(|slot| {
+                let st = lock(&slot.state);
                 (st.name.clone(), st.to_snapshot_json())
-            };
-            backends_out.insert(name, entry);
-        }
+            })
+            .collect();
         json!({
             "now": now,
             "interval_s": self.interval_s,
-            "backends": Value::Object(backends_out),
+            "backends": Value::Object(backends),
         })
     }
 
     fn node_metrics(&self, box_name: &str) -> Option<NodeMetrics> {
-        if box_name.is_empty() {
-            return None;
-        }
         let matches = self.by_box.get(box_name)?;
-        if matches.is_empty() {
-            return None;
-        }
         let now = (self.clock)();
-        let mut fallback: Option<NodeMetrics> = None;
-        for &idx in matches {
-            let st = self.slots[idx]
-                .state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let nm = st.to_node_metrics(now);
-            if nm.ok {
-                return Some(nm);
-            }
-            if fallback.is_none() {
-                fallback = Some(nm);
-            }
-        }
-        fallback
+        healthy_or_first(matches.iter().map(|&idx| {
+            let metrics = lock(&self.slots[idx].state).to_node_metrics(now);
+            (metrics.ok, metrics)
+        }))
     }
 
     fn raw_progress(&self, backend_name: &str) -> Option<RawProgressCounters> {
-        let &idx = self.by_name.get(backend_name)?;
-        let st = self.slots[idx]
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let st = self.state(backend_name)?;
         if st.ok { st.raw_progress } else { None }
     }
 
     fn primary_loaded_model(&self) -> Option<String> {
-        let mut fallback: Option<String> = None;
-        for slot in &self.slots {
-            let st = slot.state.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref m) = st.model {
-                if !m.trim().is_empty() {
-                    if st.ok {
-                        return Some(m.clone());
-                    }
-                    if fallback.is_none() {
-                        fallback = Some(m.clone());
-                    }
-                }
-            }
-        }
-        fallback
+        healthy_or_first(self.slots.iter().filter_map(|slot| {
+            let st = lock(&slot.state);
+            let model = st.model.clone().filter(|m| !m.trim().is_empty())?;
+            Some((st.ok, model))
+        }))
     }
 }
 
