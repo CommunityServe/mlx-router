@@ -1159,10 +1159,7 @@ impl SwitchController {
                 return false;
             }
         }
-        if !plain_members.is_empty() && self.host.inflight_of(&plain_members) > 0 {
-            return false;
-        }
-        true
+        plain_members.is_empty() || self.host.inflight_of(&plain_members) == 0
     }
 
     fn log_policy_state(&self, target: &[String], due: bool, borrows: &HashSet<String>) {
