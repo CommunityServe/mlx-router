@@ -1105,6 +1105,7 @@ impl Mover {
         let ms = (log.started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
         let key_prefix: String = log.key.chars().take(16).collect();
         let mut entry = json!({
+            "ts": unix_now_s(),
             "event": "move",
             "key": key_prefix,
             "src": log.src,

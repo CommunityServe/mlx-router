@@ -178,8 +178,10 @@ impl Default for SwitchTuning {
 pub struct Reservation {
     pub group: String,
     pub n: u64,
-    /// Set while the group still serves its in-flight work ahead of a release.
+    /// Set while the group still serves its in-flight work ahead of a release or manual formation.
     pub draining_since: Option<f64>,
+    /// True while holding plain-TP1 members to drain into a manual formation (or its preimport).
+    pub for_form: bool,
 }
 
 /// Non-reentrant state protected by `std::sync::Mutex` (never held across `.await`).
@@ -252,6 +254,8 @@ pub struct SwitchInner {
     /// Latched width cap + deadline `(width, until)` held across a demand-driven step-down drain
     /// and its immediate target formation so draining requests or waiter->guard handoffs cannot self-cancel.
     pub demand_step_down: Option<(u32, f64)>,
+    /// Last logged grouped policy-state signature so `policy_state` logs on every meaningful change without spam.
+    pub last_policy_sig: Option<String>,
 }
 
 impl SwitchInner {
@@ -322,6 +326,7 @@ impl SwitchInner {
             manual_epoch: 0,
             applied_manual_epoch: 0,
             demand_step_down: None,
+            last_policy_sig: None,
         }
     }
 
@@ -756,6 +761,15 @@ impl SwitchController {
         }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         !inner.reserved.contains_key(backend_name) && self.mode_open_locked(&inner, backend_name)
+    }
+
+    /// True if `backend_name` is currently reserved for an active layout transition or formation drain.
+    pub fn is_reserved(&self, backend_name: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .reserved
+            .get(backend_name)
+            .is_some_and(|r| r.draining_since.is_none() || r.for_form)
     }
 
     /// Formed TP width served by `backend_name` (`2` for a formed TP2 leader, `4` for TP4, `1` otherwise).

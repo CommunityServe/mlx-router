@@ -75,6 +75,16 @@ pub struct LatchJob {
     pub elapsed_s: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_cores: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory_mib: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<String>,
 }
 
 /// Optional Latch scheduler lease snapshot reported by a node agent on `/ingest`.
@@ -83,6 +93,8 @@ pub struct LatchStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub process_latch: Option<String>,
     pub isolated: bool,
+    #[serde(default)]
+    pub gpu_reserved: bool,
     pub jobs: Vec<LatchJob>,
 }
 

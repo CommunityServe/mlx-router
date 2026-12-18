@@ -360,6 +360,11 @@ fn parse_latch_status(val: Option<&Value>) -> Option<LatchStatus> {
         .or_else(|| obj.get("isolatedTaskRunning"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let gpu_reserved = obj
+        .get("gpu_reserved")
+        .or_else(|| obj.get("gpuReserved"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let mut jobs = Vec::new();
     if let Some(arr) = obj.get("jobs").and_then(|v| v.as_array()) {
         for item in arr.iter().take(8) {
@@ -400,6 +405,27 @@ fn parse_latch_status(val: Option<&Value>) -> Option<LatchStatus> {
                 .and_then(|v| v.as_str())
                 .map(|s| trunc_str(s, 80))
                 .filter(|s| !s.is_empty());
+            let gpu = j.get("gpu").and_then(|v| v.as_bool());
+            let cpu_cores = j
+                .get("cpu_cores")
+                .or_else(|| j.get("cpuCores"))
+                .and_then(|v| v.as_u64())
+                .and_then(|n| u32::try_from(n).ok());
+            let memory_mib = j
+                .get("memory_mib")
+                .or_else(|| j.get("memoryMiB"))
+                .and_then(|v| v.as_u64());
+            let mode = j
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .map(|s| trunc_str(s, 32))
+                .filter(|s| !s.is_empty());
+            let blocked_by = j
+                .get("blocked_by")
+                .or_else(|| j.get("blockedBy"))
+                .and_then(|v| v.as_str())
+                .map(|s| trunc_str(s, 120))
+                .filter(|s| !s.is_empty());
             jobs.push(LatchJob {
                 name,
                 state,
@@ -407,12 +433,18 @@ fn parse_latch_status(val: Option<&Value>) -> Option<LatchStatus> {
                 pid,
                 elapsed_s,
                 owner,
+                gpu,
+                cpu_cores,
+                memory_mib,
+                mode,
+                blocked_by,
             });
         }
     }
     Some(LatchStatus {
         process_latch,
         isolated,
+        gpu_reserved,
         jobs,
     })
 }

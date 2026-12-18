@@ -865,6 +865,10 @@ impl ClusterApi for WiredCluster {
         !self.switcher_enabled || self.switcher.admits(backend_name)
     }
 
+    fn is_home_reserved(&self, backend_name: &str) -> bool {
+        self.switcher_enabled && self.switcher.is_reserved(backend_name)
+    }
+
     fn serving_width(&self, backend_name: &str) -> u32 {
         if self.switcher_enabled {
             self.switcher.serving_width(backend_name)
@@ -979,11 +983,15 @@ impl ClusterApi for WiredCluster {
         let closed = |name: &str| self.switcher_enabled && !self.switcher.transfer_open(name);
         let judge = || {
             if self.switcher_enabled && self.switcher.is_follower(&src.name) {
-                Some("follower")
-            } else if closed(&src.name) || closed(&dst.name) {
-                Some("closed")
+                Some(("follower", "src is a formed TP follower"))
+            } else if closed(&src.name) && closed(&dst.name) {
+                Some(("closed", "both src and dst not transfer_open"))
+            } else if closed(&src.name) {
+                Some(("closed", "src not transfer_open"))
+            } else if closed(&dst.name) {
+                Some(("closed", "dst not transfer_open"))
             } else if self.router.is_down(&src.name) {
-                Some("down")
+                Some(("down", "src backend down"))
             } else {
                 None
             }
@@ -994,13 +1002,13 @@ impl ClusterApi for WiredCluster {
         } else {
             (None, judge())
         };
-        if let Some(reason) = skip_reason {
+        if let Some((reason, detail)) = skip_reason {
             return Some(PeerFetchResult {
                 ok: false,
                 transport: "none".to_string(),
                 stage: Some("skipped".to_string()),
                 outcome: format!("skipped:{reason}"),
-                message: format!("peer fetch skipped: {reason}"),
+                message: format!("peer fetch skipped ({reason}): {detail}"),
                 bytes: 0,
                 offer_ms: None,
                 transfer_ms: None,

@@ -621,9 +621,9 @@ async fn quiesce_listeners_then(on_quiesce: Arc<dyn Fn() + Send + Sync>) -> ([u1
 async fn demand_policy_maps_concurrency_to_layout_under_one_hold() {
     let rig = Rig::new();
 
-    // 0-2 concurrent generations prefer T4 (even with many idle sessions), after the hold.
+    // 0-1 concurrent generations prefer T4 (even with many idle sessions), after the hold.
     rig.host.sessions.store(10, Ordering::Relaxed);
-    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.active.store(1, Ordering::Relaxed);
     rig.tick().await;
     rig.advance(HOLD_S - 1.0);
     rig.tick().await;
@@ -635,11 +635,11 @@ async fn demand_policy_maps_concurrency_to_layout_under_one_hold() {
     assert_eq!(rig.admitted(), ["S1"]);
     assert_eq!(rig.ctl.layout_mode_n(), ("tp4".to_string(), 1));
     assert_eq!(rig.stat("/active_sessions"), json!(10));
-    assert_eq!(rig.stat("/active_generations"), json!(2));
-    assert_eq!(rig.stat("/live_concurrency"), json!(2));
+    assert_eq!(rig.stat("/active_generations"), json!(1));
+    assert_eq!(rig.stat("/live_concurrency"), json!(1));
 
-    // A change of mind inside the hold restarts it: 3 concurrent at t, 5 concurrent at t+20.
-    rig.host.active.store(3, Ordering::Relaxed);
+    // A change of mind inside the hold restarts it: 2 concurrent at t (2xTP2), 5 concurrent at t+20 (4xTP1).
+    rig.host.active.store(2, Ordering::Relaxed);
     rig.tick().await;
     rig.advance(20.0);
     rig.host.active.store(5, Ordering::Relaxed);
@@ -653,8 +653,8 @@ async fn demand_policy_maps_concurrency_to_layout_under_one_hold() {
     assert_eq!(rig.admitted(), NAMES);
     assert_eq!(rig.ctl.layout_mode_n().0, "tp1");
 
-    // 3-4 concurrent generations run both pairs.
-    rig.settle(3).await;
+    // 2-4 concurrent generations run both pairs.
+    rig.settle(2).await;
     assert_eq!(rig.formed(), pairs(2, 3));
     assert_eq!(rig.admitted(), ["S1", "S3"]);
     assert_eq!(rig.ctl.layout_mode_n(), ("tp2".to_string(), 3));
@@ -2268,7 +2268,8 @@ async fn f16_cancelled_timed_out_and_dropped_holds_release_exactly_once() {
     assert!(rig.formed().is_empty());
     assert_eq!(rig.stat("/reserved"), json!([]));
 
-    // Normal completion wakes the waiter and clears the reservation.
+    // Normal completion wakes the waiter and clears the reservation (0 active + 1 waiter = 1 -> stays T4).
+    rig.host.active.store(0, Ordering::Relaxed);
     rig.advance(61.0);
     let gate = rig.fake.gate("S1", "form");
     let tick = rig.spawn_tick();
@@ -2554,6 +2555,101 @@ async fn grouped_noop_auto_respects_hold_and_pin_skips_stay_tp1_calm() {
     rig.ctl.set_manual_mode("tp4").expect("pin tp4");
     rig.ctl.stay_tp1();
     assert_eq!(rig.ctl.stats()["calm_until"], Value::Null);
+}
+
+#[tokio::test]
+async fn atomic_tp4_to_tp2_handoff_keeps_reservations_across_release_and_form() {
+    let rig = Rig::new();
+    rig.settle(1).await;
+    assert_eq!(rig.formed(), only("T4", 1));
+
+    // Pin TP2 while S1 has an active stream; waiter homed on S1 queues behind T4 drain.
+    rig.host.inflight.lock().unwrap().insert("S1".to_string(), 1);
+    rig.ctl.set_manual_mode("tp2").expect("pin tp2");
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("T4", 1));
+
+    let waiter = rig.spawn_wait(Some("S1"), None, None);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while rig.stat("/member_waiters") != json!(1) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Gate P12's form so we can inspect reservations mid-handoff between T4 release and P12/P34 form.
+    rig.host.inflight.lock().unwrap().clear();
+    let gate = rig.fake.gate("S1", "form");
+    let tick = rig.spawn_tick();
+    gate.reached().await;
+    assert!(rig.formed().is_empty(), "T4 already released");
+    assert_eq!(
+        rig.stat("/reserved"),
+        json!(NAMES),
+        "S3/S4 must remain reserved during P12 formation so waiters cannot leak onto TP1 S3/S4"
+    );
+    assert!(!rig.ctl.admits("S3") && !rig.ctl.admits("S4"));
+    assert_eq!(rig.stat("/member_waiters"), json!(1), "S1 waiter stays held until P12 commits");
+
+    gate.open();
+    within(tick).await.unwrap();
+    assert!(within(waiter).await.unwrap().is_ok());
+    assert_eq!(rig.formed(), pairs(2, 3));
+}
+
+#[tokio::test]
+async fn auto_does_not_dissolve_formed_tp2_when_wider_tp4_is_busy() {
+    let rig = Rig::new();
+    // Form P12 while S3 is busy so P34 stays unformed (P12 + TP1x2).
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P12", 1));
+
+    // Concurrency drops to 1 (Auto wants T4), while S3 is STILL busy in TP1.
+    // Auto must NOT dissolve idle P12 to 4xTP1 while T4 cannot form.
+    rig.host.active.store(1, Ordering::Relaxed);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(
+        rig.formed(),
+        only("P12", 1),
+        "P12 must stay formed when wider target T4 is blocked by busy S3"
+    );
+
+    // Once S3 finishes, P12 releases and T4 forms cleanly in one tick.
+    rig.host.inflight.lock().unwrap().clear();
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("T4", 2));
+}
+
+#[tokio::test]
+async fn manual_tp2_drains_busy_tp1_pair_and_forms_immediately_on_idle() {
+    let rig = Rig::new();
+    // Start in 4xTP1 with S3 and S4 busy.
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.host.inflight.lock().unwrap().insert("S4".to_string(), 1);
+
+    rig.ctl.set_manual_mode("tp2").expect("pin tp2");
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P12", 1), "idle P12 forms immediately");
+    assert!(!rig.ctl.admits("S3") && !rig.ctl.admits("S4"), "busy P34 enters manual form_drain");
+    assert_eq!(
+        rig.ctl.member_wait_budget(Some("S3"), false),
+        Some(rig.ctl.admission.down_drain_wait_s()),
+        "new turns for draining S3 wait out the formation drain instead of escaping"
+    );
+
+    // As soon as S3 and S4 finish their current turn, P34 forms on the very next tick.
+    rig.host.inflight.lock().unwrap().clear();
+    rig.tick().await;
+    assert_eq!(rig.formed(), pairs(1, 2));
+    assert!(rig.ctl.admits("S1") && rig.ctl.admits("S3"));
+    let events = rig.host.events.lock().unwrap();
+    assert!(events.iter().any(|e| e["event"] == "form_drain" && e["phase"] == "start" && e["group"] == "P34"));
+    assert!(events.iter().any(|e| e["event"] == "form_drain" && e["phase"] == "end" && e["outcome"] == "idle"));
+    assert!(events.iter().any(|e| e["event"] == "policy_state"));
 }
 
 #[tokio::test]

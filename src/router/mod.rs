@@ -135,6 +135,7 @@ impl BackendState {
             return;
         }
         emit_structured_log(&serde_json::json!({
+            "ts": crate::types::unix_now_s(),
             "event": "backend_error",
             "backend": self.spec.name,
             "at": self.spec.addr(),
@@ -148,6 +149,7 @@ impl BackendState {
             return;
         };
         emit_structured_log(&serde_json::json!({
+            "ts": crate::types::unix_now_s(),
             "event": "backend_recovered",
             "backend": self.spec.name,
             "at": self.spec.addr(),
@@ -426,6 +428,84 @@ impl RouterCore {
         counts
     }
 
+    /// Active sessions weighted for placement/spillover: excludes committed, non-inflight
+    /// tiny single-turn one-shots (`count <= 1` and `tokens < 2048`, e.g. title/classifier calls)
+    /// so brief utility calls do not make an idle backend look busier than one holding a 200K session.
+    pub fn substantial_active_sessions_locked(&self, now: f64) -> HashMap<String, usize> {
+        const TINY_ONESHOT_TOKENS: u64 = 2048;
+        let mut counts: HashMap<String, usize> =
+            self.backends.iter().map(|b| (b.spec.name.clone(), 0)).collect();
+
+        for (k, rec) in self.sessions.iter() {
+            if rec.count_as_single
+                && now - rec.ts <= ACTIVE_S
+                && self.convs.get(k).is_none_or(|c| c.sids.is_empty())
+                && !self.has_inflight_branch_locked(k)
+            {
+                let tiny = self
+                    .key_meta
+                    .get(k)
+                    .and_then(|m| m.tokens)
+                    .is_some_and(|t| t < TINY_ONESHOT_TOKENS);
+                if !tiny {
+                    if let Some(c) = counts.get_mut(&rec.backend) {
+                        *c += 1;
+                    }
+                }
+            }
+        }
+
+        let mut chat_keys: HashSet<&str> = HashSet::new();
+        for (k, conv) in &self.convs {
+            if !conv.sids.is_empty() {
+                chat_keys.insert(k.as_str());
+            }
+        }
+        for (k, m) in &self.inflight_branches {
+            if m.values().any(|e| e.count > 0) {
+                chat_keys.insert(k.as_str());
+            }
+        }
+        for k in chat_keys {
+            let mut active_by_sid: HashMap<&str, &str> = HashMap::new();
+            let tiny_meta = self
+                .key_meta
+                .get(k)
+                .and_then(|m| m.tokens)
+                .is_some_and(|t| t < TINY_ONESHOT_TOKENS);
+            if let Some(conv) = self.convs.get(k) {
+                for (sid, entry) in &conv.sids {
+                    if entry.committed_at.is_some_and(|ts| now - ts <= ACTIVE_S) {
+                        if entry.count <= 1 && tiny_meta {
+                            continue;
+                        }
+                        let bname = entry
+                            .backend
+                            .as_deref()
+                            .or_else(|| self.sessions.get(k).map(|r| r.backend.as_str()))
+                            .or_else(|| self.table.get(k).map(String::as_str));
+                        if let Some(b) = bname {
+                            active_by_sid.insert(sid.as_str(), b);
+                        }
+                    }
+                }
+            }
+            if let Some(inflight) = self.inflight_branches.get(k) {
+                for (sid, entry) in inflight {
+                    if entry.count > 0 {
+                        active_by_sid.insert(sid.as_str(), entry.backend.as_str());
+                    }
+                }
+            }
+            for backend in active_by_sid.values() {
+                if let Some(c) = counts.get_mut(*backend) {
+                    *c += 1;
+                }
+            }
+        }
+        counts
+    }
+
     pub fn active_session_total_locked(&self, now: f64) -> u64 {
         self.active_sessions_locked(now).values().sum::<usize>() as u64
     }
@@ -445,14 +525,16 @@ impl RouterCore {
         now: f64,
     ) -> Option<usize> {
         let active = self.active_sessions_locked(now);
+        let substantial = self.substantial_active_sessions_locked(now);
         candidate_indices
             .iter()
             .copied()
             .min_by_key(|&idx| {
                 let b = &self.backends[idx];
+                let sub = substantial.get(&b.spec.name).copied().unwrap_or(0);
                 let act = active.get(&b.spec.name).copied().unwrap_or(0);
                 let width = serving_widths.get(idx).copied().unwrap_or(1).max(1);
-                (act, b.inflight, std::cmp::Reverse(width), b.routed)
+                (b.inflight, sub, act, std::cmp::Reverse(width), b.routed)
             })
     }
 
@@ -569,8 +651,9 @@ impl RouterCore {
         let chosen_idx = match prev_live_idx {
             Some(home_idx) if allow_rebalance_spill && live_indices.len() > 1 => {
                 let active = self.active_sessions_locked(now);
+                let substantial = self.substantial_active_sessions_locked(now);
                 let home_inf = self.backends[home_idx].inflight;
-                let home_act = active
+                let home_act = substantial
                     .get(&self.backends[home_idx].spec.name)
                     .copied()
                     .unwrap_or(0);
@@ -583,6 +666,7 @@ impl RouterCore {
                         let width = serving_widths.get(i).copied().unwrap_or(1).max(1);
                         (
                             b.inflight,
+                            substantial.get(&b.spec.name).copied().unwrap_or(0),
                             active.get(&b.spec.name).copied().unwrap_or(0),
                             std::cmp::Reverse(width),
                             b.routed,
@@ -590,7 +674,7 @@ impl RouterCore {
                     });
                 let spill = best_other.filter(|&other_idx| {
                     let other_inf = self.backends[other_idx].inflight;
-                    let other_act = active
+                    let other_act = substantial
                         .get(&self.backends[other_idx].spec.name)
                         .copied()
                         .unwrap_or(0);
@@ -1263,6 +1347,32 @@ impl Router {
             .into_iter()
             .map(|n| cluster.serving_width(&n).max(1))
             .collect()
+    }
+
+    /// Snapshot of per-backend routing load and admission state for diagnostic `route_move` logs.
+    pub fn route_debug_snapshot(&self, cluster: &dyn ClusterApi) -> Value {
+        let non_admitting = self.collect_non_admitting_from(cluster);
+        let now = self.now();
+        let core = self.core.lock().expect("router core poisoned");
+        let active = core.active_sessions_locked(now);
+        let substantial = core.substantial_active_sessions_locked(now);
+        let admitting: Vec<String> = core
+            .backends
+            .iter()
+            .filter(|b| !non_admitting.contains(&b.spec.name))
+            .map(|b| b.spec.name.clone())
+            .collect();
+        let inflight: HashMap<String, u64> = core
+            .backends
+            .iter()
+            .map(|b| (b.spec.name.clone(), b.inflight))
+            .collect();
+        serde_json::json!({
+            "admitting": admitting,
+            "inflight": inflight,
+            "active_sessions": active,
+            "substantial_sessions": substantial,
+        })
     }
 
     /// Collect non-admitting backend names from `ClusterApi` without holding `RouterCore`.
@@ -4403,5 +4513,60 @@ mod tests {
         );
         assert_eq!(c3.unwrap().name, "S3");
         r.release_inflight("S3");
+    }
+
+    #[test]
+    fn tiny_oneshot_sessions_do_not_skew_placement_onto_busy_coding_backend() {
+        let now = Arc::new(Mutex::new(1000.0_f64));
+        let clock_ref = Arc::clone(&now);
+        let r = Arc::new(
+            Router::builder(vec![
+                make_spec("S1", 11311, "studio1"),
+                make_spec("S3", 11313, "studio3"),
+            ])
+            .clock(Arc::new(move || *clock_ref.lock().unwrap()))
+            .build(),
+        );
+        let skip = HashSet::new();
+
+        // Commit two tiny 1-turn 461-token title-generator calls on S1.
+        for key in ["title-1", "title-2"] {
+            let msgs = vec![serde_json::json!({"role": "user", "content": format!("title {key}")})];
+            let (chosen, _) = r.pick_route(Some(key), &skip, false, Some("S1"), &[]);
+            assert_eq!(chosen.unwrap().name, "S1");
+            let (sid, bg) = r.claim_branch_for_backend(key, &msgs, None, "S1");
+            r.commit_session_branch(key, &sid, &msgs, None, "S1");
+            r.record_key_usage(key, "S1", Some(&serde_json::json!({"prompt_tokens": 461})));
+            drop(bg);
+            r.done("S1");
+        }
+
+        // Commit one real 278K multi-turn coding session on S3.
+        let coding_msgs = vec![
+            serde_json::json!({"role": "user", "content": "turn 1"}),
+            serde_json::json!({"role": "assistant", "content": "reply 1"}),
+            serde_json::json!({"role": "user", "content": "turn 2"}),
+        ];
+        let (chosen, _) = r.pick_route(Some("coding-a"), &skip, false, Some("S3"), &[]);
+        assert_eq!(chosen.unwrap().name, "S3");
+        let (sid, bg) = r.claim_branch_for_backend("coding-a", &coding_msgs, None, "S3");
+        r.commit_session_branch("coding-a", &sid, &coding_msgs, None, "S3");
+        r.record_key_usage(
+            "coding-a",
+            "S3",
+            Some(&serde_json::json!({"prompt_tokens": 278_000})),
+        );
+        drop(bg);
+        r.done("S3");
+
+        // A second coding session arriving with no home must land on idle S1 (substantial_active=0),
+        // NOT pile onto S3 (substantial_active=1), despite S1 having 2 tiny one-shot title sessions.
+        let (picked, _) = r.pick_route(Some("coding-b"), &skip, false, None, &[]);
+        assert_eq!(
+            picked.unwrap().name,
+            "S1",
+            "two 461-token title calls on S1 must not make S1 look busier than S3's 278K session"
+        );
+        r.done("S1");
     }
 }

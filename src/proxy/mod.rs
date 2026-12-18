@@ -1660,6 +1660,7 @@ async fn handle_request_with_stream(
     let mut key_guard: Option<KeyRequestGuard> = None;
     let mut recovery_zero_retries: usize = 0;
     let mut recovery_attempts: usize = 0;
+    let mut reserved_rewaits: usize = 0;
 
     loop {
         let mut sidecar_guard: Option<SidecarInflightGuard> = None;
@@ -1761,6 +1762,33 @@ async fn handle_request_with_stream(
                 }
             }
         } else {
+        if is_generation
+            && skip.is_empty()
+            && reserved_rewaits < 2
+            && home
+                .as_deref()
+                .is_some_and(|h| state.cluster.is_home_reserved(h))
+        {
+            reserved_rewaits += 1;
+            gen_guard = None;
+            let (cancel_rx, _cancel_guard) = spawn_client_gone_monitor(peek_stream.as_ref());
+            if let Ok(ms) = state
+                .cluster
+                .wait_admission_for(
+                    home.as_deref(),
+                    prompt_tokens,
+                    uncached_now(),
+                    None,
+                    cancel_rx,
+                    Duration::from_secs(120),
+                )
+                .await
+            {
+                held_ms = held_ms.saturating_add(ms);
+                t0 = state.router.now();
+                continue;
+            }
+        }
         if key_guard.is_none() {
             if let Some(ref k) = key {
                 state.cluster.begin_key_request(k, is_chat);
@@ -2182,6 +2210,28 @@ async fn handle_request_with_stream(
                         }
                     }
                 }
+            }
+        }
+        if let Some(ref src) = prev {
+            if src.name != backend.name {
+                let (live_mode, live_n) = state.cluster.layout_mode_n();
+                let snap = state.router.route_debug_snapshot(state.cluster.as_ref());
+                crate::util::emit_structured_log(&serde_json::json!({
+                    "ts": unix_now_s(),
+                    "event": "route_move",
+                    "rid": rid,
+                    "key": key_hash,
+                    "src": src.name,
+                    "dst": backend.name,
+                    "fetch": fetch_note,
+                    "fetch_ms": fetch_ms,
+                    "held_ms": held_ms,
+                    "mode": live_mode,
+                    "N": live_n,
+                    "src_admits": state.cluster.admits(&src.name),
+                    "src_reserved": state.cluster.is_home_reserved(&src.name),
+                    "snapshot": snap,
+                }));
             }
         }
         can_fetch = false;

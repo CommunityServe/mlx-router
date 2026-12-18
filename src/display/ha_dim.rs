@@ -551,6 +551,7 @@ impl HaDimmer {
                 _ => 1.0,
             };
             emit_structured_log(&json!({
+                "ts": crate::types::unix_now_s(),
                 "event": "ha_dim_mode",
                 "mode": mode_str,
                 "factor": factor,

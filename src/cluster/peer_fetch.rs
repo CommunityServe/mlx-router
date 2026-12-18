@@ -3998,7 +3998,8 @@ impl PeerFetchCoordinator {
             "attach": res.attach_ms,
             "total": res.total_ms,
         });
-        log_fn(json!({
+        let mut entry = json!({
+            "ts": crate::types::unix_now_s(),
             "event": "peer_fetch",
             "key": key,
             "src": src.name,
@@ -4008,7 +4009,11 @@ impl PeerFetchCoordinator {
             "stage_ms": stage_ms,
             "gb_per_s": gb_per_s,
             "outcome": res.outcome,
-        }));
+        });
+        if !res.ok && !res.message.is_empty() {
+            entry["message"] = Value::String(res.message.clone());
+        }
+        log_fn(entry);
     }
 
     pub fn active_count(&self) -> usize {
