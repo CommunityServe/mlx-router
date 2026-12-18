@@ -1,12 +1,9 @@
 //! Layout dir state (drain/borrow/switch.on/fetch.on/tp4.*/switch.n), members, window_ports (owned by V2-U6).
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -16,10 +13,11 @@ use http_body_util::{BodyExt, Empty, Limited};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use tokio::net::TcpStream;
 
 use crate::types::{unix_now_s, BackendSpec, ClusterConfig, RdmaLinkConfig, SwitcherConfig};
+use crate::util::{atomic_write_bytes, atomic_write_if_absent, lock_unpoisoned};
 
 /// TTL for cached window-server metrics probes (matches `ds41-router.py` `WINDOW_TTL_S`).
 pub const WINDOW_TTL_S: f64 = 5.0;
@@ -27,10 +25,8 @@ pub const WINDOW_TTL_S: f64 = 5.0;
 /// Per-port HTTP timeout when probing window ports (matches `ds41-router.py` `WINDOW_PROBE_S`).
 pub const WINDOW_PROBE_S: f64 = 0.5;
 
-static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// Parsed metadata from a `layout_dir/borrow.*` file.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BorrowInfo {
     pub phase: Option<String>,
     pub start: Option<i64>,
@@ -51,13 +47,10 @@ pub struct SwitchPin {
 }
 
 fn parse_borrow_kv(raw: &str) -> HashMap<String, String> {
-    let mut kv = HashMap::new();
-    for line in raw.lines() {
-        if let Some((k, v)) = line.split_once('=') {
-            kv.insert(k.to_string(), v.to_string());
-        }
-    }
-    kv
+    raw.lines()
+        .filter_map(|line| line.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
 }
 
 fn int_or_none(val: Option<&String>) -> Option<i64> {
@@ -112,11 +105,7 @@ fn sanitize_borrow_cmd(raw: &str) -> Option<String> {
         out.push(tok.to_string());
     }
     let joined = out.join(" ");
-    if joined.is_empty() {
-        None
-    } else {
-        Some(truncate_utf8(&joined, 200))
-    }
+    (!joined.is_empty()).then(|| truncate_utf8(&joined, 200))
 }
 
 fn infer_borrow_lessee(
@@ -372,38 +361,28 @@ pub fn pin_on_disk(layout_dir: &Path) -> bool {
 
 /// Read `layout_dir/switch.pinned`. Unreadable or invalid files still return a `SwitchPin` so switching stays blocked.
 pub fn read_switch_pinned(layout_dir: &Path) -> Option<SwitchPin> {
-    let path = layout_dir.join("switch.pinned");
-    match fs::read_to_string(&path) {
-        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-            Ok(Value::Object(map)) => {
-                let reason = map.get("reason").and_then(|v| v.as_str());
-                let since = map.get("since").and_then(|v| v.as_f64());
-                match (reason, since) {
-                    (Some(r), Some(s)) => Some(SwitchPin {
-                        since: Some(s),
-                        reason: r.to_string(),
-                    }),
-                    _ => Some(SwitchPin {
-                        since: None,
-                        reason: "unreadable switch.pinned: invalid pin".to_string(),
-                    }),
-                }
-            }
-            Ok(_) => Some(SwitchPin {
-                since: None,
-                reason: "unreadable switch.pinned: invalid pin".to_string(),
-            }),
-            Err(e) => Some(SwitchPin {
-                since: None,
-                reason: format!("unreadable switch.pinned: {}", e),
-            }),
+    let unreadable = |why: String| SwitchPin {
+        since: None,
+        reason: format!("unreadable switch.pinned: {why}"),
+    };
+    let raw = match fs::read_to_string(layout_dir.join("switch.pinned")) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == ErrorKind::NotFound => return None,
+        Err(e) => return Some(unreadable(e.to_string())),
+    };
+    let val = match serde_json::from_str::<Value>(&raw) {
+        Ok(val) => val,
+        Err(e) => return Some(unreadable(e.to_string())),
+    };
+    let reason = val.get("reason").and_then(Value::as_str);
+    let since = val.get("since").and_then(Value::as_f64);
+    Some(match (reason, since) {
+        (Some(reason), Some(since)) => SwitchPin {
+            since: Some(since),
+            reason: reason.to_string(),
         },
-        Err(e) if e.kind() == ErrorKind::NotFound => None,
-        Err(e) => Some(SwitchPin {
-            since: None,
-            reason: format!("unreadable switch.pinned: {}", e),
-        }),
-    }
+        _ => unreadable("invalid pin".to_string()),
+    })
 }
 
 /// Read `layout_dir/switch.n`. Missing file returns `Ok(0)`.
@@ -419,52 +398,16 @@ pub fn read_switch_n(layout_dir: &Path) -> Result<u64, String> {
     }
 }
 
-/// Atomically write `text` to `path` with explicit file mode (`0o600` for sensitive/control files).
-pub fn write_atomic(path: &Path, text: &str, fsync: bool, mode: u32) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| std::io::Error::new(ErrorKind::InvalidInput, "invalid target path"))?;
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    opts.mode(mode);
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(text.as_bytes())?;
-        file.flush()?;
-        if fsync {
-            file.sync_all()?;
-        }
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    Ok(())
-}
-
 /// Atomically write `layout_dir/switch.n` with mode `0o600` and fsync.
 pub fn write_switch_n(layout_dir: &Path, n: u64) -> std::io::Result<()> {
-    write_atomic(&layout_dir.join("switch.n"), &format!("{n}\n"), true, 0o600)
+    let text = format!("{n}\n");
+    atomic_write_bytes(&layout_dir.join("switch.n"), text.as_bytes(), Some(0o600))
 }
 
 /// Atomically write `layout_dir/switch.pinned` with mode `0o600`.
 pub fn write_switch_pinned(layout_dir: &Path, pin: &SwitchPin) -> std::io::Result<()> {
-    let json = serde_json::to_string(pin).map_err(std::io::Error::other)?;
-    write_atomic(&layout_dir.join("switch.pinned"), &json, true, 0o600)
+    let json = serde_json::to_vec(pin).map_err(std::io::Error::other)?;
+    atomic_write_bytes(&layout_dir.join("switch.pinned"), &json, Some(0o600))
 }
 
 /// Remove `layout_dir/switch.on` if present.
@@ -482,42 +425,31 @@ pub fn order_restart(layout_dir: &Path, box_name: &str, reason: &str, n: u64) ->
     let path = layout_dir.join(format!("restart.{box_name}"));
     let ts = unix_now_s() as u64;
     let body = format!("ts={ts}\nn={n}\nreason={reason}\n");
-    crate::cluster::switcher::write_atomic_if_absent(&path, &body).unwrap_or(false)
+    atomic_write_if_absent(&path, body.as_bytes()).unwrap_or(false)
 }
 
 /// Build `/stats.json["layout"][group]` object matching `ds41-router.py:2036-2044` plus lessee metadata.
 pub fn group_layout_stats(layout_dir: &Path, group: &str) -> Value {
-    let drained = has_drain_file(layout_dir, group);
     let borrow = read_borrow(layout_dir, group);
-    let borrowed = borrow.is_some();
-    let (phase, start, max_s, fails, holder, hold, cmd, owner, lessee) = match borrow {
-        Some(b) => (
-            b.phase, b.start, b.max_s, b.fails, b.holder, b.hold, b.cmd, b.owner, b.lessee,
-        ),
-        None => (None, None, None, 0, None, None, None, None, None),
-    };
-    json!({
-        "borrowed": borrowed,
-        "drained": drained,
-        "phase": phase,
-        "start": start,
-        "max_s": max_s,
-        "fails": fails,
-        "holder": holder,
-        "hold": hold,
-        "cmd": cmd,
-        "owner": owner,
-        "lessee": lessee,
-    })
+    let mut stats = json!({
+        "borrowed": borrow.is_some(),
+        "drained": has_drain_file(layout_dir, group),
+    });
+    if let (Some(stats), Ok(Value::Object(fields))) = (
+        stats.as_object_mut(),
+        serde_json::to_value(borrow.unwrap_or_default()),
+    ) {
+        stats.extend(fields);
+    }
+    stats
 }
 
 /// Build full `/stats.json["layout"]` map across all configured groups.
 pub fn layout_stats_map(layout_dir: &Path, groups: &[String]) -> Value {
-    let mut map = Map::new();
-    for g in groups {
-        map.insert(g.clone(), group_layout_stats(layout_dir, g));
-    }
-    Value::Object(map)
+    let stats = groups
+        .iter()
+        .map(|g| (g.clone(), group_layout_stats(layout_dir, g)));
+    Value::Object(stats.collect())
 }
 
 /// Resolve group -> member box names, defaulting from `backends[].box_name` unless overridden in `cluster.members`.
@@ -606,9 +538,7 @@ impl WindowProber {
     }
 
     pub fn invalidate_cache(&self) {
-        if let Ok(mut guard) = self.cache.lock() {
-            guard.clear();
-        }
+        lock_unpoisoned(&self.cache).clear();
     }
 
     /// Probe `node_addrs[box_name]` across `window_ports`, caching result (including `None`) for 5 s.
@@ -618,7 +548,7 @@ impl WindowProber {
         let addr = self.node_addrs.get(box_name)?;
         let now = Instant::now();
         {
-            let guard = self.cache.lock().expect("window cache mutex poisoned");
+            let guard = lock_unpoisoned(&self.cache);
             if let Some(entry) = guard.get(box_name) {
                 if now.saturating_duration_since(entry.fetched_at) < self.ttl {
                     return entry.hit.clone();
@@ -638,7 +568,7 @@ impl WindowProber {
         }
 
         let inserted_at = Instant::now();
-        let mut guard = self.cache.lock().expect("window cache mutex poisoned");
+        let mut guard = lock_unpoisoned(&self.cache);
         guard.retain(|_, entry| inserted_at.saturating_duration_since(entry.fetched_at) < self.ttl);
         guard.insert(
             box_name.to_string(),
@@ -669,33 +599,17 @@ impl WindowProber {
         let group_name = group.expect("checked Some above");
         let leader = self.members[&group_name][0].as_str();
         if box_name != leader {
-            let body = serde_json::to_vec(&json!({
-                "error": "worker",
-                "node": box_name,
-                "follows": leader,
-            }))
-            .unwrap_or_default();
-            return (404, body, "application/json".to_string());
+            return json_err(404, "worker", box_name, Some(leader));
         }
 
         let Some(backend) = self.backends.iter().find(|b| b.name == group_name) else {
-            let body = serde_json::to_vec(&json!({
-                "error": "unknown node",
-                "node": box_name,
-            }))
-            .unwrap_or_default();
-            return (404, body, "application/json".to_string());
+            return json_err(404, "unknown node", box_name, None);
         };
 
         let (status, data, ctype) =
             fetch_metrics(&backend.addr(), self.api_key.as_deref(), self.probe_timeout).await;
         if status == 502 {
-            let body = serde_json::to_vec(&json!({
-                "error": "down",
-                "node": box_name,
-            }))
-            .unwrap_or_default();
-            return (503, body, "application/json".to_string());
+            return json_err(503, "down", box_name, None);
         }
         (status, data, ctype)
     }
@@ -704,31 +618,25 @@ impl WindowProber {
         if let Some(hit) = self.probe_window_server(box_name).await {
             return hit;
         }
-        if let Some(g) = group {
-            let leader = self.members[g][0].as_str();
-            if box_name != leader && self.probe_window_server(leader).await.is_some() {
-                let body = serde_json::to_vec(&json!({
-                    "error": "worker",
-                    "node": box_name,
-                    "follows": leader,
-                }))
-                .unwrap_or_default();
-                return (404, body, "application/json".to_string());
-            }
-            let body = serde_json::to_vec(&json!({
-                "error": "borrowed",
-                "node": box_name,
-            }))
-            .unwrap_or_default();
-            return (503, body, "application/json".to_string());
+        let Some(g) = group else {
+            return json_err(404, "unknown node", box_name, None);
+        };
+        let leader = self.members[g][0].as_str();
+        if box_name != leader && self.probe_window_server(leader).await.is_some() {
+            return json_err(404, "worker", box_name, Some(leader));
         }
-        let body = serde_json::to_vec(&json!({
-            "error": "unknown node",
-            "node": box_name,
-        }))
-        .unwrap_or_default();
-        (404, body, "application/json".to_string())
+        json_err(503, "borrowed", box_name, None)
     }
+}
+
+/// `{"error", "node"[, "follows"]}` reply for `/metrics.json?node=`.
+fn json_err(status: u16, error: &str, node: &str, follows: Option<&str>) -> (u16, Vec<u8>, String) {
+    let mut body = json!({ "error": error, "node": node });
+    if let Some(leader) = follows {
+        body["follows"] = json!(leader);
+    }
+    let body = serde_json::to_vec(&body).unwrap_or_default();
+    (status, body, "application/json".to_string())
 }
 
 fn format_host_port(host: &str, port: u16) -> String {
@@ -789,7 +697,7 @@ mod tests {
     use std::convert::Infallible;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use http_body_util::Full;
     use hyper::server::conn::http1 as server_http1;
