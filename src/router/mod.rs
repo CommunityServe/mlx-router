@@ -79,6 +79,18 @@ fn alloc_branch_sid(key: &str, tip: &str, taken: impl Fn(&str) -> bool) -> Strin
     }
 }
 
+/// Tokens of the unexpired prompt credit recorded for `box_name`, or 0.
+fn live_credit_tokens(
+    prompts: &HashMap<String, PromptCreditEntry>,
+    box_name: &str,
+    now: f64,
+) -> usize {
+    prompts
+        .get(box_name)
+        .filter(|e| (0.0..PROMPT_CREDIT_S).contains(&(now - e.ts)))
+        .map_or(0, |e| e.credit.tokens)
+}
+
 /// Per-backend request counters, serialized in v1 key order.
 #[derive(Default, Clone, Copy)]
 struct Counters {
@@ -541,17 +553,30 @@ impl RouterCore {
         serving_widths: &[u32],
         now: f64,
     ) -> Option<usize> {
-        let (active, substantial) = self.session_counts_locked(now);
+        let counts = self.session_counts_locked(now);
         candidate_indices
             .iter()
             .copied()
-            .min_by_key(|&idx| {
-                let b = &self.backends[idx];
-                let sub = substantial.get(&b.spec.name).copied().unwrap_or(0);
-                let act = active.get(&b.spec.name).copied().unwrap_or(0);
-                let width = serving_widths.get(idx).copied().unwrap_or(1).max(1);
-                (b.inflight, sub, act, std::cmp::Reverse(width), b.routed)
-            })
+            .min_by_key(|&idx| self.backend_load_key(idx, &counts, serving_widths))
+    }
+
+    /// Ordering key for load balancing: fewest inflight, then fewest substantial/active sessions,
+    /// then widest serving group, then fewest routed.
+    fn backend_load_key(
+        &self,
+        idx: usize,
+        (active, substantial): &(HashMap<String, usize>, HashMap<String, usize>),
+        serving_widths: &[u32],
+    ) -> (u64, usize, usize, std::cmp::Reverse<u32>, u64) {
+        let b = &self.backends[idx];
+        let width = serving_widths.get(idx).copied().unwrap_or(1).max(1);
+        (
+            b.inflight,
+            substantial.get(&b.spec.name).copied().unwrap_or(0),
+            active.get(&b.spec.name).copied().unwrap_or(0),
+            std::cmp::Reverse(width),
+            b.routed,
+        )
     }
 
     pub fn candidates_with_admits_locked(
@@ -630,7 +655,8 @@ impl RouterCore {
 
         let chosen_idx = match prev_live_idx {
             Some(home_idx) if allow_rebalance_spill && live_indices.len() > 1 => {
-                let (active, substantial) = self.session_counts_locked(now);
+                let counts = self.session_counts_locked(now);
+                let substantial = &counts.1;
                 let home_inf = self.backends[home_idx].inflight;
                 let home_act = substantial
                     .get(&self.backends[home_idx].spec.name)
@@ -640,17 +666,7 @@ impl RouterCore {
                     .iter()
                     .copied()
                     .filter(|&i| i != home_idx)
-                    .min_by_key(|&i| {
-                        let b = &self.backends[i];
-                        let width = serving_widths.get(i).copied().unwrap_or(1).max(1);
-                        (
-                            b.inflight,
-                            substantial.get(&b.spec.name).copied().unwrap_or(0),
-                            active.get(&b.spec.name).copied().unwrap_or(0),
-                            std::cmp::Reverse(width),
-                            b.routed,
-                        )
-                    });
+                    .min_by_key(|&i| self.backend_load_key(i, &counts, serving_widths));
                 let spill = best_other.filter(|&other_idx| {
                     let other_inf = self.backends[other_idx].inflight;
                     let other_act = substantial
@@ -1684,12 +1700,7 @@ impl Router {
             return;
         }
         let prompts = entry.prompts.entry(sid.to_string()).or_default();
-        let existing = prompts
-            .get(box_name)
-            .filter(|e| (0.0..PROMPT_CREDIT_S).contains(&(now - e.ts)))
-            .map(|e| e.credit.tokens)
-            .unwrap_or(0);
-        if tokens >= existing {
+        if tokens >= live_credit_tokens(prompts, box_name, now) {
             prompts.insert(
                 box_name.to_string(),
                 PromptCreditEntry {
@@ -1729,12 +1740,7 @@ impl Router {
         {
             return false;
         }
-        let dst_existing = prompts
-            .get(dst_box)
-            .filter(|e| (0.0..PROMPT_CREDIT_S).contains(&(now - e.ts)))
-            .map(|e| e.credit.tokens)
-            .unwrap_or(0);
-        if expected.tokens > dst_existing {
+        if expected.tokens > live_credit_tokens(prompts, dst_box, now) {
             prompts.insert(
                 dst_box.to_string(),
                 PromptCreditEntry {
@@ -2464,47 +2470,37 @@ fn scan_json_value(s: &str, start: usize, depth: usize) -> Result<usize, String>
     }
     match bytes[start] {
         b'"' => scan_json_string(bytes, start),
-        b'{' => {
+        b'{' | b'[' => {
+            let (close, is_object) = if bytes[start] == b'{' {
+                (b'}', true)
+            } else {
+                (b']', false)
+            };
             let mut pos = skip_json_ws(bytes, start + 1);
-            if pos < bytes.len() && bytes[pos] == b'}' {
+            if bytes.get(pos) == Some(&close) {
                 return Ok(pos + 1);
             }
             loop {
                 pos = skip_json_ws(bytes, pos);
-                pos = scan_json_string(bytes, pos)?;
-                pos = skip_json_ws(bytes, pos);
-                if pos >= bytes.len() || bytes[pos] != b':' {
-                    return Err("expected ':'".into());
+                if is_object {
+                    pos = scan_json_string(bytes, pos)?;
+                    pos = skip_json_ws(bytes, pos);
+                    if bytes.get(pos) != Some(&b':') {
+                        return Err("expected ':'".into());
+                    }
+                    pos = skip_json_ws(bytes, pos + 1);
                 }
-                pos = skip_json_ws(bytes, pos + 1);
                 pos = scan_json_value(s, pos, depth + 1)?;
                 pos = skip_json_ws(bytes, pos);
-                if pos >= bytes.len() {
-                    return Err("unterminated object".into());
-                }
-                match bytes[pos] {
-                    b',' => pos += 1,
-                    b'}' => return Ok(pos + 1),
-                    _ => return Err("expected ',' or '}'".into()),
-                }
-            }
-        }
-        b'[' => {
-            let mut pos = skip_json_ws(bytes, start + 1);
-            if pos < bytes.len() && bytes[pos] == b']' {
-                return Ok(pos + 1);
-            }
-            loop {
-                pos = skip_json_ws(bytes, pos);
-                pos = scan_json_value(s, pos, depth + 1)?;
-                pos = skip_json_ws(bytes, pos);
-                if pos >= bytes.len() {
-                    return Err("unterminated array".into());
-                }
-                match bytes[pos] {
-                    b',' => pos += 1,
-                    b']' => return Ok(pos + 1),
-                    _ => return Err("expected ',' or ']'".into()),
+                match bytes.get(pos) {
+                    None => {
+                        return Err(if is_object { "unterminated object" } else { "unterminated array" }.into())
+                    }
+                    Some(b',') => pos += 1,
+                    Some(&c) if c == close => return Ok(pos + 1),
+                    _ => {
+                        return Err(format!("expected ',' or '{}'", close as char));
+                    }
                 }
             }
         }
