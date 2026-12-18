@@ -2274,14 +2274,23 @@
       const latchJobs = Array.isArray(dnLatch && dnLatch.jobs)
         ? dnLatch.jobs.filter((j) => j && j.state !== "complete")
         : [];
-      const activeLatchJob = latchJobs.find((j) => j.state === "running") || latchJobs[0] || null;
+      const runningGpuLatchJob = latchJobs.find((j) => j.state === "running" && j.gpu !== false) || null;
+      const runningLatchJob = latchJobs.find((j) => j.state === "running") || null;
+      const activeLatchJob = runningGpuLatchJob || runningLatchJob || latchJobs[0] || null;
       const isBorrowed = Boolean((lay && lay.borrowed) || g.borrowed || g.state === "borrowed");
-      const isLeased = isBorrowed || Boolean(activeLatchJob) || Boolean(dnLatch && dnLatch.isolated);
+      const latchJobRunning = Boolean(activeLatchJob && activeLatchJob.state === "running");
+      const latchJobGpu = activeLatchJob && typeof activeLatchJob.gpu === "boolean" ? activeLatchJob.gpu : null;
+      const isLeased = isBorrowed
+        || Boolean(dnLatch && (dnLatch.isolated || dnLatch.gpu_reserved))
+        || Boolean(runningGpuLatchJob);
+      const isCpuLatch = !isLeased && latchJobRunning && latchJobGpu === false;
+      const isQueuedLatch = !isLeased && !isCpuLatch && Boolean(activeLatchJob);
+      const hasAnyLatch = isLeased || isCpuLatch || isQueuedLatch;
       const leaseWho = (lay && (lay.owner || lay.lessee))
         || (activeLatchJob && (activeLatchJob.owner || activeLatchJob.name))
         || (lay && lay.hold)
         || (lay && lay.holder != null ? "pid " + lay.holder : null)
-        || (isLeased ? "latch" : null);
+        || (hasAnyLatch ? "latch" : null);
       let leaseElapsed = null;
       let leaseMax = null;
       if (lay && Number.isFinite(lay.start)) {
@@ -2294,13 +2303,31 @@
         ? (leaseMax != null ? (fmtLeaseDur(leaseElapsed) + " / " + fmtLeaseDur(leaseMax)) : fmtLeaseDur(leaseElapsed))
         : "";
       const leaseTipParts = [];
-      if (leaseWho) leaseTipParts.push("Leased by: " + leaseWho);
+      if (isLeased) {
+        if (leaseWho) leaseTipParts.push((latchJobGpu === true || (dnLatch && dnLatch.gpu_reserved)) ? ("GPU Latch: " + leaseWho) : ("Leased by: " + leaseWho));
+      } else if (isCpuLatch) {
+        leaseTipParts.push("CPU-only Latch job: " + (leaseWho || "latch") + " (cluster inference unaffected)");
+      } else if (isQueuedLatch) {
+        leaseTipParts.push((latchJobGpu === false ? "CPU-only" : "Latch") + " job queued: " + (leaseWho || "latch"));
+      }
       if (lay && lay.hold && lay.hold !== leaseWho) leaseTipParts.push("hold: " + lay.hold);
       if (lay && lay.phase) leaseTipParts.push("phase: " + lay.phase);
       if (lay && lay.holder != null) leaseTipParts.push("pid: " + lay.holder);
       if (leaseDurText) leaseTipParts.push("elapsed: " + leaseDurText);
-      if (activeLatchJob && activeLatchJob.name && activeLatchJob.name !== leaseWho) {
-        leaseTipParts.push("latch job: " + activeLatchJob.name + " (" + activeLatchJob.state + ")");
+      if (activeLatchJob) {
+        const resParts = [];
+        if (activeLatchJob.gpu === true) resParts.push("GPU");
+        else if (activeLatchJob.gpu === false) resParts.push("CPU-only");
+        if (Number.isFinite(activeLatchJob.cpu_cores)) resParts.push(activeLatchJob.cpu_cores + "c");
+        if (Number.isFinite(activeLatchJob.memory_mib) && activeLatchJob.memory_mib > 0) {
+          resParts.push(Math.round(activeLatchJob.memory_mib / 1024) + "G");
+        }
+        if (activeLatchJob.mode) resParts.push(activeLatchJob.mode);
+        if (resParts.length) leaseTipParts.push(resParts.join(" · "));
+        if (activeLatchJob.blocked_by) leaseTipParts.push("blocked: " + activeLatchJob.blocked_by);
+        if (activeLatchJob.name && activeLatchJob.name !== leaseWho) {
+          leaseTipParts.push("latch job: " + activeLatchJob.name + " (" + activeLatchJob.state + ")");
+        }
       }
       if (lay && lay.cmd) leaseTipParts.push("cmd: " + lay.cmd);
       const leaseTooltip = leaseTipParts.join(" · ");
@@ -2348,8 +2375,9 @@
       const stickyCount = g.sessions || sessions.length || 0;
 
       rawMetrics.set(name, {
-        g, b, l, s, w5, boxName, dn,
-        isDown, isHardDown, isLeased, isLeasedOffline, leaseWho, leaseDurText, leaseTooltip, lay,
+        g, b, l, s, w5, boxName, dn, dnLatch,
+        isDown, isHardDown, isLeased, isLeasedOffline, isCpuLatch, isQueuedLatch, hasAnyLatch, latchJobGpu,
+        leaseWho, leaseDurText, leaseTooltip, lay,
         samplerDown, liveSampler,
         dec, pre, preLast, preLastAge, running, waiting, prefilling, isBurst, isActive, mood,
         gpuPct, cpuPct, memGb, hostMemGb, dispMemGb, hostMemPct, memTotal, memPct, nodeChip, nodeCpuCores, nodeGpuCores, temp, watts, hitRate,
@@ -2368,7 +2396,8 @@
       const leadRm = isTpFollower ? rawMetrics.get(tpInfo.leaderName) : null;
 
       const {
-        g, b, s, boxName, isDown, isHardDown, isLeased, isLeasedOffline,
+        g, b, s, boxName, dnLatch, isDown, isHardDown, isLeased, isLeasedOffline,
+        isCpuLatch, isQueuedLatch, hasAnyLatch, latchJobGpu,
         leaseWho, leaseDurText, leaseTooltip, lay,
         gpuPct, cpuPct, memGb, hostMemGb, dispMemGb, hostMemPct, memTotal, memPct, nodeChip, nodeCpuCores, nodeGpuCores, temp, watts,
         scOwner, scLoaded, scInflight, scIdleS, hasSidecar,
@@ -2471,8 +2500,9 @@
           .map(([c, n]) => (n > 1 ? c + " ×" + n : c))
           .slice(0, 2)
           .join(", ");
-      } else if (isLeased && leaseWho) {
-        clientLabel = "latch: " + leaseWho + (leaseDurText ? " · " + leaseDurText : "");
+      } else if (hasAnyLatch && leaseWho) {
+        const prefix = isCpuLatch ? "cpu: " : isQueuedLatch ? "queued: " : "latch: ";
+        clientLabel = prefix + leaseWho + (leaseDurText ? " · " + leaseDurText : "");
       }
 
       const waitingCount = waiting != null ? waiting : 0;
@@ -2523,10 +2553,24 @@
         headBadges.push(el("span", { className: "badge st-err", textContent: "DOWN" }));
       } else {
         if (isLeased) {
+          const prefix = (latchJobGpu === true || (dnLatch && dnLatch.gpu_reserved)) ? "LATCH GPU" : "LATCH";
           headBadges.push(el("span", {
             className: "badge st-lease",
-            title: leaseTooltip || "Active Latch job on this node",
-            textContent: shortWho ? ("LATCH · " + shortWho) : "LATCH",
+            title: leaseTooltip || "Exclusive Latch lease on this node",
+            textContent: shortWho ? (prefix + " · " + shortWho) : prefix,
+          }));
+        } else if (isCpuLatch) {
+          headBadges.push(el("span", {
+            className: "badge st-latch-cpu",
+            title: leaseTooltip || "CPU-only Latch job on this node",
+            textContent: shortWho ? ("CPU · " + shortWho) : "LATCH CPU",
+          }));
+        } else if (isQueuedLatch) {
+          const prefix = latchJobGpu === false ? "CPU Q" : "LATCH Q";
+          headBadges.push(el("span", {
+            className: "badge st-latch-queued",
+            title: leaseTooltip || "Queued Latch job on this node",
+            textContent: shortWho ? (prefix + " · " + shortWho) : prefix,
           }));
         }
         if (hasSidecar) {
@@ -2677,8 +2721,8 @@
 
           el("div", { className: "node-chassis-foot" }, [
             el("span", {
-              className: "node-client" + (clientLabel ? "" : " is-empty") + (isLeased ? " is-leased" : isTpFollower ? " is-tp-link" : ""),
-              title: isLeased && leaseTooltip ? leaseTooltip : (clientLabel || ""),
+              className: "node-client" + (clientLabel ? "" : " is-empty") + (isLeased ? " is-leased" : isCpuLatch ? " is-latch-cpu" : isTpFollower ? " is-tp-link" : ""),
+              title: hasAnyLatch && leaseTooltip ? leaseTooltip : (clientLabel || ""),
               textContent: clientLabel || "—",
             }),
             el("div", { className: "node-slots-wrap" }, [
@@ -2988,7 +3032,10 @@
             status = "degraded";
           }
         }
-        const prefTag = preferred ? " [preferred]" : "";
+        let prefTag = preferred ? " [preferred]" : "";
+        const missingIpTag = (cl.rdma_topology_source === "discovered" && item && typeof item === "object" && (!item.a_ip || !item.b_ip))
+          ? " [no IPv4]"
+          : "";
         const devLabel = aDev && bDev ? " (" + aDev + "↔" + bDev + ")" : "";
         if (status !== "unknown") {
           knownLinkCount += 1;
@@ -3001,7 +3048,7 @@
               bBox + ":" + bDev + "=" + (bState || "?") + ")"
             );
           } else {
-            meshTooltipOther.push(a + "↔" + b + devLabel + prefTag + ": " + status);
+            meshTooltipOther.push(a + "↔" + b + devLabel + prefTag + missingIpTag + ": " + status);
           }
         }
         resolvedEdges.push({ a, b, status, preferred });
@@ -3111,8 +3158,8 @@
           textContent:
             (rdmaLinks != null
               ? (knownLinkCount > 0
-                ? (upLinkCount + "/" + rdmaLinks + " RDMA links" + (downLinkCount > 0 ? " (" + downLinkCount + " down)" : "") + " · ")
-                : (rdmaLinks + " RDMA links · "))
+                ? (upLinkCount + "/" + rdmaLinks + " RDMA links" + (cl.rdma_topology_source === "discovered" ? " (auto)" : "") + (downLinkCount > 0 ? " (" + downLinkCount + " down)" : "") + " · ")
+                : (rdmaLinks + " RDMA links" + (cl.rdma_topology_source === "discovered" ? " (auto)" : "") + " · "))
               : "") +
             rdmaPct + "% (" + "rdma " + rdmaCount + " · relay " + relayCount + (fallbackPf ? " · fb " + fallbackPf : "") + ")" +
             (bytesPf > 0 ? " · " + fmtBytes(bytesPf) : "") +
@@ -3801,19 +3848,23 @@
     renderPromptSpeedChart();
   }
 
-  function collectFormedFollowersSet() {
-    const set = new Set();
+  function collectFormedFollowersMap() {
+    const leaderOf = new Map();
+    const groups = [];
     const clusterObj = lastStats && lastStats.cluster;
     const formedList = (clusterObj && clusterObj.switcher && Array.isArray(clusterObj.switcher.formed))
       ? clusterObj.switcher.formed
       : [];
     for (const fg of formedList) {
-      if (!fg || !Array.isArray(fg.members)) continue;
+      if (!fg || !Array.isArray(fg.members) || fg.members.length < 2) continue;
+      const leader = fg.leader ? String(fg.leader) : String(fg.members[0]);
+      groups.push(leader + "×" + fg.members.length);
       for (const m of fg.members) {
-        if (m && m !== fg.leader) set.add(String(m));
+        const ms = String(m || "");
+        if (ms && ms !== leader) leaderOf.set(ms, leader);
       }
     }
-    return set;
+    return { leaderOf, groups };
   }
 
   function renderGenSpeedChart() {
@@ -3831,31 +3882,44 @@
     }
 
     const backends = (lastBackends && lastBackends.backends) || {};
-    const followers = collectFormedFollowersSet();
-    const bNames = Object.keys(backends).sort().filter((n) => {
-      const b = backends[n];
-      const dn = findDisplayNode(n, b && b.box);
-      return !(followers.has(n) || (dn && dn.tp != null));
-    });
+    const { leaderOf, groups: tpGroups } = collectFormedFollowersMap();
+    const allBNames = Object.keys(backends).sort();
 
     const NODE_COLORS = ["#f59e78", "#60a5fa", "#00e178", "#c77dff", "#ffbe28", "#38bdf8"];
+    const colorByNode = new Map();
+    for (let i = 0; i < allBNames.length; i += 1) {
+      const name = allBNames[i];
+      const match = /^S(\d+)$/i.exec(name);
+      const colorIdx = match ? (Math.max(0, Number(match[1]) - 1)) : i;
+      colorByNode.set(name, NODE_COLORS[colorIdx % NODE_COLORS.length]);
+    }
+
     const nowTs = (lastBackends && Number.isFinite(lastBackends.now))
       ? lastBackends.now
       : (Date.now() / 1000);
     const windowS = 300;
     const tEnd = nowTs;
     const tStart = tEnd - windowS;
+    const stepS = Math.max(1, Math.round((lastBackends && Number.isFinite(lastBackends.interval_s)) ? lastBackends.interval_s : 1));
+    const gapThresholdS = Math.max(10, stepS * 4);
 
-    // Collect per-node timestamped series inside the trailing 5m window
+    // Collect per-node timestamped series inside the trailing 5m window.
+    // Keep followers that still have trailing history so TP transitions do not erase their past curve,
+    // but exclude active followers from liveTotal so TP group throughput is never double-counted.
     const perNode = [];
     let liveTotal = 0;
     let liveAny = false;
     let minSampleTs = tEnd;
-    for (let idx = 0; idx < bNames.length; idx += 1) {
-      const name = bNames[idx];
+    for (let idx = 0; idx < allBNames.length; idx += 1) {
+      const name = allBNames[idx];
       const b = backends[name] || {};
+      const dn = findDisplayNode(name, b && b.box);
+      const tpLeader = leaderOf.get(name) || null;
+      const isFollower = Boolean(tpLeader || (dn && dn.tp != null));
       const l = b.latest || {};
-      const liveDec = (backendsPollOk && b.ok === true && Number.isFinite(l.decode_tps)) ? l.decode_tps : null;
+      const liveDec = (!isFollower && backendsPollOk && b.ok === true && Number.isFinite(l.decode_tps))
+        ? l.decode_tps
+        : null;
       if (liveDec != null) {
         liveTotal += liveDec;
         liveAny = true;
@@ -3872,16 +3936,19 @@
         if (ts < minSampleTs) minSampleTs = ts;
         pts.push({ t: ts, v: (v != null && Number.isFinite(v) && v >= 0) ? v : null });
       }
+      const hasHistory = pts.some((p) => p.v != null && p.t >= tStart);
+      if (isFollower && !hasHistory) continue;
       perNode.push({
         name,
-        color: NODE_COLORS[idx % NODE_COLORS.length],
+        color: colorByNode.get(name) || NODE_COLORS[idx % NODE_COLORS.length],
         liveDec,
+        isFollower,
+        tpLeader,
         pts,
       });
     }
 
     // Build aggregate time buckets from backend series (per-node averaged inside each bucket so 1Hz samples are never double-counted)
-    const stepS = Math.max(1, Math.round((lastBackends && Number.isFinite(lastBackends.interval_s)) ? lastBackends.interval_s : 1));
     const bucketMap = new Map();
     for (const node of perNode) {
       for (const p of node.pts) {
@@ -3928,17 +3995,25 @@
       pill.classList.toggle("is-live", isLive);
     }
     if (sub) {
-      sub.textContent = isLive
-        ? (genSpeedMode === "node" ? "per node" : "while generating")
-        : "idle";
+      if (isLive) {
+        const base = "cluster total";
+        sub.textContent = tpGroups.length ? (base + " · TP " + tpGroups.join(",")) : base;
+      } else {
+        sub.textContent = tpGroups.length ? ("idle · TP " + tpGroups.join(",")) : "idle";
+      }
     }
     if (legend) {
       if (genSpeedMode === "node" && perNode.length) {
         legend.hidden = false;
-        const items = perNode.map((n) => el("span", { className: "hist-lg-item" }, [
-          el("i", { className: "lg-sq", style: "background:" + n.color }),
-          n.name + (n.liveDec != null ? " " + n.liveDec.toFixed(0) : ""),
-        ]));
+        const items = perNode.map((n) => {
+          const suffix = n.isFollower
+            ? (n.tpLeader ? " (TP→" + n.tpLeader + ")" : " (TP)")
+            : (n.liveDec != null ? " " + n.liveDec.toFixed(0) : "");
+          return el("span", { className: "hist-lg-item" }, [
+            el("i", { className: "lg-sq", style: "background:" + n.color + (n.isFollower ? ";opacity:0.5" : "") }),
+            n.name + suffix,
+          ]);
+        });
         legend.replaceChildren(...items);
       } else {
         legend.hidden = true;
@@ -4005,6 +4080,21 @@
     const toX = (t) => padL + Math.max(0, Math.min(1, (t - plotStart) / spanS)) * plotW;
     const toY = (v) => padT + plotH - Math.max(0, Math.min(1, v / yMax)) * plotH;
 
+    const splitByGap = (pts) => {
+      const segs = [];
+      let cur = [];
+      for (const p of pts) {
+        if (cur.length && (p.t - cur[cur.length - 1].t) > gapThresholdS) {
+          segs.push(cur);
+          cur = [p];
+        } else {
+          cur.push(p);
+        }
+      }
+      if (cur.length) segs.push(cur);
+      return segs;
+    };
+
     if (genSpeedMode === "node") {
       for (const n of perNode) {
         const pts = n.pts.filter((p) => p.t >= plotStart && p.v != null);
@@ -4012,54 +4102,65 @@
         ctx.strokeStyle = n.color;
         ctx.fillStyle = n.color;
         ctx.lineWidth = 1.6;
-        if (pts.length === 1) {
-          ctx.beginPath();
-          ctx.arc(toX(pts[0].t), toY(pts[0].v), 2.5, 0, Math.PI * 2);
-          ctx.fill();
-        } else {
-          ctx.beginPath();
-          for (let i = 0; i < pts.length; i += 1) {
-            const px = toX(pts[i].t);
-            const py = toY(pts[i].v);
-            if (i === 0) ctx.moveTo(px, py);
-            else ctx.lineTo(px, py);
+        if (n.isFollower && typeof ctx.setLineDash === "function") {
+          ctx.setLineDash([4, 3]);
+        }
+        const segs = splitByGap(pts);
+        for (const seg of segs) {
+          if (seg.length === 1) {
+            ctx.beginPath();
+            ctx.arc(toX(seg[0].t), toY(seg[0].v), 2.5, 0, Math.PI * 2);
+            ctx.fill();
+          } else {
+            ctx.beginPath();
+            for (let i = 0; i < seg.length; i += 1) {
+              const px = toX(seg[i].t);
+              const py = toY(seg[i].v);
+              if (i === 0) ctx.moveTo(px, py);
+              else ctx.lineTo(px, py);
+            }
+            ctx.stroke();
           }
-          ctx.stroke();
+        }
+        if (n.isFollower && typeof ctx.setLineDash === "function") {
+          ctx.setLineDash([]);
         }
       }
     } else {
       const pts = aggPts.filter((p) => p.t >= plotStart);
-      if (pts.length === 1) {
-        ctx.fillStyle = "#f59e78";
-        ctx.beginPath();
-        ctx.arc(toX(pts[0].t), toY(pts[0].v), 3, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (pts.length > 1) {
-        // Area fill
-        ctx.beginPath();
-        ctx.moveTo(toX(pts[0].t), padT + plotH);
-        for (let i = 0; i < pts.length; i += 1) {
-          ctx.lineTo(toX(pts[i].t), toY(pts[i].v));
+      const segs = splitByGap(pts);
+      const grad = (typeof ctx.createLinearGradient === "function")
+        ? (() => {
+          const g = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+          g.addColorStop(0, "rgba(245, 158, 120, 0.24)");
+          g.addColorStop(1, "rgba(245, 158, 120, 0.01)");
+          return g;
+        })()
+        : "rgba(245, 158, 120, 0.14)";
+      for (const seg of segs) {
+        if (seg.length === 1) {
+          ctx.fillStyle = "#f59e78";
+          ctx.beginPath();
+          ctx.arc(toX(seg[0].t), toY(seg[0].v), 3, 0, Math.PI * 2);
+          ctx.fill();
+          continue;
         }
-        ctx.lineTo(toX(pts[pts.length - 1].t), padT + plotH);
+        ctx.beginPath();
+        ctx.moveTo(toX(seg[0].t), padT + plotH);
+        for (let i = 0; i < seg.length; i += 1) {
+          ctx.lineTo(toX(seg[i].t), toY(seg[i].v));
+        }
+        ctx.lineTo(toX(seg[seg.length - 1].t), padT + plotH);
         if (typeof ctx.closePath === "function") ctx.closePath();
-        if (typeof ctx.createLinearGradient === "function") {
-          const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
-          grad.addColorStop(0, "rgba(245, 158, 120, 0.24)");
-          grad.addColorStop(1, "rgba(245, 158, 120, 0.01)");
-          ctx.fillStyle = grad;
-        } else {
-          ctx.fillStyle = "rgba(245, 158, 120, 0.14)";
-        }
+        ctx.fillStyle = grad;
         ctx.fill();
 
-        // Stroke curve
         ctx.strokeStyle = "#f59e78";
         ctx.lineWidth = 1.8;
         ctx.beginPath();
-        for (let i = 0; i < pts.length; i += 1) {
-          const px = toX(pts[i].t);
-          const py = toY(pts[i].v);
+        for (let i = 0; i < seg.length; i += 1) {
+          const px = toX(seg[i].t);
+          const py = toY(seg[i].v);
           if (i === 0) ctx.moveTo(px, py);
           else ctx.lineTo(px, py);
         }

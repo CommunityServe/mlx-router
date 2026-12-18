@@ -640,6 +640,22 @@ h1 {
   border: 1px solid rgba(217, 155, 38, 0.42);
 }
 
+.badge.st-latch-cpu {
+  background: rgba(56, 189, 248, 0.12);
+  color: #7dd3fc;
+  border: 1px solid rgba(56, 189, 248, 0.34);
+}
+
+.badge.st-latch-queued {
+  background: rgba(148, 163, 184, 0.10);
+  color: var(--fg-sec);
+  border: 1px dashed rgba(148, 163, 184, 0.34);
+}
+
+.node-client.is-latch-cpu {
+  color: #7dd3fc;
+}
+
 .badge.st-sidecar {
   background: rgba(167, 139, 250, 0.14);
   color: #c4b5fd;

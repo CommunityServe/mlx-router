@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::cluster::rdma_topology::{parse_rdma_topology, RdmaTopologyStore};
 use crate::display::board::{
     atomic_write_bytes, dim_image, expand_user, system_clock, Board, Clock, Dimmer, Peaks,
     NIGHT_FLOOR, RATE_FIELDS, ROTATE_S, SAVE_EVERY_S, TICK_S, TTL_S,
@@ -75,6 +76,7 @@ pub struct DisplayService {
     dimmer: Option<ActiveDimmer>,
     sink: Option<Arc<FrameSink>>,
     stats_store: OnceLock<Arc<StatsStore>>,
+    rdma_topology: OnceLock<Arc<RdmaTopologyStore>>,
     inner: Mutex<DisplayInner>,
 }
 
@@ -171,6 +173,7 @@ impl DisplayService {
             dimmer,
             sink,
             stats_store: OnceLock::new(),
+            rdma_topology: OnceLock::new(),
             inner: Mutex::new(DisplayInner {
                 board,
                 mirror_enabled: cfg.mirror.enabled,
@@ -188,6 +191,11 @@ impl DisplayService {
     /// Attach a `StatsStore` to receive 1 Hz per-node power samples for Wh/kWh accounting.
     pub fn set_stats_store(&self, store: Arc<StatsStore>) {
         let _ = self.stats_store.set(store);
+    }
+
+    /// Attach an `RdmaTopologyStore` to receive live per-node TB5 hardware topology from `/ingest`.
+    pub fn set_rdma_topology(&self, store: Arc<RdmaTopologyStore>) {
+        let _ = self.rdma_topology.set(store);
     }
 
     fn load_state(&self) {
@@ -615,11 +623,23 @@ impl DisplayApi for DisplayService {
                 return Err("ingest field 'latch' must be an object or null".to_string());
             }
         }
+        if let Some(val) = obj.get("rdma_topology") {
+            if !val.is_null() && !val.is_array() {
+                return Err("ingest field 'rdma_topology' must be an array or null".to_string());
+            }
+        }
 
         let mut inner = self.inner.lock().expect("display mutex poisoned");
         inner.board.ingest(payload)?;
         inner.rgb_cache.clear();
         inner.png_cache.clear();
+        drop(inner);
+        if let (Some(store), Some(ports)) = (
+            self.rdma_topology.get(),
+            parse_rdma_topology(obj.get("rdma_topology")),
+        ) {
+            store.update_node(node, ports);
+        }
         Ok(())
     }
 
@@ -1038,10 +1058,43 @@ mod tests {
             json!({"node": "studio1", "dec": "fast"}),
             json!({"node": "studio1", "worker": "yes"}),
             json!({"node": "studio1", "follows": 42}),
+            json!({"node": "studio1", "rdma_topology": "bad"}),
         ];
         for bad in bad_payloads {
             assert!(svc.ingest(&bad).is_err(), "expected error for {:?}", bad);
         }
+    }
+
+    #[test]
+    fn ingest_updates_live_rdma_topology_store() {
+        let svc = DisplayService::new(base_cfg(), None).unwrap();
+        let topo = Arc::new(RdmaTopologyStore::new(Vec::new()));
+        svc.set_rdma_topology(Arc::clone(&topo));
+
+        svc.ingest(&json!({
+            "node": "studio1",
+            "gpu": 10.0,
+            "rdma_topology": [
+                {"dev": "rdma_en2", "local_uuid": "U1", "remote_uuid": "U2", "state": "active", "ipv4": "10.254.12.1"}
+            ]
+        }))
+        .unwrap();
+        svc.ingest(&json!({
+            "node": "studio2",
+            "gpu": 12.0,
+            "rdma_topology": [
+                {"dev": "rdma_en2", "local_uuid": "U2", "remote_uuid": "U1", "state": "active", "ipv4": "10.254.12.2"}
+            ]
+        }))
+        .unwrap();
+
+        let snap = topo.snapshot();
+        assert_eq!(snap.source, "discovered");
+        assert_eq!(snap.links.len(), 1);
+        assert_eq!(snap.links[0].a, "studio1");
+        assert_eq!(snap.links[0].b, "studio2");
+        assert_eq!(snap.links[0].a_dev, "rdma_en2");
+        assert_eq!(snap.links[0].b_dev, "rdma_en2");
     }
 
     #[tokio::test]

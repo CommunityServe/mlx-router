@@ -135,6 +135,7 @@ impl BackendState {
             return;
         }
         emit_structured_log(&serde_json::json!({
+            "ts": crate::types::unix_now_s(),
             "event": "backend_error",
             "backend": self.spec.name,
             "at": self.spec.addr(),
@@ -148,6 +149,7 @@ impl BackendState {
             return;
         };
         emit_structured_log(&serde_json::json!({
+            "ts": crate::types::unix_now_s(),
             "event": "backend_recovered",
             "backend": self.spec.name,
             "at": self.spec.addr(),
@@ -365,8 +367,18 @@ impl RouterCore {
     }
 
     pub fn active_sessions_locked(&self, now: f64) -> HashMap<String, usize> {
-        let mut counts: HashMap<String, usize> =
+        self.session_counts_locked(now).0
+    }
+
+    /// Single-pass per-backend `(active_sessions, substantial_active_sessions)` counts.
+    /// Substantial counts exclude committed, non-inflight tiny 1-turn one-shots (`count <= 2`,
+    /// covering `[user]` and `[system, user]`, with `tokens < 2048`) so utility calls do not
+    /// make an idle backend look busier than one holding a real multi-turn or large-context session.
+    fn session_counts_locked(&self, now: f64) -> (HashMap<String, usize>, HashMap<String, usize>) {
+        const TINY_ONESHOT_TOKENS: u64 = 2048;
+        let mut active: HashMap<String, usize> =
             self.backends.iter().map(|b| (b.spec.name.clone(), 0)).collect();
+        let mut substantial = active.clone();
 
         // 1. Non-chat sticky keys counted directly as 1 active session each.
         for (k, rec) in self.sessions.iter() {
@@ -375,8 +387,18 @@ impl RouterCore {
                 && self.convs.get(k).is_none_or(|c| c.sids.is_empty())
                 && !self.has_inflight_branch_locked(k)
             {
-                if let Some(c) = counts.get_mut(&rec.backend) {
+                if let Some(c) = active.get_mut(&rec.backend) {
                     *c += 1;
+                }
+                let tiny = self
+                    .key_meta
+                    .get(k)
+                    .and_then(|m| m.tokens)
+                    .is_some_and(|t| t < TINY_ONESHOT_TOKENS);
+                if !tiny {
+                    if let Some(c) = substantial.get_mut(&rec.backend) {
+                        *c += 1;
+                    }
                 }
             }
         }
@@ -395,7 +417,12 @@ impl RouterCore {
             }
         }
         for k in chat_keys {
-            let mut active_by_sid: HashMap<&str, &str> = HashMap::new();
+            let mut active_by_sid: HashMap<&str, (&str, bool)> = HashMap::new();
+            let tiny_meta = self
+                .key_meta
+                .get(k)
+                .and_then(|m| m.tokens)
+                .is_some_and(|t| t < TINY_ONESHOT_TOKENS);
             if let Some(conv) = self.convs.get(k) {
                 for (sid, entry) in &conv.sids {
                     if entry.committed_at.is_some_and(|ts| now - ts <= ACTIVE_S) {
@@ -405,7 +432,8 @@ impl RouterCore {
                             .or_else(|| self.sessions.get(k).map(|r| r.backend.as_str()))
                             .or_else(|| self.table.get(k).map(String::as_str));
                         if let Some(b) = bname {
-                            active_by_sid.insert(sid.as_str(), b);
+                            let is_substantial = !(entry.count <= 2 && tiny_meta);
+                            active_by_sid.insert(sid.as_str(), (b, is_substantial));
                         }
                     }
                 }
@@ -413,17 +441,22 @@ impl RouterCore {
             if let Some(inflight) = self.inflight_branches.get(k) {
                 for (sid, entry) in inflight {
                     if entry.count > 0 {
-                        active_by_sid.insert(sid.as_str(), entry.backend.as_str());
+                        active_by_sid.insert(sid.as_str(), (entry.backend.as_str(), true));
                     }
                 }
             }
-            for backend in active_by_sid.values() {
-                if let Some(c) = counts.get_mut(*backend) {
+            for (backend, is_substantial) in active_by_sid.values() {
+                if let Some(c) = active.get_mut(*backend) {
                     *c += 1;
+                }
+                if *is_substantial {
+                    if let Some(c) = substantial.get_mut(*backend) {
+                        *c += 1;
+                    }
                 }
             }
         }
-        counts
+        (active, substantial)
     }
 
     pub fn active_session_total_locked(&self, now: f64) -> u64 {
@@ -444,15 +477,16 @@ impl RouterCore {
         serving_widths: &[u32],
         now: f64,
     ) -> Option<usize> {
-        let active = self.active_sessions_locked(now);
+        let (active, substantial) = self.session_counts_locked(now);
         candidate_indices
             .iter()
             .copied()
             .min_by_key(|&idx| {
                 let b = &self.backends[idx];
+                let sub = substantial.get(&b.spec.name).copied().unwrap_or(0);
                 let act = active.get(&b.spec.name).copied().unwrap_or(0);
                 let width = serving_widths.get(idx).copied().unwrap_or(1).max(1);
-                (act, b.inflight, std::cmp::Reverse(width), b.routed)
+                (b.inflight, sub, act, std::cmp::Reverse(width), b.routed)
             })
     }
 
@@ -568,9 +602,9 @@ impl RouterCore {
 
         let chosen_idx = match prev_live_idx {
             Some(home_idx) if allow_rebalance_spill && live_indices.len() > 1 => {
-                let active = self.active_sessions_locked(now);
+                let (active, substantial) = self.session_counts_locked(now);
                 let home_inf = self.backends[home_idx].inflight;
-                let home_act = active
+                let home_act = substantial
                     .get(&self.backends[home_idx].spec.name)
                     .copied()
                     .unwrap_or(0);
@@ -583,6 +617,7 @@ impl RouterCore {
                         let width = serving_widths.get(i).copied().unwrap_or(1).max(1);
                         (
                             b.inflight,
+                            substantial.get(&b.spec.name).copied().unwrap_or(0),
                             active.get(&b.spec.name).copied().unwrap_or(0),
                             std::cmp::Reverse(width),
                             b.routed,
@@ -590,7 +625,7 @@ impl RouterCore {
                     });
                 let spill = best_other.filter(|&other_idx| {
                     let other_inf = self.backends[other_idx].inflight;
-                    let other_act = active
+                    let other_act = substantial
                         .get(&self.backends[other_idx].spec.name)
                         .copied()
                         .unwrap_or(0);
@@ -1263,6 +1298,31 @@ impl Router {
             .into_iter()
             .map(|n| cluster.serving_width(&n).max(1))
             .collect()
+    }
+
+    /// Snapshot of per-backend routing load and admission state for diagnostic `route_move` logs.
+    pub fn route_debug_snapshot(&self, cluster: &dyn ClusterApi) -> Value {
+        let non_admitting = self.collect_non_admitting_from(cluster);
+        let now = self.now();
+        let core = self.core.lock().expect("router core poisoned");
+        let (active, substantial) = core.session_counts_locked(now);
+        let admitting: Vec<String> = core
+            .backends
+            .iter()
+            .filter(|b| !non_admitting.contains(&b.spec.name))
+            .map(|b| b.spec.name.clone())
+            .collect();
+        let inflight: HashMap<String, u64> = core
+            .backends
+            .iter()
+            .map(|b| (b.spec.name.clone(), b.inflight))
+            .collect();
+        serde_json::json!({
+            "admitting": admitting,
+            "inflight": inflight,
+            "active_sessions": active,
+            "substantial_sessions": substantial,
+        })
     }
 
     /// Collect non-admitting backend names from `ClusterApi` without holding `RouterCore`.
@@ -4403,5 +4463,89 @@ mod tests {
         );
         assert_eq!(c3.unwrap().name, "S3");
         r.release_inflight("S3");
+    }
+
+    #[test]
+    fn tiny_oneshot_sessions_do_not_skew_placement_onto_busy_coding_backend() {
+        let now = Arc::new(Mutex::new(1000.0_f64));
+        let clock_ref = Arc::clone(&now);
+        let r = Arc::new(
+            Router::builder(vec![
+                make_spec("S1", 11311, "studio1"),
+                make_spec("S3", 11313, "studio3"),
+            ])
+            .clock(Arc::new(move || *clock_ref.lock().unwrap()))
+            .build(),
+        );
+        let skip = HashSet::new();
+
+        // Commit two tiny 1-turn [system, user] 461-token title-generator calls on S1 (entry.count == 2).
+        for key in ["title-1", "title-2"] {
+            let msgs = vec![
+                serde_json::json!({"role": "system", "content": "Generate a short title."}),
+                serde_json::json!({"role": "user", "content": format!("title {key}")}),
+            ];
+            let (chosen, _) = r.pick_route(Some(key), &skip, false, Some("S1"), &[]);
+            assert_eq!(chosen.unwrap().name, "S1");
+            let (sid, bg) = r.claim_branch_for_backend(key, &msgs, None, "S1");
+            r.commit_session_branch(key, &sid, &msgs, None, "S1");
+            r.record_key_usage(key, "S1", Some(&serde_json::json!({"prompt_tokens": 461})));
+            drop(bg);
+            r.done("S1");
+        }
+
+        // Commit two real 278K multi-turn coding sessions on S3.
+        let coding_msgs = vec![
+            serde_json::json!({"role": "user", "content": "turn 1"}),
+            serde_json::json!({"role": "assistant", "content": "reply 1"}),
+            serde_json::json!({"role": "user", "content": "turn 2"}),
+        ];
+        for key in ["coding-a", "coding-c"] {
+            let (chosen, _) = r.pick_route(Some(key), &skip, false, Some("S3"), &[]);
+            assert_eq!(chosen.unwrap().name, "S3");
+            let (sid, bg) = r.claim_branch_for_backend(key, &coding_msgs, None, "S3");
+            r.commit_session_branch(key, &sid, &coding_msgs, None, "S3");
+            r.record_key_usage(
+                key,
+                "S3",
+                Some(&serde_json::json!({"prompt_tokens": 278_000})),
+            );
+            drop(bg);
+            r.done("S3");
+        }
+
+        // 1) Rebalance spillover: coding-a is active on S3 (inflight=1, substantial=2) while S1 is idle
+        //    with 2 tiny [system, user] calls (active=2, substantial=0). coding-c (also homed on S3)
+        //    must spill to S1 via substantial_active (not stay stuck on S3 due to raw active=2).
+        struct FetchEnabledCluster;
+        impl ClusterApi for FetchEnabledCluster {
+            fn fetch_enabled(&self) -> bool {
+                true
+            }
+        }
+        let cluster = FetchEnabledCluster;
+        let (active_a, _, claim_a, _) =
+            r.pick_from_snapshot(Some("coding-a"), &skip, false, None, &cluster, false);
+        assert_eq!(active_a.unwrap().name, "S3");
+        let (spilled_c, _, claim_c, _) =
+            r.pick_from_snapshot(Some("coding-c"), &skip, false, None, &cluster, false);
+        assert_eq!(
+            spilled_c.unwrap().name,
+            "S1",
+            "rebalance spillover must prefer S1 (substantial=0) over overloaded S3 even when S1 has raw active=2"
+        );
+        let _ = (claim_a, claim_c);
+        r.done("S1");
+        r.done("S3");
+
+        // 2) A brand-new coding session arriving with no home must land on S1 (substantial=0),
+        //    NOT pile onto S3 (substantial=2), despite S1 having 2 tiny [system, user] calls.
+        let (picked, _) = r.pick_route(Some("coding-b"), &skip, false, None, &[]);
+        assert_eq!(
+            picked.unwrap().name,
+            "S1",
+            "two 461-token [system, user] calls on S1 must not make S1 look busier than S3"
+        );
+        r.done("S1");
     }
 }

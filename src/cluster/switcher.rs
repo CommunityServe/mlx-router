@@ -20,6 +20,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify};
 use crate::cluster::admission::{AdmissionQueue, ReqKind};
 use crate::cluster::internal::{drained_clean, valid_mode_report};
 use crate::cluster::layout::{resolve_switch_groups, SwitchGroup};
+use crate::cluster::rdma_topology::RdmaTopologyStore;
 use crate::types::{
     unix_now_s, BackendSpec, InternalApi, ModeReport, RdmaLinkConfig, SwitcherConfig,
 };
@@ -177,8 +178,10 @@ impl Default for SwitchTuning {
 pub struct Reservation {
     pub group: String,
     pub n: u64,
-    /// Set while the group still serves its in-flight work ahead of a release.
+    /// Set while the group still serves its in-flight work ahead of a release or manual formation.
     pub draining_since: Option<f64>,
+    /// True while holding plain-TP1 members to drain into a manual formation (or its preimport).
+    pub for_form: bool,
 }
 
 /// Non-reentrant state protected by `std::sync::Mutex` (never held across `.await`).
@@ -230,6 +233,7 @@ pub struct SwitchInner {
     pub desired_due_at: Option<f64>,
     pub group_backoff: HashMap<String, f64>,
     pub release_retry_at: HashMap<String, f64>,
+    pub form_drain_retry_at: HashMap<String, f64>,
     pub member_waiters: usize,
     /// Sticky home of each request waiting to run as TP1 (`None`: no home yet).
     pub prompt_homes: Vec<Option<String>>,
@@ -251,6 +255,8 @@ pub struct SwitchInner {
     /// Latched width cap + deadline `(width, until)` held across a demand-driven step-down drain
     /// and its immediate target formation so draining requests or waiter->guard handoffs cannot self-cancel.
     pub demand_step_down: Option<(u32, f64)>,
+    /// Last logged grouped policy-state signature so `policy_state` logs on every meaningful change without spam.
+    pub last_policy_sig: Option<String>,
 }
 
 impl SwitchInner {
@@ -311,6 +317,7 @@ impl SwitchInner {
             desired_due_at: None,
             group_backoff: HashMap::new(),
             release_retry_at: HashMap::new(),
+            form_drain_retry_at: HashMap::new(),
             member_waiters: 0,
             prompt_homes: Vec::new(),
             resolved: HashSet::new(),
@@ -321,6 +328,7 @@ impl SwitchInner {
             manual_epoch: 0,
             applied_manual_epoch: 0,
             demand_step_down: None,
+            last_policy_sig: None,
         }
     }
 
@@ -363,7 +371,7 @@ pub struct SwitchController {
     members: BTreeMap<String, Vec<String>>,
     leader_name: String,
     groups: Vec<SwitchGroup>,
-    rdma_links: Vec<RdmaLinkConfig>,
+    rdma_topology: Arc<RdmaTopologyStore>,
     internal: Arc<dyn InternalApi>,
     cache_transfer_key: Option<String>,
     admission: Arc<AdmissionQueue>,
@@ -406,7 +414,7 @@ impl SwitchController {
             members,
             leader_name,
             groups,
-            rdma_links: Vec::new(),
+            rdma_topology: Arc::new(RdmaTopologyStore::new(Vec::new())),
             internal,
             cache_transfer_key: None,
             admission,
@@ -439,7 +447,13 @@ impl SwitchController {
 
     /// RDMA cables between boxes, used to build each group's device matrix.
     pub fn with_rdma_links(mut self, links: Vec<RdmaLinkConfig>) -> Self {
-        self.rdma_links = links;
+        self.rdma_topology = Arc::new(RdmaTopologyStore::new(links));
+        self
+    }
+
+    /// Shared live RDMA topology store (hardware-discovered with static fallback).
+    pub fn with_rdma_topology(mut self, store: Arc<RdmaTopologyStore>) -> Self {
+        self.rdma_topology = store;
         self
     }
 
@@ -529,6 +543,8 @@ impl SwitchController {
                 inner.manual_width = next_width;
                 inner.manual_epoch = inner.manual_epoch.saturating_add(1);
                 inner.demand_step_down = None;
+                inner.form_drain_retry_at.clear();
+                inner.release_retry_at.clear();
                 if next_width.is_some_and(|w| w > 1) {
                     // Explicit user step-up clears demand calm cooldown (fault backoffs stay intact).
                     inner.calm_until = 0.0;
@@ -749,6 +765,15 @@ impl SwitchController {
         }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         !inner.reserved.contains_key(backend_name) && self.mode_open_locked(&inner, backend_name)
+    }
+
+    /// True if `backend_name` is currently reserved for an active layout transition or formation drain.
+    pub fn is_reserved(&self, backend_name: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .reserved
+            .get(backend_name)
+            .is_some_and(|r| r.draining_since.is_none() || r.for_form)
     }
 
     /// Formed TP width served by `backend_name` (`2` for a formed TP2 leader, `4` for TP4, `1` otherwise).
@@ -1800,6 +1825,15 @@ impl SwitchController {
         }
         if group.is_some() && !vals.iter().all(|offset| self.deadline_reaches(*offset)) {
             return Err(("skew".to_string(), json!({"offsets_ms": offsets_map})));
+        }
+        if group.is_some() {
+            let boxes: Vec<String> = targets.iter().map(|b| self.box_of(b)).collect();
+            if let Some(missing) = self.rdma_topology.missing_mesh_pairs(&boxes) {
+                return Err((
+                    "rdma_mesh".to_string(),
+                    json!({"missing_pairs": missing}),
+                ));
+            }
         }
         Ok(())
     }
