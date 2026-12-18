@@ -11,8 +11,9 @@ use serde_json::{json, Value};
 use crate::cluster::internal::{http_json_request};
 #[cfg(test)]
 use crate::cluster::internal::http_json_on_io;
-use crate::cluster::switcher::{default_clock, write_atomic_if_absent, Clock, StallScope, SwitchController};
+use crate::cluster::switcher::{box_of, default_clock, write_restart_marker, Clock, StallScope, SwitchController};
 use crate::types::{unix_now_s, BackendSpec, RawProgressCounters, SamplerApi, WatchdogConfig};
+use crate::util::lock_unpoisoned;
 
 /// Host callbacks decoupling `ProgressWatchdog` from `RouterCore`.
 pub trait WatchdogHost: Send + Sync {
@@ -142,18 +143,7 @@ impl ProgressWatchdog {
     }
 
     fn box_of(&self, b: &BackendSpec) -> String {
-        if let Some(boxes) = self.members.get(&b.name) {
-            if let Some(first) = boxes.first() {
-                if !first.is_empty() {
-                    return first.clone();
-                }
-            }
-        }
-        if !b.box_name.is_empty() {
-            b.box_name.clone()
-        } else {
-            b.name.clone()
-        }
+        box_of(&self.members, b)
     }
 
     /// Parse `RawProgressCounters` from a `/metrics.json` payload matching `ds41-router.py:3686-3692`.
@@ -202,61 +192,33 @@ impl ProgressWatchdog {
     }
 
     async fn sample_backend(&self, b: &BackendSpec, now: f64) -> Option<SampledProgress> {
-        let (last_sampler_fetched_at, last_sampler_seen_at) = {
-            let guard = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-            match guard.get(&b.name) {
-                Some(s) => (s.last_sampler_fetched_at, s.last_sampler_seen_at),
-                None => (None, None),
-            }
-        };
-
-        if let Some(sampler) = &self.sampler {
-            if let Some(c) = sampler.raw_progress(&b.name) {
-                let advanced = last_sampler_fetched_at.is_none_or(|prev| c.fetched_at > prev);
-                if c.fetched_at > 0.0 && advanced {
-                    return Some(SampledProgress {
-                        counters: c,
-                        from_http: false,
-                    });
-                }
-                // Stale or zero `fetched_at`: measure staleness strictly against the last
-                // fresh sampler sample on the watchdog's own clock so HTTP fallback polls
-                // every tick once stale (without resetting the stale timer) and never mixes epochs.
-                let stale_threshold = (self.config.poll_s.max(1.0)) * 3.0;
-                let stale_elapsed = last_sampler_seen_at
-                    .map(|t| now - t)
-                    .unwrap_or(f64::INFINITY);
-                if self.http_fallback && stale_elapsed > stale_threshold {
-                    if let Some(http_c) = self.fetch_metrics_http(b, now).await {
-                        return Some(SampledProgress {
-                            counters: http_c,
-                            from_http: true,
-                        });
-                    }
-                }
-                return None;
-            }
-            if self.http_fallback {
-                return self.fetch_metrics_http(b, now).await.map(|counters| {
-                    SampledProgress {
-                        counters,
-                        from_http: true,
-                    }
+        if let Some(c) = self.sampler.as_ref().and_then(|s| s.raw_progress(&b.name)) {
+            let (last_fetched_at, last_seen_at) = lock_unpoisoned(&self.seen)
+                .get(&b.name)
+                .map_or((None, None), |s| (s.last_sampler_fetched_at, s.last_sampler_seen_at));
+            if c.fetched_at > 0.0 && last_fetched_at.is_none_or(|prev| c.fetched_at > prev) {
+                return Some(SampledProgress {
+                    counters: c,
+                    from_http: false,
                 });
             }
+            // Stale or zero `fetched_at`: measure staleness strictly against the last
+            // fresh sampler sample on the watchdog's own clock so HTTP fallback polls
+            // every tick once stale (without resetting the stale timer) and never mixes epochs.
+            let stale_threshold = (self.config.poll_s.max(1.0)) * 3.0;
+            if last_seen_at.is_some_and(|t| now - t <= stale_threshold) {
+                return None;
+            }
+        }
+        if !self.http_fallback {
             return None;
         }
-
-        if self.http_fallback {
-            self.fetch_metrics_http(b, now)
-                .await
-                .map(|counters| SampledProgress {
-                    counters,
-                    from_http: true,
-                })
-        } else {
-            None
-        }
+        self.fetch_metrics_http(b, now)
+            .await
+            .map(|counters| SampledProgress {
+                counters,
+                from_http: true,
+            })
     }
 
     /// What a stall of `b` belongs to right now: the group it leads, or its own role.
@@ -265,7 +227,7 @@ impl ProgressWatchdog {
     }
 
     fn forget(&self, backend_name: &str) {
-        self.seen.lock().unwrap_or_else(|e| e.into_inner()).remove(backend_name);
+        lock_unpoisoned(&self.seen).remove(backend_name);
     }
 
     fn evaluate_stall(
@@ -276,9 +238,8 @@ impl ProgressWatchdog {
         scope: &Option<StallScope>,
     ) -> bool {
         let c = sample.counters;
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        let same_scope = seen.get(backend_name).is_some_and(|last| last.scope == *scope);
-        if !same_scope {
+        let mut seen = lock_unpoisoned(&self.seen);
+        let Some(last) = seen.get_mut(backend_name).filter(|last| last.scope == *scope) else {
             seen.insert(
                 backend_name.to_string(),
                 SeenProgress {
@@ -289,9 +250,6 @@ impl ProgressWatchdog {
                     scope: scope.clone(),
                 },
             );
-            return false;
-        }
-        let Some(last) = seen.get_mut(backend_name) else {
             return false;
         };
 
@@ -325,35 +283,13 @@ impl ProgressWatchdog {
     }
 
     fn write_restart_marker(&self, b: &BackendSpec, n: u64) -> bool {
-        let box_name = self.box_of(b);
-        let path = self.layout_dir.join(format!("restart.{box_name}"));
-        let content = format!(
-            "ts={}\nn={n}\nreason=progress_stall\n",
-            unix_now_s() as u64
-        );
-        match write_atomic_if_absent(&path, &content) {
-            Ok(true) => {
-                self.restarts.fetch_add(1, Ordering::Relaxed);
-                self.host.log_event(json!({
-                    "ts": unix_now_s(),
-                    "event": "restart_ordered",
-                    "box": box_name,
-                    "reason": "progress_stall",
-                    "N": n,
-                }));
-                true
-            }
-            Ok(false) => false,
-            Err(e) => {
-                self.host.log_event(json!({
-                    "ts": unix_now_s(),
-                    "event": "restart_order_failed",
-                    "box": box_name,
-                    "error": e,
-                }));
-                false
-            }
+        let written = write_restart_marker(&self.layout_dir, &self.box_of(b), "progress_stall", n, |event| {
+            self.host.log_event(event)
+        });
+        if written {
+            self.restarts.fetch_add(1, Ordering::Relaxed);
         }
+        written
     }
 
     fn record_stall(&self, b: &BackendSpec, counters: RawProgressCounters) {
@@ -372,9 +308,6 @@ impl ProgressWatchdog {
         }));
     }
 
-    fn restarts_ordered_by(sw: &SwitchController) -> u64 {
-        sw.stats().get("restarts_ordered").and_then(|v| v.as_u64()).unwrap_or(0)
-    }
 
     /// Run a single watchdog check across all backends, returning names of stalled backends.
     /// A stall is timed and acted on within one layout scope: the scope is read before the
@@ -396,11 +329,7 @@ impl ProgressWatchdog {
             if !self.evaluate_stall(&b.name, sample, now, &scope) {
                 continue;
             }
-            let n = self
-                .switcher
-                .as_ref()
-                .map(|sw| sw.layout_mode_n().1)
-                .unwrap_or(0);
+            let n = self.switcher.as_ref().map_or(0, |sw| sw.layout_mode_n().1);
 
             let Some((sw, scope)) = self.switcher.as_ref().zip(scope) else {
                 self.record_stall(b, counters);
@@ -411,7 +340,7 @@ impl ProgressWatchdog {
             // Do NOT write restart.<box> before the controller hears of the stall: in TP4 mode,
             // SwitchController::order_restart writes it atomically and increments restarts_ordered.
             let leads = !matches!(scope, StallScope::Member { .. });
-            let before = Self::restarts_ordered_by(sw);
+            let before = sw.restarts_ordered();
             // The controller runs these under its transition lock, once it has confirmed the
             // box still holds the role the stall was seen in. A box that leads nothing gets
             // its restart order there too: no layout change can slip in ahead of it.
@@ -434,7 +363,7 @@ impl ProgressWatchdog {
             }
             self.leader_stalls.fetch_add(1, Ordering::Relaxed);
             self.host.on_leader_stalled("progress stalled");
-            let ordered_by_sw = Self::restarts_ordered_by(sw).saturating_sub(before);
+            let ordered_by_sw = sw.restarts_ordered().saturating_sub(before);
             if ordered_by_sw > 0 {
                 self.restarts.fetch_add(ordered_by_sw, Ordering::Relaxed);
             } else {

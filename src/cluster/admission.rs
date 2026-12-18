@@ -2,12 +2,14 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, Notify};
 use tokio::time::Instant;
+
+use crate::util::{lock_unpoisoned, safe_duration_secs, MAX_SAFE_DURATION_SECS};
 
 use crate::types::SwitcherConfig;
 
@@ -31,17 +33,16 @@ pub enum ReqKind {
     Recovery,
 }
 
+#[derive(Default)]
 struct WaiterSignal {
     released: AtomicBool,
     notify: Notify,
 }
 
 impl WaiterSignal {
-    fn new() -> Self {
-        Self {
-            released: AtomicBool::new(false),
-            notify: Notify::new(),
-        }
+    fn release(&self) {
+        self.released.store(true, Ordering::Release);
+        self.notify.notify_one();
     }
 }
 
@@ -59,24 +60,21 @@ struct AdmissionInner {
     waiters: BTreeMap<u64, WaiterEntry>,
 }
 
+impl AdmissionInner {
+    fn recovery_waiters(&self) -> usize {
+        self.waiters.values().filter(|w| w.kind == ReqKind::Recovery).count()
+    }
+}
+
+/// Removes its waiter on every exit path; removing an already released waiter is a no-op.
 struct WaiterGuard<'a> {
     queue: &'a AdmissionQueue,
     id: u64,
-    active: bool,
-}
-
-impl<'a> WaiterGuard<'a> {
-    fn disarm(&mut self) {
-        self.active = false;
-    }
 }
 
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
-        if self.active {
-            let mut inner = self.queue.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.waiters.remove(&self.id);
-        }
+        self.queue.lock().waiters.remove(&self.id);
     }
 }
 
@@ -161,7 +159,7 @@ impl AdmissionQueue {
 
     /// Activate normal switch admission hold. Returns `true` if hold transitioned from inactive to active.
     pub fn begin_hold(&self) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock();
         let was_held = inner.hold;
         inner.hold = true;
         !was_held
@@ -169,7 +167,7 @@ impl AdmissionQueue {
 
     /// Activate admission hold only if not already held and `total_inflight == 0`.
     pub fn begin_hold_if_idle(&self, total_inflight: u64) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock();
         if inner.hold || total_inflight > 0 {
             return false;
         }
@@ -179,15 +177,13 @@ impl AdmissionQueue {
 
     /// Activate down-drain hold and dynamically extend all active waiters' deadlines to at least `now + down_drain_s + 15s`.
     pub fn begin_down_drain(&self) -> bool {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock();
         let was_draining = inner.down_draining;
         inner.hold = true;
         inner.down_draining = true;
-        let floor = Instant::now() + Duration::from_secs_f64(self.down_drain_wait_s().min(86400.0 * 365.0));
+        let floor = Instant::now() + clamp_duration_s(self.down_drain_wait_s());
         for waiter in inner.waiters.values_mut() {
-            if waiter.deadline < floor {
-                waiter.deadline = floor;
-            }
+            waiter.deadline = waiter.deadline.max(floor);
             waiter.signal.notify.notify_one();
         }
         !was_draining
@@ -195,127 +191,78 @@ impl AdmissionQueue {
 
     /// Release all active holds and wake every waiting request.
     pub fn release_all(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock();
         inner.hold = false;
         inner.down_draining = false;
-        let waiters = std::mem::take(&mut inner.waiters);
-        drop(inner);
-        for (_, entry) in waiters {
-            entry.signal.released.store(true, Ordering::Release);
-            entry.signal.notify.notify_one();
+        for entry in std::mem::take(&mut inner.waiters).into_values() {
+            entry.signal.release();
         }
     }
 
     /// Wake waiting requests to re-evaluate state without clearing the hold flag.
     pub fn notify_all(&self) {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for entry in inner.waiters.values() {
+        for entry in self.lock().waiters.values() {
             entry.signal.notify.notify_one();
         }
+    }
+
+    fn release_matching(&self, matches: impl Fn(&WaiterEntry) -> bool) {
+        self.lock().waiters.retain(|_, entry| {
+            let release = matches(entry);
+            if release {
+                entry.signal.release();
+            }
+            !release
+        });
     }
 
     /// Release all waiting prompt-gating requests without clearing an unrelated switch hold.
     pub fn release_prompt_waiters(&self) {
-        let mut released = Vec::new();
-        {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let ids: Vec<u64> = inner
-                .waiters
-                .iter()
-                .filter(|(_, w)| w.prompt_reason.is_some())
-                .map(|(&id, _)| id)
-                .collect();
-            for id in ids {
-                if let Some(entry) = inner.waiters.remove(&id) {
-                    released.push(entry);
-                }
-            }
-        }
-        for entry in released {
-            entry.signal.released.store(true, Ordering::Release);
-            entry.signal.notify.notify_one();
-        }
+        self.release_matching(|w| w.prompt_reason.is_some());
     }
 
     /// Release all `ReqKind::Recovery` waiters when a backend opens for recovery.
     pub fn release_recovery(&self) {
-        let mut released = Vec::new();
-        {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let ids: Vec<u64> = inner
-                .waiters
-                .iter()
-                .filter(|(_, w)| w.kind == ReqKind::Recovery)
-                .map(|(&id, _)| id)
-                .collect();
-            for id in ids {
-                if let Some(entry) = inner.waiters.remove(&id) {
-                    released.push(entry);
-                }
-            }
-        }
-        for entry in released {
-            entry.signal.released.store(true, Ordering::Release);
-            entry.signal.notify.notify_one();
-        }
+        self.release_matching(|w| w.kind == ReqKind::Recovery);
+    }
+
+    fn lock(&self) -> MutexGuard<'_, AdmissionInner> {
+        lock_unpoisoned(&self.inner)
     }
 
     /// Whether a switch hold is currently active.
     pub fn hold_active(&self) -> bool {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).hold
+        self.lock().hold
     }
 
     /// Whether down-draining extension is currently active.
     pub fn down_draining(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .down_draining
+        self.lock().down_draining
     }
 
     /// Number of currently queued waiters.
     pub fn waiter_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .waiters
-            .len()
+        self.lock().waiters.len()
     }
 
     /// Number of currently queued `ReqKind::Recovery` waiters.
     pub fn recovery_waiter_count(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .waiters
-            .values()
-            .filter(|w| w.kind == ReqKind::Recovery)
-            .count()
+        self.lock().recovery_waiters()
     }
 
     /// First active prompt-waiter reason (e.g. `"prompt_limit:..."` or `"ablation"`), if any.
     pub fn active_prompt_reason(&self) -> Option<String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .waiters
-            .values()
-            .find_map(|w| w.prompt_reason.clone())
+        self.lock().waiters.values().find_map(|w| w.prompt_reason.clone())
     }
 
     /// Snapshot of queue state for `/stats.json`.
     pub fn stats(&self) -> Value {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let recovery_waiters = inner
-            .waiters
-            .values()
-            .filter(|w| w.kind == ReqKind::Recovery)
-            .count();
+        let inner = self.lock();
         json!({
             "holding": inner.hold,
             "down_draining": inner.down_draining,
             "waiters": inner.waiters.len(),
-            "recovery_waiters": recovery_waiters,
+            "recovery_waiters": inner.recovery_waiters(),
             "hold_max_s": self.hold_max_s,
             "down_drain_s": self.down_drain_s,
             "recover_hold_s": self.recover_hold_s,
@@ -360,13 +307,8 @@ impl AdmissionQueue {
     where
         F: FnMut() -> bool,
     {
-        if let Some(rx) = cancel_rx.as_mut() {
-            match rx.try_recv() {
-                Ok(()) | Err(oneshot::error::TryRecvError::Closed) => {
-                    return Err("client_gone".to_string());
-                }
-                Err(oneshot::error::TryRecvError::Empty) => {}
-            }
+        if client_gone(cancel_rx) {
+            return Err("client_gone".to_string());
         }
 
         if req_kind == ReqKind::Switch && prompt_reason.is_none() && !should_wait() {
@@ -375,47 +317,35 @@ impl AdmissionQueue {
 
         let arrival = Instant::now();
         let (id, signal) = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock();
 
             if req_kind == ReqKind::Recovery {
                 if self.recover_hold_s <= 0.0 {
                     return Err("hold_timeout".to_string());
                 }
-                let recovery_count = inner
-                    .waiters
-                    .values()
-                    .filter(|w| w.kind == ReqKind::Recovery)
-                    .count();
-                if recovery_count >= self.recover_hold_max {
+                if inner.recovery_waiters() >= self.recover_hold_max {
                     return Err("recover_hold_full".to_string());
                 }
             }
 
             let budget_s = match req_kind {
                 ReqKind::Recovery => self.recover_hold_s,
-                ReqKind::Switch => {
-                    if inner.down_draining {
-                        self.down_drain_wait_s()
-                    } else {
-                        self.hold_max_s.max(0.0)
-                    }
-                }
+                ReqKind::Switch if inner.down_draining => self.down_drain_wait_s(),
+                ReqKind::Switch => self.hold_max_s.max(0.0),
             };
 
             if !budget_s.is_finite() || budget_s <= 0.0 {
                 return Err("hold_timeout".to_string());
             }
 
-            let clamped_budget = Duration::from_secs_f64(budget_s.min(86400.0 * 365.0));
-            let deadline = arrival + clamped_budget;
             let id = inner.next_id;
             inner.next_id = inner.next_id.saturating_add(1);
-            let signal = Arc::new(WaiterSignal::new());
+            let signal = Arc::new(WaiterSignal::default());
             inner.waiters.insert(
                 id,
                 WaiterEntry {
                     kind: req_kind,
-                    deadline,
+                    deadline: arrival + clamp_duration_s(budget_s),
                     prompt_reason,
                     signal: signal.clone(),
                 },
@@ -423,65 +353,32 @@ impl AdmissionQueue {
             (id, signal)
         };
 
-        let mut guard = WaiterGuard {
-            queue: self,
-            id,
-            active: true,
-        };
+        let _guard = WaiterGuard { queue: self, id };
+        let held = || Ok(arrival.elapsed().as_millis() as u64);
 
         loop {
-            if signal.released.load(Ordering::Acquire) {
-                guard.disarm();
-                return Ok(arrival.elapsed().as_millis() as u64);
-            }
-
             // Re-check caller predicate outside the queue lock after waiter registration
             // so concurrent state transitions cannot cause a lost wakeup.
-            if !should_wait() {
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                inner.waiters.remove(&id);
-                guard.disarm();
-                return Ok(arrival.elapsed().as_millis() as u64);
+            if signal.released.load(Ordering::Acquire) || !should_wait() {
+                return held();
             }
 
-            let deadline = {
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if signal.released.load(Ordering::Acquire) {
-                    inner.waiters.remove(&id);
-                    guard.disarm();
-                    return Ok(arrival.elapsed().as_millis() as u64);
-                }
-                match inner.waiters.get(&id) {
-                    Some(entry) => {
-                        if Instant::now() >= entry.deadline {
-                            inner.waiters.remove(&id);
-                            guard.disarm();
-                            return Err("hold_timeout".to_string());
-                        }
-                        entry.deadline
-                    }
-                    None => {
-                        guard.disarm();
-                        return Ok(arrival.elapsed().as_millis() as u64);
-                    }
-                }
+            let deadline = match self.lock().waiters.get(&id) {
+                Some(entry) => entry.deadline,
+                None => return held(),
             };
+            if Instant::now() >= deadline {
+                return Err("hold_timeout".to_string());
+            }
 
             tokio::select! {
-                _ = signal.notify.notified() => {
-                    continue;
-                }
-                _ = tokio::time::sleep_until(deadline) => {
-                    continue;
-                }
-                _ = wait_cancel(cancel_rx.as_mut()), if cancel_rx.is_some() => {
+                _ = signal.notify.notified() => {}
+                _ = tokio::time::sleep_until(deadline) => {}
+                _ = cancelled(cancel_rx), if cancel_rx.is_some() => {
                     // Consume cancel_rx so callers that re-enter never observe a spent receiver.
                     cancel_rx.take();
-                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    inner.waiters.remove(&id);
-                    guard.disarm();
                     if signal.released.load(Ordering::Acquire) {
-                        return Ok(arrival.elapsed().as_millis() as u64);
+                        return held();
                     }
                     return Err("client_gone".to_string());
                 }
@@ -490,12 +387,24 @@ impl AdmissionQueue {
     }
 }
 
-async fn wait_cancel(rx: Option<&mut oneshot::Receiver<()>>) {
-    if let Some(r) = rx {
-        let _ = r.await;
-    } else {
-        std::future::pending::<()>().await;
+/// `seconds` as a `Duration`, clamped to the longest wait the runtime accepts.
+pub(crate) fn clamp_duration_s(seconds: f64) -> Duration {
+    safe_duration_secs(seconds, 0.0, MAX_SAFE_DURATION_SECS)
+}
+
+/// Resolves when the client behind `rx` goes away; never without a receiver.
+pub(crate) async fn cancelled(rx: &mut Option<oneshot::Receiver<()>>) {
+    match rx.as_mut() {
+        Some(rx) => {
+            let _ = rx.await;
+        }
+        None => std::future::pending::<()>().await,
     }
+}
+
+pub(crate) fn client_gone(rx: &mut Option<oneshot::Receiver<()>>) -> bool {
+    rx.as_mut()
+        .is_some_and(|rx| !matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)))
 }
 
 #[cfg(test)]
