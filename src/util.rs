@@ -7,10 +7,17 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use bytes::Bytes;
+use http::{HeaderName, HeaderValue, Method, Request};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
 use serde::Serialize;
+use tokio::net::TcpStream;
 
 /// Parsed `http://` or `https://` URL using `http::Uri` (avoids pulling `url`/`idna`/`icu_*`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,6 +241,16 @@ pub fn safe_tokio_deadline(dur: Duration) -> tokio::time::Instant {
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Return `true` if `ip` is IPv4 `127.0.0.0/8`, IPv6 `::1`, or IPv4-mapped `::ffff:127.0.0.0/8`.
+pub fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or_else(|| v6.is_loopback(), |m| m.is_loopback()),
+    }
+}
+
 /// Return `true` if `addr` is an IPv4 `127.0.0.0/8`, IPv6 `::1`, or IPv4-mapped `::ffff:127.0.0.0/8`
 /// address, stripping surrounding `[...]` brackets and any `%zone` suffix.
 pub fn is_loopback_addr(addr: &str) -> bool {
@@ -247,19 +264,7 @@ pub fn is_loopback_addr(addr: &str) -> bool {
     if let Some((ip_part, _zone)) = text.split_once('%') {
         text = ip_part;
     }
-    let Ok(ip) = text.parse::<IpAddr>() else {
-        return false;
-    };
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                mapped.is_loopback()
-            } else {
-                v6.is_loopback()
-            }
-        }
-    }
+    text.parse::<IpAddr>().is_ok_and(is_loopback_ip)
 }
 
 /// Expand a leading `~` or `~/` using the `HOME` environment variable.
@@ -404,6 +409,215 @@ pub fn parse_listen(listen: &str) -> Result<(String, u16), String> {
         .parse()
         .map_err(|_| format!("invalid port in listen address {listen:?}"))?;
     Ok((host.to_string(), port))
+}
+
+/// Round `v` to `dp` decimal places.
+pub fn round_dp(v: f64, dp: i32) -> f64 {
+    let factor = 10_f64.powi(dp);
+    (v * factor).round() / factor
+}
+
+/// Acquire `m`, recovering the inner value if a previous holder panicked.
+pub fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Canonical GPU memory refusal reason tokens shared across router, feed, mover, and peer_fetch.
+pub const MEMORY_REFUSAL_REASONS: &[&str] = &["memory_refused", "no_memory", "import_no_room"];
+
+/// Return `true` if free-form error text describes a GPU memory refusal.
+pub fn text_is_memory_refusal(text: &str) -> bool {
+    text.contains("does not fit in GPU memory")
+        || (text.contains("requires ~") && text.contains("GPU memory but only"))
+}
+
+/// Atomically create `path` only if it does not already exist (`Ok(false)` if already present).
+pub fn atomic_write_if_absent(path: &Path, data: &[u8]) -> Result<bool, io::Error> {
+    if path.exists() {
+        return Ok(false);
+    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p)?;
+            p
+        }
+        _ => Path::new("."),
+    };
+    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let pid = std::process::id();
+    let (mut file, tmp) = loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{stem}.tmp.{pid}.{seq}"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o644);
+        }
+        match opts.open(&candidate) {
+            Ok(f) => break (f, candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(data)?;
+        file.flush()?;
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let link_res = fs::hard_link(&tmp, path);
+    let _ = fs::remove_file(&tmp);
+    match link_res {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Build a rustls `ClientConfig` combining native OS roots and `webpki-roots`.
+pub fn build_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(cert);
+    }
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    Ok(Arc::new(
+        rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
+}
+
+/// Parameters for a single HTTP/1.1 request without following redirects.
+#[derive(Debug)]
+pub struct HttpRawReq<'a> {
+    pub method: Method,
+    pub path: &'a str,
+    pub host_hdr: &'a str,
+    pub headers: &'a [(&'a str, &'a str)],
+    pub body: Bytes,
+    pub max_body_bytes: usize,
+    pub timeout: Duration,
+    pub connect_timeout: Option<Duration>,
+    pub nodelay: bool,
+    pub tls: Option<(&'a Arc<rustls::ClientConfig>, &'a str)>,
+}
+
+/// Raw HTTP/1.1 response returned by [`http_raw_request`] / [`http_raw_on_io`].
+#[derive(Debug, Clone)]
+pub struct HttpRawResp {
+    pub status: u16,
+    pub body: Bytes,
+}
+
+/// Structured failure class from [`http_raw_request`] / [`http_raw_on_io`].
+#[derive(Debug, Clone)]
+pub enum HttpRawErr {
+    ConnectTimeout,
+    Connect(String),
+    Tls(String),
+    Timeout,
+    Handshake(String),
+    Build(String),
+    Send(String),
+    Body(String),
+}
+
+impl std::fmt::Display for HttpRawErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConnectTimeout => f.write_str("connect timeout"),
+            Self::Connect(e) => write!(f, "connect: {e}"),
+            Self::Tls(e) => write!(f, "tls: {e}"),
+            Self::Timeout => f.write_str("timeout"),
+            Self::Handshake(e) => write!(f, "handshake: {e}"),
+            Self::Build(e) => write!(f, "build: {e}"),
+            Self::Send(e) => write!(f, "send: {e}"),
+            Self::Body(e) => write!(f, "body: {e}"),
+        }
+    }
+}
+
+/// Send one HTTP/1.1 request over an already-connected async stream.
+pub async fn http_raw_on_io<IO>(stream: IO, req: &HttpRawReq<'_>) -> Result<HttpRawResp, HttpRawErr>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let mut builder = Request::builder()
+        .method(req.method.clone())
+        .uri(req.path)
+        .header(http::header::HOST, req.host_hdr)
+        .header(http::header::CONNECTION, "close");
+    for (k, v) in req.headers {
+        let name =
+            HeaderName::from_bytes(k.as_bytes()).map_err(|e| HttpRawErr::Build(e.to_string()))?;
+        let val = HeaderValue::from_str(v).map_err(|e| HttpRawErr::Build(e.to_string()))?;
+        builder = builder.header(name, val);
+    }
+    let http_req = builder
+        .body(Full::new(req.body.clone()))
+        .map_err(|e| HttpRawErr::Build(e.to_string()))?;
+    let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| HttpRawErr::Handshake(e.to_string()))?;
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let res = async {
+        let resp = sender
+            .send_request(http_req)
+            .await
+            .map_err(|e| HttpRawErr::Send(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let body = Limited::new(resp.into_body(), req.max_body_bytes)
+            .collect()
+            .await
+            .map_err(|e| HttpRawErr::Body(e.to_string()))?
+            .to_bytes();
+        Ok(HttpRawResp { status, body })
+    }
+    .await;
+    conn_task.abort();
+    res
+}
+
+/// Connect to `addr` (TCP or TLS) and send one HTTP/1.1 request with bounded timeout and body size.
+pub async fn http_raw_request(addr: &str, req: &HttpRawReq<'_>) -> Result<HttpRawResp, HttpRawErr> {
+    let connect_dur = req.connect_timeout.unwrap_or(req.timeout).min(req.timeout);
+    let op = async {
+        let stream = match tokio::time::timeout(connect_dur, TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) if e.kind() == io::ErrorKind::TimedOut => {
+                return Err(HttpRawErr::ConnectTimeout);
+            }
+            Ok(Err(e)) => return Err(HttpRawErr::Connect(e.to_string())),
+            Err(_) => return Err(HttpRawErr::ConnectTimeout),
+        };
+        if req.nodelay {
+            let _ = stream.set_nodelay(true);
+        }
+        if let Some((tls_cfg, host)) = req.tls {
+            let connector = tokio_rustls::TlsConnector::from(Arc::clone(tls_cfg));
+            let sni = rustls_pki_types::ServerName::try_from(host.to_string())
+                .map_err(|_| HttpRawErr::Tls(format!("invalid server name: {host}")))?;
+            let tls_stream = connector
+                .connect(sni, stream)
+                .await
+                .map_err(|e| HttpRawErr::Tls(e.to_string()))?;
+            http_raw_on_io(tls_stream, req).await
+        } else {
+            http_raw_on_io(stream, req).await
+        }
+    };
+    tokio::time::timeout(req.timeout, op)
+        .await
+        .map_err(|_| HttpRawErr::Timeout)?
 }
 
 #[cfg(test)]
@@ -626,5 +840,60 @@ mod tests {
             .await
         );
         assert!(!any_true((0..3).map(|_| async { false })).await);
+    }
+
+    #[test]
+    fn test_shared_helpers() {
+        assert_eq!(round_dp(1.23456, 2), 1.23);
+        assert_eq!(round_dp(1.235, 1), 1.2);
+        assert!(is_loopback_ip("127.0.0.1".parse().unwrap()));
+        assert!(is_loopback_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(!is_loopback_ip("10.0.0.1".parse().unwrap()));
+        assert!(text_is_memory_refusal("model does not fit in GPU memory"));
+        assert!(text_is_memory_refusal("requires ~50 GB GPU memory but only 40 GB"));
+        assert!(!text_is_memory_refusal("connection reset"));
+        assert!(MEMORY_REFUSAL_REASONS.contains(&"memory_refused"));
+
+        let m = Mutex::new(7u32);
+        assert_eq!(*lock_unpoisoned(&m), 7);
+
+        let dir = TempDir::new().unwrap();
+        let p = dir.path().join("once.txt");
+        assert!(atomic_write_if_absent(&p, b"first").unwrap());
+        assert!(!atomic_write_if_absent(&p, b"second").unwrap());
+        assert_eq!(fs::read(&p).unwrap(), b"first");
+    }
+
+    #[tokio::test]
+    async fn test_http_raw_request_roundtrip() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp).await;
+        });
+        let resp = http_raw_request(
+            &addr.to_string(),
+            &HttpRawReq {
+                method: Method::GET,
+                path: "/ping",
+                host_hdr: &addr.to_string(),
+                headers: &[("X-Test", "1")],
+                body: Bytes::new(),
+                max_body_bytes: 1024,
+                timeout: Duration::from_secs(2),
+                connect_timeout: None,
+                nodelay: true,
+                tls: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(&resp.body[..], b"ok");
+        srv.await.unwrap();
     }
 }
