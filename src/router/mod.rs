@@ -257,6 +257,7 @@ struct ConvEntry {
 pub struct KeyMeta {
     pub last: f64,
     pub tokens: Option<u64>,
+    #[serde(default)]
     pub group: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sid: Option<String>,

@@ -23,12 +23,12 @@ pub struct TrafficRecord {
 
 /// Round to 2 decimal places.
 pub fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
+    crate::util::round_dp(v, 2)
 }
 
 /// Round to 4 decimal places.
 pub fn round4(v: f64) -> f64 {
-    (v * 10000.0).round() / 10000.0
+    crate::util::round_dp(v, 4)
 }
 
 /// Linear-interpolated percentile over a pre-sorted slice.
