@@ -741,9 +741,8 @@ async fn handshake_qp_pair(
         return Err(bad_json("missing src gid/qpn in offer".to_string()));
     };
 
-    // Always pass reset=true on dst:/accept: offer_gid/offer_qpn are validated non-null above,
-    // so dst always creates a fresh .recv QP (avoiding stale-PSN reuse on QPN collision and
-    // bidirectional .send/.recv role ambiguity).
+    // Always reset=true: gid/qpn are validated above, so dst builds a fresh .recv QP (no stale
+    // PSN reuse on a QPN collision, no .send/.recv role ambiguity).
     let dst_body = json!({
         "peer_id": ctx.src.box_name,
         "rdma_dev": dst_dev,
