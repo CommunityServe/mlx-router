@@ -1374,18 +1374,7 @@ fn run_db_actor(
             if power_delta_count > 0 {
                 telemetry.record_dropped_power(power_delta_count, err_msg);
             }
-            // Retry persisting any unpersisted backfill_incomplete marker on idle/tick recovery.
-        if pending_backfill.is_empty()
-            && telemetry
-                .unpersisted_backfill_incomplete
-                .load(Ordering::Acquire)
-        {
-            if let Err(err) = persist_unpersisted_gaps(&mut conn, &telemetry) {
-                telemetry.record_write_error(&err.to_string());
-            }
-        }
-
-        if let Some(pq) = query_opt {
+            if let Some(pq) = query_opt {
                 let _ = pq.reply.send(Err(format!("stats db shutting down: {err_msg}")));
             }
             continue;
@@ -1489,6 +1478,17 @@ fn run_db_actor(
                         telemetry.record_write_error(&err.to_string());
                     }
                 }
+            }
+        }
+
+        // Retry persisting any unpersisted backfill_incomplete marker on idle/tick recovery.
+        if pending_backfill.is_empty()
+            && telemetry
+                .unpersisted_backfill_incomplete
+                .load(Ordering::Acquire)
+        {
+            if let Err(err) = persist_unpersisted_gaps(&mut conn, &telemetry) {
+                telemetry.record_write_error(&err.to_string());
             }
         }
 
