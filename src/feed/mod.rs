@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use crate::types::{unix_now_s, FeedSnapshot};
+use crate::util::{lock_unpoisoned as lock, round_dp};
 
 /// Maximum finished entries retained in `RequestFeed`.
 pub const FEED_MAX: usize = 1000;
@@ -22,7 +23,19 @@ pub const FEED_DEFAULT_LIMIT: usize = 200;
 /// Maximum bytes read from the tail of each JSONL file when seeding `RequestFeed`.
 pub const FEED_SEED_BYTES: usize = 1 << 20;
 
-#[derive(Debug)]
+/// JSON values that Python's `bool()` accepts.
+fn is_truthy(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+    }
+}
+
+#[derive(Debug, Default)]
 struct RequestLogState {
     lines: u64,
     errors: u64,
@@ -42,24 +55,18 @@ impl RequestLog {
         Self {
             path: path.into(),
             max_bytes: max_mb * 1024.0 * 1024.0,
-            state: Mutex::new(RequestLogState {
-                lines: 0,
-                errors: 0,
-            }),
+            state: Mutex::default(),
         }
     }
 
     /// Append a JSON value as a single compact JSONL line, rotating when needed.
     pub fn write(&self, entry: &Value) {
-        let Ok(mut line) = serde_json::to_vec(entry) else {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.errors += 1;
-            return;
-        };
-        line.push(b'\n');
-
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if self.write_locked(&line).is_ok() {
+        let line = serde_json::to_vec(entry).map(|mut line| {
+            line.push(b'\n');
+            line
+        });
+        let mut st = lock(&self.state);
+        if line.is_ok_and(|line| self.write_locked(&line).is_ok()) {
             st.lines += 1;
         } else {
             st.errors += 1;
@@ -95,7 +102,7 @@ impl RequestLog {
 
     /// Return `{path, lines, errors}` counters for `/stats.json`.
     pub fn stats(&self) -> Value {
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = lock(&self.state);
         json!({
             "path": self.path.to_string_lossy(),
             "lines": st.lines,
@@ -104,7 +111,7 @@ impl RequestLog {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct RequestFeedState {
     recent: VecDeque<Value>,
     inflight: HashMap<String, Value>,
@@ -143,18 +150,15 @@ impl RequestFeed {
         Self {
             max_size: size,
             clock,
-            state: Mutex::new(RequestFeedState {
-                recent: VecDeque::with_capacity(size.min(FEED_MAX)),
-                inflight: HashMap::new(),
-                seeded: 0,
-            }),
+            state: Mutex::default(),
         }
     }
 
     /// Register an in-flight request row keyed by `rid`.
     pub fn begin(&self, rid: impl AsRef<str>, row: Value) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.inflight.insert(rid.as_ref().to_string(), row);
+        lock(&self.state)
+            .inflight
+            .insert(rid.as_ref().to_string(), row);
     }
 
     /// Merge fields from `fields` (when it is a JSON object) into an active in-flight row.
@@ -162,52 +166,47 @@ impl RequestFeed {
         let Value::Object(updates) = fields else {
             return;
         };
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(Value::Object(row)) = st.inflight.get_mut(rid.as_ref()) {
-            for (k, v) in updates {
-                row.insert(k, v);
-            }
+        if let Some(Value::Object(row)) = lock(&self.state).inflight.get_mut(rid.as_ref()) {
+            row.extend(updates);
         }
+    }
+
+    fn push_recent(&self, st: &mut RequestFeedState, entry: Value) {
+        if self.max_size == 0 {
+            return;
+        }
+        if st.recent.len() == self.max_size {
+            st.recent.pop_front();
+        }
+        st.recent.push_back(entry);
     }
 
     /// Move a finished request from `inflight` into the bounded `recent` ring buffer.
     pub fn finish(&self, rid: impl AsRef<str>, entry: Value) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = lock(&self.state);
         st.inflight.remove(rid.as_ref());
-        if self.max_size > 0 {
-            if st.recent.len() == self.max_size {
-                st.recent.pop_front();
-            }
-            st.recent.push_back(entry);
-        }
+        self.push_recent(&mut st, entry);
     }
 
     /// Remove an in-flight request row without appending to `recent`.
     pub fn end(&self, rid: impl AsRef<str>) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.inflight.remove(rid.as_ref());
+        lock(&self.state).inflight.remove(rid.as_ref());
     }
 
     /// Read up to the last `FEED_SEED_BYTES` (1 MiB) of `path`, dropping any truncated first line.
     pub fn tail_lines(path: impl AsRef<Path>) -> Vec<Vec<u8>> {
-        let Ok(mut file) = File::open(path.as_ref()) else {
+        let read = || -> std::io::Result<(u64, Vec<u8>)> {
+            let mut file = File::open(path.as_ref())?;
+            let size = file.seek(SeekFrom::End(0))?;
+            file.seek(SeekFrom::Start(size.saturating_sub(FEED_SEED_BYTES as u64)))?;
+            let mut buf = Vec::new();
+            file.take((FEED_SEED_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut buf)?;
+            Ok((size, buf))
+        };
+        let Ok((size, buf)) = read() else {
             return Vec::new();
         };
-        let Ok(size) = file.seek(SeekFrom::End(0)) else {
-            return Vec::new();
-        };
-        let offset = size.saturating_sub(FEED_SEED_BYTES as u64);
-        if file.seek(SeekFrom::Start(offset)).is_err() {
-            return Vec::new();
-        }
-        let mut buf = Vec::new();
-        if file
-            .take((FEED_SEED_BYTES as u64).saturating_add(1))
-            .read_to_end(&mut buf)
-            .is_err()
-        {
-            return Vec::new();
-        }
         let mut lines: Vec<Vec<u8>> = buf
             .split(|&b| b == b'\n')
             .filter(|line| !line.is_empty())
@@ -222,8 +221,7 @@ impl RequestFeed {
     /// Seed `recent` from `<path>.1` and `<path>`, ignoring invalid, too-deep, or non-object JSON lines.
     pub fn seed(&self, path: impl AsRef<Path>) {
         if self.max_size == 0 {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.seeded = 0;
+            lock(&self.state).seeded = 0;
             return;
         }
         let path = path.as_ref();
@@ -233,36 +231,30 @@ impl RequestFeed {
         lines.extend(Self::tail_lines(path));
 
         let start = lines.len().saturating_sub(self.max_size);
-        let mut rows = Vec::new();
-        for line in &lines[start..] {
-            if let Ok(val @ Value::Object(_)) = serde_json::from_slice::<Value>(line) {
-                rows.push(val);
-            }
-        }
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let count = rows.len();
+        let rows: Vec<Value> = lines[start..]
+            .iter()
+            .filter_map(|line| serde_json::from_slice(line).ok())
+            .filter(Value::is_object)
+            .collect();
+        let mut st = lock(&self.state);
+        st.seeded = rows.len();
         for row in rows {
-            if st.recent.len() == self.max_size {
-                st.recent.pop_front();
-            }
-            st.recent.push_back(row);
+            self.push_recent(&mut st, row);
         }
-        st.seeded = count;
     }
 
     /// Snapshot inflight rows (sorted by `ts_start` with `age_s`), newest-first `recent` capped at `limit`, and `seeded`.
     pub fn snapshot(&self, limit: usize) -> FeedSnapshot {
         let now = (self.clock)();
-        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let st = lock(&self.state);
         let mut live: Vec<(f64, Value)> = st
             .inflight
             .values()
             .map(|row| {
-                let ts_start = row.get("ts_start").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let age_s = ((now - ts_start) * 10.0).round() / 10.0;
+                let ts_start = row.get("ts_start").and_then(Value::as_f64).unwrap_or(0.0);
                 let mut cloned = row.clone();
                 if let Value::Object(ref mut map) = cloned {
-                    map.insert("age_s".to_string(), json!(age_s));
+                    map.insert("age_s".to_string(), json!(round_dp(now - ts_start, 1)));
                 }
                 (ts_start, cloned)
             })

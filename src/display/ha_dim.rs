@@ -15,11 +15,12 @@
 //! - Otherwise (`unknown`/`unavailable`/empty area) or stale past `stale_s` -> fallback schedule.
 
 use std::collections::hash_map::RandomState;
+use std::convert::Infallible;
 use std::hash::{BuildHasher, Hasher};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -34,8 +35,11 @@ use tokio::time::Instant;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
-use crate::display::board::{expand_user, Clock, Dimmer};
-use crate::util::{emit_structured_log, is_loopback_addr};
+use crate::display::board::{Clock, Dimmer};
+use crate::util::{
+    build_tls_config, emit_structured_log, is_loopback_addr, is_loopback_ip, parse_http_url,
+    read_secret_file,
+};
 
 pub const DEFAULT_STALE_S: f64 = 60.0;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -180,14 +184,10 @@ fn is_loopback_host(host: &str) -> bool {
 fn is_private_or_local_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_private_or_local_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_private_or_local_v4(mapped);
-            }
-            v6.is_loopback()
-                || is_ipv6_ula(v6)
-                || is_ipv6_link_local(v6)
-        }
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or_else(
+            || v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local(),
+            is_private_or_local_v4,
+        ),
     }
 }
 
@@ -200,14 +200,6 @@ fn is_private_or_local_v4(v4: Ipv4Addr) -> bool {
         || (o[0] == 100 && (o[1] & 0xc0) == 64)
 }
 
-fn is_ipv6_ula(v6: Ipv6Addr) -> bool {
-    (v6.segments()[0] & 0xfe00) == 0xfc00
-}
-
-fn is_ipv6_link_local(v6: Ipv6Addr) -> bool {
-    (v6.segments()[0] & 0xffc0) == 0xfe80
-}
-
 fn strip_brackets(host: &str) -> &str {
     host.strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
@@ -215,13 +207,7 @@ fn strip_brackets(host: &str) -> &str {
 }
 
 fn validate_cleartext_peer_ip(ip: IpAddr, allow_insecure_http: bool) -> Result<(), String> {
-    let loopback = match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-    };
-    if loopback {
+    if is_loopback_ip(ip) {
         return Ok(());
     }
     if !allow_insecure_http {
@@ -241,55 +227,23 @@ fn validate_cleartext_peer_ip(ip: IpAddr, allow_insecure_http: bool) -> Result<(
 
 /// Convert an HA base URL (`http(s)://host:8123` or `ws(s)://host:8123`) into its `/api/websocket` endpoint.
 pub fn parse_ws_url(base_url: &str, allow_insecure_http: bool) -> Result<ParsedWsUrl, String> {
-    let raw = base_url.trim();
-    if raw.is_empty()
-        || raw
-            .bytes()
-            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        return Err(format!("invalid Home Assistant URL {base_url:?}"));
-    }
-    let uri: http::Uri = raw
-        .parse()
-        .map_err(|_| format!("invalid Home Assistant URL {base_url:?}"))?;
-    let Some(scheme_raw) = uri.scheme_str() else {
-        return Err(format!("invalid Home Assistant URL {base_url:?}"));
+    let invalid = || format!("invalid Home Assistant URL {base_url:?}");
+    let (scheme_raw, rest) = base_url.trim().split_once("://").ok_or_else(invalid)?;
+    let (scheme, http_scheme, use_tls) = match scheme_raw.to_ascii_lowercase().as_str() {
+        "http" | "ws" => ("ws".to_string(), "http", false),
+        "https" | "wss" => ("wss".to_string(), "https", true),
+        _ => return Err(invalid()),
     };
-    let (scheme, use_tls) = match scheme_raw.to_ascii_lowercase().as_str() {
-        "http" | "ws" => ("ws".to_string(), false),
-        "https" | "wss" => ("wss".to_string(), true),
-        _ => return Err(format!("invalid Home Assistant URL {base_url:?}")),
-    };
-    let Some(authority) = uri.authority() else {
-        return Err(format!("invalid Home Assistant URL {base_url:?}"));
-    };
-    if authority.as_str().contains('@') {
-        return Err(format!(
-            "userinfo not allowed in Home Assistant URL {base_url:?}"
-        ));
-    }
-    let host = authority.host();
-    if host.is_empty() || host == "[]" {
-        return Err(format!("invalid Home Assistant URL {base_url:?}"));
-    }
-    if !host.starts_with('[') && host.contains(':') {
-        return Err(format!("invalid Home Assistant URL {base_url:?}"));
-    }
-    let after_host = &authority.as_str()[host.len()..];
-    if !after_host.is_empty() {
-        let Some(port_str) = after_host.strip_prefix(':') else {
-            return Err(format!("invalid Home Assistant URL {base_url:?}"));
-        };
-        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("invalid Home Assistant URL {base_url:?}"));
+    let parsed = parse_http_url(&format!("{http_scheme}://{rest}")).map_err(|e| {
+        if e.starts_with("port must be") {
+            e
+        } else if e.starts_with("userinfo") {
+            format!("userinfo not allowed in Home Assistant URL {base_url:?}")
+        } else {
+            invalid()
         }
-        let parsed_port: u16 = port_str
-            .parse()
-            .map_err(|_| "port must be between 1 and 65535".to_string())?;
-        if parsed_port == 0 {
-            return Err("port must be between 1 and 65535".to_string());
-        }
-    }
+    })?;
+    let host = parsed.host.as_str();
 
     if !use_tls && !is_loopback_host(host) {
         if !allow_insecure_http {
@@ -308,20 +262,18 @@ pub fn parse_ws_url(base_url: &str, allow_insecure_http: bool) -> Result<ParsedW
         }
     }
 
-    let explicit_port = authority.port_u16();
-    let default_port = if use_tls { 443 } else { 80 };
-    let port = explicit_port.unwrap_or(default_port);
+    let port = parsed.port;
     let addr = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
     };
-    let host_header = if explicit_port.is_some() {
+    let host_header = if parsed.explicit_port.is_some() {
         addr.clone()
     } else {
         host.to_string()
     };
-    let base_path = uri.path().trim_end_matches('/');
+    let base_path = parsed.path.trim_end_matches('/');
     let path = if base_path.ends_with("/api/websocket") {
         base_path.to_string()
     } else {
@@ -339,19 +291,6 @@ pub fn parse_ws_url(base_url: &str, allow_insecure_http: bool) -> Result<ParsedW
         path,
         endpoint,
     })
-}
-
-fn default_tls_config() -> Result<Arc<ClientConfig>, String> {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let native = rustls_native_certs::load_native_certs();
-    for cert in native.certs {
-        let _ = roots.add(cert);
-    }
-    let cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Ok(Arc::new(cfg))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -476,7 +415,7 @@ impl HaDimmer {
         let tls_config = if ws_url.use_tls {
             Some(match tls_config_override {
                 Some(c) => c,
-                None => default_tls_config()?,
+                None => build_tls_config()?,
             })
         } else {
             None
@@ -513,47 +452,44 @@ impl HaDimmer {
     }
 
     fn read_token(&self) -> Result<String, String> {
-        let path = expand_user(&self.token_file);
-        let raw = std::fs::read_to_string(path)
+        let token = read_secret_file(Some(&self.token_file))
             .map_err(|e| format!("token file unreadable: {:?}", e.kind()))?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err("token file is empty".to_string());
-        }
-        Ok(trimmed.to_string())
+        token
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| "token file is empty".to_string())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HaDimState> {
+        self.state.lock().expect("ha_dim mutex poisoned")
     }
 
     fn set_mode(&self, raw: &Value) {
-        let parsed_str = raw.as_str().map(|s| s.trim().to_ascii_lowercase());
-        let next = match parsed_str.as_deref() {
+        let text = raw.as_str().map(|s| s.trim().to_ascii_lowercase());
+        let next = match text.as_deref() {
             Some("day") => Some(HaMode::Day),
             Some("night") => Some(HaMode::Night),
             _ => None,
         };
         let changed = {
-            let mut st = self.state.lock().expect("ha_dim mutex poisoned");
-            let c = st.mode != next;
+            let mut st = self.lock();
+            let changed = st.mode != next;
             st.mode = next;
             // Clear staleness only when a fresh template event actually arrives.
             if next.is_some() {
                 st.stale_since_mono = None;
             }
-            c
+            changed
         };
         if changed {
-            let mode_str = match next {
-                Some(HaMode::Day) => "day",
-                Some(HaMode::Night) => "night",
-                None => "unknown",
-            };
-            let factor = match next {
-                Some(HaMode::Night) => self.level,
-                _ => 1.0,
+            let (mode, factor) = match next {
+                Some(HaMode::Day) => ("day", 1.0),
+                Some(HaMode::Night) => ("night", self.level),
+                None => ("unknown", 1.0),
             };
             emit_structured_log(&json!({
                 "ts": crate::types::unix_now_s(),
                 "event": "ha_dim_mode",
-                "mode": mode_str,
+                "mode": mode,
                 "factor": factor,
                 "floor": self.floor,
             }));
@@ -561,12 +497,11 @@ impl HaDimmer {
     }
 
     fn set_error(&self, msg: String) {
-        let mut st = self.state.lock().expect("ha_dim mutex poisoned");
-        st.last_error = Some(msg);
+        self.lock().last_error = Some(msg);
     }
 
     fn mark_subscribed(&self) {
-        let mut st = self.state.lock().expect("ha_dim mutex poisoned");
+        let mut st = self.lock();
         st.connected = true;
         st.last_error = None;
         // Note: intentionally do NOT clear `stale_since_mono` here; staleness clears only when
@@ -575,35 +510,34 @@ impl HaDimmer {
 
     fn mark_disconnected(&self) {
         let mono_now = (self.mono_clock)();
-        let mut st = self.state.lock().expect("ha_dim mutex poisoned");
+        let mut st = self.lock();
         if st.mode.is_some() && st.stale_since_mono.is_none() {
             st.stale_since_mono = Some(mono_now);
         }
         st.connected = false;
     }
 
-    fn is_stale_locked(&self, st: &HaDimState, mono_now: f64) -> bool {
-        st.stale_since_mono
-            .is_some_and(|since| (mono_now - since) > self.stale_s)
+    /// The HA mode still trusted at monotonic `mono_now`; `None` means use the fallback.
+    fn live_mode(&self, st: &HaDimState, mono_now: f64) -> Option<HaMode> {
+        st.mode.filter(|_| {
+            !st.stale_since_mono
+                .is_some_and(|since| (mono_now - since) > self.stale_s)
+        })
+    }
+
+    fn resolve(&self, mode: Option<HaMode>, now: f64) -> (f64, u8) {
+        match (mode, &self.fallback) {
+            (Some(HaMode::Night), _) => (self.level, self.floor),
+            (None, Some(fallback)) => (fallback.factor(now), fallback.floor),
+            _ => (1.0, self.floor),
+        }
     }
 
     /// Compute active `(dim_factor, dim_floor)` at wall-clock timestamp `now`.
     pub fn factor_and_floor(&self, now: f64) -> (f64, u8) {
         let mono_now = (self.mono_clock)();
-        let (mode, stale) = {
-            let st = self.state.lock().expect("ha_dim mutex poisoned");
-            (st.mode, self.is_stale_locked(&st, mono_now))
-        };
-        if mode.is_none() || stale {
-            return match self.fallback {
-                Some(ref fb) => (fb.factor(now), fb.floor),
-                None => (1.0, self.floor),
-            };
-        }
-        match mode {
-            Some(HaMode::Night) => (self.level, self.floor),
-            _ => (1.0, self.floor),
-        }
+        let mode = self.live_mode(&self.lock(), mono_now);
+        self.resolve(mode, now)
     }
 
     /// Compute active dim factor at wall-clock timestamp `now`.
@@ -614,47 +548,25 @@ impl HaDimmer {
     /// Status payload for `/display/state.json`. Never leaks `token_file` or token contents.
     pub fn status(&self, now: f64, private: bool) -> Value {
         let mono_now = (self.mono_clock)();
-        let (mode, connected, stale, last_error) = {
-            let st = self.state.lock().expect("ha_dim mutex poisoned");
-            (
-                st.mode,
-                st.connected,
-                self.is_stale_locked(&st, mono_now),
-                if private { st.last_error.clone() } else { None },
-            )
+        let (mode, connected, last_error) = {
+            let st = self.lock();
+            let last_error = private.then(|| st.last_error.clone()).flatten();
+            (self.live_mode(&st, mono_now), st.connected, last_error)
         };
-        let using_fallback = mode.is_none() || stale;
-        let factor = if using_fallback {
-            self.fallback.as_ref().map(|fb| fb.factor(now)).unwrap_or(1.0)
-        } else if mode == Some(HaMode::Night) {
-            self.level
-        } else {
-            1.0
-        };
-        let mode_label = if factor < 1.0 { "night" } else { "day" };
-        let source = if using_fallback { "fallback" } else { "ha" };
-
+        let (factor, _) = self.resolve(mode, now);
+        let mut status = json!({
+            "source": if mode.is_none() { "fallback" } else { "ha" },
+            "mode": if factor < 1.0 { "night" } else { "day" },
+            "factor": factor,
+            "ha_connected": connected,
+            "lights": self.lights,
+            "sun": self.sun_entity,
+        });
         if private {
-            json!({
-                "source": source,
-                "mode": mode_label,
-                "factor": factor,
-                "ha_connected": connected,
-                "lights": self.lights,
-                "sun": self.sun_entity,
-                "url": self.ws_url.endpoint,
-                "last_error": last_error,
-            })
-        } else {
-            json!({
-                "source": source,
-                "mode": mode_label,
-                "factor": factor,
-                "ha_connected": connected,
-                "lights": self.lights,
-                "sun": self.sun_entity,
-            })
+            status["url"] = json!(self.ws_url.endpoint);
+            status["last_error"] = json!(last_error);
         }
+        status
     }
 
     /// Run the reconnecting WebSocket subscriber loop until `shutdown` becomes true.
@@ -666,14 +578,14 @@ impl HaDimmer {
                 break;
             }
 
-            let session_res = self.run_session(&mut shutdown).await;
+            let Err(outcome) = self.run_session(&mut shutdown).await;
             self.mark_disconnected();
 
             if *shutdown.borrow() {
                 break;
             }
 
-            match session_res {
+            match outcome {
                 SessionOutcome::CleanShutdown => break,
                 SessionOutcome::AuthError(msg) => {
                     self.set_error(msg.clone());
@@ -705,64 +617,55 @@ impl HaDimmer {
         }
     }
 
-    async fn run_session(&self, shutdown: &mut watch::Receiver<bool>) -> SessionOutcome {
-        let token = match self.read_token() {
-            Ok(t) => t,
-            Err(err) => return SessionOutcome::AuthError(err),
-        };
+    /// Apply an `event` frame's template result; other frames are ignored.
+    fn apply_event(&self, msg: &Value) {
+        if msg_type(msg) != Some("event") {
+            return;
+        }
+        if let Some(result) = msg.get("event").and_then(|e| e.get("result")) {
+            self.set_mode(result);
+        }
+    }
+
+    /// One connect, authenticate, subscribe and event loop; it only ever ends in an outcome.
+    async fn run_session(
+        &self,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Infallible, SessionOutcome> {
+        let token = self.read_token().map_err(SessionOutcome::AuthError)?;
 
         let connect_fut = WsClient::connect(&self.ws_url, self.tls_config.clone());
         let mut ws = tokio::select! {
             res = tokio::time::timeout(self.timing.connect_timeout, connect_fut) => {
-                match res {
-                    Ok(Ok(client)) => client,
-                    Ok(Err(err)) => return SessionOutcome::Disconnected { msg: err, was_subscribed: false },
-                    Err(_) => return SessionOutcome::Disconnected { msg: "connect timed out".to_string(), was_subscribed: false },
-                }
+                res.map_err(|_| dropped("connect timed out", false))?
+                    .map_err(|e| dropped(e, false))?
             }
             res = shutdown.changed() => {
                 if res.is_err() || *shutdown.borrow() {
-                    return SessionOutcome::CleanShutdown;
+                    return Err(SessionOutcome::CleanShutdown);
                 }
-                return SessionOutcome::Disconnected { msg: "shutdown signal".to_string(), was_subscribed: false };
+                return Err(dropped("shutdown signal", false));
             }
         };
 
         // 1. Expect auth_required greeting
-        let hello =
-            match read_json_with_timeout(&mut ws, self.timing.connect_timeout, self.timing.write_timeout, shutdown).await {
-                Ok(v) => v,
-                Err(outcome) => return outcome,
-            };
-        if hello.get("type").and_then(|v| v.as_str()) != Some("auth_required") {
-            return SessionOutcome::Disconnected {
-                msg: format!(
-                    "unexpected HA greeting: {:?}",
-                    hello.get("type").and_then(|v| v.as_str())
-                ),
-                was_subscribed: false,
-            };
+        let hello = self.read_json(&mut ws, shutdown).await?;
+        if msg_type(&hello) != Some("auth_required") {
+            let msg = format!("unexpected HA greeting: {:?}", msg_type(&hello));
+            return Err(dropped(msg, false));
         }
 
         // 2. Authenticate
-        let auth_payload = json!({ "type": "auth", "access_token": token }).to_string();
-        if let Err(outcome) =
-            write_text_bounded(&mut ws, &auth_payload, self.timing.write_timeout, shutdown, false).await
-        {
-            return outcome;
-        }
-        let auth_resp =
-            match read_json_with_timeout(&mut ws, self.timing.connect_timeout, self.timing.write_timeout, shutdown).await {
-                Ok(v) => v,
-                Err(outcome) => return outcome,
-            };
-        if auth_resp.get("type").and_then(|v| v.as_str()) != Some("auth_ok") {
+        let auth_payload = json!({ "type": "auth", "access_token": token });
+        self.send_json(&mut ws, &auth_payload, shutdown).await?;
+        let auth_resp = self.read_json(&mut ws, shutdown).await?;
+        if msg_type(&auth_resp) != Some("auth_ok") {
             let reason = auth_resp
                 .get("message")
                 .or_else(|| auth_resp.get("type"))
-                .and_then(|v| v.as_str())
+                .and_then(Value::as_str)
                 .unwrap_or("auth_failed");
-            return SessionOutcome::AuthError(format!("HA auth failed: {reason}"));
+            return Err(SessionOutcome::AuthError(format!("HA auth failed: {reason}")));
         }
 
         // 3. Subscribe via render_template and wait for confirmed `result.success == true`
@@ -770,45 +673,19 @@ impl HaDimmer {
             "id": 1,
             "type": "render_template",
             "template": self.template,
-        })
-        .to_string();
-        if let Err(outcome) =
-            write_text_bounded(&mut ws, &sub_payload, self.timing.write_timeout, shutdown, false).await
-        {
-            return outcome;
-        }
+        });
+        self.send_json(&mut ws, &sub_payload, shutdown).await?;
 
         // Wait for the subscription result message (processing any early event that arrives first)
         loop {
-            let msg = match read_json_with_timeout(
-                &mut ws,
-                self.timing.connect_timeout,
-                self.timing.write_timeout,
-                shutdown,
-            )
-            .await
-            {
-                Ok(v) => v,
-                Err(outcome) => return outcome,
-            };
-            match msg.get("type").and_then(|v| v.as_str()) {
-                Some("result") if msg.get("id").and_then(|v| v.as_u64()) == Some(1) => {
-                    if msg.get("success").and_then(|v| v.as_bool()) == Some(true) {
-                        break;
-                    }
-                    let err_val = msg.get("error").cloned().unwrap_or(Value::Null);
-                    return SessionOutcome::Disconnected {
-                        msg: format!("HA template subscription failed: {err_val}"),
-                        was_subscribed: false,
-                    };
+            let msg = self.read_json(&mut ws, shutdown).await?;
+            if msg_type(&msg) == Some("result") && msg.get("id").and_then(Value::as_u64) == Some(1) {
+                if msg.get("success").and_then(Value::as_bool) == Some(true) {
+                    break;
                 }
-                Some("event") => {
-                    if let Some(result) = msg.get("event").and_then(|e| e.get("result")) {
-                        self.set_mode(result);
-                    }
-                }
-                _ => {}
+                return Err(subscription_failed(&msg, false));
             }
+            self.apply_event(&msg);
         }
 
         self.mark_subscribed();
@@ -820,115 +697,99 @@ impl HaDimmer {
         }));
 
         // 4. Event + keepalive loop (`ws.next_event()` is strictly cancel-safe)
+        let write_timeout = self.timing.write_timeout;
         let mut next_ping = Instant::now() + self.timing.ping_interval;
         let mut pong_deadline: Option<Instant> = None;
 
         loop {
-            let timer_target = match pong_deadline {
-                Some(dl) => dl.min(next_ping),
-                None => next_ping,
-            };
+            let timer_target = pong_deadline.map_or(next_ping, |dl| dl.min(next_ping));
 
             tokio::select! {
                 res = shutdown.changed() => {
                     if res.is_err() || *shutdown.borrow() {
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(500).min(self.timing.write_timeout),
-                            ws.send_close(),
-                        ).await;
-                        return SessionOutcome::CleanShutdown;
+                        close_bounded(&mut ws, write_timeout).await;
+                        return Err(SessionOutcome::CleanShutdown);
                     }
                 }
                 _ = tokio::time::sleep_until(timer_target) => {
                     let now = Instant::now();
-                    if let Some(dl) = pong_deadline {
-                        if now >= dl {
-                            return SessionOutcome::Disconnected {
-                                msg: "keepalive pong timed out".to_string(),
-                                was_subscribed: true,
-                            };
-                        }
+                    if pong_deadline.is_some_and(|dl| now >= dl) {
+                        return Err(dropped("keepalive pong timed out", true));
                     }
                     if now >= next_ping {
-                        if let Err(outcome) = write_frame_bounded(
-                            &mut ws,
-                            0x9,
-                            b"ping",
-                            self.timing.write_timeout,
-                            shutdown,
-                            true,
-                        )
-                        .await
-                        {
-                            return outcome;
-                        }
+                        write_frame_bounded(&mut ws, 0x9, b"ping", write_timeout, shutdown, true).await?;
                         pong_deadline = Some(Instant::now() + self.timing.pong_timeout);
                         next_ping = Instant::now() + self.timing.ping_interval;
                     }
                 }
                 ev = ws.next_event() => {
-                    match ev {
-                        Ok(WsEvent::Text(text)) => {
-                            let msg: Value = match serde_json::from_str(&text) {
-                                Ok(v) => v,
-                                Err(err) => {
-                                    return SessionOutcome::Disconnected {
-                                        msg: format!("invalid HA JSON: {err}"),
-                                        was_subscribed: true,
-                                    };
-                                }
-                            };
-                            match msg.get("type").and_then(|v| v.as_str()) {
-                                Some("result") => {
-                                    if msg.get("success").and_then(|v| v.as_bool()) == Some(false) {
-                                        let err_val = msg.get("error").cloned().unwrap_or(Value::Null);
-                                        return SessionOutcome::Disconnected {
-                                            msg: format!("HA template subscription failed: {err_val}"),
-                                            was_subscribed: true,
-                                        };
-                                    }
-                                }
-                                Some("event") => {
-                                    if let Some(result) = msg.get("event").and_then(|e| e.get("result")) {
-                                        self.set_mode(result);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        Ok(WsEvent::Ping(payload)) => {
-                            if let Err(outcome) = write_frame_bounded(
-                                &mut ws,
-                                0xA,
-                                &payload,
-                                self.timing.write_timeout,
-                                shutdown,
-                                true,
-                            )
-                            .await
+                    match ev.map_err(|e| dropped(e, true))? {
+                        WsEvent::Text(text) => {
+                            let msg: Value = serde_json::from_str(&text)
+                                .map_err(|e| dropped(format!("invalid HA JSON: {e}"), true))?;
+                            if msg_type(&msg) == Some("result")
+                                && msg.get("success").and_then(Value::as_bool) == Some(false)
                             {
-                                return outcome;
+                                return Err(subscription_failed(&msg, true));
                             }
+                            self.apply_event(&msg);
                         }
-                        Ok(WsEvent::Pong) => {
-                            pong_deadline = None;
+                        WsEvent::Ping(payload) => {
+                            write_frame_bounded(&mut ws, 0xA, &payload, write_timeout, shutdown, true).await?;
                         }
-                        Ok(WsEvent::Closed) => {
-                            let _ = tokio::time::timeout(
-                                Duration::from_millis(500).min(self.timing.write_timeout),
-                                ws.send_close(),
-                            )
-                            .await;
-                            return SessionOutcome::Disconnected {
-                                msg: "peer closed websocket".to_string(),
-                                was_subscribed: true,
-                            };
+                        WsEvent::Pong => pong_deadline = None,
+                        WsEvent::Closed => {
+                            close_bounded(&mut ws, write_timeout).await;
+                            return Err(dropped("peer closed websocket", true));
                         }
-                        Err(err) => {
-                            return SessionOutcome::Disconnected {
-                                msg: err,
-                                was_subscribed: true,
-                            };
+                    }
+                }
+            }
+        }
+    }
+
+    async fn send_json(
+        &self,
+        ws: &mut WsClient,
+        payload: &Value,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<(), SessionOutcome> {
+        let text = payload.to_string();
+        let timeout = self.timing.write_timeout;
+        write_frame_bounded(ws, 0x1, text.as_bytes(), timeout, shutdown, false).await
+    }
+
+    /// The next text message of the handshake, answering pings, within `connect_timeout`.
+    async fn read_json(
+        &self,
+        ws: &mut WsClient,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Value, SessionOutcome> {
+        let write_timeout = self.timing.write_timeout;
+        let deadline = Instant::now() + self.timing.connect_timeout;
+        loop {
+            tokio::select! {
+                res = shutdown.changed() => {
+                    if res.is_err() || *shutdown.borrow() {
+                        close_bounded(ws, write_timeout).await;
+                        return Err(SessionOutcome::CleanShutdown);
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Err(dropped("handshake message timed out", false));
+                }
+                ev = ws.next_event() => {
+                    match ev.map_err(|e| dropped(e, false))? {
+                        WsEvent::Text(text) => {
+                            return serde_json::from_str(&text)
+                                .map_err(|e| dropped(format!("invalid HA JSON: {e}"), false));
+                        }
+                        WsEvent::Ping(payload) => {
+                            write_frame_bounded(ws, 0xA, &payload, write_timeout, shutdown, false).await?;
+                        }
+                        WsEvent::Pong => continue,
+                        WsEvent::Closed => {
+                            return Err(dropped("peer closed websocket during handshake", false));
                         }
                     }
                 }
@@ -941,6 +802,30 @@ enum SessionOutcome {
     CleanShutdown,
     AuthError(String),
     Disconnected { msg: String, was_subscribed: bool },
+}
+
+fn dropped(msg: impl Into<String>, was_subscribed: bool) -> SessionOutcome {
+    SessionOutcome::Disconnected {
+        msg: msg.into(),
+        was_subscribed,
+    }
+}
+
+fn subscription_failed(msg: &Value, was_subscribed: bool) -> SessionOutcome {
+    let error = msg.get("error").unwrap_or(&Value::Null);
+    dropped(
+        format!("HA template subscription failed: {error}"),
+        was_subscribed,
+    )
+}
+
+fn msg_type(msg: &Value) -> Option<&str> {
+    msg.get("type").and_then(Value::as_str)
+}
+
+async fn close_bounded(ws: &mut WsClient, write_timeout: Duration) {
+    let limit = Duration::from_millis(500).min(write_timeout);
+    let _ = tokio::time::timeout(limit, ws.write_frame(0x8, &[])).await;
 }
 
 async fn wait_or_shutdown(dur: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
@@ -969,78 +854,8 @@ async fn write_frame_bounded(
             Ok(())
         }
         res = tokio::time::timeout(timeout, ws.write_frame(opcode, payload)) => {
-            match res {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(err)) => Err(SessionOutcome::Disconnected { msg: err, was_subscribed }),
-                Err(_) => Err(SessionOutcome::Disconnected {
-                    msg: "ws write timed out".to_string(),
-                    was_subscribed,
-                }),
-            }
-        }
-    }
-}
-
-async fn write_text_bounded(
-    ws: &mut WsClient,
-    text: &str,
-    timeout: Duration,
-    shutdown: &mut watch::Receiver<bool>,
-    was_subscribed: bool,
-) -> Result<(), SessionOutcome> {
-    write_frame_bounded(ws, 0x1, text.as_bytes(), timeout, shutdown, was_subscribed).await
-}
-
-async fn read_json_with_timeout(
-    ws: &mut WsClient,
-    timeout: Duration,
-    write_timeout: Duration,
-    shutdown: &mut watch::Receiver<bool>,
-) -> Result<Value, SessionOutcome> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        tokio::select! {
-            res = shutdown.changed() => {
-                if res.is_err() || *shutdown.borrow() {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(500).min(write_timeout),
-                        ws.send_close(),
-                    ).await;
-                    return Err(SessionOutcome::CleanShutdown);
-                }
-            }
-            _ = tokio::time::sleep_until(deadline) => {
-                return Err(SessionOutcome::Disconnected {
-                    msg: "handshake message timed out".to_string(),
-                    was_subscribed: false,
-                });
-            }
-            ev = ws.next_event() => {
-                match ev {
-                    Ok(WsEvent::Text(text)) => {
-                        return serde_json::from_str(&text).map_err(|err| SessionOutcome::Disconnected {
-                            msg: format!("invalid HA JSON: {err}"),
-                            was_subscribed: false,
-                        });
-                    }
-                    Ok(WsEvent::Ping(payload)) => {
-                        write_frame_bounded(ws, 0xA, &payload, write_timeout, shutdown, false).await?;
-                    }
-                    Ok(WsEvent::Pong) => continue,
-                    Ok(WsEvent::Closed) => {
-                        return Err(SessionOutcome::Disconnected {
-                            msg: "peer closed websocket during handshake".to_string(),
-                            was_subscribed: false,
-                        });
-                    }
-                    Err(err) => {
-                        return Err(SessionOutcome::Disconnected {
-                            msg: err,
-                            was_subscribed: false,
-                        });
-                    }
-                }
-            }
+            res.map_err(|_| dropped("ws write timed out", was_subscribed))?
+                .map_err(|e| dropped(e, was_subscribed))
         }
     }
 }
@@ -1105,10 +920,8 @@ struct WsClient {
     stream: WsStream,
     /// Unparsed bytes already read from the transport (preserved across `select!` cancellations).
     read_buf: Vec<u8>,
-    /// Active fragmented data message opcode (`0x1` text or `0x2` binary).
-    frag_opcode: Option<u8>,
-    /// Accumulated payload bytes for an in-progress fragmented message.
-    frag_buf: Vec<u8>,
+    /// Opcode (`0x1` text or `0x2` binary) and payload so far of a fragmented message.
+    fragment: Option<(u8, Vec<u8>)>,
 }
 
 impl WsClient {
@@ -1190,46 +1003,29 @@ impl WsClient {
             return Err(format!("ws upgrade rejected: {status_line:?}"));
         }
 
-        let mut upgrade_ok = false;
-        let mut conn_ok = false;
-        let mut accept_ok = false;
-        for line in lines {
-            if let Some((name, val)) = line.split_once(':') {
-                let k = name.trim().to_ascii_lowercase();
-                let v = val.trim();
-                match k.as_str() {
-                    "upgrade" if v.eq_ignore_ascii_case("websocket") => {
-                        upgrade_ok = true;
-                    }
-                    "connection"
-                        if v.split(',')
-                            .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade")) =>
-                    {
-                        conn_ok = true;
-                    }
-                    "sec-websocket-accept" if v == expected_accept => {
-                        accept_ok = true;
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let header = |name: &'static str| {
+            lines
+                .clone()
+                .filter_map(|line| line.split_once(':'))
+                .filter(move |(k, _)| k.trim().eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.trim())
+        };
+        let upgrade_ok = header("upgrade").any(|v| v.eq_ignore_ascii_case("websocket"));
+        let conn_ok = header("connection").any(|v| {
+            v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        });
+        let accept_ok = header("sec-websocket-accept").any(|v| v == expected_accept);
         if !upgrade_ok || !conn_ok || !accept_ok {
             return Err("invalid ws upgrade response headers".to_string());
         }
 
-        let leftover_start = header_end + 4;
-        let read_buf = if leftover_start < buf.len() {
-            buf[leftover_start..].to_vec()
-        } else {
-            Vec::new()
-        };
+        let read_buf = buf.split_off(header_end + 4);
 
         Ok(Self {
             stream,
             read_buf,
-            frag_opcode: None,
-            frag_buf: Vec::new(),
+            fragment: None,
         })
     }
 
@@ -1261,50 +1057,35 @@ impl WsClient {
             .map_err(|e| format!("ws flush failed: {e}"))
     }
 
-    async fn send_close(&mut self) -> Result<(), String> {
-        self.write_frame(0x8, &[]).await
-    }
-
     /// Synchronously decode one complete frame from `self.read_buf`, leaving `self.read_buf`
     /// completely untouched if fewer bytes than a full frame are currently buffered.
     fn try_decode_one_frame(&mut self) -> Result<Option<(bool, u8, Vec<u8>)>, String> {
-        if self.read_buf.len() < 2 {
+        let Some(&[b0, b1]) = self.read_buf.first_chunk::<2>() else {
             return Ok(None);
-        }
-        let b0 = self.read_buf[0];
-        let b1 = self.read_buf[1];
+        };
         let fin = (b0 & 0x80) != 0;
-        let rsv = b0 & 0x70;
-        if rsv != 0 {
+        if b0 & 0x70 != 0 {
             return Err("ws non-zero reserved bits".to_string());
         }
         let opcode = b0 & 0x0f;
         let masked = (b1 & 0x80) != 0;
         let len_code = b1 & 0x7f;
 
-        let mut offset = 2usize;
-        let payload_len: usize = if len_code < 126 {
-            len_code as usize
-        } else if len_code == 126 {
-            if self.read_buf.len() < offset + 2 {
-                return Ok(None);
-            }
-            let v = u16::from_be_bytes([self.read_buf[offset], self.read_buf[offset + 1]]) as usize;
-            offset += 2;
-            v
-        } else {
-            if self.read_buf.len() < offset + 8 {
-                return Ok(None);
-            }
-            let mut ext = [0u8; 8];
-            ext.copy_from_slice(&self.read_buf[offset..offset + 8]);
-            offset += 8;
-            let v = u64::from_be_bytes(ext);
-            if v > MAX_FRAME_BYTES as u64 {
-                return Err("ws frame exceeds max size".to_string());
-            }
-            v as usize
+        let ext_len = match len_code {
+            126 => 2,
+            127 => 8,
+            _ => 0,
         };
+        let mut offset = 2 + ext_len;
+        let Some(ext) = self.read_buf.get(2..offset) else {
+            return Ok(None);
+        };
+        let declared = if ext_len == 0 {
+            u64::from(len_code)
+        } else {
+            ext.iter().fold(0, |n, &b| (n << 8) | u64::from(b))
+        };
+        let payload_len = usize::try_from(declared).unwrap_or(usize::MAX);
 
         if opcode >= 0x8 && (!fin || payload_len > 125) {
             return Err("invalid ws control frame".to_string());
@@ -1319,20 +1100,14 @@ impl WsClient {
             return Ok(None);
         }
 
-        let mask = if masked {
-            let mut m = [0u8; 4];
-            m.copy_from_slice(&self.read_buf[offset..offset + 4]);
+        let mut mask = [0u8; 4];
+        if masked {
+            mask.copy_from_slice(&self.read_buf[offset..offset + 4]);
             offset += 4;
-            Some(m)
-        } else {
-            None
-        };
-
+        }
         let mut payload = self.read_buf[offset..offset + payload_len].to_vec();
-        if let Some(m) = mask {
-            for (i, b) in payload.iter_mut().enumerate() {
-                *b ^= m[i & 3];
-            }
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i & 3];
         }
         self.read_buf.drain(..total_len);
         Ok(Some((fin, opcode, payload)))
@@ -1349,36 +1124,27 @@ impl WsClient {
                     0x9 => return Ok(WsEvent::Ping(payload)),
                     0xA => return Ok(WsEvent::Pong),
                     0x1 | 0x2 => {
-                        if self.frag_opcode.is_some() {
+                        if self.fragment.is_some() {
                             return Err("unexpected new data frame mid-fragment".to_string());
                         }
-                        if fin {
-                            if opcode == 0x1 {
-                                let s = String::from_utf8(payload)
-                                    .map_err(|_| "invalid utf-8 in ws text frame".to_string())?;
-                                return Ok(WsEvent::Text(s));
-                            }
-                            // Ignore unexpected binary frames.
-                        } else {
-                            self.frag_opcode = Some(opcode);
-                            self.frag_buf = payload;
+                        if !fin {
+                            self.fragment = Some((opcode, payload));
+                        } else if opcode == 0x1 {
+                            return text_event(payload);
                         }
+                        // Ignore unexpected binary frames.
                     }
                     0x0 => {
-                        let Some(orig_op) = self.frag_opcode else {
+                        let Some((_, so_far)) = self.fragment.as_mut() else {
                             return Err("unexpected ws continuation frame".to_string());
                         };
-                        if self.frag_buf.len() + payload.len() > MAX_FRAME_BYTES {
+                        if so_far.len() + payload.len() > MAX_FRAME_BYTES {
                             return Err("ws fragmented message exceeds max size".to_string());
                         }
-                        self.frag_buf.extend_from_slice(&payload);
+                        so_far.extend_from_slice(&payload);
                         if fin {
-                            self.frag_opcode = None;
-                            let completed = std::mem::take(&mut self.frag_buf);
-                            if orig_op == 0x1 {
-                                let s = String::from_utf8(completed)
-                                    .map_err(|_| "invalid utf-8 in ws text frame".to_string())?;
-                                return Ok(WsEvent::Text(s));
+                            if let Some((0x1, completed)) = self.fragment.take() {
+                                return text_event(completed);
                             }
                         }
                     }
@@ -1400,6 +1166,12 @@ impl WsClient {
             self.read_buf.extend_from_slice(&tmp[..n]);
         }
     }
+}
+
+fn text_event(payload: Vec<u8>) -> Result<WsEvent, String> {
+    String::from_utf8(payload)
+        .map(WsEvent::Text)
+        .map_err(|_| "invalid utf-8 in ws text frame".to_string())
 }
 
 fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {

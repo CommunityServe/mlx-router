@@ -5,6 +5,9 @@ use std::borrow::Cow;
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 
+use super::is_truthy;
+use crate::util::{text_is_memory_refusal, MEMORY_REFUSAL_REASONS};
+
 /// Default maximum character count retained by `prompt_tail`.
 pub const PROMPT_TAIL_CHARS: usize = 500;
 /// Header stamped on forwarded requests so backend `recent_requests` correlates with router rows.
@@ -16,63 +19,39 @@ pub const USAGE_BODY_MAX: usize = 4 * 1024 * 1024;
 /// Maximum recursion depth walked by `prompt_tail`.
 pub const TAIL_DEPTH: usize = 16;
 
-const MEMORY_REFUSAL_REASONS: [&str; 3] = ["memory_refused", "no_memory", "import_no_room"];
-
-fn text_is_memory_refusal(text: &str) -> bool {
-    text.contains("does not fit in GPU memory")
-        || (text.contains("requires ~") && text.contains("GPU memory but only"))
-}
-
 fn obj_is_memory_refusal(obj: &Value) -> bool {
     let Some(map) = obj.as_object() else {
         return false;
     };
-    let err = map.get("error");
-    if let Some(Value::String(s)) = err {
-        return text_is_memory_refusal(s);
-    }
-    let target = match err {
+    let target = match map.get("error") {
+        Some(Value::String(s)) => return text_is_memory_refusal(s),
         Some(Value::Object(err_map)) => err_map,
         _ if !map.contains_key("choices") => map,
         _ => return false,
     };
-    let reason_val = if target.contains_key("reason") {
-        target.get("reason")
-    } else {
-        map.get("reason")
-    };
-    if let Some(rv) = reason_val {
-        if !rv.is_null() {
-            return rv
-                .as_str()
-                .is_some_and(|r| MEMORY_REFUSAL_REASONS.contains(&r));
-        }
+    let reason = target.get("reason").or_else(|| map.get("reason"));
+    match reason.filter(|r| !r.is_null()) {
+        Some(r) => r
+            .as_str()
+            .is_some_and(|r| MEMORY_REFUSAL_REASONS.contains(&r)),
+        None => target
+            .get("message")
+            .and_then(Value::as_str)
+            .is_some_and(text_is_memory_refusal),
     }
-    target
-        .get("message")
-        .and_then(|v| v.as_str())
-        .is_some_and(text_is_memory_refusal)
+}
+
+/// The JSON `data:` payloads of an SSE tail, newest first.
+fn sse_json_rev(text: &str) -> impl Iterator<Item = Value> + '_ {
+    text.lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str(line.strip_prefix("data:")?.trim()).ok())
 }
 
 /// Return `true` when a backend response body or SSE tail indicates a GPU memory refusal.
 pub fn is_memory_refusal(data: &[u8], is_stream: bool) -> bool {
-    if data.is_empty() {
-        return false;
-    }
     if is_stream {
-        let text = String::from_utf8_lossy(data);
-        for line in text.lines().rev() {
-            let Some(rest) = line.strip_prefix("data:") else {
-                continue;
-            };
-            let payload = rest.trim();
-            if let Ok(obj) = serde_json::from_str::<Value>(payload) {
-                if obj_is_memory_refusal(&obj) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return sse_json_rev(&String::from_utf8_lossy(data)).any(|obj| obj_is_memory_refusal(&obj));
     }
     if let Ok(obj) = serde_json::from_slice::<Value>(data) {
         return obj_is_memory_refusal(&obj);
@@ -81,41 +60,23 @@ pub fn is_memory_refusal(data: &[u8], is_stream: bool) -> bool {
     text.contains("\"reason\":\"memory_refused\"") || text_is_memory_refusal(&text)
 }
 
+fn usage_object(doc: &Value) -> Option<Value> {
+    doc.get("usage").filter(|u| u.is_object()).cloned()
+}
+
 fn extract_stream_usage(data: &[u8]) -> Option<Value> {
-    let text = String::from_utf8_lossy(data);
-    for line in text.lines().rev() {
-        let Some(rest) = line.strip_prefix("data:") else {
-            continue;
-        };
-        let payload = rest.trim();
-        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(payload) else {
-            continue;
-        };
-        if let Some(usage @ Value::Object(_)) = map.get("usage") {
-            return Some(usage.clone());
-        }
-    }
-    None
+    sse_json_rev(&String::from_utf8_lossy(data)).find_map(|doc| usage_object(&doc))
 }
 
 /// Extract the `usage` JSON object from a buffered response body or SSE tail.
 pub fn extract_usage(data: &[u8], is_stream: Option<bool>) -> Option<Value> {
-    if data.is_empty() {
-        return None;
-    }
     if is_stream == Some(true) {
         return extract_stream_usage(data);
     }
     match serde_json::from_slice::<Value>(data) {
-        Ok(Value::Object(map)) => map.get("usage").filter(|v| v.is_object()).cloned(),
-        Ok(_) => None,
-        Err(_) => {
-            if is_stream.is_none() {
-                extract_stream_usage(data)
-            } else {
-                None
-            }
-        }
+        Ok(doc) => usage_object(&doc),
+        Err(_) if is_stream.is_none() => extract_stream_usage(data),
+        Err(_) => None,
     }
 }
 
@@ -141,16 +102,8 @@ impl UsageTail {
             return;
         };
         if self.is_stream {
-            if chunk.len() >= USAGE_TAIL {
-                buf.clear();
-                buf.extend_from_slice(&chunk[chunk.len() - USAGE_TAIL..]);
-            } else {
-                buf.extend_from_slice(chunk);
-                if buf.len() > USAGE_TAIL {
-                    let drop_len = buf.len() - USAGE_TAIL;
-                    buf.drain(..drop_len);
-                }
-            }
+            buf.extend_from_slice(&chunk[chunk.len().saturating_sub(USAGE_TAIL)..]);
+            buf.drain(..buf.len().saturating_sub(USAGE_TAIL));
         } else if buf.len().saturating_add(chunk.len()) > USAGE_BODY_MAX {
             self.data = None;
         } else {
@@ -165,16 +118,13 @@ impl UsageTail {
 
     /// Extract the `usage` object from the collected response tail, if present.
     pub fn usage(&self) -> Option<Value> {
-        let buf = self.data.as_deref()?;
-        extract_usage(buf, Some(self.is_stream))
+        extract_usage(self.data()?, Some(self.is_stream))
     }
 
     /// Return `true` if the collected response tail indicates a GPU memory refusal.
     pub fn refused(&self) -> bool {
-        let Some(buf) = self.data.as_deref() else {
-            return false;
-        };
-        is_memory_refusal(buf, self.is_stream)
+        self.data()
+            .is_some_and(|buf| is_memory_refusal(buf, self.is_stream))
     }
 }
 
@@ -182,15 +132,10 @@ impl UsageTail {
 pub fn text_of(content: Option<&Value>) -> String {
     match content {
         Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(parts)) => {
-            let mut out = String::new();
-            for p in parts {
-                if let Some(t) = p.as_object().and_then(|m| m.get("text")).and_then(|v| v.as_str()) {
-                    out.push_str(t);
-                }
-            }
-            out
-        }
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| p.get("text")?.as_str())
+            .collect(),
         _ => String::new(),
     }
 }
@@ -198,21 +143,16 @@ pub fn text_of(content: Option<&Value>) -> String {
 /// Compute the deterministic SHA-256 sticky conversation key for a parsed request.
 pub fn conversation_key_of(req: &Map<String, Value>, msgs: Option<&[Value]>) -> Option<String> {
     let seed = if let Some(list) = msgs {
-        let mut system = String::new();
-        let mut first_user = String::new();
-        let mut found_user = false;
-        for m in list {
-            let Some(mo) = m.as_object() else {
-                continue;
-            };
-            let role = mo.get("role").and_then(|r| r.as_str());
-            if role == Some("system") {
-                system.push_str(&text_of(mo.get("content")));
-            } else if !found_user && role == Some("user") {
-                first_user = text_of(mo.get("content"));
-                found_user = true;
-            }
-        }
+        let system: String = list
+            .iter()
+            .filter(|m| m["role"] == "system")
+            .map(|m| text_of(m.get("content")))
+            .collect();
+        let first_user = list
+            .iter()
+            .find(|m| m["role"] == "user")
+            .map(|m| text_of(m.get("content")))
+            .unwrap_or_default();
         format!("{system}\0{first_user}")
     } else {
         match req.get("prompt") {
@@ -247,22 +187,13 @@ pub fn parse_request(body: &[u8]) -> (Option<String>, Option<Vec<Value>>, Option
 
 /// Slice up to the last `max_chars` Unicode scalar values of `text` in `O(max_chars)` time.
 fn tail_chars(text: &str, max_chars: usize) -> (&str, usize) {
-    if max_chars == 0 || text.is_empty() {
-        return ("", 0);
+    let mut start = text.len();
+    let mut count = 0;
+    for (idx, _) in text.char_indices().rev().take(max_chars) {
+        start = idx;
+        count += 1;
     }
-    let bytes = text.as_bytes();
-    let mut count = 0usize;
-    let mut idx = bytes.len();
-    while idx > 0 {
-        idx -= 1;
-        if (bytes[idx] & 0xC0) != 0x80 {
-            count += 1;
-            if count == max_chars {
-                return (&text[idx..], count);
-            }
-        }
-    }
-    (text, count)
+    (&text[start..], count)
 }
 
 /// Text gathered back to front, keeping only the last `size` characters.
@@ -300,23 +231,16 @@ impl TailText {
 
     /// Prepend up to `self.need` trailing characters from `text` in `O(need)` time.
     pub fn add(&mut self, text: &str) {
-        if self.need > 0 && !text.is_empty() {
-            let (slice, taken) = tail_chars(text, self.need);
-            if !slice.is_empty() {
-                self.pieces.push(slice.to_string());
-                self.need = self.need.saturating_sub(taken);
-            }
+        let (slice, taken) = tail_chars(text, self.need);
+        if taken > 0 {
+            self.pieces.push(slice.to_string());
+            self.need -= taken;
         }
     }
 
     /// Assemble the collected trailing text in forward order.
     pub fn text(&self) -> String {
-        let total_bytes: usize = self.pieces.iter().map(String::len).sum();
-        let mut out = String::with_capacity(total_bytes);
-        for piece in self.pieces.iter().rev() {
-            out.push_str(piece);
-        }
-        out
+        self.pieces.iter().rev().map(String::as_str).collect()
     }
 }
 
@@ -327,17 +251,6 @@ fn py_str(v: Option<&Value>) -> Cow<'_, str> {
         Some(Value::Bool(true)) => Cow::Borrowed("True"),
         Some(Value::Bool(false)) => Cow::Borrowed("False"),
         Some(other) => Cow::Owned(other.to_string()),
-    }
-}
-
-fn is_truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(m) => !m.is_empty(),
     }
 }
 
@@ -357,12 +270,9 @@ where
         if let Some(k) = key {
             if !tail.full() {
                 let (k_slice, _) = tail_chars(k, tail.need());
-                let dumped = serde_json::to_string(k_slice).unwrap_or_else(|_| "\"\"".to_string());
+                let dumped = Value::from(k_slice).to_string();
                 let (k_tail, _) = tail_chars(&dumped, tail.size());
-                let mut key_prefix = String::with_capacity(k_tail.len() + 2);
-                key_prefix.push_str(k_tail);
-                key_prefix.push_str(": ");
-                tail.add(&key_prefix);
+                tail.add(&format!("{k_tail}: "));
             }
         }
         if tail.full() {
@@ -387,7 +297,7 @@ fn tail_json(v: &Value, tail: &mut TailText, depth: usize) {
                 return;
             }
             let (slice, _) = tail_chars(s, tail.need());
-            let dumped = serde_json::to_string(slice).unwrap_or_else(|_| "\"\"".to_string());
+            let dumped = Value::from(slice).to_string();
             let inner = dumped
                 .strip_prefix('"')
                 .and_then(|x| x.strip_suffix('"'))
@@ -407,11 +317,7 @@ fn tail_json(v: &Value, tail: &mut TailText, depth: usize) {
         Value::Array(arr) => {
             tail_json_items(arr.iter().rev().map(|val| (None, val)), tail, depth, "]", "[");
         }
-        _ => {
-            if let Ok(s) = serde_json::to_string(v) {
-                tail.add(&s);
-            }
-        }
+        _ => tail.add(&v.to_string()),
     }
 }
 
@@ -423,20 +329,25 @@ fn tail_value(v: &Value, tail: &mut TailText, depth: usize) {
     }
 }
 
+/// `<tool_call NAME ARGS>`, written back to front.
+fn tail_tool_call(name: Option<&Value>, args: Option<&Value>, tail: &mut TailText, depth: usize) {
+    tail.add(">");
+    if let Some(args) = args {
+        tail_value(args, tail, depth);
+    }
+    tail.add(&format!("<tool_call {} ", py_str(name)));
+}
+
 fn tail_content_obj(map: &Map<String, Value>, tail: &mut TailText, depth: usize) {
     let kind = map.get("type").and_then(|v| v.as_str());
     match kind {
         Some("tool_use") | Some("function_call") => {
-            tail.add(">");
             let args = if kind == Some("tool_use") {
-                map.get("input")
+                "input"
             } else {
-                map.get("arguments")
+                "arguments"
             };
-            if let Some(a) = args {
-                tail_value(a, tail, depth + 1);
-            }
-            tail.add(&format!("<tool_call {} ", py_str(map.get("name"))));
+            tail_tool_call(map.get("name"), map.get(args), tail, depth + 1);
         }
         Some("function_call_output") => {
             if let Some(out) = map.get("output") {
@@ -481,16 +392,8 @@ fn tail_message(m: &Map<String, Value>, tail: &mut TailText) {
             if tail.full() {
                 return;
             }
-            if let Some(fn_obj) = c
-                .as_object()
-                .and_then(|co| co.get("function"))
-                .and_then(|f| f.as_object())
-            {
-                tail.add(">");
-                if let Some(args) = fn_obj.get("arguments") {
-                    tail_value(args, tail, 1);
-                }
-                tail.add(&format!("<tool_call {} ", py_str(fn_obj.get("name"))));
+            if let Some(call) = c.get("function").and_then(Value::as_object) {
+                tail_tool_call(call.get("name"), call.get("arguments"), tail, 1);
             }
         }
     }
@@ -516,34 +419,24 @@ enum PromptItem<'a> {
 /// Return the last `limit` characters of a request's prompt, walked back to front in `O(limit)` time.
 pub fn prompt_tail(req: &Value, limit: usize) -> Option<String> {
     let map = req.as_object()?;
-    if limit == 0 {
-        return None;
-    }
     let mut tail = TailText::new(limit);
     let mut items: Vec<PromptItem<'_>> = Vec::new();
     for field in ["system", "instructions"] {
-        if let Some(v) = map.get(field).filter(|v| is_truthy(v)) {
-            items.push(PromptItem::Content("system", v));
-        }
+        let system = map.get(field).filter(|v| is_truthy(v));
+        items.extend(system.map(|v| PromptItem::Content("system", v)));
     }
     for field in ["messages", "input"] {
-        if let Some(v) = map.get(field) {
-            if let Some(arr) = v.as_array() {
-                for m in arr {
-                    if let Some(mo) = m.as_object() {
-                        items.push(PromptItem::Message(mo));
-                    } else {
-                        items.push(PromptItem::Content("text", m));
-                    }
-                }
-            } else if is_truthy(v) {
-                items.push(PromptItem::Content("user", v));
-            }
+        match map.get(field) {
+            Some(Value::Array(arr)) => items.extend(arr.iter().map(|m| {
+                m.as_object()
+                    .map_or(PromptItem::Content("text", m), PromptItem::Message)
+            })),
+            Some(v) if is_truthy(v) => items.push(PromptItem::Content("user", v)),
+            _ => {}
         }
     }
-    if let Some(v) = map.get("prompt").filter(|v| is_truthy(v)) {
-        items.push(PromptItem::Content("text", v));
-    }
+    let prompt = map.get("prompt").filter(|v| is_truthy(v));
+    items.extend(prompt.map(|v| PromptItem::Content("text", v)));
     for (i, item) in items.iter().rev().enumerate() {
         if i > 0 {
             tail.add("\n");
@@ -562,11 +455,7 @@ pub fn prompt_tail(req: &Value, limit: usize) -> Option<String> {
         }
     }
     let out = tail.text();
-    if out.is_empty() {
-        None
-    } else {
-        Some(out)
-    }
+    (!out.is_empty()).then_some(out)
 }
 
 #[cfg(test)]
