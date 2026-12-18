@@ -7,15 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use crate::util::join_all;
-use http::header::{AUTHORIZATION, CONNECTION, HOST};
-use http_body_util::{BodyExt, Empty, Limited};
-use hyper_util::rt::TokioIo;
+use http::Method;
 use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
+use super::is_truthy;
 use crate::types::{unix_now_s, BackendSpec, DirectReport};
+use crate::util::{http_raw_on_io, join_all, lock_unpoisoned as lock, HttpRawReq};
 
 /// Default per-backend HTTP timeout for `/metrics.json` direct-row polls.
 pub const DIRECT_TIMEOUT_S: f64 = 1.0;
@@ -25,17 +24,6 @@ pub const DIRECT_DEADLINE_S: f64 = 2.0;
 pub type FetchFuture = Pin<Box<dyn Future<Output = (u16, Bytes)> + Send>>;
 pub type FetchFn = Arc<dyn Fn(BackendSpec, Option<String>, Duration) -> FetchFuture + Send + Sync>;
 
-fn is_truthy(v: &Value) -> bool {
-    match v {
-        Value::Null => false,
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0),
-        Value::String(s) => !s.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(m) => !m.is_empty(),
-    }
-}
-
 async fn http_fetch_over_io<IO>(
     stream: IO,
     host_header: &str,
@@ -44,28 +32,25 @@ async fn http_fetch_over_io<IO>(
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.ok()?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let mut builder = hyper::Request::builder()
-        .method("GET")
-        .uri("/metrics.json")
-        .header(HOST, host_header)
-        .header(CONNECTION, "close");
-    if let Some(key) = api_key.as_deref().filter(|k| !k.is_empty()) {
-        builder = builder.header(AUTHORIZATION, format!("Bearer {key}"));
-    }
-    let req = builder.body(Empty::<Bytes>::new()).ok()?;
-    let resp = sender.send_request(req).await.ok()?;
-    let status = resp.status().as_u16();
-    let body = Limited::new(resp.into_body(), 16 * 1024 * 1024)
-        .collect()
-        .await
-        .ok()?
-        .to_bytes();
-    Some((status, body))
+    let auth = api_key
+        .filter(|k| !k.is_empty())
+        .map(|key| format!("Bearer {key}"));
+    let headers: Vec<_> = auth.iter().map(|v| ("authorization", v.as_str())).collect();
+    let request = HttpRawReq {
+        method: Method::GET,
+        path: "/metrics.json",
+        host_hdr: host_header,
+        headers: &headers,
+        body: Bytes::new(),
+        max_body_bytes: 16 * 1024 * 1024,
+        // `http_raw_on_io` leaves the deadline to its caller.
+        timeout: Duration::MAX,
+        connect_timeout: None,
+        nodelay: false,
+        tls: None,
+    };
+    let response = http_raw_on_io(stream, &request).await.ok()?;
+    Some((response.status, response.body))
 }
 
 async fn http_fetch_metrics(
@@ -88,43 +73,41 @@ async fn http_fetch_metrics(
     }
 }
 
-fn build_direct_report(backend: &BackendSpec, status: u16, data: &[u8]) -> DirectReport {
-    let mut report = DirectReport {
+fn unavailable(backend: &BackendSpec, note: impl Into<String>) -> DirectReport {
+    DirectReport {
         at: backend.addr(),
         available: false,
-        note: String::new(),
+        note: note.into(),
         rows: Vec::new(),
         via_router: 0,
         total: 0,
-    };
-    if status != 200 {
-        report.note = if status == 502 {
-            "server unreachable".to_string()
-        } else {
-            format!("/metrics.json answered {status}")
-        };
-        return report;
+    }
+}
+
+fn build_direct_report(backend: &BackendSpec, status: u16, data: &[u8]) -> DirectReport {
+    match status {
+        200 => {}
+        502 => return unavailable(backend, "server unreachable"),
+        _ => return unavailable(backend, format!("/metrics.json answered {status}")),
     }
     let ring = serde_json::from_slice::<Value>(data)
         .ok()
-        .and_then(|v| v.as_object().and_then(|m| m.get("recent_requests")).cloned());
-    let Some(Value::Array(items)) = ring else {
-        report.note = "server has no recent_requests (needs the request-ring build)".to_string();
-        return report;
+        .and_then(|mut v| v.get_mut("recent_requests").map(Value::take));
+    let Some(Value::Array(mut rows)) = ring else {
+        let note = "server has no recent_requests (needs the request-ring build)";
+        return unavailable(backend, note);
     };
-    let rows: Vec<Value> = items.into_iter().filter(|r| r.is_object()).collect();
+    rows.retain(Value::is_object);
     let total = rows.len();
-    let mut direct: Vec<Value> = rows
-        .into_iter()
-        .filter(|r| !r.get("router_id").is_some_and(is_truthy))
-        .collect();
-    let via_router = total - direct.len();
-    direct.reverse();
-    report.available = true;
-    report.rows = direct;
-    report.via_router = via_router;
-    report.total = total;
-    report
+    rows.retain(|r| !r.get("router_id").is_some_and(is_truthy));
+    rows.reverse();
+    DirectReport {
+        available: true,
+        via_router: total - rows.len(),
+        rows,
+        total,
+        ..unavailable(backend, "")
+    }
 }
 
 /// Fetch a backend's `/metrics.json` and split `recent_requests` by absent `router_id` (newest first).
@@ -138,6 +121,7 @@ pub async fn direct_rows(
     build_direct_report(backend, status, &data)
 }
 
+#[derive(Default)]
 struct DirectCacheState {
     cache: Option<(f64, BTreeMap<String, DirectReport>)>,
     fetches: HashMap<String, watch::Receiver<Option<DirectReport>>>,
@@ -186,9 +170,8 @@ impl DirectCache {
         timeout: Duration,
         deadline: Duration,
     ) -> Self {
-        let default_fetcher: FetchFn = Arc::new(|backend, key, t| {
-            Box::pin(async move { http_fetch_metrics(backend, key, t).await })
-        });
+        let default_fetcher: FetchFn =
+            Arc::new(|backend, key, t| Box::pin(http_fetch_metrics(backend, key, t)));
         Self::with_hooks(
             backends,
             api_key,
@@ -218,10 +201,7 @@ impl DirectCache {
             deadline,
             fetcher,
             clock,
-            state: Mutex::new(DirectCacheState {
-                cache: None,
-                fetches: HashMap::new(),
-            }),
+            state: Mutex::default(),
         }
     }
 
@@ -229,7 +209,7 @@ impl DirectCache {
     /// holding any mutex across `.await`.
     pub async fn snapshot(&self) -> BTreeMap<String, DirectReport> {
         let pending: Vec<(BackendSpec, watch::Receiver<Option<DirectReport>>)> = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = lock(&self.state);
             let now = (self.clock)();
             if let Some((expires_at, ref cached)) = st.cache {
                 if now < expires_at {
@@ -243,22 +223,19 @@ impl DirectCache {
                     .get(&backend.name)
                     .filter(|rx| rx.borrow().is_none() && rx.has_changed().is_ok())
                     .cloned();
-                let rx = if let Some(existing) = reuse {
-                    existing
-                } else {
+                let rx = reuse.unwrap_or_else(|| {
                     let (tx, rx) = watch::channel(None);
                     st.fetches.insert(backend.name.clone(), rx.clone());
-                    let b_clone = backend.clone();
-                    let key_clone = self.api_key.clone();
+                    let spec = backend.clone();
+                    let key = self.api_key.clone();
                     let timeout = self.timeout;
                     let fetcher = Arc::clone(&self.fetcher);
                     tokio::spawn(async move {
-                        let (status, body) = fetcher(b_clone.clone(), key_clone, timeout).await;
-                        let report = build_direct_report(&b_clone, status, &body);
-                        let _ = tx.send(Some(report));
+                        let (status, body) = fetcher(spec.clone(), key, timeout).await;
+                        let _ = tx.send(Some(build_direct_report(&spec, status, &body)));
                     });
                     rx
-                };
+                });
                 list.push((backend.clone(), rx));
             }
             list
@@ -267,40 +244,24 @@ impl DirectCache {
         let deadline_at = crate::util::safe_tokio_deadline(self.deadline);
         let deadline_s = self.deadline.as_secs_f64();
         let waiters = pending.into_iter().map(|(backend, mut rx)| async move {
-            let res = tokio::time::timeout_at(deadline_at, rx.wait_for(|v| v.is_some())).await;
+            let res = tokio::time::timeout_at(deadline_at, rx.wait_for(Option::is_some)).await;
             let report = match res {
-                Ok(Ok(guard)) => guard.clone().unwrap_or_else(|| DirectReport {
-                    at: backend.addr(),
-                    available: false,
-                    note: "server unreachable".to_string(),
-                    rows: Vec::new(),
-                    via_router: 0,
-                    total: 0,
-                }),
-                Ok(Err(_)) => DirectReport {
-                    at: backend.addr(),
-                    available: false,
-                    note: "server unreachable".to_string(),
-                    rows: Vec::new(),
-                    via_router: 0,
-                    total: 0,
-                },
-                Err(_) => DirectReport {
-                    at: backend.addr(),
-                    available: false,
-                    note: format!("/metrics.json did not answer within {deadline_s} s"),
-                    rows: Vec::new(),
-                    via_router: 0,
-                    total: 0,
-                },
+                Ok(sent) => sent
+                    .ok()
+                    .and_then(|report| report.clone())
+                    .unwrap_or_else(|| unavailable(&backend, "server unreachable")),
+                Err(_) => {
+                    let note = format!("/metrics.json did not answer within {deadline_s} s");
+                    unavailable(&backend, note)
+                }
             };
             (backend.name, report)
         });
 
-        let results = join_all(waiters).await;
-        let value: BTreeMap<String, DirectReport> = results.into_iter().collect();
+        let value: BTreeMap<String, DirectReport> =
+            join_all(waiters).await.into_iter().collect();
 
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = lock(&self.state);
         let expires_at = (self.clock)() + self.ttl_s;
         st.cache = Some((expires_at, value.clone()));
         value
@@ -312,8 +273,10 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::time::Instant;
 
+    use http::header::AUTHORIZATION;
     use http::Response;
     use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
     use serde_json::json;
     use tokio::sync::Notify;
 
