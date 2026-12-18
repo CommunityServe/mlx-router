@@ -2653,6 +2653,139 @@ async fn manual_tp2_drains_busy_tp1_pair_and_forms_immediately_on_idle() {
 }
 
 #[tokio::test]
+async fn form_drain_times_out_when_plain_members_idle_while_subgroup_stays_formed() {
+    let rig = Rig::new();
+    // Form P12 while S3 is busy so layout is P12 + plain TP1 (S3, S4).
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P12", 1));
+
+    // P12 has a long-running generation; pin TP4 -> T4 starts form_drain on plain S3/S4.
+    rig.host.inflight.lock().unwrap().insert("S1".to_string(), 1);
+    rig.ctl.set_manual_mode("tp4").expect("pin tp4");
+    rig.tick().await;
+    assert!(!rig.ctl.admits("S3") && !rig.ctl.admits("S4"));
+
+    // S3 finishes while S1 stays busy inside P12. Advance past down_drain_s: form_drain must time out
+    // instead of keeping S3/S4 permanently blackholed.
+    rig.host.inflight.lock().unwrap().remove("S3");
+    rig.tick().await;
+    rig.advance(rig.ctl.config.down_drain_s + 1.0);
+    rig.tick().await;
+    assert!(
+        rig.ctl.admits("S3") && rig.ctl.admits("S4"),
+        "S3/S4 must reopen after form_drain timeout even while P12 remains formed"
+    );
+    assert_eq!(rig.stat("/reserved"), json!([]));
+}
+
+#[tokio::test]
+async fn manual_step_up_holds_released_subgroup_atomically_and_allows_preimport_transfer() {
+    let rig = Rig::new();
+    // Layout: P12 formed + plain TP1 (S3 busy, S4 idle).
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P12", 1));
+
+    // Pin TP4 -> T4 starts form_drain on S3/S4 while P12 stays formed (wider T4 blocked by busy S3).
+    rig.ctl.set_manual_mode("tp4").expect("pin tp4");
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P12", 1));
+    assert!(!rig.ctl.admits("S3") && !rig.ctl.admits("S4"));
+    // Verify transfer_open: closed while still draining, open once settled for preimport.
+    assert!(
+        !rig.ctl.transfer_open("S3"),
+        "transfer must stay closed while S3 is still actively draining"
+    );
+    let saved_since = {
+        let mut inner = rig.ctl.inner.lock().unwrap();
+        let r = inner.reserved.get_mut("S3").expect("S3 reserved");
+        r.draining_since.take()
+    };
+    assert!(
+        rig.ctl.transfer_open("S3"),
+        "preimport transfer must be open for settled for_form reservation"
+    );
+    {
+        let mut inner = rig.ctl.inner.lock().unwrap();
+        inner.reserved.get_mut("S3").unwrap().draining_since = saved_since;
+    }
+
+    // Gate T4 form right after S3 finishes: P12 releases with keep_held and T4 takes all 4
+    // reservations atomically without opening S1/S2 admission.
+    rig.host.inflight.lock().unwrap().clear();
+    let gate = rig.fake.gate("S1", "form");
+    let tick = rig.spawn_tick();
+    gate.reached().await;
+    assert!(rig.formed().is_empty(), "P12 released ahead of T4 form");
+    assert_eq!(
+        rig.stat("/reserved"),
+        json!(NAMES),
+        "all 4 boxes stay reserved across P12 -> T4 step-up handoff"
+    );
+
+    gate.open();
+    within(tick).await.unwrap();
+    assert_eq!(rig.formed(), only("T4", 2));
+}
+
+#[tokio::test]
+async fn form_drain_cancel_keeps_demand_step_down_and_timeout_does_not_block_forced_release() {
+    let rig = Rig::new();
+    // 1. P12 formed, S3 busy -> manual TP2 puts P34 in form_drain.
+    rig.host.active.store(2, Ordering::Relaxed);
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.ctl.set_manual_mode("tp2").expect("pin tp2");
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P12", 1));
+    assert!(!rig.ctl.admits("S3") && !rig.ctl.admits("S4"));
+
+    // Switch back to auto with 5 concurrent generations (target 4xTP1) while P12 is busy:
+    // cancelling P34's for_form drain must NOT wipe P12's freshly latched demand_step_down.
+    rig.host.active.store(5, Ordering::Relaxed);
+    rig.host.inflight.lock().unwrap().insert("S1".to_string(), 1);
+    rig.ctl.set_manual_mode("auto").expect("switch auto");
+    rig.tick().await;
+    assert!(
+        rig.ctl.inner.lock().unwrap().demand_step_down.is_some(),
+        "cancelling P34 for_form drain must not wipe demand_step_down"
+    );
+
+    // 2. Start fresh on P34 form_drain timeout: verify release_retry_at is untouched so a forced
+    // release after P34 subsequently forms is NOT blocked for calm_s.
+    rig.host.inflight.lock().unwrap().clear();
+    rig.host.active.store(1, Ordering::Relaxed);
+    rig.tick().await; // finishes P12 drain -> 4xTP1
+    rig.ctl.set_manual_mode("tp2").expect("pin tp2");
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.tick().await; // P12 forms, P34 starts form_drain
+    rig.advance(rig.ctl.config.down_drain_s + 1.0);
+    rig.tick().await; // P34 form_drain times out (writes form_drain_retry_at, not release_retry_at)
+    assert!(
+        !rig.ctl.inner.lock().unwrap().release_retry_at.contains_key("P34"),
+        "form_drain timeout must not pollute release_retry_at"
+    );
+    // S3 finishes -> P34 forms immediately (poll_or_start_form_drain returns NotNeeded when idle).
+    rig.host.inflight.lock().unwrap().clear();
+    rig.tick().await;
+    assert_eq!(rig.formed(), pairs(2, 3));
+    // Now S3 becomes busy and a forced borrow arrives within calm_s -> P34 must start down_drain immediately.
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.host.parked.lock().unwrap().insert("S3".to_string());
+    rig.tick().await;
+    assert!(
+        !rig.ctl.admits("S3"),
+        "forced release of P34 must not be blocked by earlier form_drain timeout"
+    );
+}
+
+#[tokio::test]
 async fn live_rdma_topology_gates_incomplete_tp4_and_updates_device_matrix() {
     use crate::cluster::rdma_topology::RdmaTopologyStore;
     use crate::types::RdmaPortTopology;

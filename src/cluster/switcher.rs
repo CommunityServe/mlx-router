@@ -233,6 +233,7 @@ pub struct SwitchInner {
     pub desired_due_at: Option<f64>,
     pub group_backoff: HashMap<String, f64>,
     pub release_retry_at: HashMap<String, f64>,
+    pub form_drain_retry_at: HashMap<String, f64>,
     pub member_waiters: usize,
     /// Sticky home of each request waiting to run as TP1 (`None`: no home yet).
     pub prompt_homes: Vec<Option<String>>,
@@ -316,6 +317,7 @@ impl SwitchInner {
             desired_due_at: None,
             group_backoff: HashMap::new(),
             release_retry_at: HashMap::new(),
+            form_drain_retry_at: HashMap::new(),
             member_waiters: 0,
             prompt_homes: Vec::new(),
             resolved: HashSet::new(),

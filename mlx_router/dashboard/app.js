@@ -2274,18 +2274,18 @@
       const latchJobs = Array.isArray(dnLatch && dnLatch.jobs)
         ? dnLatch.jobs.filter((j) => j && j.state !== "complete")
         : [];
-      const activeLatchJob = latchJobs.find((j) => j.state === "running") || latchJobs[0] || null;
+      const runningGpuLatchJob = latchJobs.find((j) => j.state === "running" && j.gpu !== false) || null;
+      const runningLatchJob = latchJobs.find((j) => j.state === "running") || null;
+      const activeLatchJob = runningGpuLatchJob || runningLatchJob || latchJobs[0] || null;
       const isBorrowed = Boolean((lay && lay.borrowed) || g.borrowed || g.state === "borrowed");
       const latchJobRunning = Boolean(activeLatchJob && activeLatchJob.state === "running");
-      const latchJobQueued = Boolean(activeLatchJob && activeLatchJob.state === "queued");
       const latchJobGpu = activeLatchJob && typeof activeLatchJob.gpu === "boolean" ? activeLatchJob.gpu : null;
-      const isExclusiveLease = isBorrowed
+      const isLeased = isBorrowed
         || Boolean(dnLatch && (dnLatch.isolated || dnLatch.gpu_reserved))
-        || (latchJobRunning && latchJobGpu !== false);
-      const isCpuLatch = !isExclusiveLease && latchJobRunning && latchJobGpu === false;
-      const isQueuedLatch = !isExclusiveLease && !isCpuLatch && latchJobQueued;
-      const isLeased = isExclusiveLease;
-      const hasAnyLatch = isExclusiveLease || isCpuLatch || isQueuedLatch;
+        || Boolean(runningGpuLatchJob);
+      const isCpuLatch = !isLeased && latchJobRunning && latchJobGpu === false;
+      const isQueuedLatch = !isLeased && !isCpuLatch && Boolean(activeLatchJob);
+      const hasAnyLatch = isLeased || isCpuLatch || isQueuedLatch;
       const leaseWho = (lay && (lay.owner || lay.lessee))
         || (activeLatchJob && (activeLatchJob.owner || activeLatchJob.name))
         || (lay && lay.hold)
@@ -2303,7 +2303,7 @@
         ? (leaseMax != null ? (fmtLeaseDur(leaseElapsed) + " / " + fmtLeaseDur(leaseMax)) : fmtLeaseDur(leaseElapsed))
         : "";
       const leaseTipParts = [];
-      if (isExclusiveLease) {
+      if (isLeased) {
         if (leaseWho) leaseTipParts.push((latchJobGpu === true || (dnLatch && dnLatch.gpu_reserved)) ? ("GPU Latch: " + leaseWho) : ("Leased by: " + leaseWho));
       } else if (isCpuLatch) {
         leaseTipParts.push("CPU-only Latch job: " + (leaseWho || "latch") + " (cluster inference unaffected)");
@@ -2376,7 +2376,7 @@
 
       rawMetrics.set(name, {
         g, b, l, s, w5, boxName, dn, dnLatch,
-        isDown, isHardDown, isLeased, isLeasedOffline, isExclusiveLease, isCpuLatch, isQueuedLatch, hasAnyLatch, latchJobGpu,
+        isDown, isHardDown, isLeased, isLeasedOffline, isCpuLatch, isQueuedLatch, hasAnyLatch, latchJobGpu,
         leaseWho, leaseDurText, leaseTooltip, lay,
         samplerDown, liveSampler,
         dec, pre, preLast, preLastAge, running, waiting, prefilling, isBurst, isActive, mood,
@@ -2397,7 +2397,7 @@
 
       const {
         g, b, s, boxName, dnLatch, isDown, isHardDown, isLeased, isLeasedOffline,
-        isExclusiveLease, isCpuLatch, isQueuedLatch, hasAnyLatch, latchJobGpu,
+        isCpuLatch, isQueuedLatch, hasAnyLatch, latchJobGpu,
         leaseWho, leaseDurText, leaseTooltip, lay,
         gpuPct, cpuPct, memGb, hostMemGb, dispMemGb, hostMemPct, memTotal, memPct, nodeChip, nodeCpuCores, nodeGpuCores, temp, watts,
         scOwner, scLoaded, scInflight, scIdleS, hasSidecar,
@@ -2552,7 +2552,7 @@
       } else if (isHardDown) {
         headBadges.push(el("span", { className: "badge st-err", textContent: "DOWN" }));
       } else {
-        if (isExclusiveLease) {
+        if (isLeased) {
           const prefix = (latchJobGpu === true || (dnLatch && dnLatch.gpu_reserved)) ? "LATCH GPU" : "LATCH";
           headBadges.push(el("span", {
             className: "badge st-lease",

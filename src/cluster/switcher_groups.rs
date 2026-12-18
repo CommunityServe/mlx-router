@@ -713,21 +713,9 @@ impl SwitchController {
             return true;
         }
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let preimport_hold = inner
-            .reserved
-            .get(backend_name)
-            .is_some_and(|r| r.for_form && r.draining_since.is_none());
-        if preimport_hold {
-            let Some(b) = self.spec(backend_name) else {
-                return false;
-            };
-            return inner.supported.get(backend_name).copied().flatten() == Some(true)
-                && inner.last_poll_ok.get(backend_name).copied().unwrap_or(false)
-                && self.formed_group_of(&inner, backend_name).is_none()
-                && !self.unresolved(&inner, backend_name)
-                && self.member_open(&inner, b);
-        }
-        self.member_ready(&inner, backend_name)
+        self.member_ready_allowing(&inner, backend_name, |r| {
+            r.for_form && r.draining_since.is_none()
+        })
     }
 
     /// Notify the controller that `backend_name` stopped making progress (`ProgressWatchdog`).
@@ -1056,7 +1044,6 @@ impl SwitchController {
         g: &SwitchGroup,
         target: &[String],
         borrows: &HashSet<String>,
-        manual: bool,
     ) -> bool {
         let Some(wider) = target
             .iter()
@@ -1066,35 +1053,40 @@ impl SwitchController {
             return true;
         };
         let facts = self.group_facts(wider, borrows);
-        let non_member_blocker = {
+        let (sibling_groups, plain_members) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            self.non_member_blocker_with(&inner, wider, &facts)
-        };
-        if non_member_blocker.is_some() {
-            return false;
-        }
-        // Every member of `wider` outside currently-formed subsets (e.g. plain-TP1 boxes) must be
-        // ready and idle before we dissolve `g`; otherwise `g` would drop to TP1 while `wider` is blocked.
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        for m in &wider.members {
-            if let Some((og, _)) = self.formed_group_of(&inner, m) {
-                if og.name != g.name && !manual && self.host.inflight_of(&og.members) > 0 {
-                    return false;
-                }
-                continue;
-            }
-            let own_form_drain = inner
-                .reserved
-                .get(m)
-                .is_some_and(|r| r.for_form && r.group == wider.name);
-            let ready = if own_form_drain {
-                self.member_ready_for_form_drain(&inner, m, &wider.name)
-            } else {
-                self.member_ready(&inner, m)
-            };
-            if !ready || self.host.inflight_of(std::slice::from_ref(m)) > 0 {
+            if self.non_member_blocker_with(&inner, wider, &facts).is_some() {
                 return false;
             }
+            let mut sibling_groups: Vec<Vec<String>> = Vec::new();
+            let mut seen_groups: HashSet<String> = HashSet::new();
+            let mut plain_members: Vec<String> = Vec::new();
+            for m in &wider.members {
+                if let Some((og, _)) = self.formed_group_of(&inner, m) {
+                    if og.name != g.name && seen_groups.insert(og.name.clone()) {
+                        sibling_groups.push(og.members.clone());
+                    }
+                    continue;
+                }
+                let ready = self.member_ready_allowing(&inner, m, |r| {
+                    r.for_form && r.group == wider.name
+                });
+                if !ready {
+                    return false;
+                }
+                plain_members.push(m.clone());
+            }
+            (sibling_groups, plain_members)
+        };
+        // Every other member of `wider` (plain-TP1 boxes or sibling formed groups) must be ready
+        // and idle before we dissolve `g`; otherwise `g` drops to TP1 while `wider` cannot form.
+        for members in &sibling_groups {
+            if self.host.inflight_of(members) > 0 {
+                return false;
+            }
+        }
+        if !plain_members.is_empty() && self.host.inflight_of(&plain_members) > 0 {
+            return false;
         }
         true
     }
@@ -1199,12 +1191,7 @@ impl SwitchController {
             let demand = (due
                 && counter_ok
                 && !target.contains(&g.name)
-                && self.wider_target_ready_for_step_up(
-                    g,
-                    &target,
-                    &borrows,
-                    manual_active,
-                ))
+                && self.wider_target_ready_for_step_up(g, &target, &borrows))
             .then_some(release_reason);
             if let Some(reason) = forced.or(demand) {
                 releases.push((g.clone(), *n, reason));
@@ -1235,10 +1222,9 @@ impl SwitchController {
         for (g, n, reason) in &releases {
             let expected_epoch = (*reason == "demand" || *reason == "manual").then_some(plan_epoch);
             let keep_held = due
-                && target.iter().any(|name| {
-                    self.group(name)
-                        .is_some_and(|tg| tg.overlaps(g) && tg.size() < g.size())
-                });
+                && target
+                    .iter()
+                    .any(|name| self.group(name).is_some_and(|tg| tg.overlaps(g)));
             let budget = self.hold_budget();
             let (outcome, maybe_held) = self
                 .release_group_for(g, *n, reason, &budget, expected_epoch, keep_held)
@@ -1269,9 +1255,13 @@ impl SwitchController {
             };
             // In manual mode, advance or initiate a formation drain if the target group is busy
             // (so clicking TP2/TP4 forms as soon as the current generation finishes).
+            let mut active_handoffs: Vec<(String, u64)> = handoff_holds
+                .iter()
+                .map(|h| (h.group.clone(), h.n))
+                .collect();
             let mut form_drain_hold: Option<HeldMembers<'_>> = None;
             if manual_active {
-                match self.poll_or_start_form_drain(g, &borrows, plan_epoch) {
+                match self.poll_or_start_form_drain(g, &borrows, plan_epoch, &active_handoffs) {
                     FormDrainState::Ready(held) => {
                         form_drain_hold = Some(held);
                     }
@@ -1279,10 +1269,6 @@ impl SwitchController {
                     FormDrainState::NotNeeded => {}
                 }
             }
-            let mut active_handoffs: Vec<(String, u64)> = handoff_holds
-                .iter()
-                .map(|h| (h.group.clone(), h.n))
-                .collect();
             if let Some(ref h) = form_drain_hold {
                 active_handoffs.push((h.group.clone(), h.n));
             }
@@ -1359,15 +1345,11 @@ impl SwitchController {
         r.draining_since.is_none() && handoffs.iter().any(|(grp, n)| r.group == *grp && r.n == *n)
     }
 
-    fn member_ready(&self, inner: &SwitchInner, backend_name: &str) -> bool {
-        self.member_ready_with_handoff(inner, backend_name, &[])
-    }
-
-    fn member_ready_with_handoff(
+    fn member_ready_allowing(
         &self,
         inner: &SwitchInner,
         backend_name: &str,
-        handoffs: &[(String, u64)],
+        allow_reserved: impl FnOnce(&Reservation) -> bool,
     ) -> bool {
         let Some(b) = self.spec(backend_name) else {
             return false;
@@ -1375,28 +1357,7 @@ impl SwitchController {
         let blocked = inner
             .reserved
             .get(backend_name)
-            .is_some_and(|r| !Self::is_handoff_owned(r, handoffs))
-            || self.formed_group_of(inner, backend_name).is_some()
-            || self.unresolved(inner, backend_name);
-        inner.supported.get(backend_name).copied().flatten() == Some(true)
-            && inner.last_poll_ok.get(backend_name).copied().unwrap_or(false)
-            && !blocked
-            && self.member_open(inner, b)
-    }
-
-    fn member_ready_for_form_drain(
-        &self,
-        inner: &SwitchInner,
-        backend_name: &str,
-        group: &str,
-    ) -> bool {
-        let Some(b) = self.spec(backend_name) else {
-            return false;
-        };
-        let blocked = inner
-            .reserved
-            .get(backend_name)
-            .is_some_and(|r| !(r.for_form && r.group == group))
+            .is_some_and(|r| !allow_reserved(r))
             || self.formed_group_of(inner, backend_name).is_some()
             || self.unresolved(inner, backend_name);
         inner.supported.get(backend_name).copied().flatten() == Some(true)
@@ -1442,10 +1403,6 @@ impl SwitchController {
         None
     }
 
-    fn blocker_with(&self, inner: &SwitchInner, g: &SwitchGroup, facts: &GroupFacts) -> Option<&'static str> {
-        self.blocker_with_handoff(inner, g, facts, &[])
-    }
-
     fn blocker_with_handoff(
         &self,
         inner: &SwitchInner,
@@ -1458,7 +1415,7 @@ impl SwitchController {
         }
         if g.members
             .iter()
-            .any(|m| !self.member_ready_with_handoff(inner, m, handoffs))
+            .any(|m| !self.member_ready_allowing(inner, m, |r| Self::is_handoff_owned(r, handoffs)))
         {
             return Some("state");
         }
@@ -1481,17 +1438,18 @@ impl SwitchController {
 
     fn insert_reservation(
         inner: &mut SwitchInner,
-        g: &SwitchGroup,
+        group: &str,
+        members: &[String],
         n: u64,
         draining_since: Option<f64>,
         for_form: bool,
     ) {
-        inner.new_tenure(&g.members);
-        for member in &g.members {
+        inner.new_tenure(members);
+        for member in members {
             inner.reserved.insert(
                 member.clone(),
                 Reservation {
-                    group: g.name.clone(),
+                    group: group.to_string(),
                     n,
                     draining_since,
                     for_form,
@@ -1522,7 +1480,7 @@ impl SwitchController {
             }) {
                 return Ok(None);
             }
-            Self::insert_reservation(&mut inner, g, n, None, false);
+            Self::insert_reservation(&mut inner, &g.name, &g.members, n, None, false);
         }
         let held = HeldMembers {
             ctl: self,
@@ -1532,24 +1490,13 @@ impl SwitchController {
         Ok((self.host.inflight_of(&g.members) == 0).then_some(held))
     }
 
-    fn log_form_drain(&self, group: &str, phase: &str, outcome: Option<&str>, reason: Option<&str>, ms: Option<u64>) {
-        self.host.log_event(json!({
-            "ts": unix_now_s(),
-            "event": "form_drain",
-            "phase": phase,
-            "group": group,
-            "outcome": outcome,
-            "reason": reason,
-            "ms": ms,
-        }));
-    }
-
     /// In manual mode, drain busy plain-TP1 members of `g` so `g` forms right after their current turn.
     fn poll_or_start_form_drain(
         &self,
         g: &SwitchGroup,
         borrows: &HashSet<String>,
         expected_epoch: u64,
+        handoff_keys: &[(String, u64)],
     ) -> FormDrainState<'_> {
         let now = (self.clock)();
         let facts = self.group_facts(g, borrows);
@@ -1567,7 +1514,6 @@ impl SwitchController {
             if self.non_member_blocker_with(&inner, g, &facts).is_some() {
                 (since, false, Vec::new())
             } else {
-                // Collect non-formed members of `g` that are ready (or already in this form drain).
                 let plain: Vec<String> = g
                     .members
                     .iter()
@@ -1575,9 +1521,14 @@ impl SwitchController {
                     .cloned()
                     .collect();
                 let all_plain_ready = !plain.is_empty()
-                    && plain
-                        .iter()
-                        .all(|m| self.member_ready_for_form_drain(&inner, m, &g.name));
+                    && plain.iter().all(|m| {
+                        self.member_ready_allowing(&inner, m, |r| {
+                            (r.for_form && r.group == g.name)
+                                || handoff_keys
+                                    .iter()
+                                    .any(|(hg, hn)| r.group == *hg && r.n == *hn)
+                        })
+                    });
                 (since, all_plain_ready, plain)
             }
         };
@@ -1587,16 +1538,24 @@ impl SwitchController {
                 self.end_drain(&g.name, "cleared", Some("manual"), 0.0);
                 return FormDrainState::NotNeeded;
             }
-            if self.host.inflight_of(&plain_members) == 0 {
-                // If any member of `g` is still in another formed group, keep draining until next tick releases it.
-                let all_members_plain = plain_members.len() == g.members.len();
-                if !all_members_plain {
-                    return FormDrainState::Draining;
-                }
+            if now - since >= self.config.down_drain_s {
+                self.end_drain(&g.name, "timeout", Some("manual"), self.config.calm_s);
+                return FormDrainState::Draining;
+            }
+            if self.host.inflight_of(&plain_members) == 0 && plain_members.len() == g.members.len()
+            {
                 {
                     let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     if inner.manual_epoch != expected_epoch {
                         return FormDrainState::NotNeeded;
+                    }
+                    let newly_plain: Vec<String> = plain_members
+                        .iter()
+                        .filter(|m| !inner.reserved.contains_key(*m))
+                        .cloned()
+                        .collect();
+                    if !newly_plain.is_empty() {
+                        Self::insert_reservation(&mut inner, &g.name, &newly_plain, 0, None, true);
                     }
                     for r in inner
                         .reserved
@@ -1606,21 +1565,43 @@ impl SwitchController {
                         r.draining_since = None;
                     }
                 }
-                self.log_form_drain(&g.name, "end", Some("idle"), Some("manual"), Some(round_ms(now - since)));
+                self.log_drain(
+                    "form_drain",
+                    &g.name,
+                    "end",
+                    Some("idle"),
+                    Some("manual"),
+                    Some(round_ms(now - since)),
+                );
                 return FormDrainState::Ready(HeldMembers {
                     ctl: self,
                     group: g.name.clone(),
                     n: 0,
                 });
             }
-            if now - since < self.config.down_drain_s {
-                return FormDrainState::Draining;
+            {
+                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if inner.manual_epoch == expected_epoch {
+                    let newly_plain: Vec<String> = plain_members
+                        .iter()
+                        .filter(|m| !inner.reserved.contains_key(*m))
+                        .cloned()
+                        .collect();
+                    if !newly_plain.is_empty() {
+                        Self::insert_reservation(
+                            &mut inner,
+                            &g.name,
+                            &newly_plain,
+                            0,
+                            Some(since),
+                            true,
+                        );
+                    }
+                }
             }
-            self.end_drain(&g.name, "timeout", Some("manual"), self.config.calm_s);
             return FormDrainState::Draining;
         }
 
-        // Not yet draining: only start a form drain if `plain_members` are ready AND busy.
         if !can_drain || self.host.inflight_of(&plain_members) == 0 {
             return FormDrainState::NotNeeded;
         }
@@ -1629,34 +1610,48 @@ impl SwitchController {
             if inner.manual_epoch != expected_epoch {
                 return FormDrainState::NotNeeded;
             }
-            let retry_at = inner.release_retry_at.get(&g.name).copied().unwrap_or(0.0);
-            if now < retry_at
-                || plain_members.iter().any(|m| inner.reserved.contains_key(m))
-            {
+            let retry_at = inner
+                .form_drain_retry_at
+                .get(&g.name)
+                .copied()
+                .unwrap_or(0.0);
+            let other_reserved = plain_members.iter().any(|m| {
+                inner.reserved.get(m).is_some_and(|r| {
+                    !handoff_keys
+                        .iter()
+                        .any(|(hg, hn)| r.group == *hg && r.n == *hn)
+                })
+            });
+            if now < retry_at || other_reserved {
                 return FormDrainState::NotNeeded;
             }
-            inner.new_tenure(&plain_members);
-            for member in &plain_members {
-                inner.reserved.insert(
-                    member.clone(),
-                    Reservation {
-                        group: g.name.clone(),
-                        n: 0,
-                        draining_since: Some(now),
-                        for_form: true,
-                    },
-                );
+            let to_reserve: Vec<String> = plain_members
+                .iter()
+                .filter(|m| !inner.reserved.contains_key(*m))
+                .cloned()
+                .collect();
+            if to_reserve.is_empty() {
+                return FormDrainState::NotNeeded;
             }
+            Self::insert_reservation(&mut inner, &g.name, &to_reserve, 0, Some(now), true);
         }
-        self.log_form_drain(&g.name, "start", None, Some("manual"), None);
+        self.log_drain("form_drain", &g.name, "start", None, Some("manual"), None);
         self.wake();
         FormDrainState::Draining
     }
 
-    fn log_drain(&self, group: &str, phase: &str, outcome: Option<&str>, reason: Option<&str>, ms: Option<u64>) {
+    fn log_drain(
+        &self,
+        event: &str,
+        group: &str,
+        phase: &str,
+        outcome: Option<&str>,
+        reason: Option<&str>,
+        ms: Option<u64>,
+    ) {
         self.host.log_event(json!({
             "ts": unix_now_s(),
-            "event": "down_drain",
+            "event": event,
             "phase": phase,
             "group": group,
             "outcome": outcome,
@@ -1698,7 +1693,7 @@ impl SwitchController {
                     r.draining_since = None;
                 }
             }
-            self.log_drain(&g.name, "end", Some("idle"), Some(reason), Some(round_ms(now - since)));
+            self.log_drain("down_drain", &g.name, "end", Some("idle"), Some(reason), Some(round_ms(now - since)));
             return Ok(HeldMembers {
                 ctl: self,
                 group: g.name.clone(),
@@ -1734,9 +1729,9 @@ impl SwitchController {
             if taken || now < retry_at {
                 return Err("busy");
             }
-            Self::insert_reservation(&mut inner, g, n, Some(now), false);
+            Self::insert_reservation(&mut inner, &g.name, &g.members, n, Some(now), false);
         }
-        self.log_drain(&g.name, "start", None, Some(reason), None);
+        self.log_drain("down_drain", &g.name, "start", None, Some(reason), None);
         self.wake();
         Err("draining")
     }
@@ -1750,15 +1745,23 @@ impl SwitchController {
                 .values()
                 .find(|r| r.group == group)
                 .and_then(|r| r.draining_since.map(|s| (s, r.for_form)));
-            if found.is_some() {
+            if let Some((_, ff)) = found {
                 inner.reserved.retain(|_, r| r.group != group);
-                inner.release_retry_at.insert(group.to_string(), now + retry_after);
-                if !inner
-                    .reserved
-                    .values()
-                    .any(|r| r.draining_since.is_some() && !r.for_form)
-                {
-                    inner.demand_step_down = None;
+                if ff {
+                    inner
+                        .form_drain_retry_at
+                        .insert(group.to_string(), now + retry_after);
+                } else {
+                    inner
+                        .release_retry_at
+                        .insert(group.to_string(), now + retry_after);
+                    if !inner
+                        .reserved
+                        .values()
+                        .any(|r| r.draining_since.is_some() && !r.for_form)
+                    {
+                        inner.demand_step_down = None;
+                    }
                 }
             }
             match found {
@@ -1767,11 +1770,8 @@ impl SwitchController {
             }
         };
         if let Some(since) = since {
-            if for_form {
-                self.log_form_drain(group, "end", Some(outcome), reason, Some(round_ms(now - since)));
-            } else {
-                self.log_drain(group, "end", Some(outcome), reason, Some(round_ms(now - since)));
-            }
+            let event = if for_form { "form_drain" } else { "down_drain" };
+            self.log_drain(event, group, "end", Some(outcome), reason, Some(round_ms(now - since)));
             self.wake();
         }
     }
@@ -1872,6 +1872,14 @@ impl SwitchController {
 
         let ok = missing.is_empty();
         let kept_hold = if ok && keep_held {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for r in inner
+                .reserved
+                .values_mut()
+                .filter(|r| r.group == g.name && r.n == n)
+            {
+                r.for_form = true;
+            }
             Some(held)
         } else {
             drop(held);
@@ -2072,7 +2080,7 @@ impl SwitchController {
         let mut up_blocker = None;
         for (g, facts) in self.groups.iter().zip(&facts) {
             let n = inner.formed.get(&g.name).copied();
-            let blocker = self.blocker_with(&inner, g, facts);
+            let blocker = self.blocker_with_handoff(&inner, g, facts, &[]);
             if n.is_some() {
                 formed.push(json!({"group": g.name, "members": g.members, "leader": g.leader(), "N": n}));
             } else if up_blocker.is_none() && inner.desired.contains(&g.name) {

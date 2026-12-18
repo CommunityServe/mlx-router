@@ -4011,7 +4011,8 @@ impl PeerFetchCoordinator {
             "outcome": res.outcome,
         });
         if !res.ok && !res.message.is_empty() {
-            entry["message"] = Value::String(res.message.clone());
+            let msg: String = res.message.chars().take(512).collect();
+            entry["message"] = Value::String(msg);
         }
         log_fn(entry);
     }

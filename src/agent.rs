@@ -830,9 +830,10 @@ pub fn parse_gpu_temp_text(text: &str) -> Option<f64> {
 pub fn parse_latch_view(text: &str) -> Option<Value> {
     let doc: Value = serde_json::from_str(text).ok()?;
     let obj = doc.as_object()?;
-    let mut task_meta: HashMap<String, (&Map<String, Value>, Option<&str>)> = HashMap::new();
+    type LatchTaskMeta<'a> = (Option<&'a Map<String, Value>>, Option<&'a str>);
+    let mut task_meta: HashMap<String, LatchTaskMeta<'_>> = HashMap::new();
     if let Some(tasks) = obj.get("tasks").and_then(Value::as_array) {
-        for t in tasks {
+        for t in tasks.iter().take(64) {
             let Some(to) = t.as_object() else {
                 continue;
             };
@@ -848,7 +849,7 @@ pub fn parse_latch_view(text: &str) -> Option<Value> {
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            if let Some(reqs) = reqs {
+            if reqs.is_some() || waiting.is_some() {
                 task_meta.insert(id.to_string(), (reqs, waiting));
             }
         }
@@ -907,7 +908,7 @@ pub fn parse_latch_view(text: &str) -> Option<Value> {
                 .get("jobID")
                 .and_then(Value::as_str)
                 .and_then(|id| task_meta.get(id).copied());
-            if let Some((reqs, _)) = task_info {
+            if let Some((Some(reqs), _)) = task_info {
                 if let Some(gpu) = reqs.get("gpu").and_then(Value::as_bool) {
                     item.insert("gpu".into(), json!(gpu));
                 }
@@ -2079,5 +2080,22 @@ hca_id:\trdma_en4
         assert_eq!(topo[1].remote_uuid, None);
         assert_eq!(topo[1].state.as_deref(), Some("down"));
         assert_eq!(topo[1].ipv4, None);
+    }
+
+    #[test]
+    fn parse_latch_view_preserves_waiting_for_without_requirements() {
+        let sample = r#"{
+            "jobs": [
+                {"jobID": "t1", "name": "cargo-build", "state": "queued"}
+            ],
+            "tasks": [
+                {"id": "t1", "waitingFor": "waiting for GPU thermal headroom"}
+            ]
+        }"#;
+        let parsed = parse_latch_view(sample).expect("parsed latch view");
+        assert_eq!(
+            parsed["jobs"][0]["blocked_by"].as_str(),
+            Some("waiting for GPU thermal headroom")
+        );
     }
 }
