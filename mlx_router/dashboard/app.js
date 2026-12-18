@@ -2274,14 +2274,23 @@
       const latchJobs = Array.isArray(dnLatch && dnLatch.jobs)
         ? dnLatch.jobs.filter((j) => j && j.state !== "complete")
         : [];
-      const activeLatchJob = latchJobs.find((j) => j.state === "running") || latchJobs[0] || null;
+      const runningGpuLatchJob = latchJobs.find((j) => j.state === "running" && j.gpu !== false) || null;
+      const runningLatchJob = latchJobs.find((j) => j.state === "running") || null;
+      const activeLatchJob = runningGpuLatchJob || runningLatchJob || latchJobs[0] || null;
       const isBorrowed = Boolean((lay && lay.borrowed) || g.borrowed || g.state === "borrowed");
-      const isLeased = isBorrowed || Boolean(activeLatchJob) || Boolean(dnLatch && dnLatch.isolated);
+      const latchJobRunning = Boolean(activeLatchJob && activeLatchJob.state === "running");
+      const latchJobGpu = activeLatchJob && typeof activeLatchJob.gpu === "boolean" ? activeLatchJob.gpu : null;
+      const isLeased = isBorrowed
+        || Boolean(dnLatch && (dnLatch.isolated || dnLatch.gpu_reserved))
+        || Boolean(runningGpuLatchJob);
+      const isCpuLatch = !isLeased && latchJobRunning && latchJobGpu === false;
+      const isQueuedLatch = !isLeased && !isCpuLatch && Boolean(activeLatchJob);
+      const hasAnyLatch = isLeased || isCpuLatch || isQueuedLatch;
       const leaseWho = (lay && (lay.owner || lay.lessee))
         || (activeLatchJob && (activeLatchJob.owner || activeLatchJob.name))
         || (lay && lay.hold)
         || (lay && lay.holder != null ? "pid " + lay.holder : null)
-        || (isLeased ? "latch" : null);
+        || (hasAnyLatch ? "latch" : null);
       let leaseElapsed = null;
       let leaseMax = null;
       if (lay && Number.isFinite(lay.start)) {
@@ -2294,13 +2303,31 @@
         ? (leaseMax != null ? (fmtLeaseDur(leaseElapsed) + " / " + fmtLeaseDur(leaseMax)) : fmtLeaseDur(leaseElapsed))
         : "";
       const leaseTipParts = [];
-      if (leaseWho) leaseTipParts.push("Leased by: " + leaseWho);
+      if (isLeased) {
+        if (leaseWho) leaseTipParts.push((latchJobGpu === true || (dnLatch && dnLatch.gpu_reserved)) ? ("GPU Latch: " + leaseWho) : ("Leased by: " + leaseWho));
+      } else if (isCpuLatch) {
+        leaseTipParts.push("CPU-only Latch job: " + (leaseWho || "latch") + " (cluster inference unaffected)");
+      } else if (isQueuedLatch) {
+        leaseTipParts.push((latchJobGpu === false ? "CPU-only" : "Latch") + " job queued: " + (leaseWho || "latch"));
+      }
       if (lay && lay.hold && lay.hold !== leaseWho) leaseTipParts.push("hold: " + lay.hold);
       if (lay && lay.phase) leaseTipParts.push("phase: " + lay.phase);
       if (lay && lay.holder != null) leaseTipParts.push("pid: " + lay.holder);
       if (leaseDurText) leaseTipParts.push("elapsed: " + leaseDurText);
-      if (activeLatchJob && activeLatchJob.name && activeLatchJob.name !== leaseWho) {
-        leaseTipParts.push("latch job: " + activeLatchJob.name + " (" + activeLatchJob.state + ")");
+      if (activeLatchJob) {
+        const resParts = [];
+        if (activeLatchJob.gpu === true) resParts.push("GPU");
+        else if (activeLatchJob.gpu === false) resParts.push("CPU-only");
+        if (Number.isFinite(activeLatchJob.cpu_cores)) resParts.push(activeLatchJob.cpu_cores + "c");
+        if (Number.isFinite(activeLatchJob.memory_mib) && activeLatchJob.memory_mib > 0) {
+          resParts.push(Math.round(activeLatchJob.memory_mib / 1024) + "G");
+        }
+        if (activeLatchJob.mode) resParts.push(activeLatchJob.mode);
+        if (resParts.length) leaseTipParts.push(resParts.join(" · "));
+        if (activeLatchJob.blocked_by) leaseTipParts.push("blocked: " + activeLatchJob.blocked_by);
+        if (activeLatchJob.name && activeLatchJob.name !== leaseWho) {
+          leaseTipParts.push("latch job: " + activeLatchJob.name + " (" + activeLatchJob.state + ")");
+        }
       }
       if (lay && lay.cmd) leaseTipParts.push("cmd: " + lay.cmd);
       const leaseTooltip = leaseTipParts.join(" · ");
@@ -2348,8 +2375,9 @@
       const stickyCount = g.sessions || sessions.length || 0;
 
       rawMetrics.set(name, {
-        g, b, l, s, w5, boxName, dn,
-        isDown, isHardDown, isLeased, isLeasedOffline, leaseWho, leaseDurText, leaseTooltip, lay,
+        g, b, l, s, w5, boxName, dn, dnLatch,
+        isDown, isHardDown, isLeased, isLeasedOffline, isCpuLatch, isQueuedLatch, hasAnyLatch, latchJobGpu,
+        leaseWho, leaseDurText, leaseTooltip, lay,
         samplerDown, liveSampler,
         dec, pre, preLast, preLastAge, running, waiting, prefilling, isBurst, isActive, mood,
         gpuPct, cpuPct, memGb, hostMemGb, dispMemGb, hostMemPct, memTotal, memPct, nodeChip, nodeCpuCores, nodeGpuCores, temp, watts, hitRate,
@@ -2368,7 +2396,8 @@
       const leadRm = isTpFollower ? rawMetrics.get(tpInfo.leaderName) : null;
 
       const {
-        g, b, s, boxName, isDown, isHardDown, isLeased, isLeasedOffline,
+        g, b, s, boxName, dnLatch, isDown, isHardDown, isLeased, isLeasedOffline,
+        isCpuLatch, isQueuedLatch, hasAnyLatch, latchJobGpu,
         leaseWho, leaseDurText, leaseTooltip, lay,
         gpuPct, cpuPct, memGb, hostMemGb, dispMemGb, hostMemPct, memTotal, memPct, nodeChip, nodeCpuCores, nodeGpuCores, temp, watts,
         scOwner, scLoaded, scInflight, scIdleS, hasSidecar,
@@ -2471,8 +2500,9 @@
           .map(([c, n]) => (n > 1 ? c + " ×" + n : c))
           .slice(0, 2)
           .join(", ");
-      } else if (isLeased && leaseWho) {
-        clientLabel = "latch: " + leaseWho + (leaseDurText ? " · " + leaseDurText : "");
+      } else if (hasAnyLatch && leaseWho) {
+        const prefix = isCpuLatch ? "cpu: " : isQueuedLatch ? "queued: " : "latch: ";
+        clientLabel = prefix + leaseWho + (leaseDurText ? " · " + leaseDurText : "");
       }
 
       const waitingCount = waiting != null ? waiting : 0;
@@ -2523,10 +2553,24 @@
         headBadges.push(el("span", { className: "badge st-err", textContent: "DOWN" }));
       } else {
         if (isLeased) {
+          const prefix = (latchJobGpu === true || (dnLatch && dnLatch.gpu_reserved)) ? "LATCH GPU" : "LATCH";
           headBadges.push(el("span", {
             className: "badge st-lease",
-            title: leaseTooltip || "Active Latch job on this node",
-            textContent: shortWho ? ("LATCH · " + shortWho) : "LATCH",
+            title: leaseTooltip || "Exclusive Latch lease on this node",
+            textContent: shortWho ? (prefix + " · " + shortWho) : prefix,
+          }));
+        } else if (isCpuLatch) {
+          headBadges.push(el("span", {
+            className: "badge st-latch-cpu",
+            title: leaseTooltip || "CPU-only Latch job on this node",
+            textContent: shortWho ? ("CPU · " + shortWho) : "LATCH CPU",
+          }));
+        } else if (isQueuedLatch) {
+          const prefix = latchJobGpu === false ? "CPU Q" : "LATCH Q";
+          headBadges.push(el("span", {
+            className: "badge st-latch-queued",
+            title: leaseTooltip || "Queued Latch job on this node",
+            textContent: shortWho ? (prefix + " · " + shortWho) : prefix,
           }));
         }
         if (hasSidecar) {
@@ -2677,8 +2721,8 @@
 
           el("div", { className: "node-chassis-foot" }, [
             el("span", {
-              className: "node-client" + (clientLabel ? "" : " is-empty") + (isLeased ? " is-leased" : isTpFollower ? " is-tp-link" : ""),
-              title: isLeased && leaseTooltip ? leaseTooltip : (clientLabel || ""),
+              className: "node-client" + (clientLabel ? "" : " is-empty") + (isLeased ? " is-leased" : isCpuLatch ? " is-latch-cpu" : isTpFollower ? " is-tp-link" : ""),
+              title: hasAnyLatch && leaseTooltip ? leaseTooltip : (clientLabel || ""),
               textContent: clientLabel || "—",
             }),
             el("div", { className: "node-slots-wrap" }, [

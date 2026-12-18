@@ -830,6 +830,30 @@ pub fn parse_gpu_temp_text(text: &str) -> Option<f64> {
 pub fn parse_latch_view(text: &str) -> Option<Value> {
     let doc: Value = serde_json::from_str(text).ok()?;
     let obj = doc.as_object()?;
+    type LatchTaskMeta<'a> = (Option<&'a Map<String, Value>>, Option<&'a str>);
+    let mut task_meta: HashMap<String, LatchTaskMeta<'_>> = HashMap::new();
+    if let Some(tasks) = obj.get("tasks").and_then(Value::as_array) {
+        for t in tasks.iter().take(64) {
+            let Some(to) = t.as_object() else {
+                continue;
+            };
+            let Some(id) = to.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let reqs = to
+                .get("task")
+                .and_then(|inner| inner.get("requirements"))
+                .and_then(Value::as_object);
+            let waiting = to
+                .get("waitingFor")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if reqs.is_some() || waiting.is_some() {
+                task_meta.insert(id.to_string(), (reqs, waiting));
+            }
+        }
+    }
     let mut jobs = Vec::new();
     if let Some(arr) = obj.get("jobs").and_then(Value::as_array) {
         for j in arr {
@@ -880,6 +904,49 @@ pub fn parse_latch_view(text: &str) -> Option<Value> {
             {
                 item.insert("elapsed_s".into(), json!(round1(elapsed)));
             }
+            let task_info = jo
+                .get("jobID")
+                .and_then(Value::as_str)
+                .and_then(|id| task_meta.get(id).copied());
+            if let Some((Some(reqs), _)) = task_info {
+                if let Some(gpu) = reqs.get("gpu").and_then(Value::as_bool) {
+                    item.insert("gpu".into(), json!(gpu));
+                }
+                if let Some(cores) = reqs
+                    .get("cpuCores")
+                    .and_then(Value::as_u64)
+                    .filter(|&c| c > 0)
+                {
+                    item.insert("cpu_cores".into(), json!(cores));
+                }
+                if let Some(mem) = reqs
+                    .get("memoryMiB")
+                    .and_then(Value::as_u64)
+                    .filter(|&m| m > 0)
+                {
+                    item.insert("memory_mib".into(), json!(mem));
+                }
+                if let Some(mode) = reqs
+                    .get("mode")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    item.insert("mode".into(), json!(mode.chars().take(32).collect::<String>()));
+                }
+            }
+            let blocked_by = jo
+                .get("blockedBy")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| task_info.and_then(|(_, w)| w));
+            if let Some(reason) = blocked_by {
+                item.insert(
+                    "blocked_by".into(),
+                    json!(reason.chars().take(120).collect::<String>()),
+                );
+            }
             jobs.push(Value::Object(item));
         }
     }
@@ -893,9 +960,15 @@ pub fn parse_latch_view(text: &str) -> Option<Value> {
         .get("isolatedTaskRunning")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let gpu_reserved = obj
+        .get("capacity")
+        .and_then(|c| c.get("gpuReserved"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     Some(json!({
         "process_latch": process_latch,
         "isolated": isolated,
+        "gpu_reserved": gpu_reserved,
         "jobs": jobs,
     }))
 }
@@ -1823,17 +1896,30 @@ Pages purgeable:                           500.
         let latch_json = r#"{
             "processLatch": "sprint-lease",
             "isolatedTaskRunning": true,
+            "capacity": {"gpuReserved": false},
             "jobs": [
-                {"name": "bench-run", "state": "running", "pid": 4242, "elapsedSeconds": 12.34, "complete": false},
+                {"jobID": "j1", "name": "bench-run", "state": "running", "pid": 4242, "elapsedSeconds": 12.34, "complete": false},
+                {"jobID": "j2", "name": "omp-build", "state": "queued", "blockedBy": "waiting for temp", "elapsedSeconds": 5.0, "complete": false},
                 {"name": "old", "state": "done", "complete": true}
+            ],
+            "tasks": [
+                {"id": "j1", "task": {"requirements": {"gpu": true, "cpuCores": 16, "memoryMiB": 32768, "mode": "isolated"}}},
+                {"id": "j2", "task": {"requirements": {"gpu": false, "cpuCores": 8, "memoryMiB": 12288, "mode": "batch"}}}
             ]
         }"#;
         let parsed = parse_latch_view(latch_json).unwrap();
         assert_eq!(parsed["process_latch"], json!("sprint-lease"));
         assert_eq!(parsed["isolated"], json!(true));
-        assert_eq!(parsed["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["gpu_reserved"], json!(false));
+        assert_eq!(parsed["jobs"].as_array().unwrap().len(), 2);
         assert_eq!(parsed["jobs"][0]["name"], json!("bench-run"));
         assert_eq!(parsed["jobs"][0]["elapsed_s"], json!(12.3));
+        assert_eq!(parsed["jobs"][0]["gpu"], json!(true));
+        assert_eq!(parsed["jobs"][0]["cpu_cores"], json!(16));
+        assert_eq!(parsed["jobs"][1]["name"], json!("omp-build"));
+        assert_eq!(parsed["jobs"][1]["gpu"], json!(false));
+        assert_eq!(parsed["jobs"][1]["mode"], json!("batch"));
+        assert_eq!(parsed["jobs"][1]["blocked_by"], json!("waiting for temp"));
     }
 
     #[test]
@@ -1994,5 +2080,22 @@ hca_id:\trdma_en4
         assert_eq!(topo[1].remote_uuid, None);
         assert_eq!(topo[1].state.as_deref(), Some("down"));
         assert_eq!(topo[1].ipv4, None);
+    }
+
+    #[test]
+    fn parse_latch_view_preserves_waiting_for_without_requirements() {
+        let sample = r#"{
+            "jobs": [
+                {"jobID": "t1", "name": "cargo-build", "state": "queued"}
+            ],
+            "tasks": [
+                {"id": "t1", "waitingFor": "waiting for GPU thermal headroom"}
+            ]
+        }"#;
+        let parsed = parse_latch_view(sample).expect("parsed latch view");
+        assert_eq!(
+            parsed["jobs"][0]["blocked_by"].as_str(),
+            Some("waiting for GPU thermal headroom")
+        );
     }
 }

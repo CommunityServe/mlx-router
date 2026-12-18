@@ -547,6 +547,11 @@ pub trait ClusterApi: Send + Sync {
         true
     }
 
+    /// True if `backend_name` is transiently reserved for an active transition or formation drain.
+    fn is_home_reserved(&self, _backend_name: &str) -> bool {
+        false
+    }
+
     /// Formed TP width served by `backend_name` (e.g. `2` for a formed TP2 leader, `4` for TP4, `1` for TP1).
     fn serving_width(&self, _backend_name: &str) -> u32 {
         1
