@@ -1352,11 +1352,38 @@ fn repo_from_path(raw: &str) -> Option<String> {
     best.map(str::to_string)
 }
 
+const MAX_REPO_SCAN_BYTES: usize = 262_144;
+
+const CWD_LABELS: &[&str] = &[
+    "working directory:",
+    "current directory:",
+    "cwd:",
+    "workspace:",
+    "workspace root:",
+    "active workspaces:",
+    "project root:",
+    "project directory:",
+    "<cwd>",
+];
+
+fn find_cwd_label_end(lower: &str) -> Option<usize> {
+    let mut best: Option<(usize, usize)> = None;
+    for &label in CWD_LABELS {
+        if let Some(pos) = lower.find(label) {
+            let end = pos + label.len();
+            if best.is_none_or(|(bp, _)| pos < bp) {
+                best = Some((pos, end));
+            }
+        }
+    }
+    best.map(|(_, end)| end)
+}
+
 fn scan_path_token(s: &str) -> Option<&str> {
     let start = s.find('/')?;
     let rest = &s[start..];
     let end = rest
-        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | ']' | '>' | ',' | ';' | '#'))
+        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | ']' | '>' | '<' | ',' | ';' | '#'))
         .unwrap_or(rest.len());
     if end > 1 {
         Some(&rest[..end])
@@ -1365,35 +1392,60 @@ fn scan_path_token(s: &str) -> Option<&str> {
     }
 }
 
-fn extract_repo_from_text(text: &str) -> Option<String> {
-    let slice = if text.len() > 16384 {
-        let mut end = 16384;
+fn slice_to_max_bytes(text: &str, max_bytes: usize) -> &str {
+    if text.len() > max_bytes {
+        let mut end = max_bytes;
         while end > 0 && !text.is_char_boundary(end) {
             end -= 1;
         }
         &text[..end]
     } else {
         text
-    };
+    }
+}
 
-    // 1) Explicit working directory / workspace lines
-    for line in slice.lines() {
+fn extract_explicit_repo_from_text(text: &str) -> Option<String> {
+    let slice = slice_to_max_bytes(text, MAX_REPO_SCAN_BYTES);
+    let mut lines = slice.lines().peekable();
+    while let Some(line) = lines.next() {
         let lower = line.to_ascii_lowercase();
-        let has_cwd_label = lower.contains("working directory:")
-            || lower.contains("cwd:")
-            || lower.contains("workspace:")
-            || lower.contains("active workspaces:")
-            || lower.contains("project root:");
-        if has_cwd_label {
-            if let Some(tok) = scan_path_token(line) {
-                if let Some(repo) = repo_from_path(tok) {
-                    return Some(repo);
+        let Some(label_end) = find_cwd_label_end(&lower) else {
+            continue;
+        };
+        if let Some(tok) = scan_path_token(&line[label_end..]) {
+            if let Some(repo) = repo_from_path(tok) {
+                return Some(repo);
+            }
+        }
+        // Handle multi-line headers such as:
+        // Active Workspaces:
+        // - /Users/samuelreed/git/oss/mlx-router
+        for _ in 0..3 {
+            let Some(&next) = lines.peek() else {
+                break;
+            };
+            let trimmed = next.trim();
+            if trimmed.is_empty() {
+                lines.next();
+                continue;
+            }
+            if trimmed.starts_with('-') || trimmed.starts_with('*') || trimmed.starts_with('/') {
+                let candidate = lines.next().unwrap_or("");
+                if let Some(tok) = scan_path_token(candidate) {
+                    if let Some(repo) = repo_from_path(tok) {
+                        return Some(repo);
+                    }
                 }
+            } else {
+                break;
             }
         }
     }
+    None
+}
 
-    // 2) Any explicit /git/<...> path in prompt text
+fn extract_git_path_repo_from_text(text: &str) -> Option<String> {
+    let slice = slice_to_max_bytes(text, MAX_REPO_SCAN_BYTES);
     let mut offset = 0;
     while let Some(pos) = slice[offset..].find("/git/") {
         let abs = offset + pos;
@@ -1408,6 +1460,56 @@ fn extract_repo_from_text(text: &str) -> Option<String> {
         offset = abs + 5;
     }
     None
+}
+
+#[cfg(test)]
+fn extract_repo_from_text(text: &str) -> Option<String> {
+    extract_explicit_repo_from_text(text).or_else(|| extract_git_path_repo_from_text(text))
+}
+
+fn find_repo_in_value(
+    val: &Value,
+    extractor: fn(&str) -> Option<String>,
+    budget: &mut usize,
+) -> Option<String> {
+    if *budget == 0 {
+        return None;
+    }
+    match val {
+        Value::String(s) => {
+            let slice = slice_to_max_bytes(s, *budget);
+            *budget = budget.saturating_sub(slice.len());
+            extractor(slice)
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                if *budget == 0 {
+                    break;
+                }
+                if let Some(obj) = item.as_object() {
+                    let btype = obj.get("type").and_then(Value::as_str).unwrap_or("");
+                    if matches!(btype, "tool_result" | "tool_use" | "image" | "image_url") {
+                        continue;
+                    }
+                    if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                        let slice = slice_to_max_bytes(t, *budget);
+                        *budget = budget.saturating_sub(slice.len());
+                        if let Some(repo) = extractor(slice) {
+                            return Some(repo);
+                        }
+                    }
+                } else if let Value::String(s) = item {
+                    let slice = slice_to_max_bytes(s, *budget);
+                    *budget = budget.saturating_sub(slice.len());
+                    if let Some(repo) = extractor(slice) {
+                        return Some(repo);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 fn strip_xml_metadata_blocks(raw: &str) -> String {
@@ -1536,16 +1638,16 @@ fn collect_content_text(val: &Value, buf: &mut String, max_bytes: usize) {
     }
 }
 
-fn extract_conv_context(obj: &Map<String, Value>) -> (Option<String>, Option<String>, Option<u32>) {
-    let msgs = obj
-        .get("messages")
-        .or_else(|| obj.get("input"))
-        .and_then(Value::as_array);
-    let turns = msgs.and_then(|a| if a.is_empty() { None } else { Some(a.len() as u32) });
-
-    let mut sys_text = String::new();
+fn find_repo_in_context(
+    obj: &Map<String, Value>,
+    msgs: Option<&Vec<Value>>,
+    extractor: fn(&str) -> Option<String>,
+) -> Option<String> {
+    let mut budget = MAX_REPO_SCAN_BYTES;
     if let Some(sys) = obj.get("system") {
-        collect_content_text(sys, &mut sys_text, 16384);
+        if let Some(repo) = find_repo_in_value(sys, extractor, &mut budget) {
+            return Some(repo);
+        }
     }
     if let Some(arr) = msgs {
         for m in arr {
@@ -1553,14 +1655,47 @@ fn extract_conv_context(obj: &Map<String, Value>) -> (Option<String>, Option<Str
                 continue;
             };
             let role = mobj.get("role").and_then(Value::as_str).unwrap_or("");
-            if matches!(role, "system" | "developer") && sys_text.len() < 16384 {
+            if matches!(role, "system" | "developer") {
                 if let Some(c) = mobj.get("content") {
-                    collect_content_text(c, &mut sys_text, 16384);
+                    if let Some(repo) = find_repo_in_value(c, extractor, &mut budget) {
+                        return Some(repo);
+                    }
+                }
+            }
+        }
+        let mut user_checked = 0usize;
+        for m in arr {
+            if user_checked >= 4 {
+                break;
+            }
+            let Some(mobj) = m.as_object() else {
+                continue;
+            };
+            if mobj.get("role").and_then(Value::as_str) != Some("user") {
+                continue;
+            }
+            user_checked += 1;
+            if let Some(c) = mobj.get("content") {
+                if let Some(repo) = find_repo_in_value(c, extractor, &mut budget) {
+                    return Some(repo);
                 }
             }
         }
     }
-    let mut repo = extract_repo_from_text(&sys_text);
+    None
+}
+
+fn extract_conv_context(obj: &Map<String, Value>) -> (Option<String>, Option<String>, Option<u32>) {
+    let msgs = obj
+        .get("messages")
+        .or_else(|| obj.get("input"))
+        .and_then(Value::as_array);
+    let turns = msgs.and_then(|a| if a.is_empty() { None } else { Some(a.len() as u32) });
+
+    // Pass 1: explicit workspace/cwd headers across system, developer, and early user turns
+    // before falling back to any /git/ path (which can match global skills like aim-configs).
+    let repo = find_repo_in_context(obj, msgs, extract_explicit_repo_from_text)
+        .or_else(|| find_repo_in_context(obj, msgs, extract_git_path_repo_from_text));
 
     let mut conv_title: Option<String> = None;
     if let Some(arr) = msgs {
@@ -1577,13 +1712,8 @@ fn extract_conv_context(obj: &Map<String, Value>) -> (Option<String>, Option<Str
             };
             let mut utext = String::new();
             collect_content_text(content, &mut utext, 8192);
-            if repo.is_none() {
-                repo = extract_repo_from_text(&utext);
-            }
-            if conv_title.is_none() {
-                conv_title = clean_title_snippet(&utext, 84);
-            }
-            if conv_title.is_some() && repo.is_some() {
+            conv_title = clean_title_snippet(&utext, 84);
+            if conv_title.is_some() {
                 break;
             }
         }
@@ -1833,5 +1963,46 @@ mod tests {
             Some("Build a voxel treehouse village scene")
         );
         assert_eq!(meta2.turns, Some(2));
+    }
+
+    #[test]
+    fn extract_request_meta_prefers_explicit_cwd_past_16k_over_skill_git_paths() {
+        let padding = "x".repeat(20_000);
+        let sys = format!(
+            "Skills:\n- foo (/Users/samuelreed/git/aim-configs/skills/foo/SKILL.md)\n{padding}\nWorking directory: /Users/samuelreed/git/oss/mlx-router\n"
+        );
+        let req = serde_json::json!({
+            "system": sys,
+            "messages": [{"role": "user", "content": "Hello"}]
+        });
+        let meta = extract_request_meta(&HeaderMap::new(), Some(&req), None);
+        assert_eq!(meta.repo.as_deref(), Some("mlx-router"));
+    }
+
+    #[test]
+    fn extract_request_meta_prefers_user_env_cwd_over_system_skill_git_paths() {
+        let req = serde_json::json!({
+            "system": "Available skill: /Users/samuelreed/git/aim-configs/skills/bar/SKILL.md",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": "<user_information>\nActive Workspaces:\n- /Users/samuelreed/git/forks/omp\n</user_information>\n<USER_REQUEST>\nFix replay\n</USER_REQUEST>"
+                }
+            ]
+        });
+        let meta = extract_request_meta(&HeaderMap::new(), Some(&req), None);
+        assert_eq!(meta.repo.as_deref(), Some("omp"));
+    }
+
+    #[test]
+    fn extract_repo_from_text_supports_xml_cwd_and_ignores_prefix_slashes() {
+        assert_eq!(
+            extract_repo_from_text("<cwd>/Users/samuelreed/git/oss/mlx-router</cwd>").as_deref(),
+            Some("mlx-router")
+        );
+        assert_eq!(
+            extract_repo_from_text("Read/Write Working directory: /Users/samuelreed/git/oss/mlx-router").as_deref(),
+            Some("mlx-router")
+        );
     }
 }

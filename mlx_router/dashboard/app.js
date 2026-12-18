@@ -3848,19 +3848,23 @@
     renderPromptSpeedChart();
   }
 
-  function collectFormedFollowersSet() {
-    const set = new Set();
+  function collectFormedFollowersMap() {
+    const leaderOf = new Map();
+    const groups = [];
     const clusterObj = lastStats && lastStats.cluster;
     const formedList = (clusterObj && clusterObj.switcher && Array.isArray(clusterObj.switcher.formed))
       ? clusterObj.switcher.formed
       : [];
     for (const fg of formedList) {
-      if (!fg || !Array.isArray(fg.members)) continue;
+      if (!fg || !Array.isArray(fg.members) || fg.members.length < 2) continue;
+      const leader = fg.leader ? String(fg.leader) : String(fg.members[0]);
+      groups.push(leader + "×" + fg.members.length);
       for (const m of fg.members) {
-        if (m && m !== fg.leader) set.add(String(m));
+        const ms = String(m || "");
+        if (ms && ms !== leader) leaderOf.set(ms, leader);
       }
     }
-    return set;
+    return { leaderOf, groups };
   }
 
   function renderGenSpeedChart() {
@@ -3878,31 +3882,44 @@
     }
 
     const backends = (lastBackends && lastBackends.backends) || {};
-    const followers = collectFormedFollowersSet();
-    const bNames = Object.keys(backends).sort().filter((n) => {
-      const b = backends[n];
-      const dn = findDisplayNode(n, b && b.box);
-      return !(followers.has(n) || (dn && dn.tp != null));
-    });
+    const { leaderOf, groups: tpGroups } = collectFormedFollowersMap();
+    const allBNames = Object.keys(backends).sort();
 
     const NODE_COLORS = ["#f59e78", "#60a5fa", "#00e178", "#c77dff", "#ffbe28", "#38bdf8"];
+    const colorByNode = new Map();
+    for (let i = 0; i < allBNames.length; i += 1) {
+      const name = allBNames[i];
+      const match = /^S(\d+)$/i.exec(name);
+      const colorIdx = match ? (Math.max(0, Number(match[1]) - 1)) : i;
+      colorByNode.set(name, NODE_COLORS[colorIdx % NODE_COLORS.length]);
+    }
+
     const nowTs = (lastBackends && Number.isFinite(lastBackends.now))
       ? lastBackends.now
       : (Date.now() / 1000);
     const windowS = 300;
     const tEnd = nowTs;
     const tStart = tEnd - windowS;
+    const stepS = Math.max(1, Math.round((lastBackends && Number.isFinite(lastBackends.interval_s)) ? lastBackends.interval_s : 1));
+    const gapThresholdS = Math.max(10, stepS * 4);
 
-    // Collect per-node timestamped series inside the trailing 5m window
+    // Collect per-node timestamped series inside the trailing 5m window.
+    // Keep followers that still have trailing history so TP transitions do not erase their past curve,
+    // but exclude active followers from liveTotal so TP group throughput is never double-counted.
     const perNode = [];
     let liveTotal = 0;
     let liveAny = false;
     let minSampleTs = tEnd;
-    for (let idx = 0; idx < bNames.length; idx += 1) {
-      const name = bNames[idx];
+    for (let idx = 0; idx < allBNames.length; idx += 1) {
+      const name = allBNames[idx];
       const b = backends[name] || {};
+      const dn = findDisplayNode(name, b && b.box);
+      const tpLeader = leaderOf.get(name) || null;
+      const isFollower = Boolean(tpLeader || (dn && dn.tp != null));
       const l = b.latest || {};
-      const liveDec = (backendsPollOk && b.ok === true && Number.isFinite(l.decode_tps)) ? l.decode_tps : null;
+      const liveDec = (!isFollower && backendsPollOk && b.ok === true && Number.isFinite(l.decode_tps))
+        ? l.decode_tps
+        : null;
       if (liveDec != null) {
         liveTotal += liveDec;
         liveAny = true;
@@ -3919,16 +3936,19 @@
         if (ts < minSampleTs) minSampleTs = ts;
         pts.push({ t: ts, v: (v != null && Number.isFinite(v) && v >= 0) ? v : null });
       }
+      const hasHistory = pts.some((p) => p.v != null && p.t >= tStart);
+      if (isFollower && !hasHistory) continue;
       perNode.push({
         name,
-        color: NODE_COLORS[idx % NODE_COLORS.length],
+        color: colorByNode.get(name) || NODE_COLORS[idx % NODE_COLORS.length],
         liveDec,
+        isFollower,
+        tpLeader,
         pts,
       });
     }
 
     // Build aggregate time buckets from backend series (per-node averaged inside each bucket so 1Hz samples are never double-counted)
-    const stepS = Math.max(1, Math.round((lastBackends && Number.isFinite(lastBackends.interval_s)) ? lastBackends.interval_s : 1));
     const bucketMap = new Map();
     for (const node of perNode) {
       for (const p of node.pts) {
@@ -3975,17 +3995,25 @@
       pill.classList.toggle("is-live", isLive);
     }
     if (sub) {
-      sub.textContent = isLive
-        ? (genSpeedMode === "node" ? "per node" : "while generating")
-        : "idle";
+      if (isLive) {
+        const base = "cluster total";
+        sub.textContent = tpGroups.length ? (base + " · TP " + tpGroups.join(",")) : base;
+      } else {
+        sub.textContent = tpGroups.length ? ("idle · TP " + tpGroups.join(",")) : "idle";
+      }
     }
     if (legend) {
       if (genSpeedMode === "node" && perNode.length) {
         legend.hidden = false;
-        const items = perNode.map((n) => el("span", { className: "hist-lg-item" }, [
-          el("i", { className: "lg-sq", style: "background:" + n.color }),
-          n.name + (n.liveDec != null ? " " + n.liveDec.toFixed(0) : ""),
-        ]));
+        const items = perNode.map((n) => {
+          const suffix = n.isFollower
+            ? (n.tpLeader ? " (TP→" + n.tpLeader + ")" : " (TP)")
+            : (n.liveDec != null ? " " + n.liveDec.toFixed(0) : "");
+          return el("span", { className: "hist-lg-item" }, [
+            el("i", { className: "lg-sq", style: "background:" + n.color + (n.isFollower ? ";opacity:0.5" : "") }),
+            n.name + suffix,
+          ]);
+        });
         legend.replaceChildren(...items);
       } else {
         legend.hidden = true;
@@ -4052,6 +4080,21 @@
     const toX = (t) => padL + Math.max(0, Math.min(1, (t - plotStart) / spanS)) * plotW;
     const toY = (v) => padT + plotH - Math.max(0, Math.min(1, v / yMax)) * plotH;
 
+    const splitByGap = (pts) => {
+      const segs = [];
+      let cur = [];
+      for (const p of pts) {
+        if (cur.length && (p.t - cur[cur.length - 1].t) > gapThresholdS) {
+          segs.push(cur);
+          cur = [p];
+        } else {
+          cur.push(p);
+        }
+      }
+      if (cur.length) segs.push(cur);
+      return segs;
+    };
+
     if (genSpeedMode === "node") {
       for (const n of perNode) {
         const pts = n.pts.filter((p) => p.t >= plotStart && p.v != null);
@@ -4059,54 +4102,65 @@
         ctx.strokeStyle = n.color;
         ctx.fillStyle = n.color;
         ctx.lineWidth = 1.6;
-        if (pts.length === 1) {
-          ctx.beginPath();
-          ctx.arc(toX(pts[0].t), toY(pts[0].v), 2.5, 0, Math.PI * 2);
-          ctx.fill();
-        } else {
-          ctx.beginPath();
-          for (let i = 0; i < pts.length; i += 1) {
-            const px = toX(pts[i].t);
-            const py = toY(pts[i].v);
-            if (i === 0) ctx.moveTo(px, py);
-            else ctx.lineTo(px, py);
+        if (n.isFollower && typeof ctx.setLineDash === "function") {
+          ctx.setLineDash([4, 3]);
+        }
+        const segs = splitByGap(pts);
+        for (const seg of segs) {
+          if (seg.length === 1) {
+            ctx.beginPath();
+            ctx.arc(toX(seg[0].t), toY(seg[0].v), 2.5, 0, Math.PI * 2);
+            ctx.fill();
+          } else {
+            ctx.beginPath();
+            for (let i = 0; i < seg.length; i += 1) {
+              const px = toX(seg[i].t);
+              const py = toY(seg[i].v);
+              if (i === 0) ctx.moveTo(px, py);
+              else ctx.lineTo(px, py);
+            }
+            ctx.stroke();
           }
-          ctx.stroke();
+        }
+        if (n.isFollower && typeof ctx.setLineDash === "function") {
+          ctx.setLineDash([]);
         }
       }
     } else {
       const pts = aggPts.filter((p) => p.t >= plotStart);
-      if (pts.length === 1) {
-        ctx.fillStyle = "#f59e78";
-        ctx.beginPath();
-        ctx.arc(toX(pts[0].t), toY(pts[0].v), 3, 0, Math.PI * 2);
-        ctx.fill();
-      } else if (pts.length > 1) {
-        // Area fill
-        ctx.beginPath();
-        ctx.moveTo(toX(pts[0].t), padT + plotH);
-        for (let i = 0; i < pts.length; i += 1) {
-          ctx.lineTo(toX(pts[i].t), toY(pts[i].v));
+      const segs = splitByGap(pts);
+      const grad = (typeof ctx.createLinearGradient === "function")
+        ? (() => {
+          const g = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+          g.addColorStop(0, "rgba(245, 158, 120, 0.24)");
+          g.addColorStop(1, "rgba(245, 158, 120, 0.01)");
+          return g;
+        })()
+        : "rgba(245, 158, 120, 0.14)";
+      for (const seg of segs) {
+        if (seg.length === 1) {
+          ctx.fillStyle = "#f59e78";
+          ctx.beginPath();
+          ctx.arc(toX(seg[0].t), toY(seg[0].v), 3, 0, Math.PI * 2);
+          ctx.fill();
+          continue;
         }
-        ctx.lineTo(toX(pts[pts.length - 1].t), padT + plotH);
+        ctx.beginPath();
+        ctx.moveTo(toX(seg[0].t), padT + plotH);
+        for (let i = 0; i < seg.length; i += 1) {
+          ctx.lineTo(toX(seg[i].t), toY(seg[i].v));
+        }
+        ctx.lineTo(toX(seg[seg.length - 1].t), padT + plotH);
         if (typeof ctx.closePath === "function") ctx.closePath();
-        if (typeof ctx.createLinearGradient === "function") {
-          const grad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
-          grad.addColorStop(0, "rgba(245, 158, 120, 0.24)");
-          grad.addColorStop(1, "rgba(245, 158, 120, 0.01)");
-          ctx.fillStyle = grad;
-        } else {
-          ctx.fillStyle = "rgba(245, 158, 120, 0.14)";
-        }
+        ctx.fillStyle = grad;
         ctx.fill();
 
-        // Stroke curve
         ctx.strokeStyle = "#f59e78";
         ctx.lineWidth = 1.8;
         ctx.beginPath();
-        for (let i = 0; i < pts.length; i += 1) {
-          const px = toX(pts[i].t);
-          const py = toY(pts[i].v);
+        for (let i = 0; i < seg.length; i += 1) {
+          const px = toX(seg[i].t);
+          const py = toY(seg[i].v);
           if (i === 0) ctx.moveTo(px, py);
           else ctx.lineTo(px, py);
         }
