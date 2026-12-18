@@ -44,19 +44,11 @@ impl RdmaTopologySnapshot {
         self.links
             .iter()
             .map(|l| {
-                let mut obj = serde_json::Map::new();
-                obj.insert("a".into(), json!(l.a));
-                obj.insert("a_dev".into(), json!(l.a_dev));
-                obj.insert("b".into(), json!(l.b));
-                obj.insert("b_dev".into(), json!(l.b_dev));
-                obj.insert("preferred".into(), json!(l.preferred));
-                if !l.a_ip.is_empty() {
-                    obj.insert("a_ip".into(), json!(l.a_ip));
+                let mut spec = json!(l);
+                if let Some(obj) = spec.as_object_mut() {
+                    obj.retain(|key, v| !key.ends_with("_ip") || v.as_str() != Some(""));
                 }
-                if !l.b_ip.is_empty() {
-                    obj.insert("b_ip".into(), json!(l.b_ip));
-                }
-                Value::Object(obj)
+                spec
             })
             .collect()
     }
@@ -213,52 +205,24 @@ impl RdmaTopologyStore {
 /// Parse and sanitize an agent's `rdma_topology` JSON array into `Vec<RdmaPortTopology>`.
 pub fn parse_rdma_topology(val: Option<&Value>) -> Option<Vec<RdmaPortTopology>> {
     let arr = val?.as_array()?;
-    let mut out = Vec::with_capacity(arr.len().min(64));
-    for item in arr.iter().take(64) {
-        let Some(obj) = item.as_object() else {
-            continue;
+    let ports = arr.iter().take(64).filter_map(|item| {
+        let obj = item.as_object()?;
+        // Trimmed, non-empty, at most `max` bytes.
+        let clean_str = |key: &str, max: usize| {
+            obj.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= max)
         };
-        let Some(dev) = obj
-            .get("dev")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 64)
-        else {
-            continue;
-        };
-        let Some(local_uuid) = obj
-            .get("local_uuid")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_uppercase())
-            .filter(|s| !s.is_empty() && s.len() <= 64)
-        else {
-            continue;
-        };
-        let remote_uuid = obj
-            .get("remote_uuid")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_uppercase())
-            .filter(|s| !s.is_empty() && s.len() <= 64);
-        let state = obj
-            .get("state")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty() && s.len() <= 32);
-        let ipv4 = obj
-            .get("ipv4")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 45)
-            .map(str::to_string);
-        out.push(RdmaPortTopology {
-            dev: dev.to_string(),
-            local_uuid,
-            remote_uuid,
-            state,
-            ipv4,
-        });
-    }
-    Some(out)
+        Some(RdmaPortTopology {
+            dev: clean_str("dev", 64)?.to_string(),
+            local_uuid: clean_str("local_uuid", 64)?.to_ascii_uppercase(),
+            remote_uuid: clean_str("remote_uuid", 64).map(str::to_ascii_uppercase),
+            state: clean_str("state", 32).map(str::to_ascii_lowercase),
+            ipv4: clean_str("ipv4", 45).map(str::to_string),
+        })
+    });
+    Some(ports.collect())
 }
 
 #[cfg(test)]
