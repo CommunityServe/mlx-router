@@ -349,7 +349,6 @@ async fn gate_props(
     backend_api_key: Option<&str>,
     expected: Option<&str>,
 ) -> Step<(PropsCapabilities, PropsCapabilities)> {
-    // `stage` labels build/auth/timeout rejections, `leg` scheme errors, `dst_leg` a dead dst.
     let (stage, leg, dst_leg) = match gate {
         Gate::RdmaOffer => ("export", "offer", "pull"),
         Gate::RdmaPull => ("import", "pull", "pull"),
@@ -924,7 +923,6 @@ impl RdmaTransport {
         }
         let version = src_caps.server_version;
 
-        // Step 1: POST src:/v1/cache/rdma/offer
         ctx.remaining("offer")?;
         // Serialize cold (offer + accept) per directed (src_box, dst_box) pair so two concurrent
         // cold transfers cannot interleave INIT QP handshakes. Released right after accept (or
