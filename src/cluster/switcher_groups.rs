@@ -52,6 +52,10 @@ impl PromptScope {
     }
 }
 
+/// Sentinel reservation attempt for pre-held plain members during an atomic wider step-up.
+/// Disjoint from `0` (used by `form_drain`) and `1..=i64::MAX` (used by `next_wire_n()`).
+const PREHOLD_PLAIN_N: u64 = u64::MAX;
+
 /// Members held for one transition. Dropping it reopens them, also when the tick is cancelled.
 /// When `restore` is non-empty (handed off from an outer `HeldMembers`), dropping without `commit()`
 /// puts those outer reservations back atomically without waking waiters.
@@ -1413,7 +1417,11 @@ impl SwitchController {
             };
             let overlapping: Vec<(SwitchGroup, u64, &'static str)> = releases
                 .iter()
-                .filter(|(g, _, _)| wider.size() > g.size() && wider.overlaps(g))
+                .filter(|(g, _, reason)| {
+                    (*reason == "demand" || *reason == "manual")
+                        && wider.size() > g.size()
+                        && wider.overlaps(g)
+                })
                 .cloned()
                 .collect();
             if overlapping.is_empty() || self.host.inflight_of(&wider.members) > 0 {
@@ -1486,7 +1494,7 @@ impl SwitchController {
                             member.clone(),
                             Reservation {
                                 group: wider.name.clone(),
-                                n: 0,
+                                n: PREHOLD_PLAIN_N,
                                 draining_since: None,
                                 for_form: true,
                             },
@@ -1495,7 +1503,7 @@ impl SwitchController {
                     Some(HeldMembers {
                         ctl: self,
                         group: wider.name.clone(),
-                        n: 0,
+                        n: PREHOLD_PLAIN_N,
                         restore,
                     })
                 } else {
@@ -2083,7 +2091,19 @@ impl SwitchController {
             pre_held,
         } = opts;
         let held = match pre_held {
-            Some(held) => held,
+            Some(held) => {
+                if expected_epoch.is_some_and(|e| {
+                    self.inner
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .manual_epoch
+                        != e
+                }) {
+                    drop(held);
+                    return ("superseded:manual".to_string(), None);
+                }
+                held
+            }
             None => match self.hold_for_release(g, n, reason, expected_epoch, wait_idle) {
                 Ok(held) => held,
                 Err(waiting) => return (waiting.to_string(), None),
