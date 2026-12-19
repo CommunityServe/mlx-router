@@ -848,7 +848,7 @@ async fn admin_request(
         headers: &headers,
         body: body.map_or_else(Bytes::new, |b| Bytes::from(b.to_string())),
         max_body_bytes: MAX_ADMIN_BODY_BYTES,
-        timeout: connect + timeout,
+        timeout,
         connect_timeout: Some(connect),
         nodelay: true,
         tls: None,

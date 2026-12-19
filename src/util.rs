@@ -296,12 +296,20 @@ pub fn read_secret_file(path: Option<&str>) -> Result<Option<String>, io::Error>
     Ok(Some(contents.trim().to_string()))
 }
 
-/// Atomically write `data` to `path` via a same-directory temp file, optional Unix mode,
-/// `sync_all`, and `rename`, cleaning up the temp file on any error.
-pub fn atomic_write_bytes(path: &Path, data: &[u8], mode: Option<u32>) -> Result<(), io::Error> {
+/// Write `data` to a fresh temp file beside `path` (optional Unix mode, `sync_all`), then run
+/// `publish(tmp)` to move it into place; the temp file never outlives an error.
+fn publish_via_tmp<T>(
+    path: &Path,
+    data: &[u8],
+    mode: Option<u32>,
+    create_dir: bool,
+    publish: impl FnOnce(&Path) -> io::Result<T>,
+) -> io::Result<T> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => {
-            fs::create_dir_all(p)?;
+            if create_dir {
+                fs::create_dir_all(p)?;
+            }
             p
         }
         _ => Path::new("."),
@@ -342,15 +350,26 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8], mode: Option<u32>) -> Result
     })();
     drop(file);
 
-    if let Err(e) = write_res {
+    let res = write_res.and_then(|()| publish(&tmp_path));
+    if res.is_err() {
         let _ = fs::remove_file(&tmp_path);
-        return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    Ok(())
+    res
+}
+
+/// Atomically write `data` to `path` via a same-directory temp file, optional Unix mode,
+/// `sync_all`, and `rename`, cleaning up the temp file on any error.
+pub fn atomic_write_bytes(path: &Path, data: &[u8], mode: Option<u32>) -> Result<(), io::Error> {
+    publish_via_tmp(path, data, mode, true, |tmp| fs::rename(tmp, path))
+}
+
+/// Same as [`atomic_write_bytes`] but fails closed if the parent directory does not exist.
+pub fn atomic_write_bytes_in_existing_dir(
+    path: &Path,
+    data: &[u8],
+    mode: Option<u32>,
+) -> Result<(), io::Error> {
+    publish_via_tmp(path, data, mode, false, |tmp| fs::rename(tmp, path))
 }
 
 /// Atomically serialize `data` as compact UTF-8 JSON and write it to `path`.
@@ -436,48 +455,15 @@ pub fn atomic_write_if_absent(path: &Path, data: &[u8]) -> Result<bool, io::Erro
     if path.exists() {
         return Ok(false);
     }
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => {
-            fs::create_dir_all(p)?;
-            p
-        }
-        _ => Path::new("."),
-    };
-    let stem = path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
-    let pid = std::process::id();
-    let (mut file, tmp) = loop {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = parent.join(format!(".{stem}.tmp.{pid}.{seq}"));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o644);
-        }
-        match opts.open(&candidate) {
-            Ok(f) => break (f, candidate),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+    publish_via_tmp(path, data, Some(0o644), true, |tmp| {
+        let created = match fs::hard_link(tmp, path) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
             Err(e) => return Err(e),
-        }
-    };
-    let write_res = (|| -> io::Result<()> {
-        file.write_all(data)?;
-        file.flush()?;
-        file.sync_all()
-    })();
-    drop(file);
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(e);
-    }
-    let link_res = fs::hard_link(&tmp, path);
-    let _ = fs::remove_file(&tmp);
-    match link_res {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-        Err(e) => Err(e),
-    }
+        };
+        let _ = fs::remove_file(tmp);
+        Ok(created)
+    })
 }
 
 /// Build a rustls `ClientConfig` combining native OS roots and `webpki-roots`.
@@ -544,8 +530,22 @@ impl std::fmt::Display for HttpRawErr {
     }
 }
 
-/// Send one HTTP/1.1 request over an already-connected async stream.
-pub async fn http_raw_on_io<IO>(stream: IO, req: &HttpRawReq<'_>) -> Result<HttpRawResp, HttpRawErr>
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Send one HTTP/1.1 request over an already-connected async stream, reading the body only when
+/// `read_body(status)` returns `true` and optionally ignoring post-header body errors/caps.
+pub async fn http_raw_on_io_with<IO>(
+    stream: IO,
+    req: &HttpRawReq<'_>,
+    read_body: impl FnOnce(u16) -> bool,
+    ignore_body_err: bool,
+) -> Result<HttpRawResp, HttpRawErr>
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -566,29 +566,43 @@ where
     let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|e| HttpRawErr::Handshake(e.to_string()))?;
-    let conn_task = tokio::spawn(async move {
+    let _conn_guard = AbortOnDrop(tokio::spawn(async move {
         let _ = conn.await;
-    });
-    let res = async {
-        let resp = sender
-            .send_request(http_req)
-            .await
-            .map_err(|e| HttpRawErr::Send(e.to_string()))?;
-        let status = resp.status().as_u16();
-        let body = Limited::new(resp.into_body(), req.max_body_bytes)
-            .collect()
-            .await
-            .map_err(|e| HttpRawErr::Body(e.to_string()))?
-            .to_bytes();
-        Ok(HttpRawResp { status, body })
+    }));
+    let resp = sender
+        .send_request(http_req)
+        .await
+        .map_err(|e| HttpRawErr::Send(e.to_string()))?;
+    let status = resp.status().as_u16();
+    if !read_body(status) {
+        return Ok(HttpRawResp {
+            status,
+            body: Bytes::new(),
+        });
     }
-    .await;
-    conn_task.abort();
-    res
+    let body = match Limited::new(resp.into_body(), req.max_body_bytes).collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(_) if ignore_body_err => Bytes::new(),
+        Err(e) => return Err(HttpRawErr::Body(e.to_string())),
+    };
+    Ok(HttpRawResp { status, body })
 }
 
-/// Connect to `addr` (TCP or TLS) and send one HTTP/1.1 request with bounded timeout and body size.
-pub async fn http_raw_request(addr: &str, req: &HttpRawReq<'_>) -> Result<HttpRawResp, HttpRawErr> {
+/// Send one HTTP/1.1 request over an already-connected async stream.
+pub async fn http_raw_on_io<IO>(stream: IO, req: &HttpRawReq<'_>) -> Result<HttpRawResp, HttpRawErr>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    http_raw_on_io_with(stream, req, |_| true, false).await
+}
+
+/// Connect to `addr` (TCP or TLS) and send one HTTP/1.1 request with custom body read policy.
+pub async fn http_raw_request_with(
+    addr: &str,
+    req: &HttpRawReq<'_>,
+    read_body: impl FnOnce(u16) -> bool,
+    ignore_body_err: bool,
+) -> Result<HttpRawResp, HttpRawErr> {
     let connect_dur = req.connect_timeout.unwrap_or(req.timeout).min(req.timeout);
     let op = async {
         let stream = match tokio::time::timeout(connect_dur, TcpStream::connect(addr)).await {
@@ -610,14 +624,19 @@ pub async fn http_raw_request(addr: &str, req: &HttpRawReq<'_>) -> Result<HttpRa
                 .connect(sni, stream)
                 .await
                 .map_err(|e| HttpRawErr::Tls(e.to_string()))?;
-            http_raw_on_io(tls_stream, req).await
+            http_raw_on_io_with(tls_stream, req, read_body, ignore_body_err).await
         } else {
-            http_raw_on_io(stream, req).await
+            http_raw_on_io_with(stream, req, read_body, ignore_body_err).await
         }
     };
     tokio::time::timeout(req.timeout, op)
         .await
         .map_err(|_| HttpRawErr::Timeout)?
+}
+
+/// Connect to `addr` (TCP or TLS) and send one HTTP/1.1 request with bounded timeout and body size.
+pub async fn http_raw_request(addr: &str, req: &HttpRawReq<'_>) -> Result<HttpRawResp, HttpRawErr> {
+    http_raw_request_with(addr, req, |_| true, false).await
 }
 
 #[cfg(test)]

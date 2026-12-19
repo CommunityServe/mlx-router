@@ -8,7 +8,7 @@ use http::Method;
 use serde_json::{json, Value};
 
 use crate::display::board::Clock;
-use crate::util::{http_raw_request, read_secret_file, HttpRawErr, HttpRawReq};
+use crate::util::{read_secret_file, HttpRawErr, HttpRawReq};
 
 struct SinkState {
     last_frame: Option<Vec<u8>>,
@@ -145,7 +145,14 @@ impl FrameSink {
             tls: None,
         };
         // A 3xx is never followed: any non-2xx status is recorded as an error.
-        let status = match http_raw_request(&self.addr, &request).await {
+        let status = match crate::util::http_raw_request_with(
+            &self.addr,
+            &request,
+            |s| (200..300).contains(&s),
+            true,
+        )
+        .await
+        {
             Ok(response) => response.status,
             Err(HttpRawErr::Timeout | HttpRawErr::ConnectTimeout) => {
                 return self.fail("request timed out".to_string())
@@ -337,6 +344,31 @@ mod tests {
         assert_eq!(st["last_ok"], false);
         assert!(st["last_error"].as_str().is_some());
         assert_eq!(recs.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn push_accepts_2xx_with_oversized_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let hdr = b"HTTP/1.1 200 OK\r\nContent-Length: 70000\r\nConnection: close\r\n\r\n";
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, hdr).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, &vec![b'x'; 70000]).await;
+        });
+        let sink = super::FrameSink::new(
+            &format!("http://{addr}/frame"),
+            None,
+            Duration::from_secs(5),
+            system_clock(),
+        )
+        .unwrap();
+        let frame = vec![9u8; 128 * 64 * 3];
+        assert!(sink.push(&frame).await);
+        assert_eq!(sink.status(true, true)["last_ok"], true);
+        let _ = srv.await;
     }
 
     #[allow(non_snake_case)]

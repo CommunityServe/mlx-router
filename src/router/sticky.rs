@@ -123,7 +123,26 @@ impl StickyStore {
             let parsed_meta: IndexMap<String, KeyMeta> = meta_obj
                 .into_iter()
                 .filter(|(k, _)| table.contains_key(k))
-                .filter_map(|(k, v)| Some((k, serde_json::from_value::<KeyMeta>(v).ok()?)))
+                .filter_map(|(k, v)| {
+                    let obj = v.as_object()?;
+                    let last = obj.get("last")?.as_f64()?;
+                    let tokens = obj.get("tokens").and_then(Value::as_u64);
+                    let group = obj
+                        .get("group")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let sid = obj.get("sid").and_then(Value::as_str).map(str::to_string);
+                    Some((
+                        k,
+                        KeyMeta {
+                            last,
+                            tokens,
+                            group,
+                            sid,
+                        },
+                    ))
+                })
                 .collect();
             self.router.replace_key_meta(parsed_meta);
             self.inner
@@ -303,5 +322,21 @@ mod tests {
 
         let (_, meta_snap) = r2.key_meta_snapshot();
         assert_eq!(meta_snap.get("k1").and_then(|m| m.tokens), Some(15));
+
+        // Legacy `.meta` entries with `group: null` retain their `last` and `tokens`.
+        let meta_path = tmp.path().join("sub").join("sticky.json.meta");
+        fs::write(
+            &meta_path,
+            serde_json::json!({"k1": {"last": 42.0, "tokens": 99, "group": null, "sid": 123}})
+                .to_string(),
+        )
+        .unwrap();
+        store2.load();
+        let (_, meta_snap2) = r2.key_meta_snapshot();
+        let m1 = meta_snap2.get("k1").expect("k1 meta must not be dropped");
+        assert_eq!(m1.last, 42.0);
+        assert_eq!(m1.tokens, Some(99));
+        assert_eq!(m1.group, "");
+        assert_eq!(m1.sid, None);
     }
 }

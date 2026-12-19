@@ -1696,7 +1696,6 @@ async fn proxy_request(
                     ));
                 };
 
-                // RAII inflight guard for the slot already acquired by pick_route_with_cluster!
                 let guard = state.router.wrap_acquired_inflight(&backend.name);
                 (backend, Some(guard), prev)
             };
@@ -4279,5 +4278,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn node_metrics_non_200_override_strips_recent_requests_for_unauthorized_caller() {
+        struct Non200Cluster;
+        #[async_trait]
+        impl ClusterApi for Non200Cluster {
+            async fn node_metrics_override(
+                &self,
+                _box_name: &str,
+            ) -> Option<(u16, Vec<u8>, String)> {
+                let body = serde_json::to_vec(&serde_json::json!({
+                    "error": "unavailable",
+                    "recent_requests": [{"prompt": "secret"}]
+                }))
+                .unwrap();
+                Some((503, body, "application/json".into()))
+            }
+        }
+        let router = Router::builder(vec![make_spec("A", 11311, "boxA")]).build();
+        let state = ProxyState::new(Arc::clone(&router)).with_cluster(Arc::new(Non200Cluster));
+        let resp = handle_node_metrics("boxA", false, &state).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        let val: Value = serde_json::from_slice(&body).unwrap();
+        assert!(val.get("recent_requests").is_none(), "got {val}");
     }
 }

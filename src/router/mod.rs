@@ -27,7 +27,6 @@ use windows::{TrafficRecord, HISTORY_MAX};
 
 pub const CONNECT_S: f64 = 5.0;
 pub const DOWN_S: f64 = 30.0;
-pub const PROBE_TIMEOUT_S: f64 = 0.5;
 pub const PROBE_TTL_S: f64 = 3.0;
 pub const SESSION_S: f64 = 600.0;
 pub const ACTIVE_S: f64 = 120.0;
@@ -4204,5 +4203,34 @@ mod tests {
             "two 461-token [system, user] calls on S1 must not make S1 look busier than S3"
         );
         r.done("S1");
+    }
+
+    #[test]
+    fn commit_session_branch_does_not_regress_on_slow_earlier_turn() {
+        let specs = vec![make_spec("S1", 11311, "s1"), make_spec("S2", 11312, "s2")];
+        let now_bits = Arc::new(std::sync::atomic::AtomicU64::new(10.0_f64.to_bits()));
+        let now_c = Arc::clone(&now_bits);
+        let r = Router::builder(specs)
+            .clock(Arc::new(move || f64::from_bits(now_c.load(Ordering::SeqCst))))
+            .build();
+        let m1 = vec![
+            serde_json::json!({"role": "system", "content": "sys"}),
+            serde_json::json!({"role": "user", "content": "u1"}),
+        ];
+        let m3 = vec![
+            serde_json::json!({"role": "system", "content": "sys"}),
+            serde_json::json!({"role": "user", "content": "u1"}),
+            serde_json::json!({"role": "assistant", "content": "a1"}),
+            serde_json::json!({"role": "user", "content": "u2"}),
+        ];
+        r.commit_session_branch("k", "cand-1", &m3, None, "S1");
+        now_bits.store(20.0_f64.to_bits(), Ordering::SeqCst);
+        r.commit_session_branch("k", "cand-1", &m1, None, "S2");
+        let core = r.core.lock().unwrap();
+        let se = core.convs.get("k").unwrap().sids.get("cand-1").unwrap();
+        assert_eq!(se.count, m3.len(), "slow earlier turn must not regress count");
+        assert_eq!(se.tips.len(), m3.len() + 1, "slow earlier turn must not regress tips");
+        assert_eq!(se.committed_at, Some(20.0), "committed_at should refresh");
+        assert_eq!(se.backend.as_deref(), Some("S2"), "backend should refresh");
     }
 }

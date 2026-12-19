@@ -27,7 +27,6 @@ pub use crate::feed::tail::{
 };
 pub const MAX_BUFFERED_400_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SSE_SCAN_LINE_BYTES: usize = 65536;
-pub const GROUP_HEADER: &str = "X-DS41-Group";
 pub const PIN_GROUP_HEADER: &str = "X-DS41-Pin-Group";
 pub const SESSION_KEY_HEADER: &str = "X-Session-Key";
 pub const SESSION_ID_HEADER: &str = "X-Session-Id";
@@ -113,7 +112,7 @@ pub fn empty_body() -> ProxyBody {
 #[derive(Debug, Clone, Default)]
 pub struct UsageTail {
     pub is_stream: bool,
-    data: Option<Vec<u8>>,
+    pub(crate) data: Option<Vec<u8>>,
     sse_line_buf: Vec<u8>,
     sse_line_overflow: bool,
     stream_usage: StreamUsage,
@@ -536,7 +535,9 @@ pub async fn read_buffered_400(
         return Buffered400::Truncated;
     }
     let collect = Limited::new(body, MAX_BUFFERED_400_BYTES).collect();
-    let Ok(Ok(collected)) = tokio::time::timeout(read_timeout, collect).await else {
+    let Ok(Ok(collected)) =
+        tokio::time::timeout_at(crate::util::safe_tokio_deadline(read_timeout), collect).await
+    else {
         return Buffered400::Truncated;
     };
     let body = collected.to_bytes();

@@ -2327,14 +2327,14 @@ pub(crate) fn write_restart_marker(
 ) -> bool {
     let path = layout_dir.join(format!("restart.{box_name}"));
     let content = format!("ts={}\nn={n}\nreason={reason}\n", unix_now_s() as u64);
-    match write_atomic_if_absent(&path, &content) {
+    match atomic_write_if_absent(&path, content.as_bytes()) {
         Ok(true) => {
             log(json!({"ts": unix_now_s(), "event": "restart_ordered", "box": box_name, "reason": reason, "N": n}));
             true
         }
         Ok(false) => false,
         Err(e) => {
-            log(json!({"ts": unix_now_s(), "event": "restart_order_failed", "box": box_name, "error": e}));
+            log(json!({"ts": unix_now_s(), "event": "restart_order_failed", "box": box_name, "error": e.to_string()}));
             false
         }
     }
@@ -2347,11 +2347,6 @@ fn round_ms(seconds: f64) -> u64 {
 /// Milliseconds since `start`, to 0.1 ms.
 fn elapsed_ms(start: Instant) -> f64 {
     round_dp(start.elapsed().as_secs_f64() * 1000.0, 1)
-}
-
-/// Atomically create `path` only if it does not already exist (`Ok(false)` if already present).
-pub(crate) fn write_atomic_if_absent(path: &Path, text: &str) -> Result<bool, String> {
-    atomic_write_if_absent(path, text.as_bytes()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

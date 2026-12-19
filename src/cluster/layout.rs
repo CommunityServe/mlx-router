@@ -16,8 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
 
-use crate::types::{unix_now_s, BackendSpec, ClusterConfig, RdmaLinkConfig, SwitcherConfig};
-use crate::util::{atomic_write_bytes, atomic_write_if_absent, lock_unpoisoned};
+use crate::types::{BackendSpec, ClusterConfig, RdmaLinkConfig, SwitcherConfig};
+use crate::util::lock_unpoisoned;
 
 /// TTL for cached window-server metrics probes (matches `ds41-router.py` `WINDOW_TTL_S`).
 pub const WINDOW_TTL_S: f64 = 5.0;
@@ -401,13 +401,21 @@ pub fn read_switch_n(layout_dir: &Path) -> Result<u64, String> {
 /// Atomically write `layout_dir/switch.n` with mode `0o600` and fsync.
 pub fn write_switch_n(layout_dir: &Path, n: u64) -> std::io::Result<()> {
     let text = format!("{n}\n");
-    atomic_write_bytes(&layout_dir.join("switch.n"), text.as_bytes(), Some(0o600))
+    crate::util::atomic_write_bytes_in_existing_dir(
+        &layout_dir.join("switch.n"),
+        text.as_bytes(),
+        Some(0o600),
+    )
 }
 
 /// Atomically write `layout_dir/switch.pinned` with mode `0o600`.
 pub fn write_switch_pinned(layout_dir: &Path, pin: &SwitchPin) -> std::io::Result<()> {
     let json = serde_json::to_vec(pin).map_err(std::io::Error::other)?;
-    atomic_write_bytes(&layout_dir.join("switch.pinned"), &json, Some(0o600))
+    crate::util::atomic_write_bytes_in_existing_dir(
+        &layout_dir.join("switch.pinned"),
+        &json,
+        Some(0o600),
+    )
 }
 
 /// Remove `layout_dir/switch.on` if present.
@@ -417,15 +425,6 @@ pub fn remove_switch_on(layout_dir: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
-}
-
-/// Atomically write `layout_dir/restart.<box_name>` if not already present.
-/// Returns `true` if newly written, `false` if already pending or on write error.
-pub fn order_restart(layout_dir: &Path, box_name: &str, reason: &str, n: u64) -> bool {
-    let path = layout_dir.join(format!("restart.{box_name}"));
-    let ts = unix_now_s() as u64;
-    let body = format!("ts={ts}\nn={n}\nreason={reason}\n");
-    atomic_write_if_absent(&path, body.as_bytes()).unwrap_or(false)
 }
 
 /// Build `/stats.json["layout"][group]` object matching `ds41-router.py:2036-2044` plus lessee metadata.
@@ -535,10 +534,6 @@ impl WindowProber {
             backends.to_vec(),
             api_key,
         )
-    }
-
-    pub fn invalidate_cache(&self) {
-        lock_unpoisoned(&self.cache).clear();
     }
 
     /// Probe `node_addrs[box_name]` across `window_ports`, caching result (including `None`) for 5 s.
@@ -694,6 +689,7 @@ async fn fetch_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::switcher::write_restart_marker;
     use std::convert::Infallible;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -882,8 +878,8 @@ mod tests {
         write_switch_pinned(p, &valid_pin).unwrap();
         assert_eq!(read_switch_pinned(p), Some(valid_pin));
 
-        assert!(order_restart(p, "studio2", "progress stalled", 7));
-        assert!(!order_restart(p, "studio2", "second reason", 8));
+        assert!(write_restart_marker(p, "studio2", "progress stalled", 7, |_| {}));
+        assert!(!write_restart_marker(p, "studio2", "second reason", 8, |_| {}));
         let restart_txt = fs::read_to_string(p.join("restart.studio2")).unwrap();
         assert!(restart_txt.contains("n=7\n"));
         assert!(restart_txt.contains("reason=progress stalled\n"));
@@ -1070,5 +1066,18 @@ mod tests {
         leader_task.abort();
         win_task.abort();
         leader_win_task.abort();
+    }
+
+    #[test]
+    fn write_switch_state_fails_closed_when_layout_dir_missing() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("unmounted");
+        assert!(write_switch_n(&missing, 3).is_err());
+        let pin = SwitchPin {
+            since: Some(1.0),
+            reason: "test".to_string(),
+        };
+        assert!(write_switch_pinned(&missing, &pin).is_err());
+        assert!(!missing.exists());
     }
 }

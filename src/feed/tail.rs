@@ -3,10 +3,8 @@
 use std::borrow::Cow;
 
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 
 use super::is_truthy;
-use crate::util::{text_is_memory_refusal, MEMORY_REFUSAL_REASONS};
 
 /// Default maximum character count retained by `prompt_tail`.
 pub const PROMPT_TAIL_CHARS: usize = 500;
@@ -19,45 +17,11 @@ pub const USAGE_BODY_MAX: usize = 4 * 1024 * 1024;
 /// Maximum recursion depth walked by `prompt_tail`.
 pub const TAIL_DEPTH: usize = 16;
 
-fn obj_is_memory_refusal(obj: &Value) -> bool {
-    let Some(map) = obj.as_object() else {
-        return false;
-    };
-    let target = match map.get("error") {
-        Some(Value::String(s)) => return text_is_memory_refusal(s),
-        Some(Value::Object(err_map)) => err_map,
-        _ if !map.contains_key("choices") => map,
-        _ => return false,
-    };
-    let reason = target.get("reason").or_else(|| map.get("reason"));
-    match reason.filter(|r| !r.is_null()) {
-        Some(r) => r
-            .as_str()
-            .is_some_and(|r| MEMORY_REFUSAL_REASONS.contains(&r)),
-        None => target
-            .get("message")
-            .and_then(Value::as_str)
-            .is_some_and(text_is_memory_refusal),
-    }
-}
-
 /// The JSON `data:` payloads of an SSE tail, newest first.
 fn sse_json_rev(text: &str) -> impl Iterator<Item = Value> + '_ {
     text.lines()
         .rev()
         .filter_map(|line| serde_json::from_str(line.strip_prefix("data:")?.trim()).ok())
-}
-
-/// Return `true` when a backend response body or SSE tail indicates a GPU memory refusal.
-pub fn is_memory_refusal(data: &[u8], is_stream: bool) -> bool {
-    if is_stream {
-        return sse_json_rev(&String::from_utf8_lossy(data)).any(|obj| obj_is_memory_refusal(&obj));
-    }
-    if let Ok(obj) = serde_json::from_slice::<Value>(data) {
-        return obj_is_memory_refusal(&obj);
-    }
-    let text = String::from_utf8_lossy(data);
-    text.contains("\"reason\":\"memory_refused\"") || text_is_memory_refusal(&text)
 }
 
 fn usage_object(doc: &Value) -> Option<Value> {
@@ -80,112 +44,6 @@ pub fn extract_usage(data: &[u8], is_stream: Option<bool>) -> Option<Value> {
     }
 }
 
-/// Bounded tail collector for extracting `usage` and memory refusals from relayed responses.
-#[derive(Debug, Clone)]
-pub struct UsageTail {
-    is_stream: bool,
-    data: Option<Vec<u8>>,
-}
-
-impl UsageTail {
-    /// Create a new `UsageTail` for a streaming (`is_stream = true`) or buffered response.
-    pub fn new(is_stream: bool) -> Self {
-        Self {
-            is_stream,
-            data: Some(Vec::new()),
-        }
-    }
-
-    /// Feed a chunk of response bytes, enforcing the 8 KiB stream tail or 4 MiB body cap.
-    pub fn feed(&mut self, chunk: &[u8]) {
-        let Some(buf) = self.data.as_mut() else {
-            return;
-        };
-        if self.is_stream {
-            buf.extend_from_slice(&chunk[chunk.len().saturating_sub(USAGE_TAIL)..]);
-            buf.drain(..buf.len().saturating_sub(USAGE_TAIL));
-        } else if buf.len().saturating_add(chunk.len()) > USAGE_BODY_MAX {
-            self.data = None;
-        } else {
-            buf.extend_from_slice(chunk);
-        }
-    }
-
-    /// Return the buffered bytes if not dropped due to exceeding `USAGE_BODY_MAX`.
-    pub fn data(&self) -> Option<&[u8]> {
-        self.data.as_deref()
-    }
-
-    /// Extract the `usage` object from the collected response tail, if present.
-    pub fn usage(&self) -> Option<Value> {
-        extract_usage(self.data()?, Some(self.is_stream))
-    }
-
-    /// Return `true` if the collected response tail indicates a GPU memory refusal.
-    pub fn refused(&self) -> bool {
-        self.data()
-            .is_some_and(|buf| is_memory_refusal(buf, self.is_stream))
-    }
-}
-
-/// Extract plain text from an OpenAI/Anthropic message `content` field.
-pub fn text_of(content: Option<&Value>) -> String {
-    match content {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Array(parts)) => parts
-            .iter()
-            .filter_map(|p| p.get("text")?.as_str())
-            .collect(),
-        _ => String::new(),
-    }
-}
-
-/// Compute the deterministic SHA-256 sticky conversation key for a parsed request.
-pub fn conversation_key_of(req: &Map<String, Value>, msgs: Option<&[Value]>) -> Option<String> {
-    let seed = if let Some(list) = msgs {
-        let system: String = list
-            .iter()
-            .filter(|m| m["role"] == "system")
-            .map(|m| text_of(m.get("content")))
-            .collect();
-        let first_user = list
-            .iter()
-            .find(|m| m["role"] == "user")
-            .map(|m| text_of(m.get("content")))
-            .unwrap_or_default();
-        format!("{system}\0{first_user}")
-    } else {
-        match req.get("prompt") {
-            None => String::new(),
-            Some(Value::String(s)) => s.chars().take(4096).collect(),
-            Some(Value::Null) => "None".to_string(),
-            Some(other) => other.to_string().chars().take(4096).collect(),
-        }
-    };
-    if seed.trim_matches('\0').is_empty() {
-        None
-    } else {
-        Some(hex::encode(Sha256::digest(seed.as_bytes())))
-    }
-}
-
-/// Parse a request body and return `(sticky_key, messages, decoded_request)`.
-pub fn parse_request(body: &[u8]) -> (Option<String>, Option<Vec<Value>>, Option<Value>) {
-    let Ok(req) = serde_json::from_slice::<Value>(body) else {
-        return (None, None, None);
-    };
-    let Some(map) = req.as_object() else {
-        return (None, None, None);
-    };
-    let msgs_arr = map.get("messages").and_then(|v| v.as_array());
-    let messages = msgs_arr
-        .filter(|arr| arr.iter().all(|m| m.is_object()))
-        .cloned();
-    let key = conversation_key_of(map, msgs_arr.map(Vec::as_slice));
-    (key, messages, Some(req))
-}
-
-/// Slice up to the last `max_chars` Unicode scalar values of `text` in `O(max_chars)` time.
 fn tail_chars(text: &str, max_chars: usize) -> (&str, usize) {
     let mut start = text.len();
     let mut count = 0;
@@ -465,6 +323,8 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::proxy::relay::UsageTail;
+    use crate::router::parse_request;
 
     #[test]
     fn constants_match_v1() {
@@ -719,20 +579,20 @@ mod tests {
             tail.usage(),
             Some(json!({"prompt_tokens": 23, "completion_tokens": 9, "prompt_tokens_details": {"cached_tokens": 11}}))
         );
-        assert!(!tail.refused());
+        assert!(!tail.has_refusal());
 
         // Non-stream absent usage
         let mut absent = UsageTail::new(false);
         absent.feed(b"{\"group\":\"A\",\"ok\":true}");
         assert_eq!(absent.usage(), None);
-        assert!(!absent.refused());
+        assert!(!absent.has_refusal());
 
         // Non-stream exceeding 4 MiB drops buffer
         let mut oversized = UsageTail::new(false);
         oversized.feed(&vec![b'x'; USAGE_BODY_MAX + 1]);
-        assert!(oversized.data().is_none());
+        assert!(oversized.data.is_none());
         assert_eq!(oversized.usage(), None);
-        assert!(!oversized.refused());
+        assert!(!oversized.has_refusal());
 
         // SSE stream keeps only 8 KiB tail
         let mut stream_tail = UsageTail::new(true);
@@ -742,29 +602,29 @@ mod tests {
         }
         stream_tail.feed(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":31,\"completion_tokens\":7,\"prompt_tokens_details\":{\"cached_tokens\":12}}}\n\n");
         stream_tail.feed(b"data: [DONE]\n\n");
-        assert!(stream_tail.data().unwrap().len() <= USAGE_TAIL);
+        assert!(stream_tail.data.as_ref().unwrap().len() <= USAGE_TAIL);
         assert_eq!(
             stream_tail.usage(),
             Some(json!({"prompt_tokens": 31, "completion_tokens": 7, "prompt_tokens_details": {"cached_tokens": 12}}))
         );
-        assert!(!stream_tail.refused());
+        assert!(!stream_tail.has_refusal());
 
         // Memory refusals
         let mut t1 = UsageTail::new(false);
         t1.feed(json!({"error": {"reason": "memory_refused", "message": "oom"}}).to_string().as_bytes());
-        assert!(t1.refused());
+        assert!(t1.has_refusal());
 
         let mut t2 = UsageTail::new(false);
         t2.feed(json!({"error": "model does not fit in GPU memory"}).to_string().as_bytes());
-        assert!(t2.refused());
+        assert!(t2.has_refusal());
 
         let mut t3 = UsageTail::new(true);
         t3.feed(b"data: {\"error\":{\"reason\":\"no_memory\"}}\n\n");
-        assert!(t3.refused());
+        assert!(t3.has_refusal());
 
         let mut t4 = UsageTail::new(false);
         t4.feed(json!({"choices": [{"message": {"content": "does not fit in GPU memory"}}]}).to_string().as_bytes());
-        assert!(!t4.refused());
+        assert!(!t4.has_refusal());
     }
 
     #[test]

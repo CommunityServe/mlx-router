@@ -278,7 +278,9 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::feed::tail::{parse_request, prompt_tail, UsageTail, PROMPT_TAIL_CHARS};
+    use crate::feed::tail::{prompt_tail, PROMPT_TAIL_CHARS};
+    use crate::proxy::relay::UsageTail;
+    use crate::router::parse_request;
 
     fn test_clock(val: f64) -> (Arc<AtomicU64>, Arc<dyn Fn() -> f64 + Send + Sync>) {
         let bits = Arc::new(AtomicU64::new(val.to_bits()));

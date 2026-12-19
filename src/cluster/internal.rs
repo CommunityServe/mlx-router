@@ -52,27 +52,6 @@ impl InternalClient {
         Self::new(Some(path.into()))
     }
 
-    /// Convenience helper for `GET` requests.
-    pub async fn get_json(
-        &self,
-        backend: &BackendSpec,
-        path: &str,
-        timeout: Duration,
-    ) -> (u16, Option<Value>, Option<String>) {
-        self.call(backend, "GET", path, None, timeout).await
-    }
-
-    /// Convenience helper for `POST` requests.
-    pub async fn post_json(
-        &self,
-        backend: &BackendSpec,
-        path: &str,
-        payload: Option<&Value>,
-        timeout: Duration,
-    ) -> (u16, Option<Value>, Option<String>) {
-        self.call(backend, "POST", path, payload, timeout).await
-    }
-
     #[cfg(test)]
     pub(crate) async fn call_on_io<IO>(
         &self,

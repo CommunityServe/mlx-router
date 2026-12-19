@@ -2233,19 +2233,32 @@ fn execute_history_query(
         f64,
         f64,
         i64,
-    ) = conn
-        .query_row(
+    ) = if let Some((pmin, frac)) = power_window {
+        conn.query_row(
             "SELECT
                 COALESCE(SUM(CASE WHEN minute_ts = ?1 THEN total_wh * ?2 ELSE total_wh END), 0.0),
                 COALESCE(SUM(CASE WHEN minute_ts = ?1 THEN active_wh * ?2 ELSE active_wh END), 0.0),
                 COALESCE(SUM(CASE WHEN minute_ts = ?1 THEN idle_wh * ?2 ELSE idle_wh END), 0.0),
                 COALESCE(SUM(CASE WHEN minute_ts = ?1 THEN measured_s * ?2 ELSE measured_s END), 0.0),
                 COUNT(DISTINCT node)
-             FROM power_minutes WHERE (?1 IS NULL OR minute_ts >= ?1)",
-            params![power_window.map(|(pmin, _)| pmin), power_window.map_or(1.0, |(_, f)| f)],
+             FROM power_minutes WHERE minute_ts >= ?1",
+            params![pmin, frac],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
-        .map_err(|e| format!("power summary query error: {e}"))?;
+    } else {
+        conn.query_row(
+            "SELECT
+                COALESCE(SUM(total_wh), 0.0),
+                COALESCE(SUM(active_wh), 0.0),
+                COALESCE(SUM(idle_wh), 0.0),
+                COALESCE(SUM(measured_s), 0.0),
+                COUNT(DISTINCT node)
+             FROM power_minutes",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+    }
+    .map_err(|e| format!("power summary query error: {e}"))?;
 
     let has_cluster_power = power_measured_s > 0.0;
     let attributed_active_wh = agg.attributed_wh();
@@ -2483,8 +2496,12 @@ fn query_time_series(
             },
         )?;
     } else {
-        query_vec(
-            conn,
+        let where_sql = if power_window.is_some() {
+            "WHERE pm.minute_ts >= ?1"
+        } else {
+            ""
+        };
+        let sql = format!(
             "SELECT pm.minute_ts, SUM(pm.active_wh), SUM(pm.idle_wh), SUM(pm.watts_sum),
                     CASE
                         WHEN c.measured_s IS NOT NULL THEN c.measured_s
@@ -2494,31 +2511,34 @@ fn query_time_series(
                     END
              FROM power_minutes pm
              LEFT JOIN power_minute_coverage c ON c.minute_ts = pm.minute_ts
-             WHERE (?1 IS NULL OR pm.minute_ts >= ?1)
-             GROUP BY pm.minute_ts",
-            params![power_window.map(|(pmin, _)| pmin)],
-            "power series",
-            |r| {
-                let minute_ts: i64 = r.get(0)?;
-                let scale = match power_window {
-                    Some((pmin, frac)) if minute_ts == pmin => frac,
-                    _ => 1.0,
-                };
-                if let Some(entry) = buckets.get_mut(&(minute_ts.div_euclid(bucket_s) * bucket_s)) {
-                    entry.cluster_active_wh += r.get::<_, f64>(1)? * scale;
-                    entry.cluster_idle_wh += r.get::<_, f64>(2)? * scale;
-                    entry.has_cluster_power = true;
-                    match r.get::<_, Option<f64>>(4)? {
-                        Some(c) => {
-                            entry.watts_ws += r.get::<_, f64>(3)? * scale;
-                            entry.measured_s += (c * scale).clamp(0.0, 60.0);
-                        }
-                        None => entry.watts_unknown = true,
+             {where_sql}
+             GROUP BY pm.minute_ts"
+        );
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
+            let minute_ts: i64 = r.get(0)?;
+            let scale = match power_window {
+                Some((pmin, frac)) if minute_ts == pmin => frac,
+                _ => 1.0,
+            };
+            if let Some(entry) = buckets.get_mut(&(minute_ts.div_euclid(bucket_s) * bucket_s)) {
+                entry.cluster_active_wh += r.get::<_, f64>(1)? * scale;
+                entry.cluster_idle_wh += r.get::<_, f64>(2)? * scale;
+                entry.has_cluster_power = true;
+                match r.get::<_, Option<f64>>(4)? {
+                    Some(c) => {
+                        entry.watts_ws += r.get::<_, f64>(3)? * scale;
+                        entry.measured_s += (c * scale).clamp(0.0, 60.0);
                     }
+                    None => entry.watts_unknown = true,
                 }
-                Ok(())
-            },
-        )?;
+            }
+            Ok(())
+        };
+        if let Some((pmin, _)) = power_window {
+            query_vec(conn, &sql, params![pmin], "power series", map_row)?;
+        } else {
+            query_vec(conn, &sql, &[], "power series", map_row)?;
+        }
     }
 
     Ok(buckets

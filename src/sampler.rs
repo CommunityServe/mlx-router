@@ -13,8 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::types::{BackendSpec, NodeMetrics, RawProgressCounters, SamplerApi, unix_now_s};
 use crate::util::{
-    HttpRawErr, HttpRawReq, HttpRawResp, http_raw_request, join_all, lock_unpoisoned as lock,
-    round_dp,
+    HttpRawErr, HttpRawReq, HttpRawResp, join_all, lock_unpoisoned as lock, round_dp,
 };
 
 /// Live-rate sliding window duration in seconds (matches `pixoticker/board/agent.py`).
@@ -930,7 +929,10 @@ where
     let auth = bearer(api_key);
     let headers: Vec<_> = auth.iter().map(|v| ("authorization", v.as_str())).collect();
     let request = get_request("/metrics.json", host_header, &headers, MAX_METRICS_BODY_BYTES);
-    decode_json(request.path, crate::util::http_raw_on_io(stream, &request).await)
+    decode_json(
+        request.path,
+        crate::util::http_raw_on_io_with(stream, &request, |s| s == 200, false).await,
+    )
 }
 
 async fn http_get_json(
@@ -946,7 +948,10 @@ async fn http_get_json(
     let auth = bearer(api_key);
     let headers: Vec<_> = auth.iter().map(|v| ("authorization", v.as_str())).collect();
     let request = get_request(path, &addr, &headers, max_body_bytes);
-    decode_json(path, http_raw_request(&addr, &request).await)
+    decode_json(
+        path,
+        crate::util::http_raw_request_with(&addr, &request, |s| s == 200, false).await,
+    )
 }
 
 async fn http_fetch_metrics(backend: &BackendSpec, api_key: Option<&str>) -> Fetched {
@@ -2325,5 +2330,21 @@ mod tests {
         assert_eq!(s1_2["latest"]["prefill_last"], json!(4000.0));
         assert_eq!(s1_2["latest"]["prefill_last_age"], json!(1.0));
         assert_eq!(s1_2["series"]["prefill_tps"], json!([0.0, 4000.0, 0.0]));
+    }
+
+    #[tokio::test]
+    async fn non_200_response_reports_status_without_reading_body() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let srv = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let _ = tokio::io::AsyncReadExt::read(&mut server, &mut buf).await;
+            let hdr = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 20000000\r\nConnection: close\r\n\r\n";
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut server, hdr).await;
+        });
+        let (ok, data, err) = http_fetch_metrics_io(client, "127.0.0.1:1", None).await;
+        assert!(!ok);
+        assert!(data.is_none());
+        assert_eq!(err, "/metrics.json answered 500");
+        let _ = srv.await;
     }
 }

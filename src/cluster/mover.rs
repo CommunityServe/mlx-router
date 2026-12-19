@@ -1412,11 +1412,6 @@ impl Mover {
             "evacuations": state.evacuations,
         })
     }
-
-    /// Current Unix timestamp helper (exposed for host implementations).
-    pub fn wall_now_s() -> f64 {
-        unix_now_s()
-    }
 }
 
 #[cfg(test)]
