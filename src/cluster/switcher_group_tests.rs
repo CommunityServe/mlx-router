@@ -3140,3 +3140,73 @@ async fn live_rdma_topology_gates_incomplete_tp4_and_updates_device_matrix() {
     assert_eq!(formed2.len(), 1);
     assert_eq!(formed2[0].0, "T4");
 }
+
+#[tokio::test]
+async fn demand_release_drain_holds_sticky_home_while_borrow_drain_spills() {
+    // Reproduces the 446K-token cold miss: S1 returns from borrow while P34 is serving a warm
+    // session on S3 (S2 idle). When P34 enters demand ReleaseDrain for T4, sticky traffic homed
+    // on S3 must wait instead of spilling cold onto S2 (and cancelling the T4 drain).
+    let rig = Rig::new();
+    rig.host.parked.lock().unwrap().insert("S1".to_string());
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P34", 1));
+
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.host.active.store(1, Ordering::Relaxed);
+    rig.host.parked.lock().unwrap().remove("S1");
+    rig.tick().await;
+    assert_eq!(rig.stat("/desired"), json!(["T4"]));
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+
+    assert_eq!(rig.formed(), only("P34", 1), "P34 stays formed while draining");
+    assert!(!rig.ctl.admits("S3"), "S3 closes admission during demand ReleaseDrain");
+    assert!(
+        rig.ctl.is_reserved("S3"),
+        "demand ReleaseDrain must hold sticky traffic homed on S3"
+    );
+    assert_eq!(
+        rig.ctl.member_wait_budget(Some("S3"), false),
+        Some(rig.ctl.admission.down_drain_wait_s()),
+        "sticky S3 traffic earns the down-drain wait budget instead of spilling cold to S2"
+    );
+    assert_eq!(
+        rig.ctl.member_wait_budget(None, false),
+        None,
+        "new cold traffic can still route to idle S2 while P34 drains"
+    );
+
+    let waiter = rig.spawn_wait(Some("S3"), None, None);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while rig.stat("/member_waiters") != json!(1) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(rig.stat("/member_waiters"), json!(1));
+
+    // If S1 is re-borrowed before P34 finishes, the drain clears and wakes the sticky waiter onto warm S3.
+    rig.host.parked.lock().unwrap().insert("S1".to_string());
+    rig.host.inflight.lock().unwrap().clear();
+    rig.host.active.store(0, Ordering::Relaxed);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P34", 1), "P34 remains formed when T4 is blocked again");
+    assert!(rig.ctl.admits("S3"));
+    assert!(within(waiter).await.unwrap().is_ok());
+
+    // Counter-case: a borrow ReleaseDrain must NOT hold sticky home traffic (spills immediately).
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.host.active.store(1, Ordering::Relaxed);
+    rig.host.parked.lock().unwrap().insert("S3".to_string());
+    rig.tick().await;
+    assert!(!rig.ctl.admits("S3"));
+    assert!(
+        !rig.ctl.is_reserved("S3"),
+        "borrow ReleaseDrain must not hold sticky traffic behind a leased box"
+    );
+    assert_eq!(
+        rig.ctl.member_wait_budget(Some("S3"), false),
+        None,
+        "borrow ReleaseDrain lets traffic spill immediately to idle S2"
+    );
+}

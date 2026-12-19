@@ -60,7 +60,8 @@ impl PromptScope {
 #[derive(Debug, Clone)]
 pub(super) enum Reservation {
     /// The formed group takes no new work and finishes what it has ahead of a release.
-    ReleaseDrain { group: String, n: u64, since: f64 },
+    /// `holds_home` is true for planned (`demand`/`manual`) releases so sticky sessions wait instead of spilling cold.
+    ReleaseDrain { group: String, n: u64, since: f64, holds_home: bool },
     /// Held while the group formed at attempt `n` releases.
     ReleaseHold { group: String, n: u64 },
     /// A plain box finishing its turn ahead of a manual formation.
@@ -120,6 +121,12 @@ impl Reservation {
     /// True while a plain member is held for a formation.
     fn for_form(&self) -> bool {
         matches!(self, Self::FormDrain { .. } | Self::FormHold { .. })
+    }
+
+    /// True when sticky traffic homed on this member should wait for the reservation to clear
+    /// instead of spilling cold onto another backend.
+    pub(super) fn holds_home(&self) -> bool {
+        !matches!(self, Self::ReleaseDrain { holds_home: false, .. })
     }
 
     fn is(&self, group: &str, key: HoldKey) -> bool {
@@ -733,7 +740,7 @@ impl SwitchController {
             let inner = self.lock();
             let draining = |name: &String| inner.reserved.get(name).is_some_and(|r| r.draining_since().is_some());
             let home_res = home.and_then(|h| inner.reserved.get(h));
-            let home_held = home_res.is_some_and(|r| !matches!(r, Reservation::ReleaseDrain { .. }));
+            let home_held = home_res.is_some_and(Reservation::holds_home);
             let waits_on_drain = match home.and_then(|h| self.formed_group_of(&inner, h)) {
                 _ if home_res.is_some_and(|r| r.draining_since().is_some()) => true,
                 _ if home_held => false,
@@ -1454,7 +1461,7 @@ impl SwitchController {
                 pre_held: pre_held_releases.remove(&g.name),
             };
             let (outcome, maybe_held) = self
-                .release_group_for(g, *n, reason.as_str(), &budget, opts)
+                .release_group_for(g, *n, *reason, &budget, opts)
                 .await;
             if outcome != "superseded:manual" {
                 held_legs.push((g, budget));
@@ -1972,7 +1979,7 @@ impl SwitchController {
         &self,
         g: &SwitchGroup,
         n: u64,
-        reason: &str,
+        reason: ReleaseReason,
         expected_epoch: Option<u64>,
         wait_idle: &[String],
     ) -> Result<HeldMembers<'_>, &'static str> {
@@ -2003,13 +2010,13 @@ impl SwitchController {
                     .filter(|r| r.group() == g.name)
                     .for_each(Reservation::settle);
             }
-            self.log_drain("down_drain", &g.name, "end", Some("idle"), Some(reason), Some(round_ms(now - since)));
+            self.log_drain("down_drain", &g.name, "end", Some("idle"), Some(reason.as_str()), Some(round_ms(now - since)));
             return Ok(HeldMembers::new(self, &g.name, HoldKey::Attempt(n), Vec::new()));
         }
         if now - since < self.config.down_drain_s {
             return Err("draining");
         }
-        self.end_drain(&g.name, "timeout", Some(reason), self.config.calm_s);
+        self.end_drain(&g.name, "timeout", Some(reason.as_str()), self.config.calm_s);
         Err("drain_timeout")
     }
 
@@ -2018,7 +2025,7 @@ impl SwitchController {
         &self,
         g: &SwitchGroup,
         n: u64,
-        reason: &str,
+        reason: ReleaseReason,
         now: f64,
         expected_epoch: Option<u64>,
         wait_idle: &[String],
@@ -2039,10 +2046,15 @@ impl SwitchController {
             if taken || now < retry_at {
                 return Err("busy");
             }
-            let drain = Reservation::ReleaseDrain { group: g.name.clone(), n, since: now };
+            let drain = Reservation::ReleaseDrain {
+                group: g.name.clone(),
+                n,
+                since: now,
+                holds_home: reason.is_planned(),
+            };
             Self::insert_reservation(&mut inner, &g.members, &drain);
         }
-        self.log_drain("down_drain", &g.name, "start", None, Some(reason), None);
+        self.log_drain("down_drain", &g.name, "start", None, Some(reason.as_str()), None);
         self.wake();
         Err("draining")
     }
@@ -2125,7 +2137,7 @@ impl SwitchController {
         &'a self,
         g: &SwitchGroup,
         n: u64,
-        reason: &str,
+        reason: ReleaseReason,
         budget: &HoldBudget,
         opts: ReleaseOpts<'a>,
     ) -> (String, Option<HeldMembers<'a>>) {
@@ -2155,7 +2167,7 @@ impl SwitchController {
         };
         let from = format!("tp{}", g.size());
         let record = |why: &str| {
-            self.finish_record(n, &from, "tp1", reason, why, t0, Some(t0), json!({}), None, Some(&g.name));
+            self.finish_record(n, &from, "tp1", reason.as_str(), why, t0, Some(t0), json!({}), None, Some(&g.name));
         };
         let down = || Duration::from_secs_f64(self.tuning.down_s.max(0.1)).min(budget.left());
 
