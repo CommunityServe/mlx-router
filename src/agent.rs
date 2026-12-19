@@ -240,6 +240,7 @@ fn round1(v: f64) -> f64 {
 mod platform {
     use super::*;
     use std::ffi::c_void;
+    use std::num::NonZeroU32;
     use std::sync::OnceLock;
 
     const SMC_READ_KEYINFO: u8 = 9;
@@ -337,10 +338,16 @@ mod platform {
         Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
     }
 
+    /// GPU temperature keys: which of `GPU_TEMP_KEYS` this machine answers, once probed.
+    enum TempKeys {
+        Unprobed,
+        Probed(Vec<&'static str>),
+    }
+
     pub(super) struct SmcClient {
-        conn: Option<u32>,
+        conn: Option<NonZeroU32>,
         power_key: Option<&'static str>,
-        temp_keys: Option<Vec<&'static str>>,
+        temp_keys: TempKeys,
     }
 
     impl SmcClient {
@@ -348,11 +355,11 @@ mod platform {
             Self {
                 conn: None,
                 power_key: None,
-                temp_keys: None,
+                temp_keys: TempKeys::Unprobed,
             }
         }
 
-        fn ensure_open(&mut self) -> Option<u32> {
+        fn ensure_open(&mut self) -> Option<NonZeroU32> {
             if let Some(c) = self.conn {
                 return Some(c);
             }
@@ -375,12 +382,9 @@ mod platform {
                 let mut conn: u32 = 0;
                 let status = IOServiceOpen(device, mach_task_self_, 0, &mut conn);
                 IOObjectRelease(device);
-                if status == 0 && conn != 0 {
-                    self.conn = Some(conn);
-                    Some(conn)
-                } else {
-                    None
-                }
+                let conn = NonZeroU32::new(conn).filter(|_| status == 0)?;
+                self.conn = Some(conn);
+                Some(conn)
             }
         }
 
@@ -388,7 +392,7 @@ mod platform {
             if let Some(c) = self.conn.take() {
                 // SAFETY: `c` was returned by `IOServiceOpen` and is only closed once.
                 unsafe {
-                    IOServiceClose(c);
+                    IOServiceClose(c.get());
                 }
             }
         }
@@ -401,7 +405,7 @@ mod platform {
             // AppleSMC's kernel ABI.
             let rc = unsafe {
                 IOConnectCallStructMethod(
-                    conn,
+                    conn.get(),
                     SMC_KERNEL_INDEX,
                     (request as *const SmcKeyData).cast::<c_void>(),
                     std::mem::size_of::<SmcKeyData>(),
@@ -467,15 +471,18 @@ mod platform {
         }
 
         pub(super) fn read_gpu_temp(&mut self) -> Option<f64> {
-            if self.temp_keys.is_none() {
-                let found = GPU_TEMP_KEYS
-                    .iter()
-                    .copied()
-                    .filter(|k| self.read_temp_key(k).is_some())
-                    .collect();
-                self.temp_keys = Some(found);
-            }
-            let keys = self.temp_keys.clone().unwrap_or_default();
+            let keys = match &self.temp_keys {
+                TempKeys::Probed(keys) => keys.clone(),
+                TempKeys::Unprobed => {
+                    let found: Vec<&'static str> = GPU_TEMP_KEYS
+                        .iter()
+                        .copied()
+                        .filter(|k| self.read_temp_key(k).is_some())
+                        .collect();
+                    self.temp_keys = TempKeys::Probed(found.clone());
+                    found
+                }
+            };
             let temps: Vec<f64> = keys.iter().filter_map(|k| self.read_temp_key(k)).collect();
             (!temps.is_empty()).then(|| round1(temps.iter().sum::<f64>() / temps.len() as f64))
         }
@@ -784,9 +791,25 @@ pub fn parse_latch_view(text: &str) -> Option<Value> {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TpRole {
-    pub worker: bool,
-    pub follows: Option<String>,
+pub enum TpRole {
+    #[default]
+    Standalone,
+    Worker {
+        follows: Option<String>,
+    },
+}
+
+impl TpRole {
+    fn is_worker(&self) -> bool {
+        matches!(self, Self::Worker { .. })
+    }
+
+    fn follows(&self) -> Option<&str> {
+        match self {
+            Self::Worker { follows } => follows.as_deref(),
+            Self::Standalone => None,
+        }
+    }
 }
 
 /// `studioN` for a TB5 coordinator address `10.254.x.N:port`.
@@ -811,10 +834,7 @@ pub fn tp_role(commands: &[String], self_name: &str) -> TpRole {
             .filter(|pair| pair[0] == "--coordinator")
             .filter_map(|pair| coordinator_box(pair[1]))
             .next_back();
-        (follows.as_deref() != Some(self_name)).then_some(TpRole {
-            worker: true,
-            follows,
-        })
+        (follows.as_deref() != Some(self_name)).then_some(TpRole::Worker { follows })
     };
     commands.iter().find_map(worker_role).unwrap_or_default()
 }
@@ -891,55 +911,86 @@ fn find_latch_bin() -> Option<PathBuf> {
 }
 
 /// A polled value that stays usable for a bounded time after its last good read.
-#[derive(Default)]
-struct Cached<T> {
-    value: T,
-    at: Option<f64>,
-    next: f64,
+struct PolledCache<T> {
+    last: Option<(T, f64)>,
+    next_poll_at: f64,
 }
 
-impl<T: Clone + Default> Cached<T> {
-    fn fresh(&self, now: f64, stale_s: f64) -> T {
-        match self.at {
-            Some(at) if now - at <= stale_s => self.value.clone(),
-            _ => T::default(),
+impl<T> Default for PolledCache<T> {
+    fn default() -> Self {
+        Self {
+            last: None,
+            next_poll_at: 0.0,
+        }
+    }
+}
+
+/// What one poll of an external tool produced.
+enum ToolRead<T> {
+    /// The binary is not installed: whatever we cached is no longer true.
+    Missing,
+    /// The binary ran but gave nothing usable: keep the last good value until it goes stale.
+    Failed,
+    Got(T),
+}
+
+impl<T: Clone> PolledCache<T> {
+    fn due(&self, now: f64) -> bool {
+        now >= self.next_poll_at
+    }
+
+    fn store(&mut self, value: T, now: f64) {
+        self.last = Some((value, now));
+    }
+
+    fn apply(&mut self, read: ToolRead<T>, now: f64) {
+        match read {
+            ToolRead::Missing => self.last = None,
+            ToolRead::Failed => {}
+            ToolRead::Got(value) => self.store(value, now),
+        }
+    }
+
+    fn fresh(&self, now: f64, stale_s: f64) -> Option<T> {
+        match &self.last {
+            Some((value, at)) if now - at <= stale_s => Some(value.clone()),
+            _ => None,
         }
     }
 }
 
 fn check_temp(
-    cache: &mut Cached<Option<f64>>,
+    cache: &mut PolledCache<f64>,
     now: f64,
     smc: &mut platform::SmcClient,
 ) -> Option<f64> {
     if let Some(v) = smc.read_gpu_temp() {
-        (cache.value, cache.at) = (Some(v), Some(now));
+        cache.store(v, now);
         return Some(v);
     }
-    if now >= cache.next {
-        cache.next = now + TEMP_POLL_S;
+    if cache.due(now) {
+        cache.next_poll_at = now + TEMP_POLL_S;
         let sensed = find_latch_bin()
             .and_then(|bin| run_stdout(bin, &["sensors"]))
             .and_then(|text| parse_gpu_temp_text(&text));
         if let Some(v) = sensed {
-            (cache.value, cache.at) = (Some(v), Some(now));
+            cache.store(v, now);
         }
     }
     cache.fresh(now, TEMP_STALE_S)
 }
 
-fn check_latch(cache: &mut Cached<Option<Value>>, now: f64) -> Option<Value> {
-    if now >= cache.next {
+fn check_latch(cache: &mut PolledCache<Value>, now: f64) -> Option<Value> {
+    if cache.due(now) {
         let Some(bin) = find_latch_bin() else {
-            cache.next = now + LATCH_MISSING_BACKOFF_S;
+            cache.next_poll_at = now + LATCH_MISSING_BACKOFF_S;
+            cache.apply(ToolRead::Missing, now);
             return None;
         };
-        cache.next = now + LATCH_POLL_S;
+        cache.next_poll_at = now + LATCH_POLL_S;
         let view =
             run_stdout(bin, &["view", "--json"]).and_then(|text| parse_latch_view(&text));
-        if let Some(view) = view {
-            (cache.value, cache.at) = (Some(view), Some(now));
-        }
+        cache.apply(view.map_or(ToolRead::Failed, ToolRead::Got), now);
     }
     cache.fresh(now, LATCH_STALE_S)
 }
@@ -1110,40 +1161,59 @@ fn merge_rdma_topology(
     ports
 }
 
-/// Port states by HCA, and the Thunderbolt topology, from the last good poll.
+/// Port states by HCA and the Thunderbolt topology, each from its own last good poll.
 type RdmaView = (
     Option<BTreeMap<String, String>>,
     Option<Vec<RdmaPortTopology>>,
 );
 
-fn check_rdma(cache: &mut Cached<RdmaView>, now: f64) -> RdmaView {
-    if now >= cache.next {
+fn check_rdma(
+    ports: &mut PolledCache<BTreeMap<String, String>>,
+    topology: &mut PolledCache<Vec<RdmaPortTopology>>,
+    now: f64,
+) -> RdmaView {
+    if ports.due(now) && topology.due(now) {
         let ibv_bin = find_bin(PathBuf::from("/usr/bin/ibv_devinfo"), "ibv_devinfo");
         let ioreg_bin = find_bin(PathBuf::from("/usr/sbin/ioreg"), "ioreg");
-        if ibv_bin.is_none() && ioreg_bin.is_none() {
-            cache.next = now + RDMA_MISSING_BACKOFF_S;
-            return (None, None);
-        }
-        cache.next = now + RDMA_POLL_S;
+        let next = now
+            + if ibv_bin.is_none() && ioreg_bin.is_none() {
+                RDMA_MISSING_BACKOFF_S
+            } else {
+                RDMA_POLL_S
+            };
+        (ports.next_poll_at, topology.next_poll_at) = (next, next);
 
-        let (states, ipv4s) = ibv_bin
-            .and_then(|bin| run_stdout(&bin, &["-v"]).or_else(|| run_stdout(&bin, &[])))
-            .map(|text| parse_ibv_devinfo_verbose(&text))
-            .unwrap_or_default();
-        let topology = ioreg_bin
-            .and_then(|bin| run_stdout(bin, &["-r", "-l", "-c", "IOThunderboltController"]))
-            .map(|text| parse_ioreg_tb_topology(&text))
-            .filter(|ports| !ports.is_empty())
-            .map(|ports| merge_rdma_topology(ports, &states, &ipv4s));
-
-        if !states.is_empty() {
-            (cache.value.0, cache.at) = (Some(states), Some(now));
-        }
-        if topology.is_some() {
-            (cache.value.1, cache.at) = (topology, Some(now));
-        }
+        let ibv = ibv_bin.map(|bin| {
+            run_stdout(&bin, &["-v"])
+                .or_else(|| run_stdout(&bin, &[]))
+                .map(|text| parse_ibv_devinfo_verbose(&text))
+                .unwrap_or_default()
+        });
+        let (states, ipv4s) = ibv.clone().unwrap_or_default();
+        ports.apply(
+            match ibv {
+                None => ToolRead::Missing,
+                Some((states, _)) if states.is_empty() => ToolRead::Failed,
+                Some((states, _)) => ToolRead::Got(states),
+            },
+            now,
+        );
+        let topo = ioreg_bin.map(|bin| {
+            run_stdout(bin, &["-r", "-l", "-c", "IOThunderboltController"])
+                .map(|text| parse_ioreg_tb_topology(&text))
+                .filter(|found| !found.is_empty())
+                .map(|found| merge_rdma_topology(found, &states, &ipv4s))
+        });
+        topology.apply(
+            match topo {
+                None => ToolRead::Missing,
+                Some(None) => ToolRead::Failed,
+                Some(Some(found)) => ToolRead::Got(found),
+            },
+            now,
+        );
     }
-    cache.fresh(now, RDMA_STALE_S)
+    (ports.fresh(now, RDMA_STALE_S), topology.fresh(now, RDMA_STALE_S))
 }
 
 struct RefusalLog {
@@ -1300,10 +1370,11 @@ pub async fn run_agent(args: AgentArgs) -> Result<(), String> {
     let mut rates = Rates::new();
     let mut tp_watch = TpWatch::new(args.name.clone());
     let mut smc = platform::SmcClient::new();
-    let mut temp_cache = Cached::default();
+    let mut temp_cache = PolledCache::default();
     let mut cpu_load = CpuLoad::default();
-    let mut latch_cache = Cached::default();
-    let mut rdma_cache = Cached::default();
+    let mut latch_cache = PolledCache::default();
+    let mut rdma_ports_cache = PolledCache::default();
+    let mut rdma_topology_cache = PolledCache::default();
     let mut refusals = RefusalLog::new();
     let mut failing = false;
 
@@ -1333,7 +1404,7 @@ pub async fn run_agent(args: AgentArgs) -> Result<(), String> {
         let temp = check_temp(&mut temp_cache, now, &mut smc);
         let cpu = cpu_load.sample();
         let latch = check_latch(&mut latch_cache, now);
-        let (rdma_ports, rdma_topology) = check_rdma(&mut rdma_cache, now);
+        let (rdma_ports, rdma_topology) = check_rdma(&mut rdma_ports_cache, &mut rdma_topology_cache, now);
 
         let total_gb = total_gb_mem.or(hw.mem_total_gb);
         let mut payload = json!({
@@ -1350,8 +1421,8 @@ pub async fn run_agent(args: AgentArgs) -> Result<(), String> {
             "pre_last_age": measured.pre_last_age,
             "running": measured.running,
             "serving": measured.serving,
-            "worker": role.worker,
-            "follows": role.follows,
+            "worker": role.is_worker(),
+            "follows": role.follows(),
             "temp": temp,
             "watts": watts,
             "cpu": cpu,
@@ -1501,6 +1572,36 @@ Pages purgeable:                           500.
     }
 
     #[test]
+    fn rdma_ports_and_topology_age_independently() {
+        let mut ports: PolledCache<BTreeMap<String, String>> = PolledCache::default();
+        let mut topology: PolledCache<Vec<RdmaPortTopology>> = PolledCache::default();
+        ports.apply(
+            ToolRead::Got(BTreeMap::from([("rdma_en2".to_string(), "active".to_string())])),
+            100.0,
+        );
+        // A later topology read must not refresh the port states' timestamp.
+        topology.apply(ToolRead::Got(Vec::new()), 200.0);
+        let now = 100.0 + RDMA_STALE_S + 1.0;
+        assert!(ports.fresh(now, RDMA_STALE_S).is_none());
+        assert!(topology.fresh(now, RDMA_STALE_S).is_some());
+        // A failed (but present) tool keeps the last good value until it goes stale.
+        topology.apply(ToolRead::Failed, 201.0);
+        assert!(topology.fresh(201.0, RDMA_STALE_S).is_some());
+    }
+
+    #[test]
+    fn missing_binary_clears_cached_value_instead_of_flickering() {
+        let mut cache: PolledCache<f64> = PolledCache::default();
+        cache.apply(ToolRead::Got(61.5), 10.0);
+        assert_eq!(cache.fresh(11.0, 60.0), Some(61.5));
+        cache.apply(ToolRead::Missing, 12.0);
+        assert_eq!(cache.fresh(13.0, 60.0), None);
+        // The next poll tick inside the stale window still reports nothing.
+        cache.apply(ToolRead::Failed, 14.0);
+        assert_eq!(cache.fresh(15.0, 60.0), None);
+    }
+
+    #[test]
     fn detects_tp_worker_role_and_computes_wrapping_cpu_load() {
         let lines = vec![
             "ssh studio2 mlx-serve worker --coordinator 10.254.12.1:5000".to_string(),
@@ -1508,18 +1609,14 @@ Pages purgeable:                           500.
         ];
         assert_eq!(
             tp_role(&lines, "studio4"),
-            TpRole {
-                worker: true,
+            TpRole::Worker {
                 follows: Some("studio3".to_string()),
             }
         );
         // Self-coordinator is ignored.
         assert_eq!(
             tp_role(&lines, "studio3"),
-            TpRole {
-                worker: false,
-                follows: None,
-            }
+            TpRole::Standalone
         );
 
         let mut cpu = CpuLoad::default();
