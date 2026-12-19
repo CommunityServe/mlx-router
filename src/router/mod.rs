@@ -4,8 +4,9 @@ pub mod sticky;
 pub mod windows;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,7 +16,7 @@ use hyper::body::Bytes;
 use hyper::header;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -65,6 +66,15 @@ fn lru_put<V>(map: &mut IndexMap<String, V>, key: &str, val: V, cap: usize) {
     map.insert(key.to_string(), val);
     while map.len() > cap {
         map.shift_remove_index(0);
+    }
+}
+
+/// `lru_put` for a set: `sid` becomes the newest member and the oldest above `cap` drop.
+fn lru_tag(set: &mut IndexSet<String>, sid: &str, cap: usize) {
+    set.shift_remove(sid);
+    set.insert(sid.to_string());
+    while set.len() > cap {
+        set.shift_remove_index(0);
     }
 }
 
@@ -170,6 +180,16 @@ impl HealthProber for HttpHealthProber {
     }
 }
 
+/// What the router currently knows about a backend's `/health`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Reachability {
+    Unprobed,
+    /// Last probe result, trusted until `until`.
+    Cached { ok: bool, until: f64 },
+    /// Failure cooldown; expired cooldowns are probed again.
+    Down { until: f64 },
+}
+
 /// Live state and counters for a single configured backend.
 #[derive(Debug, Clone)]
 pub struct BackendState {
@@ -184,9 +204,7 @@ pub struct BackendState {
     pub s5xx: u64,
     pub bytes_in: u64,
     pub bytes_out: u64,
-    pub down_until: f64,
-    pub probe_until: Option<f64>,
-    pub probe_ok: bool,
+    pub reach: Reachability,
     pub unready_count: u64,
     pub cooldown_count: u64,
     pub last_error: Option<String>,
@@ -206,13 +224,16 @@ impl BackendState {
             s5xx: 0,
             bytes_in: 0,
             bytes_out: 0,
-            down_until: 0.0,
-            probe_until: None,
-            probe_ok: true,
+            reach: Reachability::Unprobed,
             unready_count: 0,
             cooldown_count: 0,
             last_error: None,
         }
+    }
+
+    /// True while a failure cooldown is running.
+    pub fn is_down(&self, now: f64) -> bool {
+        matches!(self.reach, Reachability::Down { until } if until > now)
     }
 
     /// Store the latest failure, logging it only when the text changes.
@@ -249,10 +270,37 @@ impl BackendState {
 pub struct SessionEntry {
     pub count: usize,
     pub tip: String,
-    pub parent_tip: String,
     pub tips: Vec<String>,
-    pub committed_at: Option<f64>,
-    pub backend: Option<String>,
+    pub committed_at: f64,
+    pub backend: String,
+}
+
+/// How a sticky key counts toward active-session demand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionDemand {
+    /// Non-chat keys: the key itself is one session.
+    Single,
+    /// Chat keys: counted per branch via `convs` + `inflight_branches`.
+    ChatBranches,
+}
+
+/// The last state of a session record that a successful response vouched for.
+#[derive(Debug, Clone)]
+pub struct ConfirmedSession {
+    pub ts: f64,
+    pub backend: String,
+    pub demand: SessionDemand,
+    pub gen: u64,
+}
+
+#[derive(Debug, Clone)]
+pub enum SessionStatus {
+    /// Routed but not yet answered; `fallback` is what a rollback restores.
+    Provisional {
+        demand: SessionDemand,
+        fallback: Option<ConfirmedSession>,
+    },
+    Confirmed(SessionDemand),
 }
 
 /// Sticky-session record tracked in `RouterCore.sessions`.
@@ -260,17 +308,58 @@ pub struct SessionEntry {
 pub struct SessionRecord {
     pub ts: f64,
     pub backend: String,
-    /// True for non-chat sticky keys counted directly as 1 session; false for chat keys
-    /// whose demand is accounted per-branch via `convs` + `inflight_branches`.
-    pub count_as_single: bool,
-    pub confirmed: bool,
+    pub status: SessionStatus,
     pub gen: u64,
+}
+
+impl SessionRecord {
+    pub fn demand(&self) -> SessionDemand {
+        match self.status {
+            SessionStatus::Provisional { demand, .. } | SessionStatus::Confirmed(demand) => demand,
+        }
+    }
+
+    fn last_confirmed(&self) -> Option<ConfirmedSession> {
+        match &self.status {
+            SessionStatus::Provisional { fallback, .. } => fallback.clone(),
+            SessionStatus::Confirmed(demand) => Some(ConfirmedSession {
+                ts: self.ts,
+                backend: self.backend.clone(),
+                demand: *demand,
+                gen: self.gen,
+            }),
+        }
+    }
+
+    fn confirm(&mut self) {
+        self.status = SessionStatus::Confirmed(self.demand());
+    }
+
+    /// The session's KV cache now lives on `backend`, so a rollback must not return elsewhere.
+    fn move_to(&mut self, backend: &str, gen: u64) {
+        self.backend = backend.to_string();
+        self.gen = gen;
+        if let SessionStatus::Provisional { fallback: Some(prior), .. } = &mut self.status {
+            prior.backend = backend.to_string();
+        }
+    }
+}
+
+impl From<ConfirmedSession> for SessionRecord {
+    fn from(c: ConfirmedSession) -> Self {
+        Self {
+            ts: c.ts,
+            backend: c.backend,
+            status: SessionStatus::Confirmed(c.demand),
+            gen: c.gen,
+        }
+    }
 }
 
 /// Generation-checked rollback token for a provisional route claim in `table`/`sessions`.
 #[derive(Debug, Clone)]
 pub struct RouteClaim {
-    prev_confirmed_session: Option<SessionRecord>,
+    prev_confirmed: Option<ConfirmedSession>,
     gen: u64,
 }
 
@@ -284,7 +373,7 @@ impl RouteClaim {
         };
         match earlier {
             Some(old) if before_gen == Some(old.gen) => Some(Self {
-                prev_confirmed_session: old.prev_confirmed_session,
+                prev_confirmed: old.prev_confirmed,
                 gen: next.gen,
             }),
             _ => Some(next),
@@ -292,11 +381,24 @@ impl RouteClaim {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum BranchKind {
+    /// A chat request without a `messages` array.
+    Messageless,
+    Chain { tip: String },
+}
+
 #[derive(Debug, Clone)]
 struct InflightBranchEntry {
-    count: usize,
-    tip: Option<String>,
+    count: NonZeroUsize,
+    kind: BranchKind,
     backend: String,
+}
+
+impl InflightBranchEntry {
+    fn runs_tip(&self, tip: &str) -> bool {
+        matches!(&self.kind, BranchKind::Chain { tip: running } if running == tip)
+    }
 }
 
 /// RAII guard tracking an in-flight admitted branch under `(key, sid)`.
@@ -310,17 +412,7 @@ pub struct InflightBranchGuard {
 impl Drop for InflightBranchGuard {
     fn drop(&mut self) {
         let mut core = self.router.core.lock().expect("router core poisoned");
-        if let Some(branches) = core.inflight_branches.get_mut(&self.key) {
-            if let Some(entry) = branches.get_mut(&self.sid) {
-                entry.count = entry.count.saturating_sub(1);
-                if entry.count == 0 {
-                    branches.remove(&self.sid);
-                }
-            }
-            if branches.is_empty() {
-                core.inflight_branches.remove(&self.key);
-            }
-        }
+        core.leave_branch(&self.key, &self.sid);
     }
 }
 
@@ -334,7 +426,7 @@ struct PromptCreditEntry {
 struct ConvEntry {
     sids: IndexMap<String, SessionEntry>,
     sent: Option<String>,
-    tagged: IndexMap<String, ()>,
+    tagged: IndexSet<String>,
     prompts: HashMap<String, HashMap<String, PromptCreditEntry>>,
 }
 
@@ -349,10 +441,52 @@ pub struct KeyMeta {
     pub sid: Option<String>,
 }
 
+/// `key -> backend` LRU whose `generation` moves with every change to its content or order, so
+/// `StickyStore` can tell whether the file on disk is current.
+#[derive(Debug, Default)]
+struct StickyTable {
+    homes: IndexMap<String, String>,
+    generation: u64,
+}
+
+impl StickyTable {
+    fn get(&self, key: &str) -> Option<&String> {
+        self.homes.get(key)
+    }
+
+    fn set(&mut self, key: &str, backend: &str, cap: usize) {
+        if self.homes.last().is_some_and(|(k, v)| k == key && v == backend) {
+            return;
+        }
+        lru_put(&mut self.homes, key, backend.to_string(), cap);
+        self.generation += 1;
+    }
+
+    /// Change an existing key's backend without refreshing its LRU position.
+    fn retarget(&mut self, key: &str, backend: &str) {
+        if let Some(home) = self.homes.get_mut(key) {
+            *home = backend.to_string();
+            self.generation += 1;
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        if self.homes.shift_remove(key).is_some() {
+            self.generation += 1;
+        }
+    }
+
+    fn replace(&mut self, homes: IndexMap<String, String>) -> u64 {
+        self.homes = homes;
+        self.generation += 1;
+        self.generation
+    }
+}
+
 /// All mutable routing state protected by a single non-reentrant `Mutex<RouterCore>`.
 pub struct RouterCore {
     pub backends: Vec<BackendState>,
-    pub table: IndexMap<String, String>,
+    table: StickyTable,
     pub sessions: IndexMap<String, SessionRecord>,
     session_gen: u64,
     pub key_meta: IndexMap<String, KeyMeta>,
@@ -374,7 +508,7 @@ impl RouterCore {
     fn new(specs: Vec<BackendSpec>, sticky_size: usize, history_size: usize) -> Self {
         Self {
             backends: specs.into_iter().map(BackendState::new).collect(),
-            table: IndexMap::new(),
+            table: StickyTable::default(),
             sessions: IndexMap::new(),
             session_gen: 1,
             key_meta: IndexMap::new(),
@@ -448,9 +582,51 @@ impl RouterCore {
     }
 
     fn has_inflight_branch_locked(&self, key: &str) -> bool {
+        self.inflight_branches.contains_key(key)
+    }
+
+    fn join_branch(&mut self, key: &str, sid: &str, backend: &str, kind: BranchKind) {
+        let branches = self.inflight_branches.entry(key.to_string()).or_default();
+        let Some(entry) = branches.get_mut(sid) else {
+            let entry = InflightBranchEntry {
+                count: NonZeroUsize::MIN,
+                kind,
+                backend: backend.to_string(),
+            };
+            branches.insert(sid.to_string(), entry);
+            return;
+        };
+        entry.count = entry.count.saturating_add(1);
+        entry.backend = backend.to_string();
+        if entry.kind == BranchKind::Messageless {
+            entry.kind = kind;
+        }
+    }
+
+    /// Release one hold on `(key, sid)`, dropping entries and keys that reach zero.
+    fn leave_branch(&mut self, key: &str, sid: &str) {
+        let Some(branches) = self.inflight_branches.get_mut(key) else {
+            return;
+        };
+        if let Some(entry) = branches.get_mut(sid) {
+            match NonZeroUsize::new(entry.count.get() - 1) {
+                Some(count) => entry.count = count,
+                None => {
+                    branches.remove(sid);
+                }
+            }
+        }
+        if branches.is_empty() {
+            self.inflight_branches.remove(key);
+        }
+    }
+
+    /// True when `sid` is in flight carrying something other than `tip`.
+    fn branch_diverges(&self, key: &str, sid: &str, tip: &str) -> bool {
         self.inflight_branches
             .get(key)
-            .is_some_and(|m| m.values().any(|e| e.count > 0))
+            .and_then(|m| m.get(sid))
+            .is_some_and(|e| !e.runs_tip(tip))
     }
 
     /// Single-pass per-backend `(active_sessions, substantial_active_sessions)` counts.
@@ -465,7 +641,7 @@ impl RouterCore {
 
         // 1. Non-chat sticky keys counted directly as 1 active session each.
         for (k, rec) in self.sessions.iter() {
-            if rec.count_as_single
+            if rec.demand() == SessionDemand::Single
                 && now - rec.ts <= ACTIVE_S
                 && self.convs.get(k).is_none_or(|c| c.sids.is_empty())
                 && !self.has_inflight_branch_locked(k)
@@ -494,11 +670,7 @@ impl RouterCore {
                 chat_keys.insert(k.as_str());
             }
         }
-        for (k, m) in &self.inflight_branches {
-            if m.values().any(|e| e.count > 0) {
-                chat_keys.insert(k.as_str());
-            }
-        }
+        chat_keys.extend(self.inflight_branches.keys().map(String::as_str));
         for k in chat_keys {
             let mut active_by_sid: HashMap<&str, (&str, bool)> = HashMap::new();
             let tiny_meta = self
@@ -508,24 +680,15 @@ impl RouterCore {
                 .is_some_and(|t| t < TINY_ONESHOT_TOKENS);
             if let Some(conv) = self.convs.get(k) {
                 for (sid, entry) in &conv.sids {
-                    if entry.committed_at.is_some_and(|ts| now - ts <= ACTIVE_S) {
-                        let bname = entry
-                            .backend
-                            .as_deref()
-                            .or_else(|| self.sessions.get(k).map(|r| r.backend.as_str()))
-                            .or_else(|| self.table.get(k).map(String::as_str));
-                        if let Some(b) = bname {
-                            let is_substantial = !(entry.count <= 2 && tiny_meta);
-                            active_by_sid.insert(sid.as_str(), (b, is_substantial));
-                        }
+                    if now - entry.committed_at <= ACTIVE_S {
+                        let is_substantial = !(entry.count <= 2 && tiny_meta);
+                        active_by_sid.insert(sid.as_str(), (&entry.backend, is_substantial));
                     }
                 }
             }
             if let Some(inflight) = self.inflight_branches.get(k) {
                 for (sid, entry) in inflight {
-                    if entry.count > 0 {
-                        active_by_sid.insert(sid.as_str(), (entry.backend.as_str(), true));
-                    }
+                    active_by_sid.insert(sid.as_str(), (entry.backend.as_str(), true));
                 }
             }
             for (backend, is_substantial) in active_by_sid.values() {
@@ -598,7 +761,7 @@ impl RouterCore {
         let up: Vec<usize> = live
             .iter()
             .copied()
-            .filter(|&i| self.backends[i].down_until <= now)
+            .filter(|&i| !self.backends[i].is_down(now))
             .collect();
 
         let undrained: Vec<usize> = up
@@ -632,7 +795,7 @@ impl RouterCore {
         live_indices: &[usize],
         serving_widths: &[u32],
         now: f64,
-        count_as_single: bool,
+        demand: SessionDemand,
         allow_rebalance_spill: bool,
     ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, Option<u64>) {
         let prev_name = key.and_then(|k| self.table.get(k).cloned());
@@ -708,20 +871,25 @@ impl RouterCore {
             self.set_home(k, &chosen_name);
             let existing = self.sessions.shift_remove(k);
             before_gen = existing.as_ref().map(|r| r.gen);
-            let prev_confirmed = existing.filter(|r| r.confirmed);
+            let prev_confirmed = existing.as_ref().and_then(SessionRecord::last_confirmed);
             let gen = self.next_session_gen();
+            let demand = match &prev_confirmed {
+                Some(prior) if prior.demand == SessionDemand::Single => SessionDemand::Single,
+                _ => demand,
+            };
             let rec = SessionRecord {
                 ts: now,
                 backend: chosen_name,
-                count_as_single: count_as_single
-                    || prev_confirmed.as_ref().is_some_and(|r| r.count_as_single),
-                confirmed: prev_confirmed.is_some(),
+                status: SessionStatus::Provisional {
+                    demand,
+                    fallback: prev_confirmed.clone(),
+                },
                 gen,
             };
             lru_put(&mut self.sessions, k, rec, usize::MAX);
             self.prune_sessions_locked(now);
             claim = Some(RouteClaim {
-                prev_confirmed_session: prev_confirmed,
+                prev_confirmed,
                 gen,
             });
         }
@@ -734,16 +902,18 @@ impl RouterCore {
             return false;
         };
         let deadline = now + DOWN_S;
-        if deadline <= now.max(b.down_until) {
+        let cooling_until = match b.reach {
+            Reachability::Down { until } if until > now => Some(until),
+            _ => None,
+        };
+        if deadline <= cooling_until.unwrap_or(now) {
             return false;
         }
-        if b.down_until <= now {
+        if cooling_until.is_none() {
             b.unready_count += 1;
             b.cooldown_count += 1;
         }
-        b.down_until = deadline;
-        b.probe_until = None;
-        b.probe_ok = false;
+        b.reach = Reachability::Down { until: deadline };
         true
     }
 
@@ -765,17 +935,16 @@ impl RouterCore {
 
     fn set_home(&mut self, key: &str, backend: &str) {
         let cap = self.sticky_size;
-        lru_put(&mut self.table, key, backend.to_string(), cap);
+        self.table.set(key, backend, cap);
     }
 
     /// Confirmed session record for `key` stamped at `now` with a fresh generation.
-    fn put_confirmed_session(&mut self, key: &str, backend: &str, now: f64, count_as_single: bool) {
+    fn put_confirmed_session(&mut self, key: &str, backend: &str, now: f64, demand: SessionDemand) {
         let gen = self.next_session_gen();
         let rec = SessionRecord {
             ts: now,
             backend: backend.to_string(),
-            count_as_single,
-            confirmed: true,
+            status: SessionStatus::Confirmed(demand),
             gen,
         };
         lru_put(&mut self.sessions, key, rec, usize::MAX);
@@ -820,8 +989,8 @@ pub struct Router {
     prober: Arc<dyn HealthProber>,
     start_time: f64,
     start_mono: f64,
-    sticky_store: Mutex<Option<Arc<StickyStore>>>,
-    request_log_stats_fn: Mutex<Option<RequestLogStatsFn>>,
+    sticky_store: OnceLock<Arc<StickyStore>>,
+    request_log_stats_fn: OnceLock<RequestLogStatsFn>,
 }
 
 /// Builder for `Router`.
@@ -894,8 +1063,8 @@ impl RouterBuilder {
             prober: self.prober,
             start_time: round_dp(unix_now_s(), 3),
             start_mono,
-            sticky_store: Mutex::new(None),
-            request_log_stats_fn: Mutex::new(None),
+            sticky_store: OnceLock::new(),
+            request_log_stats_fn: OnceLock::new(),
         })
     }
 }
@@ -933,15 +1102,12 @@ impl Router {
 
     /// Attach a `StickyStore` so `/stats.json` includes `"sticky"`.
     pub fn set_sticky_store(&self, store: Arc<StickyStore>) {
-        *self.sticky_store.lock().expect("sticky_store mutex poisoned") = Some(store);
+        let _ = self.sticky_store.set(store);
     }
 
     /// Attach an optional request log stats callback for `/stats.json["request_log"]`.
     pub fn set_request_log_stats_fn(&self, f: Arc<dyn Fn() -> Option<Value> + Send + Sync>) {
-        *self
-            .request_log_stats_fn
-            .lock()
-            .expect("request_log_stats_fn mutex poisoned") = Some(f);
+        let _ = self.request_log_stats_fn.set(f);
     }
 
     /// Snapshot configured backend names.
@@ -1097,7 +1263,7 @@ impl Router {
     pub fn is_down(&self, name: &str) -> bool {
         let now = self.now();
         let core = self.core.lock().expect("router core poisoned");
-        core.backend(name).is_some_and(|b| b.down_until > now)
+        core.backend(name).is_some_and(|b| b.is_down(now))
     }
 
     /// Atomically flip sticky ownership of `key` from `src` to `dst` under `Mutex<RouterCore>`.
@@ -1107,14 +1273,11 @@ impl Router {
         if core.table.get(key).map(String::as_str) != Some(src) {
             return false;
         }
-        if let Some(entry) = core.table.get_mut(key) {
-            *entry = dst.to_string();
-        }
+        core.table.retarget(key, dst);
         if core.sessions.contains_key(key) {
             let gen = core.next_session_gen();
             if let Some(rec) = core.sessions.get_mut(key) {
-                rec.backend = dst.to_string();
-                rec.gen = gen;
+                rec.move_to(dst, gen);
             }
         }
         if let Some(meta) = core.key_meta.get_mut(key) {
@@ -1193,10 +1356,11 @@ impl Router {
             &HashSet::new(),
             now,
         );
-        let (chosen, prev, _, _) = core.pick_locked_with_claim(key, &live, &[], now, true, false);
+        let (chosen, prev, _, _) =
+            core.pick_locked_with_claim(key, &live, &[], now, SessionDemand::Single, false);
         if chosen.is_some() {
             if let Some(rec) = key.and_then(|k| core.sessions.get_mut(k)) {
-                rec.confirmed = true;
+                rec.confirm();
             }
         }
         (chosen, prev)
@@ -1237,11 +1401,16 @@ impl Router {
         barred: &dyn Fn() -> Vec<String>,
         is_chat: bool,
     ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, Option<u64>) {
+        let demand = if is_chat {
+            SessionDemand::ChatBranches
+        } else {
+            SessionDemand::Single
+        };
         let mut prev = None;
         for _ in 0..=self.backend_specs().len() {
             let avoid: HashSet<String> = skip.iter().cloned().chain(barred()).collect();
             let (chosen, before, claim, before_gen) =
-                self.pick_from_snapshot(key, &avoid, strict_live, pin_group, cluster, !is_chat);
+                self.pick_from_snapshot(key, &avoid, strict_live, pin_group, cluster, demand);
             prev = before;
             let lost = chosen
                 .as_ref()
@@ -1262,15 +1431,16 @@ impl Router {
         strict_live: bool,
         pin_group: Option<&str>,
         cluster: &dyn ClusterApi,
-        count_as_single: bool,
+        demand: SessionDemand,
     ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, Option<u64>) {
         let names = self.backend_names_vec();
         let drained: HashSet<String> = names.iter().filter(|n| cluster.is_drained(n)).cloned().collect();
         let non_admitting: HashSet<String> = names.iter().filter(|n| !cluster.admits(n)).cloned().collect();
         let serving_widths: Vec<u32> = names.iter().map(|n| cluster.serving_width(n).max(1)).collect();
         let strict = strict_live || cluster.switcher_active();
-        let allow_rebalance_spill =
-            !count_as_single && pin_group.is_none() && cluster.fetch_enabled();
+        let allow_rebalance_spill = demand == SessionDemand::ChatBranches
+            && pin_group.is_none()
+            && cluster.fetch_enabled();
         let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
         let live = core.candidates_with_admits_locked(
@@ -1286,7 +1456,7 @@ impl Router {
             &live,
             &serving_widths,
             now,
-            count_as_single,
+            demand,
             allow_rebalance_spill,
         )
     }
@@ -1351,16 +1521,7 @@ impl Router {
             .convs
             .get(key)
             .and_then(|entry| continued_session(&entry.sids, &chain))?;
-        let divergent_inflight = core
-            .inflight_branches
-            .get(key)
-            .and_then(|m| m.get(&matched))
-            .is_some_and(|e| e.count > 0 && e.tip.as_deref() != Some(tip));
-        if divergent_inflight {
-            None
-        } else {
-            Some(matched)
-        }
+        (!core.branch_diverges(key, &matched, tip)).then_some(matched)
     }
 
     /// Resolve or allocate a candidate session ID after admission and route pick, and hold an
@@ -1380,7 +1541,7 @@ impl Router {
         // 1. Exact in-flight tip match -> reuse the same sid for concurrent identical requests.
         let same_inflight_sid = core.inflight_branches.get(key).and_then(|m| {
             m.iter()
-                .find(|(_, e)| e.count > 0 && e.tip.as_deref() == Some(tip.as_str()))
+                .find(|(_, e)| e.runs_tip(&tip))
                 .map(|(sid, _)| sid.clone())
         });
 
@@ -1389,13 +1550,7 @@ impl Router {
             core.convs
                 .get(key)
                 .and_then(|entry| continued_session(&entry.sids, &chain))
-                .filter(|matched| {
-                    !core
-                        .inflight_branches
-                        .get(key)
-                        .and_then(|m| m.get(matched))
-                        .is_some_and(|e| e.count > 0 && e.tip.as_deref() != Some(tip.as_str()))
-                })
+                .filter(|matched| !core.branch_diverges(key, matched, &tip))
         } else {
             None
         };
@@ -1416,21 +1571,7 @@ impl Router {
             }
         };
 
-        let entry = core
-            .inflight_branches
-            .entry(key.to_string())
-            .or_default()
-            .entry(sid.clone())
-            .or_insert_with(|| InflightBranchEntry {
-                count: 0,
-                tip: Some(tip.clone()),
-                backend: backend_name.to_string(),
-            });
-        entry.count += 1;
-        entry.backend = backend_name.to_string();
-        if entry.tip.is_none() {
-            entry.tip = Some(tip);
-        }
+        core.join_branch(key, &sid, backend_name, BranchKind::Chain { tip });
         (
             sid.clone(),
             InflightBranchGuard {
@@ -1449,18 +1590,7 @@ impl Router {
         backend_name: &str,
     ) -> InflightBranchGuard {
         let mut core = self.core.lock().expect("router core poisoned");
-        let entry = core
-            .inflight_branches
-            .entry(key.to_string())
-            .or_default()
-            .entry(sid.to_string())
-            .or_insert_with(|| InflightBranchEntry {
-                count: 0,
-                tip: None,
-                backend: backend_name.to_string(),
-            });
-        entry.count += 1;
-        entry.backend = backend_name.to_string();
+        core.join_branch(key, sid, backend_name, BranchKind::Messageless);
         InflightBranchGuard {
             router: Arc::clone(self),
             key: key.to_string(),
@@ -1484,68 +1614,48 @@ impl Router {
         let fresh = SessionEntry {
             count,
             tip: chain[count].clone(),
-            parent_tip: chain[count.saturating_sub(1)].clone(),
             tips: chain,
-            committed_at: Some(now),
-            backend: Some(backend_name.to_string()),
+            committed_at: now,
+            backend: backend_name.to_string(),
         };
         let mut core = self.core.lock().expect("router core poisoned");
         let active_inflight: HashSet<String> = core
             .inflight_branches
             .get(key)
-            .map(|m| {
-                m.iter()
-                    .filter(|(_, e)| e.count > 0)
-                    .map(|(s, _)| s.clone())
-                    .collect()
-            })
+            .map(|m| m.keys().cloned().collect())
             .unwrap_or_default();
 
         let canonical_sid = {
             let entry = core.touch_conv_locked(key);
             // Commit under `candidate_sid` (the exact SID sent upstream) rather than rematching
             // an ancestor that another concurrent branch may still be running under.
-            let canonical_sid = if candidate_sid.is_empty() {
-                let matched = continued_session(&entry.sids, &fresh.tips)
-                    .filter(|s| !active_inflight.contains(s));
-                let sid = match matched {
-                    Some(s) => s,
-                    None if entry.sids.is_empty() => key.to_string(),
-                    None => alloc_branch_sid(key, &fresh.tip, |d| entry.sids.contains_key(d)),
-                };
-                lru_put(&mut entry.sids, &sid, fresh, usize::MAX);
-                sid
-            } else {
-                let cand = || candidate_sid.to_string();
-                let (sid, value) = match entry.sids.get(candidate_sid).cloned() {
-                    None => (cand(), fresh),
-                    Some(e) if e.count <= count && fresh.tips.get(e.count) == Some(&e.tip) => {
-                        (cand(), fresh)
-                    }
-                    // Slow earlier turn of the exact same branch: refresh without regressing.
-                    Some(e) if e.tips.get(count) == Some(&fresh.tip) => {
-                        let refreshed = SessionEntry {
-                            committed_at: fresh.committed_at,
-                            backend: fresh.backend,
-                            ..e
-                        };
-                        (cand(), refreshed)
-                    }
-                    Some(_) => (
-                        alloc_branch_sid(key, &fresh.tip, |d| entry.sids.contains_key(d)),
-                        fresh,
-                    ),
-                };
-                lru_put(&mut entry.sids, &sid, value, usize::MAX);
-                sid
+            let cand = || candidate_sid.to_string();
+            let (canonical_sid, value) = match entry.sids.get(candidate_sid).cloned() {
+                None => (cand(), fresh),
+                Some(e) if e.count <= count && fresh.tips.get(e.count) == Some(&e.tip) => {
+                    (cand(), fresh)
+                }
+                // Slow earlier turn of the exact same branch: refresh without regressing.
+                Some(e) if e.tips.get(count) == Some(&fresh.tip) => {
+                    let refreshed = SessionEntry {
+                        committed_at: fresh.committed_at,
+                        backend: fresh.backend,
+                        ..e
+                    };
+                    (cand(), refreshed)
+                }
+                Some(_) => (
+                    alloc_branch_sid(key, &fresh.tip, |d| entry.sids.contains_key(d)),
+                    fresh,
+                ),
             };
+            lru_put(&mut entry.sids, &canonical_sid, value, usize::MAX);
 
             // Retain all currently active branches (within ACTIVE_S or in-flight); only evict
             // expired checkpoints once above CONV_PER_KEY.
             while entry.sids.len() > CONV_PER_KEY {
                 let inactive_idx = entry.sids.iter().position(|(s, se)| {
-                    !active_inflight.contains(s)
-                        && se.committed_at.is_none_or(|ts| now - ts > ACTIVE_S)
+                    !active_inflight.contains(s) && now - se.committed_at > ACTIVE_S
                 });
                 let Some(idx) = inactive_idx else { break };
                 if let Some((evicted, _)) = entry.sids.shift_remove_index(idx) {
@@ -1555,18 +1665,19 @@ impl Router {
 
             entry.sent = Some(canonical_sid.clone());
             let tagged_cap = entry.sids.len().max(CONV_PER_KEY);
-            lru_put(&mut entry.tagged, &canonical_sid, (), tagged_cap);
+            lru_tag(&mut entry.tagged, &canonical_sid, tagged_cap);
             canonical_sid
         };
 
         // Ensure sticky table and confirmed session record stay current even if `sessions[key]`
         // was pruned while a long stream ran.
         core.set_home(key, backend_name);
-        let existing_single = core
+        let demand = core
             .sessions
             .get(key)
-            .is_some_and(|r| r.count_as_single && r.confirmed);
-        core.put_confirmed_session(key, backend_name, now, existing_single);
+            .and_then(SessionRecord::last_confirmed)
+            .map_or(SessionDemand::ChatBranches, |c| c.demand);
+        core.put_confirmed_session(key, backend_name, now, demand);
         canonical_sid
     }
 
@@ -1577,9 +1688,9 @@ impl Router {
         {
             let entry = core.touch_conv_locked(key);
             entry.sent = Some(sid.to_string());
-            lru_put(&mut entry.tagged, sid, (), CONV_PER_KEY);
+            lru_tag(&mut entry.tagged, sid, CONV_PER_KEY);
         }
-        core.put_confirmed_session(key, backend_name, now, true);
+        core.put_confirmed_session(key, backend_name, now, SessionDemand::Single);
     }
 
     pub fn fetch_sid(&self, key: &str, sid: Option<&str>) -> String {
@@ -1607,7 +1718,7 @@ impl Router {
             .map(|b| b.spec.box_name.as_str());
         if let Some(entry) = core.convs.get(key) {
             let is_on_src = |candidate: &str, se: &SessionEntry| -> bool {
-                src_backend.is_some_and(|name| se.backend.as_deref() == Some(name))
+                src_backend.is_some_and(|name| se.backend == name)
                     || src_box.is_some_and(|b| {
                         entry
                             .prompts
@@ -1616,7 +1727,7 @@ impl Router {
                             .is_some_and(|e| (0.0..PROMPT_CREDIT_S).contains(&(now - e.ts)))
                     })
             };
-            let exact_tagged = sid.filter(|s| entry.tagged.contains_key(*s));
+            let exact_tagged = sid.filter(|s| entry.tagged.contains(*s));
             if let Some(s) = exact_tagged {
                 if src_backend.is_none() || entry.sids.get(s).is_none_or(|se| is_on_src(s, se)) {
                     return s.to_string();
@@ -1625,7 +1736,7 @@ impl Router {
             if let Some(ref chain) = req_chain {
                 let mut best_on_src: Option<(usize, &str)> = None;
                 let mut best_any: Option<(usize, &str)> = None;
-                for tagged_sid in entry.tagged.keys().rev() {
+                for tagged_sid in entry.tagged.iter().rev() {
                     if let Some(se) = entry.sids.get(tagged_sid) {
                         // Index 0 is the variant seed hash; require at least 1 shared message.
                         let shared = common_prefix_len(&se.tips, chain);
@@ -1829,8 +1940,8 @@ impl Router {
 
         core.set_home(key, &chosen_spec.name);
         if let Some(mut rec) = core.sessions.shift_remove(key) {
-            rec.backend = chosen_spec.name.clone();
-            rec.gen = core.next_session_gen();
+            let gen = core.next_session_gen();
+            rec.move_to(&chosen_spec.name, gen);
             core.sessions.insert(key.to_string(), rec);
         }
         if let Some(meta) = core.key_meta.get_mut(key) {
@@ -1856,8 +1967,11 @@ impl Router {
         let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
         core.set_home(k, backend_name);
-        let count_as_single = core.sessions.get(k).is_none_or(|r| r.count_as_single);
-        core.put_confirmed_session(k, backend_name, now, count_as_single);
+        let demand = core
+            .sessions
+            .get(k)
+            .map_or(SessionDemand::Single, SessionRecord::demand);
+        core.put_confirmed_session(k, backend_name, now, demand);
     }
 
     /// Revert a provisional route claim if and only if no concurrent request has updated
@@ -1872,11 +1986,11 @@ impl Router {
         if core.sessions.get(k).map(|r| r.gen) != Some(claim.gen) {
             return;
         }
-        if let Some(prev) = claim.prev_confirmed_session {
+        if let Some(prev) = claim.prev_confirmed {
             core.set_home(k, &prev.backend);
-            lru_put(&mut core.sessions, k, prev, usize::MAX);
+            lru_put(&mut core.sessions, k, prev.into(), usize::MAX);
         } else if !core.has_inflight_branch_locked(k) {
-            core.table.shift_remove(k);
+            core.table.remove(k);
             core.sessions.shift_remove(k);
         }
     }
@@ -1943,13 +2057,13 @@ impl Router {
         let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
         if let Some(b) = core.backend_mut(name) {
-            if b.down_until > now {
-                b.probe_until = None;
-                b.probe_ok = false;
+            if b.is_down(now) {
                 return false;
             }
-            b.probe_ok = ok;
-            b.probe_until = Some(now + self.probe_ttl);
+            b.reach = Reachability::Cached {
+                ok,
+                until: now + self.probe_ttl,
+            };
             match probed {
                 Ok(()) => b.clear_error(),
                 Err(error) => b.note_error(error),
@@ -1962,15 +2076,11 @@ impl Router {
         let now = self.now();
         let core = self.core.lock().expect("router core poisoned");
         let b = core.backend(name)?;
-        if b.down_until > now {
-            return Some(false);
+        match b.reach {
+            Reachability::Down { until } if now < until => Some(false),
+            Reachability::Cached { ok, until } if now < until => Some(ok),
+            _ => None,
         }
-        if let Some(until) = b.probe_until {
-            if now < until {
-                return Some(b.probe_ok);
-            }
-        }
-        None
     }
 
     /// Probe `/health` across all backends concurrently (returns `true` as soon as any responds 200).
@@ -1997,13 +2107,13 @@ impl Router {
                     "drained".into(),
                     Value::from(drained_set.contains(&b.spec.name)),
                 );
-                g.insert("down".into(), Value::from(b.down_until > now));
+                g.insert("down".into(), Value::from(b.is_down(now)));
                 g.insert("last_error".into(), Value::from(b.last_error.clone()));
                 g.insert("at".into(), Value::from(b.spec.addr()));
                 g.insert("box".into(), Value::from(b.spec.box_name.clone()));
                 gm.insert(b.spec.name.clone(), Value::Object(g));
             }
-            (core.table.len(), gm)
+            (core.table.homes.len(), gm)
         };
 
         if let Some(formed) = cluster_snap.pointer("/switcher/formed").and_then(Value::as_array) {
@@ -2057,7 +2167,7 @@ impl Router {
             }
             (
                 now,
-                core.table.len(),
+                core.table.homes.len(),
                 core.sessions.len(),
                 core.total_bytes_in,
                 core.total_bytes_out,
@@ -2068,7 +2178,7 @@ impl Router {
         };
 
         let reach_results = join_all(snaps.iter().map(|b| async move {
-            let ok = b.down_until <= now && self.reachable(&b.spec.name).await;
+            let ok = !b.is_down(now) && self.reachable(&b.spec.name).await;
             (b.spec.name.clone(), ok)
         }))
         .await;
@@ -2090,21 +2200,13 @@ impl Router {
         let mut totals = Counters::default();
         for b in &snaps {
             let name = &b.spec.name;
-            let down = b.down_until > now || !reach_map.get(name).copied().unwrap_or(false);
+            let down = b.is_down(now) || !reach_map.get(name).copied().unwrap_or(false);
             let is_borrowed = layout_stats
                 .get(name)
                 .and_then(|v| v.get("borrowed"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let state = if is_borrowed {
-                "borrowed"
-            } else if drained.contains(name) {
-                "drained"
-            } else if down {
-                "down"
-            } else {
-                "serving"
-            };
+            let state = GroupState::of(is_borrowed, drained.contains(name), down);
             let grecs = by_group.get(name.as_str()).map(Vec::as_slice).unwrap_or(&[]);
 
             let counters = Counters::of(b);
@@ -2112,7 +2214,7 @@ impl Router {
             let mut g = Map::new();
             counters.insert_into(&mut g);
             g.insert("down".into(), Value::from(down));
-            g.insert("state".into(), Value::from(state));
+            g.insert("state".into(), Value::from(state.as_str()));
             g.insert("last_error".into(), Value::from(self.last_error(name)));
             g.insert("at".into(), Value::from(b.spec.addr()));
             g.insert("box".into(), Value::from(b.spec.box_name.clone()));
@@ -2156,22 +2258,12 @@ impl Router {
             out.insert("cluster".into(), cluster_stats);
         }
 
-        let sticky_snap = self
-            .sticky_store
-            .lock()
-            .expect("sticky_store mutex poisoned")
-            .as_ref()
-            .map(|s| s.stats());
+        let sticky_snap = self.sticky_store.get().map(|s| s.stats());
         if let Some(st) = sticky_snap {
             out.insert("sticky".into(), serde_json::to_value(st).unwrap_or(Value::Null));
         }
 
-        let req_log_snap = self
-            .request_log_stats_fn
-            .lock()
-            .expect("request_log_stats_fn mutex poisoned")
-            .as_ref()
-            .and_then(|f| f());
+        let req_log_snap = self.request_log_stats_fn.get().and_then(|f| f());
         if let Some(rl) = req_log_snap {
             out.insert("request_log".into(), rl);
         }
@@ -2187,16 +2279,23 @@ impl Router {
     // --- StickyStore internal helpers ---
 
     pub(crate) fn sticky_table_snapshot(&self) -> Vec<(String, String)> {
-        let core = self.core.lock().expect("router core poisoned");
-        core.table
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect()
+        self.sticky_table_versioned().1
     }
 
-    pub(crate) fn replace_sticky_table(&self, table: IndexMap<String, String>) {
+    pub(crate) fn sticky_table_versioned(&self) -> (u64, Vec<(String, String)>) {
+        let core = self.core.lock().expect("router core poisoned");
+        let homes = core
+            .table
+            .homes
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        (core.table.generation, homes)
+    }
+
+    pub(crate) fn replace_sticky_table(&self, table: IndexMap<String, String>) -> u64 {
         let mut core = self.core.lock().expect("router core poisoned");
-        core.table = table;
+        core.table.replace(table)
     }
 
     pub(crate) fn key_meta_snapshot(&self) -> (u64, IndexMap<String, KeyMeta>) {
@@ -2204,10 +2303,40 @@ impl Router {
         (core.key_meta_generation, core.key_meta.clone())
     }
 
-    pub(crate) fn replace_key_meta(&self, meta: IndexMap<String, KeyMeta>) {
+    pub(crate) fn replace_key_meta(&self, meta: IndexMap<String, KeyMeta>) -> u64 {
         let mut core = self.core.lock().expect("router core poisoned");
         core.key_meta = meta;
-        core.key_meta_generation = 0;
+        core.key_meta_generation += 1;
+        core.key_meta_generation
+    }
+}
+
+/// `/stats.json` group state, highest precedence first.
+#[derive(Debug, Clone, Copy)]
+enum GroupState {
+    Borrowed,
+    Drained,
+    Down,
+    Serving,
+}
+
+impl GroupState {
+    fn of(borrowed: bool, drained: bool, down: bool) -> Self {
+        match (borrowed, drained, down) {
+            (true, _, _) => Self::Borrowed,
+            (false, true, _) => Self::Drained,
+            (false, false, true) => Self::Down,
+            (false, false, false) => Self::Serving,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Borrowed => "borrowed",
+            Self::Drained => "drained",
+            Self::Down => "down",
+            Self::Serving => "serving",
+        }
     }
 }
 
@@ -4181,10 +4310,10 @@ mod tests {
         }
         let cluster = FetchEnabledCluster;
         let (active_a, _, claim_a, _) =
-            r.pick_from_snapshot(Some("coding-a"), &skip, false, None, &cluster, false);
+            r.pick_from_snapshot(Some("coding-a"), &skip, false, None, &cluster, SessionDemand::ChatBranches);
         assert_eq!(active_a.unwrap().name, "S3");
         let (spilled_c, _, claim_c, _) =
-            r.pick_from_snapshot(Some("coding-c"), &skip, false, None, &cluster, false);
+            r.pick_from_snapshot(Some("coding-c"), &skip, false, None, &cluster, SessionDemand::ChatBranches);
         assert_eq!(
             spilled_c.unwrap().name,
             "S1",
@@ -4203,6 +4332,68 @@ mod tests {
             "two 461-token [system, user] calls on S1 must not make S1 look busier than S3"
         );
         r.done("S1");
+    }
+
+    #[test]
+    fn reachability_transitions_hold_when_clock_is_not_positive() {
+        let now_bits = Arc::new(std::sync::atomic::AtomicU64::new((-100.0_f64).to_bits()));
+        let now_c = Arc::clone(&now_bits);
+        let r = Router::builder(vec![make_spec("S1", 11311, "s1")])
+            .clock(Arc::new(move || f64::from_bits(now_c.load(Ordering::SeqCst))))
+            .build();
+        let set_now = |t: f64| now_bits.store(t.to_bits(), Ordering::SeqCst);
+
+        assert!(!r.is_down("S1"), "a never-failed backend is not down");
+        let (_, established) = r.failed("S1", "connect: refused");
+        assert!(established, "first failure starts a cooldown");
+        assert!(r.is_down("S1"));
+
+        set_now(-100.0 + DOWN_S + 1.0);
+        assert!(!r.is_down("S1"), "cooldown expires");
+        set_now(0.0);
+        assert!(r.mark_down("S1", "again"));
+        assert!(r.is_down("S1"));
+    }
+
+    #[test]
+    fn provisional_pick_is_never_reported_as_confirmed() {
+        let specs = vec![make_spec("S1", 11311, "s1"), make_spec("S2", 11312, "s2")];
+        let r = Router::builder(specs).build();
+        let skip = HashSet::new();
+        let (home, _) = r.pick_route(Some("k"), &skip, false, None, &[]);
+        let home = home.unwrap().name;
+
+        let chat_pick = || {
+            r.pick_route_for_request(Some("k"), &skip, false, None, &NoopCluster, &Vec::new, true)
+        };
+        let (_, _, first, _) = chat_pick();
+        let (_, _, second, _) = chat_pick();
+        assert!(matches!(
+            r.core.lock().unwrap().sessions["k"].status,
+            SessionStatus::Provisional { demand: SessionDemand::Single, fallback: Some(_) }
+        ));
+
+        for claim in [second, first] {
+            r.revert_route_claim(Some("k"), claim);
+            let core = r.core.lock().unwrap();
+            let rec = &core.sessions["k"];
+            assert!(matches!(rec.status, SessionStatus::Confirmed(SessionDemand::Single)));
+            assert_eq!(rec.backend, home);
+        }
+    }
+
+    #[test]
+    fn messageless_branch_hold_is_released_by_the_last_guard() {
+        let r = Router::builder(vec![make_spec("S1", 11311, "s1")]).build();
+        let plain = r.acquire_inflight_branch("k", "k", "S1");
+        let msgs = vec![serde_json::json!({"role": "user", "content": "u"})];
+        let (sid, chain) = r.claim_branch_for_backend("k", &msgs, None, "S1");
+        assert_eq!(sid, "k.".to_string() + &message_chain(&msgs, None)[1][..8]);
+        drop(plain);
+        assert_eq!(r.active_session_total(), 1);
+        drop(chain);
+        assert_eq!(r.active_session_total(), 0);
+        assert!(r.core.lock().unwrap().inflight_branches.is_empty());
     }
 
     #[test]
@@ -4230,7 +4421,7 @@ mod tests {
         let se = core.convs.get("k").unwrap().sids.get("cand-1").unwrap();
         assert_eq!(se.count, m3.len(), "slow earlier turn must not regress count");
         assert_eq!(se.tips.len(), m3.len() + 1, "slow earlier turn must not regress tips");
-        assert_eq!(se.committed_at, Some(20.0), "committed_at should refresh");
-        assert_eq!(se.backend.as_deref(), Some("S2"), "backend should refresh");
+        assert_eq!(se.committed_at, 20.0, "committed_at should refresh");
+        assert_eq!(se.backend, "S2", "backend should refresh");
     }
 }
