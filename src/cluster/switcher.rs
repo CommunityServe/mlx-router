@@ -11,7 +11,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use crate::util::{atomic_write_bytes, atomic_write_if_absent, join_all, lock_unpoisoned, round_dp};
+use crate::util::{
+    atomic_write_bytes_in_existing_dir, atomic_write_if_absent, join_all, lock_unpoisoned,
+    round_dp,
+};
 use serde_json::{json, Value};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
@@ -606,7 +609,8 @@ impl SwitchController {
     }
 
     fn write_private(&self, name: &str, text: &str) -> Result<(), String> {
-        atomic_write_bytes(&self.path(name), text.as_bytes(), Some(0o600)).map_err(|e| e.to_string())
+        atomic_write_bytes_in_existing_dir(&self.path(name), text.as_bytes(), Some(0o600))
+            .map_err(|e| e.to_string())
     }
 
     /// Persist `n` atomically with `0600` permissions to `layout_dir/switch.n` BEFORE sending any `N`.
@@ -3291,6 +3295,47 @@ mod tests {
         let huge = "x".repeat(200);
         let err = ctl.set_manual_mode(&huge).unwrap_err();
         assert!(err.len() < 100, "error must not reflect unbounded mode input: {err}");
+    }
+
+    #[test]
+    fn control_file_writers_fail_closed_when_layout_dir_missing() {
+        let dir = TempDir::new().unwrap();
+        let missing = dir.path().join("unmounted");
+        let backends = make_backends();
+        let internal = Arc::new(MockInternal::new(dir.path(), &["S1", "S2", "S3", "S4"]));
+        let admission = Arc::new(AdmissionQueue::default());
+        let host = Arc::new(TestHost::new());
+        let ctl = SwitchController::new(
+            backends,
+            &missing,
+            make_cfg(),
+            BTreeMap::new(),
+            internal,
+            admission,
+            host,
+        );
+
+        assert!(!ctl.write_switch_n(7), "write_switch_n must fail closed");
+        for _ in 0..ctl.tuning.pin_fails {
+            ctl.record_failure("test_pin");
+        }
+        assert!(
+            ctl.lock().unwritten_pin.is_some(),
+            "record_failure must retain unwritten_pin when layout_dir is missing"
+        );
+        ctl.pin_group("P12", "test_group_pin");
+        assert!(
+            ctl.lock().unwritten_group_pins.contains("P12"),
+            "pin_group must retain unwritten_group_pins when layout_dir is missing"
+        );
+        assert!(
+            !write_restart_marker(&missing, "studio1", "stall", 7, |_| {}),
+            "write_restart_marker must fail closed"
+        );
+        assert!(
+            !missing.exists(),
+            "control-file writes must not create a missing layout_dir"
+        );
     }
 }
 

@@ -687,7 +687,7 @@ impl SwitchController {
     }
 
     /// Pin `group` off until an operator removes `switch.pinned.<group>`.
-    fn pin_group(&self, group: &str, reason: &str) {
+    pub(super) fn pin_group(&self, group: &str, reason: &str) {
         let why = format!(
             "{} failures in {} s: {reason}",
             self.tuning.pin_fails, self.tuning.pin_window_s as u64

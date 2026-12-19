@@ -126,7 +126,10 @@ impl StickyStore {
                 .filter_map(|(k, v)| {
                     let obj = v.as_object()?;
                     let last = obj.get("last")?.as_f64()?;
-                    let tokens = obj.get("tokens").and_then(Value::as_u64);
+                    let tokens = match obj.get("tokens") {
+                        None | Some(Value::Null) => None,
+                        Some(x) => Some(x.as_u64()?),
+                    };
                     let group = obj
                         .get("group")
                         .and_then(Value::as_str)
@@ -179,7 +182,7 @@ impl StickyStore {
 
     /// Atomically persist the sticky table if changed (or if `force` is true).
     pub fn save(&self, force: bool) {
-        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _io = crate::util::lock_unpoisoned(&self.io_lock);
         let data = self.router.sticky_table_snapshot();
         let map: IndexMap<&str, &str> = data.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         self.persist_json(
@@ -196,7 +199,7 @@ impl StickyStore {
 
     /// Atomically persist `.meta` if `key_meta_generation` changed (or if `force` is true).
     pub fn save_meta(&self, force: bool) {
-        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _io = crate::util::lock_unpoisoned(&self.io_lock);
         let (generation, data) = self.router.key_meta_snapshot();
         self.persist_json(
             &self.meta_path(),
@@ -338,5 +341,15 @@ mod tests {
         assert_eq!(m1.tokens, Some(99));
         assert_eq!(m1.group, "");
         assert_eq!(m1.sid, None);
+
+        // Corrupt non-null, non-u64 `tokens` drops the entry.
+        fs::write(
+            &meta_path,
+            serde_json::json!({"k1": {"last": 42.0, "tokens": "bad"}}).to_string(),
+        )
+        .unwrap();
+        store2.load();
+        let (_, meta_snap3) = r2.key_meta_snapshot();
+        assert!(!meta_snap3.contains_key("k1"));
     }
 }

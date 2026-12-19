@@ -302,11 +302,14 @@ fn publish_via_tmp<T>(
     path: &Path,
     data: &[u8],
     mode: Option<u32>,
+    create_dir: bool,
     publish: impl FnOnce(&Path) -> io::Result<T>,
 ) -> io::Result<T> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => {
-            fs::create_dir_all(p)?;
+            if create_dir {
+                fs::create_dir_all(p)?;
+            }
             p
         }
         _ => Path::new("."),
@@ -357,7 +360,16 @@ fn publish_via_tmp<T>(
 /// Atomically write `data` to `path` via a same-directory temp file, optional Unix mode,
 /// `sync_all`, and `rename`, cleaning up the temp file on any error.
 pub fn atomic_write_bytes(path: &Path, data: &[u8], mode: Option<u32>) -> Result<(), io::Error> {
-    publish_via_tmp(path, data, mode, |tmp| fs::rename(tmp, path))
+    publish_via_tmp(path, data, mode, true, |tmp| fs::rename(tmp, path))
+}
+
+/// Same as [`atomic_write_bytes`] but fails closed if the parent directory does not exist.
+pub fn atomic_write_bytes_in_existing_dir(
+    path: &Path,
+    data: &[u8],
+    mode: Option<u32>,
+) -> Result<(), io::Error> {
+    publish_via_tmp(path, data, mode, false, |tmp| fs::rename(tmp, path))
 }
 
 /// Atomically serialize `data` as compact UTF-8 JSON and write it to `path`.
@@ -443,7 +455,7 @@ pub fn atomic_write_if_absent(path: &Path, data: &[u8]) -> Result<bool, io::Erro
     if path.exists() {
         return Ok(false);
     }
-    publish_via_tmp(path, data, Some(0o644), |tmp| {
+    publish_via_tmp(path, data, Some(0o644), false, |tmp| {
         let created = match fs::hard_link(tmp, path) {
             Ok(()) => true,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,

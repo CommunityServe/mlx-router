@@ -1705,7 +1705,7 @@ struct PeerFetchTelemetry {
 }
 
 fn compute_transfer_rates(bytes: u64, secs: f64) -> (Option<f64>, Option<f64>) {
-    if bytes == 0 || secs <= 0.0 {
+    if bytes == 0 || !secs.is_finite() || secs <= 0.0 {
         return (None, None);
     }
     let bps = bytes as f64 / secs;

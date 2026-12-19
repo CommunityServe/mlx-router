@@ -36,11 +36,12 @@ use relay::{
     empty_body, extract_normalized_usage_counts, extract_request_meta, extract_usage_counts,
     full_body, is_hop_header, peek_client_gone, read_buffered_400,
     start_streaming_relay_with_progress, Buffered400, ProxyBody, RelayOutcome, RelayProgress,
-    RequestMeta, UsageTail, PIN_GROUP_HEADER, REQUEST_ID_HEADER, SESSION_KEY_HEADER,
+    RequestMeta, UsageTail, PIN_GROUP_HEADER, SESSION_KEY_HEADER,
 };
+use crate::feed::tail::REQUEST_ID_HEADER;
 
-pub use crate::feed::auth::{check_api_key, metrics_for_caller};
-pub use crate::util::is_loopback_ip;
+use crate::feed::auth::{check_api_key, metrics_for_caller};
+use crate::util::is_loopback_ip;
 
 const MAX_CONTROL_JSON_BYTES: usize = 1048576;
 const CONTROL_BODY_TIMEOUT: Duration = Duration::from_secs(15);

@@ -1,4 +1,4 @@
-//! Bounded prompt_tail, UsageTail, SSE/JSON usage extraction, memory-refusal detection, and request parsing.
+//! Bounded prompt_tail and SSE/JSON usage extraction.
 
 use std::borrow::Cow;
 
@@ -10,10 +10,6 @@ use super::is_truthy;
 pub const PROMPT_TAIL_CHARS: usize = 500;
 /// Header stamped on forwarded requests so backend `recent_requests` correlates with router rows.
 pub const REQUEST_ID_HEADER: &str = "X-DS41-Request-Id";
-/// Maximum SSE tail retained by `UsageTail` (8 KiB).
-pub const USAGE_TAIL: usize = 8192;
-/// Maximum buffered non-streaming response size retained by `UsageTail` (4 MiB).
-pub const USAGE_BODY_MAX: usize = 4 * 1024 * 1024;
 /// Maximum recursion depth walked by `prompt_tail`.
 pub const TAIL_DEPTH: usize = 16;
 
@@ -276,6 +272,9 @@ enum PromptItem<'a> {
 
 /// Return the last `limit` characters of a request's prompt, walked back to front in `O(limit)` time.
 pub fn prompt_tail(req: &Value, limit: usize) -> Option<String> {
+    if limit == 0 {
+        return None;
+    }
     let map = req.as_object()?;
     let mut tail = TailText::new(limit);
     let mut items: Vec<PromptItem<'_>> = Vec::new();
@@ -323,17 +322,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::proxy::relay::UsageTail;
     use crate::router::parse_request;
-
-    #[test]
-    fn constants_match_v1() {
-        assert_eq!(PROMPT_TAIL_CHARS, 500);
-        assert_eq!(REQUEST_ID_HEADER, "X-DS41-Request-Id");
-        assert_eq!(USAGE_TAIL, 8192);
-        assert_eq!(USAGE_BODY_MAX, 4 * 1024 * 1024);
-        assert_eq!(TAIL_DEPTH, 16);
-    }
 
     #[test]
     fn tail_chars_utf8_safe() {
@@ -552,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_usage_and_usage_tail_cases() {
+    fn extract_usage_cases() {
         let plain = json!({"usage": {"prompt_tokens": 10, "completion_tokens": 5}}).to_string();
         assert_eq!(
             extract_usage(plain.as_bytes(), None),
@@ -565,66 +554,6 @@ mod tests {
         );
         assert_eq!(extract_usage(b"", None), None);
         assert_eq!(extract_usage(b"not json", None), None);
-
-        // Non-stream UsageTail
-        let mut tail = UsageTail::new(false);
-        let body = json!({
-            "group": "A",
-            "usage": {"prompt_tokens": 23, "completion_tokens": 9, "prompt_tokens_details": {"cached_tokens": 11}}
-        })
-        .to_string();
-        tail.feed(&body.as_bytes()[..15]);
-        tail.feed(&body.as_bytes()[15..]);
-        assert_eq!(
-            tail.usage(),
-            Some(json!({"prompt_tokens": 23, "completion_tokens": 9, "prompt_tokens_details": {"cached_tokens": 11}}))
-        );
-        assert!(!tail.has_refusal());
-
-        // Non-stream absent usage
-        let mut absent = UsageTail::new(false);
-        absent.feed(b"{\"group\":\"A\",\"ok\":true}");
-        assert_eq!(absent.usage(), None);
-        assert!(!absent.has_refusal());
-
-        // Non-stream exceeding 4 MiB drops buffer
-        let mut oversized = UsageTail::new(false);
-        oversized.feed(&vec![b'x'; USAGE_BODY_MAX + 1]);
-        assert!(oversized.data.is_none());
-        assert_eq!(oversized.usage(), None);
-        assert!(!oversized.has_refusal());
-
-        // SSE stream keeps only 8 KiB tail
-        let mut stream_tail = UsageTail::new(true);
-        let filler = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n", "a".repeat(200));
-        for _ in 0..(USAGE_TAIL / filler.len() + 10) {
-            stream_tail.feed(filler.as_bytes());
-        }
-        stream_tail.feed(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":31,\"completion_tokens\":7,\"prompt_tokens_details\":{\"cached_tokens\":12}}}\n\n");
-        stream_tail.feed(b"data: [DONE]\n\n");
-        assert!(stream_tail.data.as_ref().unwrap().len() <= USAGE_TAIL);
-        assert_eq!(
-            stream_tail.usage(),
-            Some(json!({"prompt_tokens": 31, "completion_tokens": 7, "prompt_tokens_details": {"cached_tokens": 12}}))
-        );
-        assert!(!stream_tail.has_refusal());
-
-        // Memory refusals
-        let mut t1 = UsageTail::new(false);
-        t1.feed(json!({"error": {"reason": "memory_refused", "message": "oom"}}).to_string().as_bytes());
-        assert!(t1.has_refusal());
-
-        let mut t2 = UsageTail::new(false);
-        t2.feed(json!({"error": "model does not fit in GPU memory"}).to_string().as_bytes());
-        assert!(t2.has_refusal());
-
-        let mut t3 = UsageTail::new(true);
-        t3.feed(b"data: {\"error\":{\"reason\":\"no_memory\"}}\n\n");
-        assert!(t3.has_refusal());
-
-        let mut t4 = UsageTail::new(false);
-        t4.feed(json!({"choices": [{"message": {"content": "does not fit in GPU memory"}}]}).to_string().as_bytes());
-        assert!(!t4.has_refusal());
     }
 
     #[test]

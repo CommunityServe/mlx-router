@@ -33,7 +33,7 @@ pub const ACTIVE_S: f64 = 120.0;
 pub const PROMPT_CREDIT_S: f64 = 300.0;
 pub const CONV_PER_KEY: usize = 8;
 
-pub use crate::util::MEMORY_REFUSAL_REASONS;
+use crate::util::MEMORY_REFUSAL_REASONS;
 
 pub const GENERATION_PATHS: &[&str] = &[
     "/v1/chat/completions",

@@ -21,10 +21,9 @@ use crate::router::{is_memory_refusal, Router};
 use crate::types::BackendSpec;
 use crate::util::round_dp;
 
-pub use crate::feed::tail::{extract_usage, REQUEST_ID_HEADER};
-pub use crate::feed::tail::{
-    USAGE_BODY_MAX as USAGE_BODY_MAX_BYTES, USAGE_TAIL as USAGE_TAIL_BYTES,
-};
+use crate::feed::tail::extract_usage;
+pub const USAGE_TAIL_BYTES: usize = 8192;
+pub const USAGE_BODY_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_BUFFERED_400_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SSE_SCAN_LINE_BYTES: usize = 65536;
 pub const PIN_GROUP_HEADER: &str = "X-DS41-Pin-Group";
@@ -112,7 +111,7 @@ pub fn empty_body() -> ProxyBody {
 #[derive(Debug, Clone, Default)]
 pub struct UsageTail {
     pub is_stream: bool,
-    pub(crate) data: Option<Vec<u8>>,
+    data: Option<Vec<u8>>,
     sse_line_buf: Vec<u8>,
     sse_line_overflow: bool,
     stream_usage: StreamUsage,
@@ -532,6 +531,9 @@ pub async fn read_buffered_400(
 ) -> Buffered400 {
     let expected_len = content_length(&headers);
     if expected_len.is_some_and(|cl| cl > MAX_BUFFERED_400_BYTES as u64) {
+        return Buffered400::Truncated;
+    }
+    if read_timeout.is_zero() {
         return Buffered400::Truncated;
     }
     let collect = Limited::new(body, MAX_BUFFERED_400_BYTES).collect();
@@ -1538,5 +1540,63 @@ mod tests {
             extract_repo_from_text("Read/Write Working directory: /Users/samuelreed/git/oss/mlx-router").as_deref(),
             Some("mlx-router")
         );
+    }
+
+    #[test]
+    fn usage_tail_buffers_caps_and_detects_refusals() {
+        let mut tail = UsageTail::new(false);
+        let body = serde_json::json!({
+            "group": "A",
+            "usage": {"prompt_tokens": 23, "completion_tokens": 9, "prompt_tokens_details": {"cached_tokens": 11}}
+        })
+        .to_string();
+        tail.feed(&body.as_bytes()[..15]);
+        tail.feed(&body.as_bytes()[15..]);
+        assert_eq!(
+            tail.usage(),
+            Some(serde_json::json!({"prompt_tokens": 23, "completion_tokens": 9, "prompt_tokens_details": {"cached_tokens": 11}}))
+        );
+        assert!(!tail.has_refusal());
+
+        let mut absent = UsageTail::new(false);
+        absent.feed(b"{\"group\":\"A\",\"ok\":true}");
+        assert_eq!(absent.usage(), None);
+        assert!(!absent.has_refusal());
+
+        let mut oversized = UsageTail::new(false);
+        oversized.feed(&vec![b'x'; USAGE_BODY_MAX_BYTES + 1]);
+        assert!(oversized.data.is_none());
+        assert_eq!(oversized.usage(), None);
+        assert!(!oversized.has_refusal());
+
+        let mut stream_tail = UsageTail::new(true);
+        let filler = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n", "a".repeat(200));
+        for _ in 0..(USAGE_TAIL_BYTES / filler.len() + 10) {
+            stream_tail.feed(filler.as_bytes());
+        }
+        stream_tail.feed(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":31,\"completion_tokens\":7,\"prompt_tokens_details\":{\"cached_tokens\":12}}}\n\n");
+        stream_tail.feed(b"data: [DONE]\n\n");
+        assert!(stream_tail.data.as_ref().unwrap().len() <= USAGE_TAIL_BYTES);
+        assert_eq!(
+            stream_tail.usage(),
+            Some(serde_json::json!({"prompt_tokens": 31, "completion_tokens": 7, "prompt_tokens_details": {"cached_tokens": 12}}))
+        );
+        assert!(!stream_tail.has_refusal());
+
+        let mut t1 = UsageTail::new(false);
+        t1.feed(serde_json::json!({"error": {"reason": "memory_refused", "message": "oom"}}).to_string().as_bytes());
+        assert!(t1.has_refusal());
+
+        let mut t2 = UsageTail::new(false);
+        t2.feed(serde_json::json!({"error": "model does not fit in GPU memory"}).to_string().as_bytes());
+        assert!(t2.has_refusal());
+
+        let mut t3 = UsageTail::new(true);
+        t3.feed(b"data: {\"error\":{\"reason\":\"no_memory\"}}\n\n");
+        assert!(t3.has_refusal());
+
+        let mut t4 = UsageTail::new(false);
+        t4.feed(serde_json::json!({"choices": [{"message": {"content": "does not fit in GPU memory"}}]}).to_string().as_bytes());
+        assert!(!t4.has_refusal());
     }
 }
