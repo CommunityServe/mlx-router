@@ -115,6 +115,38 @@ fn sanitize_borrow_cmd(raw: &str) -> Option<String> {
     (!joined.is_empty()).then(|| truncate_utf8(&joined, 200))
 }
 
+/// Extract a custom `HOLD_PREFIX` name from a `borrow.<box>` `hold=` tag
+/// (e.g. `sushi-media-studio3` -> `Some("sushi-media")`, `borrow-studio1` -> `None`).
+fn extract_hold_name(hold: Option<&str>) -> Option<String> {
+    let mut s = hold.map(str::trim).filter(|s| !s.is_empty())?;
+    if let Some((prefix, suffix)) = s.rsplit_once("-recovery-") {
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            s = prefix;
+        }
+    }
+    loop {
+        if let Some((prefix, last)) = s.rsplit_once('-') {
+            if last.starts_with("studio")
+                && last.len() == 7
+                && matches!(last.as_bytes()[6], b'1'..=b'4')
+            {
+                s = prefix;
+                continue;
+            }
+            if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) {
+                s = prefix;
+                continue;
+            }
+        }
+        break;
+    }
+    let name = s.trim_matches('-').trim();
+    if name.is_empty() || matches!(name, "borrow" | "hold") {
+        return None;
+    }
+    Some(truncate_utf8(name, 80))
+}
+
 fn infer_borrow_lessee(
     owner: Option<&str>,
     cmd: Option<&str>,
@@ -128,6 +160,11 @@ fn infer_borrow_lessee(
         if let Some(ui_owner) = crate::cluster::lease::extract_ui_owner(c) {
             return Some(truncate_utf8(&ui_owner, 80));
         }
+    }
+    if let Some(name) = extract_hold_name(hold) {
+        return Some(name);
+    }
+    if let Some(c) = cmd {
         if c.contains("sprint-lease") {
             return Some("sprint-lease".to_string());
         }
@@ -707,6 +744,33 @@ mod tests {
     use hyper::service::service_fn;
     use hyper::Response;
     use tempfile::TempDir;
+
+    #[test]
+    fn infer_borrow_lessee_prefers_custom_hold_prefix_over_sprint_lease() {
+        assert_eq!(
+            infer_borrow_lessee(
+                None,
+                Some("bash -c touch $HOME/.local/state/sprint-lease/studio3.ready"),
+                Some("sushi-media-studio3"),
+                Some(1234),
+            ),
+            Some("sushi-media".to_string())
+        );
+        assert_eq!(
+            infer_borrow_lessee(
+                None,
+                Some("bash -c touch $HOME/.local/state/sprint-lease/studio1.ready"),
+                Some("borrow-studio1"),
+                Some(1234),
+            ),
+            Some("sprint-lease".to_string())
+        );
+        assert_eq!(
+            extract_hold_name(Some("gta6-port-studio2-recovery-16483")),
+            Some("gta6-port".to_string())
+        );
+        assert_eq!(extract_hold_name(Some("borrow-studio2-recovery-16483")), None);
+    }
     use tokio::net::TcpListener;
 
     fn make_backend(name: &str, url: &str, box_name: &str) -> BackendSpec {
