@@ -43,9 +43,12 @@ struct StickyStoreInner {
     saves: u64,
     errors: u64,
     loaded: usize,
-    last_saved: Option<Vec<(String, String)>>,
-    meta_saved_generation: u64,
-    stop_requested: bool,
+    /// Table generation last written (or loaded); `None` forces the next save.
+    table_saved_generation: Option<u64>,
+    meta_saved_generation: Option<u64>,
+    /// Bumped by `stop()`; a save thread exits once it no longer matches its own.
+    run_epoch: u64,
+    thread: Option<JoinHandle<()>>,
 }
 
 /// Periodically persists and restores a `Router`'s sticky table and `.meta` file atomically.
@@ -56,7 +59,6 @@ pub struct StickyStore {
     inner: Mutex<StickyStoreInner>,
     io_lock: Mutex<()>,
     condvar: Condvar,
-    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl StickyStore {
@@ -78,7 +80,6 @@ impl StickyStore {
             inner: Mutex::new(StickyStoreInner::default()),
             io_lock: Mutex::new(()),
             condvar: Condvar::new(),
-            thread: Mutex::new(None),
         })
     }
 
@@ -100,7 +101,7 @@ impl StickyStore {
             self.router.replace_sticky_table(IndexMap::new());
             let mut guard = self.inner.lock().expect("sticky store mutex poisoned");
             guard.loaded = 0;
-            guard.last_saved = Some(Vec::new());
+            guard.table_saved_generation = None;
             return;
         };
         let valid: Vec<(String, String)> = entries
@@ -114,7 +115,8 @@ impl StickyStore {
             IndexMap::new()
         };
 
-        self.router.replace_sticky_table(table.clone());
+        let table_generation = self.router.replace_sticky_table(table.clone());
+        let mut meta_generation = None;
 
         if let Some(Ok(meta_obj)) = read_bounded_file(&self.meta_path(), MAX_STICKY_FILE_BYTES)
             .ok()
@@ -147,17 +149,13 @@ impl StickyStore {
                     ))
                 })
                 .collect();
-            self.router.replace_key_meta(parsed_meta);
-            self.inner
-                .lock()
-                .expect("sticky store mutex poisoned")
-                .meta_saved_generation = 0;
+            meta_generation = Some(self.router.replace_key_meta(parsed_meta));
         }
 
-        let snap: Vec<(String, String)> = table.into_iter().collect();
         let mut guard = self.inner.lock().expect("sticky store mutex poisoned");
-        guard.loaded = snap.len();
-        guard.last_saved = Some(snap);
+        guard.loaded = table.len();
+        guard.table_saved_generation = Some(table_generation);
+        guard.meta_saved_generation = meta_generation;
     }
 
     /// Write `data` to `path` unless `unchanged` says nothing moved; record the outcome.
@@ -183,15 +181,15 @@ impl StickyStore {
     /// Atomically persist the sticky table if changed (or if `force` is true).
     pub fn save(&self, force: bool) {
         let _io = crate::util::lock_unpoisoned(&self.io_lock);
-        let data = self.router.sticky_table_snapshot();
+        let (generation, data) = self.router.sticky_table_versioned();
         let map: IndexMap<&str, &str> = data.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         self.persist_json(
             &self.path,
             &map,
             force,
-            |g| g.last_saved.as_ref() == Some(&data),
+            |g| g.table_saved_generation == Some(generation),
             |g| {
-                g.last_saved = Some(data.clone());
+                g.table_saved_generation = Some(generation);
                 g.saves += 1;
             },
         );
@@ -205,21 +203,18 @@ impl StickyStore {
             &self.meta_path(),
             &data,
             force,
-            |g| generation == g.meta_saved_generation,
-            |g| g.meta_saved_generation = generation,
+            |g| g.meta_saved_generation == Some(generation),
+            |g| g.meta_saved_generation = Some(generation),
         );
     }
 
     /// Start the periodic background persistence thread.
     pub fn start(self: &Arc<Self>) {
-        let mut th_guard = self.thread.lock().expect("sticky thread mutex poisoned");
-        if th_guard.is_some() {
+        let mut inner = self.inner.lock().expect("sticky store mutex poisoned");
+        if inner.thread.is_some() {
             return;
         }
-        {
-            let mut inner = self.inner.lock().expect("sticky store mutex poisoned");
-            inner.stop_requested = false;
-        }
+        let epoch = inner.run_epoch;
         let me = Arc::clone(self);
         let interval = crate::util::safe_duration_secs(
             self.save_interval_s,
@@ -230,13 +225,13 @@ impl StickyStore {
             .name("sticky-save".into())
             .spawn(move || {
                 let mut guard = me.inner.lock().expect("sticky store mutex poisoned");
-                while !guard.stop_requested {
+                while guard.run_epoch == epoch {
                     let (g, _) = me
                         .condvar
                         .wait_timeout(guard, interval)
                         .expect("sticky condvar wait");
                     guard = g;
-                    if guard.stop_requested {
+                    if guard.run_epoch != epoch {
                         break;
                     }
                     drop(guard);
@@ -246,17 +241,18 @@ impl StickyStore {
                 }
             })
             .expect("spawn sticky-save thread");
-        *th_guard = Some(handle);
+        inner.thread = Some(handle);
     }
 
     /// Signal the background thread to stop, join it, and flush table + metadata atomically.
     pub fn stop(&self) {
-        {
+        let handle = {
             let mut inner = self.inner.lock().expect("sticky store mutex poisoned");
-            inner.stop_requested = true;
+            inner.run_epoch += 1;
             self.condvar.notify_all();
-        }
-        if let Some(handle) = self.thread.lock().expect("sticky thread mutex poisoned").take() {
+            inner.thread.take()
+        };
+        if let Some(handle) = handle {
             let _ = handle.join();
         }
         self.save(true);
@@ -280,6 +276,53 @@ mod tests {
     use super::*;
     use std::fs;
     use crate::router::test_support::make_spec;
+
+    #[test]
+    fn concurrent_start_and_stop_never_hang_or_leave_a_live_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let router = Router::builder(vec![make_spec("A", 11301, "s1")]).build();
+        let store = StickyStore::new(router, tmp.path().join("sticky.json"));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let racing = Arc::clone(&store);
+        thread::spawn(move || {
+            for _ in 0..300 {
+                let gate = Arc::new(std::sync::Barrier::new(2));
+                let (other, other_gate) = (Arc::clone(&racing), Arc::clone(&gate));
+                let starter = thread::spawn(move || {
+                    other_gate.wait();
+                    other.start();
+                });
+                gate.wait();
+                racing.stop();
+                starter.join().unwrap();
+                racing.stop();
+            }
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("stop() hung joining a thread that start() had re-armed");
+        assert_eq!(Arc::strong_count(&store), 1, "a save thread is still alive");
+    }
+
+    #[test]
+    fn unreadable_table_is_rewritten_but_a_loaded_empty_one_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("sticky.json");
+        let router = Router::builder(vec![make_spec("A", 11301, "s1")]).build();
+        let store = StickyStore::new(router, &path);
+
+        fs::write(&path, "{}").unwrap();
+        store.load();
+        store.save(false);
+        assert_eq!(store.stats().saves, 0, "a loaded empty table is already on disk");
+
+        fs::write(&path, "not json").unwrap();
+        store.load();
+        store.save(false);
+        assert_eq!(store.stats().saves, 1);
+        assert_eq!(fs::read_to_string(&path).unwrap().trim(), "{}");
+    }
 
     #[test]
     fn test_sticky_store_roundtrip_lru_and_atomic() {
