@@ -15,10 +15,15 @@ use tokio::net::TcpStream;
 use crate::types::{BackendSpec, InternalApi, ModeReport};
 use crate::util::{http_raw_on_io, lock_unpoisoned, HttpRawReq};
 
+/// The secret as last read; `key` is `None` for a blank file.
 #[derive(Default)]
-struct KeyCache {
-    mtime: Option<SystemTime>,
-    key: Option<String>,
+enum KeyCache {
+    #[default]
+    Unloaded,
+    Loaded {
+        mtime: SystemTime,
+        key: Option<String>,
+    },
 }
 
 /// Internal `/v1/internal/*` HTTP/1.1 client with mtime-cached secret file reading.
@@ -72,16 +77,25 @@ impl InternalClient {
     }
 
     fn read_cached_key(path: &Path, cache: &mut KeyCache) -> Option<String> {
-        let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
-        if mtime.is_some() && cache.mtime == mtime {
-            return cache.key.clone();
+        let Ok(mtime) = std::fs::metadata(path).and_then(|m| m.modified()) else {
+            *cache = KeyCache::Unloaded;
+            return None;
+        };
+        if let KeyCache::Loaded { mtime: seen, key } = cache {
+            if *seen == mtime {
+                return key.clone();
+            }
         }
-        let raw = mtime.and_then(|_| std::fs::read_to_string(path).ok());
-        cache.mtime = raw.as_ref().and(mtime);
-        cache.key = raw
-            .map(|r| r.trim().to_string())
-            .filter(|key| !key.is_empty());
-        cache.key.clone()
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            *cache = KeyCache::Unloaded;
+            return None;
+        };
+        let key = Some(raw.trim().to_string()).filter(|key| !key.is_empty());
+        *cache = KeyCache::Loaded {
+            mtime,
+            key: key.clone(),
+        };
+        key
     }
 }
 

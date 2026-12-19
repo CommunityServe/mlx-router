@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock};
 
+use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::types::{unix_now_s, RdmaLinkConfig, RdmaPortTopology};
@@ -24,11 +25,35 @@ struct NodeTopologyReport {
     seen_at: f64,
 }
 
+/// Where a snapshot's links came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TopologyOrigin {
+    /// The static `rdma_links`, until two nodes report fresh topology.
+    Config,
+    Discovered,
+}
+
+impl TopologyOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TopologyOrigin::Config => "config",
+            TopologyOrigin::Discovered => "discovered",
+        }
+    }
+}
+
+impl PartialEq<&str> for TopologyOrigin {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
 /// Resolved snapshot of the cluster's active RDMA topology.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RdmaTopologySnapshot {
     pub links: Vec<RdmaLinkConfig>,
-    pub source: &'static str,
+    pub source: TopologyOrigin,
     pub discovered_nodes: usize,
 }
 
@@ -104,7 +129,7 @@ impl RdmaTopologyStore {
         if fresh.len() < 2 {
             return RdmaTopologySnapshot {
                 links: self.configured.clone(),
-                source: "config",
+                source: TopologyOrigin::Config,
                 discovered_nodes: fresh.len(),
             };
         }
@@ -160,7 +185,7 @@ impl RdmaTopologyStore {
 
         RdmaTopologySnapshot {
             links,
-            source: "discovered",
+            source: TopologyOrigin::Discovered,
             discovered_nodes: fresh.len(),
         }
     }
@@ -178,7 +203,7 @@ impl RdmaTopologyStore {
             return None;
         }
         let snap = self.snapshot();
-        if snap.source == "config" && snap.links.is_empty() {
+        if snap.source == TopologyOrigin::Config && snap.links.is_empty() {
             return None;
         }
         let mut missing = Vec::new();
@@ -284,6 +309,7 @@ mod tests {
 
         let s1 = store.snapshot();
         assert_eq!(s1.source, "discovered");
+        assert_eq!(json!([s0.source, s1.source]), json!(["config", "discovered"]));
         assert_eq!(s1.discovered_nodes, 2);
         assert_eq!(s1.links.len(), 2);
         // Preferred link comes first.
