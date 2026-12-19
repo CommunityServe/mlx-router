@@ -156,6 +156,7 @@ class ProxyRouteTests(unittest.TestCase):
             "/layout": ("POST",),
             "/ingest": ("POST",),
             "/cluster/mode": ("POST",),
+            "/cluster/lease": ("POST",),
         }
         self.assertEqual(proxy.ROUTES, expected)
 
