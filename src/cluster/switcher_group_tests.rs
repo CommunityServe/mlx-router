@@ -3198,15 +3198,12 @@ async fn demand_release_drain_holds_sticky_home_while_borrow_drain_spills() {
     );
     assert!(within(waiter).await.unwrap().is_ok());
 
-    // Reverse transition Borrow -> Demand mid-drain flips holds_home back to true.
+    // Clearing borrow allows a fresh demand drain before testing re-borrow drain cancellation.
     rig.host.parked.lock().unwrap().remove("S3");
     rig.tick().await;
     rig.advance(HOLD_S + 1.0);
     rig.tick().await;
-    assert!(
-        rig.ctl.is_reserved("S3"),
-        "clearing borrow mid-drain must re-arm sticky hold under Demand"
-    );
+    assert!(rig.ctl.is_reserved("S3"));
     assert_eq!(
         rig.ctl.member_wait_budget(Some("S3"), false),
         Some(rig.ctl.admission.down_drain_wait_s())
@@ -3229,8 +3226,6 @@ async fn demand_release_drain_holds_sticky_home_while_borrow_drain_spills() {
 
 #[tokio::test]
 async fn planned_release_drain_settle_keeps_post_drain_wait_budget() {
-    // Use a short hold_max_s so the test can wait past hold_max_s while ReleaseDrain is active,
-    // settle into ReleaseHold, and confirm the waiter stays held instead of exiting immediately.
     let mut cfg = group_cfg();
     // Stay above the HTTP hold cleanup margin (~1.0s) so P34 forms normally while keeping the test fast.
     cfg.hold_max_s = 2.0;
@@ -3302,4 +3297,39 @@ async fn manual_release_drain_holds_sticky_home() {
         rig.ctl.member_wait_budget(Some("S3"), false),
         Some(rig.ctl.admission.down_drain_wait_s())
     );
+
+    // Same pinned drain: Borrow drops holds_home, then ending Borrow re-arms it without restarting.
+    rig.host.parked.lock().unwrap().insert("S3".to_string());
+    rig.tick().await;
+    assert!(!rig.ctl.admits("S3"));
+    assert!(!rig.ctl.is_reserved("S3"));
+    assert_eq!(rig.ctl.member_wait_budget(Some("S3"), false), None);
+
+    rig.host.parked.lock().unwrap().remove("S3");
+    rig.tick().await;
+    assert!(!rig.ctl.admits("S3"));
+    assert!(
+        rig.ctl.is_reserved("S3"),
+        "ending Borrow during a pinned manual drain must re-arm sticky hold"
+    );
+    assert_eq!(
+        rig.ctl.member_wait_budget(Some("S3"), false),
+        Some(rig.ctl.admission.down_drain_wait_s())
+    );
+
+    let drains: Vec<(String, String)> = rig
+        .host
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"] == "down_drain")
+        .map(|e| {
+            (
+                e["phase"].as_str().unwrap_or("").to_string(),
+                e["reason"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(drains, vec![("start".to_string(), "manual".to_string())]);
 }
