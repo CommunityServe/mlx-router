@@ -125,6 +125,9 @@ fn infer_borrow_lessee(
         return Some(truncate_utf8(o, 80));
     }
     if let Some(c) = cmd {
+        if let Some(ui_owner) = crate::cluster::lease::extract_ui_owner(c) {
+            return Some(truncate_utf8(&ui_owner, 80));
+        }
         if c.contains("sprint-lease") {
             return Some("sprint-lease".to_string());
         }
@@ -191,8 +194,8 @@ fn borrow_from_kv(kv: &HashMap<String, String>) -> BorrowInfo {
     }
 }
 
-/// Read borrow state for `group` from `layout_dir/borrow.*` using plain `std::fs` (no FSEvents).
-pub fn read_borrow(layout_dir: &Path, group: &str) -> Option<BorrowInfo> {
+/// Read borrow file ID and metadata for `group` from `layout_dir/borrow.*` using plain `std::fs`.
+pub fn read_borrow_with_id(layout_dir: &Path, group: &str) -> Option<(String, BorrowInfo)> {
     let rd = fs::read_dir(layout_dir).ok()?;
     let mut entries: Vec<String> = rd
         .filter_map(|e| e.ok())
@@ -218,10 +221,19 @@ pub fn read_borrow(layout_dir: &Path, group: &str) -> Option<BorrowInfo> {
             .filter(|g| !g.is_empty())
             .collect();
         if groups.contains(&group) || (groups.is_empty() && fn_name == direct_name) {
-            return Some(borrow_from_kv(&kv));
+            let borrow_id = fn_name
+                .strip_prefix("borrow.")
+                .unwrap_or(&fn_name)
+                .to_string();
+            return Some((borrow_id, borrow_from_kv(&kv)));
         }
     }
     None
+}
+
+/// Read borrow state for `group` from `layout_dir/borrow.*` using plain `std::fs` (no FSEvents).
+pub fn read_borrow(layout_dir: &Path, group: &str) -> Option<BorrowInfo> {
+    read_borrow_with_id(layout_dir, group).map(|(_, info)| info)
 }
 
 /// True if `layout_dir/drain.<group>` exists.
@@ -416,10 +428,17 @@ pub fn remove_switch_on(layout_dir: &Path) -> std::io::Result<()> {
 
 /// Build `/stats.json["layout"][group]` object matching `ds41-router.py:2036-2044` plus lessee metadata.
 pub fn group_layout_stats(layout_dir: &Path, group: &str) -> Value {
-    let borrow = read_borrow(layout_dir, group);
+    let borrow_entry = read_borrow_with_id(layout_dir, group);
+    let ui_lease = borrow_entry
+        .as_ref()
+        .is_some_and(|(id, info)| {
+            crate::cluster::lease::is_ui_borrow(layout_dir, id, info.cmd.as_deref())
+        });
+    let borrow = borrow_entry.map(|(_, info)| info);
     let mut stats = json!({
         "borrowed": borrow.is_some(),
         "drained": has_drain_file(layout_dir, group),
+        "ui_lease": ui_lease,
     });
     if let (Some(stats), Ok(Value::Object(fields))) = (
         stats.as_object_mut(),
@@ -1055,5 +1074,20 @@ mod tests {
         leader_task.abort();
         win_task.abort();
         leader_win_task.abort();
+    }
+
+    #[test]
+    fn read_borrow_with_id_extracts_ui_lease_owner() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let rel = dir.path().join(".ui-lease-studio4-abc.release");
+        let cmd = format!("/bin/sh -c '...' ui-lease:sam-eval {} 9999999999", rel.display());
+        fs::write(
+            dir.path().join("borrow.studio4"),
+            format!("holder=42\nphase=stopped\ngroups=S4\nboxes=studio4\ncmd={cmd}\n"),
+        )
+        .unwrap();
+        let (id, info) = read_borrow_with_id(dir.path(), "S4").expect("borrow entry");
+        assert_eq!(id, "studio4");
+        assert_eq!(info.lessee.as_deref(), Some("sam-eval"));
     }
 }

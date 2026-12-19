@@ -1629,6 +1629,114 @@ h2.panel-title {
   word-break: break-word;
 }
 
+.node-lease-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(148, 163, 184, 0.12);
+}
+
+.node-lease-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.node-lease-row.is-idle {
+  justify-content: flex-end;
+}
+
+.node-lease-state {
+  font-size: 10.5px;
+  color: #f6c453;
+}
+
+.node-lease-btn {
+  padding: 3px 9px;
+  border-radius: 5px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(148, 163, 184, 0.08);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.node-lease-btn:hover:not(:disabled) {
+  border-color: rgba(217, 155, 38, 0.55);
+  background: rgba(217, 155, 38, 0.14);
+}
+
+.node-lease-btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.node-lease-btn.is-primary,
+.node-lease-btn.is-release {
+  border-color: rgba(217, 155, 38, 0.58);
+  background: rgba(217, 155, 38, 0.2);
+  color: #f6c453;
+}
+
+.node-lease-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(217, 155, 38, 0.34);
+  background: rgba(217, 155, 38, 0.06);
+}
+
+.node-lease-fields {
+  display: flex;
+  gap: 6px;
+}
+
+.node-lease-input,
+.node-lease-select {
+  padding: 4px 6px;
+  border-radius: 4px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 10.5px;
+}
+
+.node-lease-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.node-lease-select {
+  flex: 0 0 auto;
+}
+
+.node-lease-note {
+  font-size: 10px;
+  line-height: 1.3;
+  color: var(--muted);
+}
+
+.node-lease-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.node-lease-err {
+  padding: 4px 7px;
+  border-radius: 4px;
+  background: rgba(255, 100, 82, 0.14);
+  color: var(--led-hot);
+  font-family: var(--mono);
+  font-size: 10px;
+  word-break: break-word;
+}
+
 .tp-meta-line {
   display: flex;
   flex-wrap: wrap;

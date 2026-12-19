@@ -663,6 +663,22 @@ pub trait ClusterApi: Send + Sync {
         Err((404, "cluster switcher not enabled".to_string()))
     }
 
+    /// True if UI node leasing (`ds41-tp2x2.sh borrow`) is available on this router.
+    fn lease_enabled(&self) -> bool {
+        false
+    }
+
+    /// Acquire or release a Latch/borrow lease for `node` (`"acquire"` | `"release"`).
+    fn control_lease(
+        &self,
+        _action: &str,
+        _node: &str,
+        _owner: Option<&str>,
+        _duration_s: Option<u64>,
+    ) -> Result<Value, (u16, String)> {
+        Err((404, "node leasing not enabled".to_string()))
+    }
+
     /// Box names actively serving a request routed to `backend_name` (all formed TP group boxes, or empty for fallback).
     fn serving_nodes(&self, _backend_name: &str) -> Vec<String> {
         Vec::new()

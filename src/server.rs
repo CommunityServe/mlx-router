@@ -768,6 +768,10 @@ impl WiredCluster {
         out.insert("rdma_link_specs".into(), json!(topo.link_specs_json()));
         out.insert("rdma_topology_source".into(), json!(topo.source));
         out.insert("fetch_enabled".into(), json!(self.fetch_enabled()));
+        out.insert(
+            "lease_enabled".into(),
+            json!(crate::cluster::lease::resolve_borrow_script(&self.layout_dir).is_some()),
+        );
         if let Some(boxes) = sw_stats.get("boxes") {
             out.insert("boxes".into(), boxes.clone());
         }
@@ -1036,6 +1040,46 @@ impl ClusterApi for WiredCluster {
         self.switcher
             .set_manual_mode(mode)
             .map_err(|err| (400, err))
+    }
+
+    fn lease_enabled(&self) -> bool {
+        crate::cluster::lease::resolve_borrow_script(&self.layout_dir).is_some()
+    }
+
+    fn control_lease(
+        &self,
+        action: &str,
+        node: &str,
+        owner: Option<&str>,
+        duration_s: Option<u64>,
+    ) -> Result<Value, (u16, String)> {
+        let spec = self
+            .router
+            .backend_by_name(node)
+            .or_else(|| self.router.backend_by_box(node))
+            .ok_or_else(|| (400, format!("unknown node {node}")))?;
+        let Some(script) = crate::cluster::lease::resolve_borrow_script(&self.layout_dir) else {
+            return Err((404, "borrow script (ds41-tp2x2.sh) not found".to_string()));
+        };
+        let res = match action {
+            "acquire" => crate::cluster::lease::acquire_lease(
+                &self.layout_dir,
+                &script,
+                &spec.box_name,
+                &spec.name,
+                owner,
+                duration_s,
+            )?,
+            "release" => crate::cluster::lease::release_lease(
+                &self.layout_dir,
+                &script,
+                &spec.box_name,
+                &spec.name,
+            )?,
+            other => return Err((400, format!("unsupported lease action {other}"))),
+        };
+        self.scan_drains();
+        Ok(res)
     }
 
     fn serving_nodes(&self, backend_name: &str) -> Vec<String> {

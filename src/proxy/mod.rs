@@ -303,9 +303,12 @@ fn route_allowed_methods(path: &str) -> Option<&'static [&'static str]> {
         | "/display/state.json"
         | "/display/frame.png"
         | "/display/frame.rgb" => Some(&["GET"]),
-        "/display/select" | "/display/mirror" | "/layout" | "/ingest" | "/cluster/mode" => {
-            Some(&["POST"])
-        }
+        "/display/select"
+        | "/display/mirror"
+        | "/layout"
+        | "/ingest"
+        | "/cluster/mode"
+        | "/cluster/lease" => Some(&["POST"]),
         _ if path.starts_with("/dashboard/") => Some(&["GET"]),
         _ => None,
     }
@@ -677,6 +680,116 @@ async fn handle_cluster_mode(
         Err((code, err)) => error_reply(
             StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
             err,
+        ),
+    }
+}
+
+async fn handle_cluster_lease(
+    req: Request<Incoming>,
+    client_ip: IpAddr,
+    state: &ProxyState,
+) -> Response<ProxyBody> {
+    if !feed_allowed(client_ip, req.headers(), state.router.api_key()) {
+        return unauthorized();
+    }
+    if let Err((status, msg)) = verify_control_post_origin(req.headers()) {
+        return error_reply(status, msg);
+    }
+    let payload = match read_json_control_body(req).await {
+        Ok(p) => p,
+        Err(resp) => return *resp,
+    };
+    let Some(action) = payload.get("action").and_then(Value::as_str) else {
+        return error_reply(StatusCode::BAD_REQUEST, "expected string action");
+    };
+    if !matches!(action, "acquire" | "release") {
+        return error_reply(
+            StatusCode::BAD_REQUEST,
+            "action must be \"acquire\" or \"release\"",
+        );
+    }
+    let Some(node) = payload
+        .get("node")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return error_reply(StatusCode::BAD_REQUEST, "expected non-empty string node");
+    };
+    let owner = match payload.get("owner") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return error_reply(StatusCode::BAD_REQUEST, "expected string owner"),
+    };
+    let duration_s = match payload.get("duration_s") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64() {
+            Some(d) => Some(d),
+            None => return error_reply(StatusCode::BAD_REQUEST, "expected integer duration_s"),
+        },
+    };
+    let unload_model = match payload.get("unload_model") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return error_reply(StatusCode::BAD_REQUEST, "expected boolean unload_model"),
+    };
+    if action == "acquire" && !unload_model {
+        return error_reply(
+            StatusCode::BAD_REQUEST,
+            "ds41-tp2x2.sh borrow always unloads models to free RAM",
+        );
+    }
+    if action == "acquire" {
+        if let Err(err) = crate::cluster::lease::validate_duration_s(duration_s) {
+            return error_reply(StatusCode::BAD_REQUEST, err);
+        }
+        if !state.cluster.lease_enabled() {
+            return error_reply(StatusCode::NOT_FOUND, "node leasing not enabled");
+        }
+        let Some(spec) = state
+            .router
+            .backend_by_name(node)
+            .or_else(|| state.router.backend_by_box(node))
+        else {
+            return error_reply(StatusCode::BAD_REQUEST, format!("unknown node {node}"));
+        };
+        if state.cluster.is_drained(&spec.name) {
+            return error_reply(
+                StatusCode::CONFLICT,
+                format!("{} is already drained or leased", spec.name),
+            );
+        }
+        if let Some(sc) = state.sidecar.as_ref().filter(|s| s.enabled()) {
+            if let Err(err) = sc.reclaim_box_to_primary(&spec.name).await {
+                return error_reply(
+                    StatusCode::CONFLICT,
+                    format!("sidecar unload failed: {err}"),
+                );
+            }
+        }
+    }
+
+    let cluster = Arc::clone(&state.cluster);
+    let action_owned = action.to_string();
+    let node_owned = node.to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        cluster.control_lease(
+            &action_owned,
+            &node_owned,
+            owner.as_deref(),
+            duration_s,
+        )
+    })
+    .await;
+    match res {
+        Ok(Ok(val)) => json_reply(StatusCode::OK, &val),
+        Ok(Err((code, err))) => error_reply(
+            StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST),
+            err,
+        ),
+        Err(err) => error_reply(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("lease task failed: {err}"),
         ),
     }
 }
@@ -1529,6 +1642,9 @@ async fn handle_request_with_stream(
     }
     if method == Method::POST && path == "/cluster/mode" {
         return Ok(handle_cluster_mode(req, client_ip, &state).await);
+    }
+    if method == Method::POST && path == "/cluster/lease" {
+        return Ok(handle_cluster_lease(req, client_ip, &state).await);
     }
     if let Some(allowed) = route_allowed_methods(&path) {
         if !allowed.iter().any(|&m| m == method.as_str()) {
@@ -4046,6 +4162,141 @@ mod tests {
         .unwrap();
         assert_eq!(st, 404);
 
+        let _ = tx2.send(true);
+        let _ = handle2.await;
+        sa.stop();
+    }
+
+    #[tokio::test]
+    async fn cluster_lease_endpoint_validates_method_auth_csrf_and_delegates() {
+        type LeaseCall = (String, String, Option<String>, Option<u64>);
+        struct LeaseCluster(Mutex<Vec<LeaseCall>>);
+        #[async_trait]
+        impl ClusterApi for LeaseCluster {
+            fn lease_enabled(&self) -> bool {
+                true
+            }
+            fn control_lease(
+                &self,
+                action: &str,
+                node: &str,
+                owner: Option<&str>,
+                duration_s: Option<u64>,
+            ) -> Result<Value, (u16, String)> {
+                self.0.lock().unwrap().push((
+                    action.to_string(),
+                    node.to_string(),
+                    owner.map(String::from),
+                    duration_s,
+                ));
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "action": action,
+                    "node": node,
+                }))
+            }
+        }
+
+        let sa = StubBackend::start("S1", None).await;
+        let router = Router::builder(vec![make_spec("S1", sa.addr.port(), "studio1")])
+            .prober(StaticProber::new(&[("S1", true)]))
+            .api_key(Some("router-secret".to_string()))
+            .build();
+        let cluster = Arc::new(LeaseCluster(Mutex::new(Vec::new())));
+        let state = ProxyState::new(Arc::clone(&router)).with_cluster(cluster.clone());
+        let (addr, tx, handle) = spawn_test_server(Arc::new(state)).await;
+
+        let (st, _, _) = http_send(addr, "GET", "/cluster/lease", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(st, 405);
+
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/cluster/lease",
+            &[("Content-Type", "text/plain")],
+            Some(br#"{"action":"acquire","node":"S1"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 415);
+
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/cluster/lease",
+            &[("Content-Type", "application/json"), ("Origin", "http://evil.example")],
+            Some(br#"{"action":"acquire","node":"S1"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 403);
+
+        for bad in [
+            br#"{"action":"bogus","node":"S1"}"#.as_slice(),
+            br#"{"action":"acquire","node":"  "}"#.as_slice(),
+            br#"{"action":"acquire","node":"S1","duration_s":"1h"}"#.as_slice(),
+            br#"{"action":"acquire","node":"S1","unload_model":false}"#.as_slice(),
+        ] {
+            let (st, _, _) = http_send(
+                addr,
+                "POST",
+                "/cluster/lease",
+                &[("Content-Type", "application/json")],
+                Some(bad),
+            )
+            .await
+            .unwrap();
+            assert_eq!(st, 400, "bad payload should return 400: {}", String::from_utf8_lossy(bad));
+        }
+
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/cluster/lease",
+            &[("Content-Type", "application/json")],
+            Some(br#"{"action":"acquire","node":"S1","owner":"sam","duration_s":900,"unload_model":true}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/cluster/lease",
+            &[("Content-Type", "application/json")],
+            Some(br#"{"action":"release","node":"S1"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+
+        let calls = cluster.0.lock().unwrap().clone();
+        assert_eq!(
+            calls,
+            vec![
+                ("acquire".to_string(), "S1".to_string(), Some("sam".to_string()), Some(900)),
+                ("release".to_string(), "S1".to_string(), None, None),
+            ]
+        );
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+
+        let state_noop = Arc::new(ProxyState::new(Arc::clone(&router)));
+        let (addr2, tx2, handle2) = spawn_test_server(state_noop).await;
+        let (st, _, _) = http_send(
+            addr2,
+            "POST",
+            "/cluster/lease",
+            &[("Content-Type", "application/json")],
+            Some(br#"{"action":"acquire","node":"S1"}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 404);
         let _ = tx2.send(true);
         let _ = handle2.await;
         sa.stop();

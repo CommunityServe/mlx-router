@@ -11,6 +11,7 @@
     displaySelect: "/display/select",
     displayMirror: "/display/mirror",
     clusterMode: "/cluster/mode",
+    clusterLease: "/cluster/lease",
   };
 
   const POLL_MS = 3000;
@@ -21,6 +22,7 @@
   const STATS_RATE_SLOT = "mlx-router-kwh-rate";
   const RGL_LAYOUTS_SLOT = "mlx-router-rgl-layouts-v1";
   const RGL_LOCK_SLOT = "mlx-router-rgl-locked";
+  const LEASE_OWNER_SLOT = "mlx-router-lease-owner";
   const DEFAULT_LAYOUTS = ["rows", "cols", "quad", "spark", "focus"];
   const STATS_WINDOWS = ["5m", "15m", "1h", "8h", "1d", "7d", "30d", "90d", "365d", "lifetime"];
 
@@ -64,6 +66,11 @@
   let frameTick = 0;
   let pendingClusterMode = null;
   let clusterModeErr = null;
+  let leaseFormNode = null;
+  let leaseOwnerDraft = "";
+  let leaseDurationDraft = "3600";
+  const pendingLeaseNodes = new Map();
+  const leaseErrors = new Map();
 
   const openTails = new Map();
   const convLabelCache = new Map();
@@ -2162,13 +2169,29 @@
     return { reqModels, reqClients, recentModel };
   }
 
-  function renderOverviewNodes() {
+  function renderOverviewNodes(force) {
     const wrap = document.getElementById("overview-nodes");
     if (!wrap) return;
 
     const groups = (lastStats && lastStats.groups) || {};
     const backends = (lastBackends && lastBackends.backends) || {};
     const names = Array.from(new Set([...Object.keys(groups), ...Object.keys(backends)])).sort();
+
+    if (leaseFormNode !== null) {
+      const clCheck = (lastStats && lastStats.cluster) || {};
+      const layoutMapCheck = (lastStats && lastStats.layout && typeof lastStats.layout === "object")
+        ? lastStats.layout
+        : ((clCheck && clCheck.layout && typeof clCheck.layout === "object") ? clCheck.layout : {});
+      const formG = groups[leaseFormNode] || {};
+      const formB = backends[leaseFormNode] || {};
+      const formLay = layoutMapCheck[leaseFormNode] || layoutMapCheck[formB.box || formG.box || leaseFormNode] || null;
+      const formBorrowed = Boolean((formLay && formLay.borrowed) || formG.borrowed || formG.state === "borrowed");
+      if (!names.includes(leaseFormNode) || formBorrowed) {
+        leaseFormNode = null;
+      } else if (!force) {
+        return;
+      }
+    }
 
     // Exception-only header anomaly pill (Carbon #7: router health only, never sampler failures)
     const anomalyEl = document.getElementById("header-anomaly");
@@ -2207,6 +2230,7 @@
     }
 
     const cl = (lastStats && lastStats.cluster) || {};
+    const leaseEnabled = Boolean(cl.lease_enabled);
     const sw = (cl.switcher && typeof cl.switcher === "object") ? cl.switcher : ((cl.switch && typeof cl.switch === "object") ? cl.switch : {});
     const modeRaw = String(cl.mode || sw.mode || "tp1").toLowerCase();
     const clusterLeader = cl.leader || sw.leader || null;
@@ -2376,7 +2400,7 @@
 
       rawMetrics.set(name, {
         g, b, l, s, w5, boxName, dn, dnLatch,
-        isDown, isHardDown, isLeased, isLeasedOffline, isCpuLatch, isQueuedLatch, hasAnyLatch, latchJobGpu,
+        isBorrowed, isDown, isHardDown, isLeased, isLeasedOffline, isCpuLatch, isQueuedLatch, hasAnyLatch, latchJobGpu,
         leaseWho, leaseDurText, leaseTooltip, lay,
         samplerDown, liveSampler,
         dec, pre, preLast, preLastAge, running, waiting, prefilling, isBurst, isActive, mood,
@@ -2396,7 +2420,7 @@
       const leadRm = isTpFollower ? rawMetrics.get(tpInfo.leaderName) : null;
 
       const {
-        g, b, s, boxName, dnLatch, isDown, isHardDown, isLeased, isLeasedOffline,
+        g, b, s, boxName, dnLatch, isBorrowed, isDown, isHardDown, isLeased, isLeasedOffline,
         isCpuLatch, isQueuedLatch, hasAnyLatch, latchJobGpu,
         leaseWho, leaseDurText, leaseTooltip, lay,
         gpuPct, cpuPct, memGb, hostMemGb, dispMemGb, hostMemPct, memTotal, memPct, nodeChip, nodeCpuCores, nodeGpuCores, temp, watts,
@@ -2621,6 +2645,114 @@
         + (isLeased && !isLeasedOffline ? " is-leased" : "")
         + (tpInfo ? " is-tp-member" : "")
         + (isTpFollower ? " is-tp-follower" : "");
+      const pendingLeaseAct = pendingLeaseNodes.get(name) || null;
+      const leaseErrMsg = leaseErrors.get(name) || null;
+      const leaseBarChildren = [];
+      if (leaseEnabled) {
+        const isUiLease = Boolean(lay && lay.ui_lease);
+        if (isBorrowed) {
+          const ph = lay && lay.phase ? String(lay.phase) : "leased";
+          const statusText = pendingLeaseAct === "release"
+            ? "releasing…"
+            : !isUiLease
+              ? "CLI lease (" + ph + ")"
+              : ph === "stopped"
+                ? "unloaded · RAM free"
+                : ph === "drain"
+                  ? "draining…"
+                  : ph === "hold"
+                    ? "holding Latch…"
+                    : "leased";
+          const relBtn = isUiLease ? el("button", {
+            type: "button",
+            className: "node-lease-btn is-release",
+            disabled: pendingLeaseAct !== null,
+            textContent: pendingLeaseAct === "release" ? "Releasing…" : "Release",
+            title: "Release Latch lease and return " + name + " to service",
+          }) : null;
+          if (relBtn) relBtn.addEventListener("click", () => { releaseNodeLease(name); });
+          leaseBarChildren.push(el("div", { className: "node-lease-row" }, [
+            el("span", { className: "node-lease-state mono", textContent: statusText }),
+            relBtn,
+          ]));
+        } else if (leaseFormNode === name) {
+          const ownerInput = el("input", {
+            type: "text",
+            className: "node-lease-input mono",
+            placeholder: "owner (optional)",
+            maxlength: "48",
+            "aria-label": "Lease owner label",
+            value: leaseOwnerDraft,
+          });
+          ownerInput.value = leaseOwnerDraft;
+          ownerInput.addEventListener("input", () => { leaseOwnerDraft = ownerInput.value; });
+
+          const durSelect = el("select", {
+            className: "node-lease-select mono",
+            "aria-label": "Lease duration",
+          }, [
+            el("option", { value: "900", textContent: "15m" }),
+            el("option", { value: "3600", textContent: "1h" }),
+            el("option", { value: "14400", textContent: "4h" }),
+            el("option", { value: "0", textContent: "Manual (24h max)" }),
+          ]);
+          durSelect.value = leaseDurationDraft;
+          durSelect.addEventListener("change", () => { leaseDurationDraft = durSelect.value; });
+
+          const submitBtn = el("button", {
+            type: "button",
+            className: "node-lease-btn is-primary",
+            disabled: pendingLeaseAct !== null,
+            textContent: pendingLeaseAct === "acquire" ? "Leasing…" : "Lease node",
+          });
+          submitBtn.addEventListener("click", () => {
+            acquireNodeLease(name, leaseOwnerDraft, Number(leaseDurationDraft));
+          });
+
+          const cancelBtn = el("button", {
+            type: "button",
+            className: "node-lease-btn",
+            disabled: pendingLeaseAct !== null,
+            textContent: "Cancel",
+          });
+          cancelBtn.addEventListener("click", () => {
+            leaseFormNode = null;
+            leaseErrors.delete(name);
+            renderOverviewNodes(true);
+          });
+
+          leaseBarChildren.push(el("div", { className: "node-lease-form" }, [
+            el("div", { className: "node-lease-fields" }, [ownerInput, durSelect]),
+            el("div", {
+              className: "node-lease-note",
+              textContent: "Unloads sushi & sidecar models (frees RAM) and holds Latch until released or expired.",
+            }),
+            el("div", { className: "node-lease-actions" }, [submitBtn, cancelBtn]),
+          ]));
+        } else {
+          const leaseBtn = el("button", {
+            type: "button",
+            className: "node-lease-btn",
+            disabled: pendingLeaseAct !== null,
+            textContent: pendingLeaseAct === "acquire" ? "Leasing…" : "Lease",
+            title: "Unload model to free RAM and hold Latch on " + name,
+          });
+          leaseBtn.addEventListener("click", () => {
+            leaseFormNode = name;
+            leaseOwnerDraft = safeGetStorage(LEASE_OWNER_SLOT) || "";
+            leaseErrors.delete(name);
+            renderOverviewNodes(true);
+          });
+          leaseBarChildren.push(el("div", { className: "node-lease-row is-idle" }, [leaseBtn]));
+        }
+      }
+      if (leaseErrMsg) {
+        leaseBarChildren.push(el("div", { className: "node-lease-err", textContent: leaseErrMsg }));
+      }
+      const leaseBarNode = leaseBarChildren.length
+        ? el("div", { className: "node-lease-bar" }, leaseBarChildren)
+        : null;
+
       return el("article", { className: cardCls }, [
           el("div", { className: "node-head", title: fullSpecTitle }, [
             el("div", { className: "node-head-top" }, [
@@ -2736,6 +2868,7 @@
               el("div", { className: "slot-pips", title: running + " active" + (waiting != null ? " · " + waiting + " queued" : "") + " · " + stickyCount + " sticky" }, pips),
             ]),
           ]),
+          leaseBarNode,
         ]);
     };
 
@@ -5645,6 +5778,62 @@
     } finally {
       busy.display = false;
     }
+  }
+
+  async function postClusterLease(node, action, body, failPrefix) {
+    if (pendingLeaseNodes.has(node)) return;
+    pendingLeaseNodes.set(node, action);
+    leaseErrors.delete(node);
+    renderOverviewNodes(true);
+    try {
+      const res = await fetchJson(ROUTES.clusterLease, {
+        method: "POST",
+        headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+        body: JSON.stringify(body),
+      });
+      if (res.status === 401) {
+        leaseErrors.set(node, "Router API key required to manage leases (401)");
+        showKeyDrawer(true);
+        return;
+      }
+      if (!res.ok) {
+        let detail = "HTTP " + res.status;
+        const parsed = typeof res.json === "function" ? await res.json().catch(() => null) : null;
+        if (parsed && parsed.error) detail = String(parsed.error);
+        leaseErrors.set(node, failPrefix + " (" + detail + ")");
+        return;
+      }
+      if (action === "acquire") {
+        leaseFormNode = null;
+      }
+      leaseErrors.delete(node);
+      await pollStats();
+      setTimeout(() => { pollStats(); }, 900);
+    } catch (err) {
+      leaseErrors.set(node, failPrefix + " (" + err.message + ")");
+    } finally {
+      pendingLeaseNodes.delete(node);
+      renderOverviewNodes(true);
+    }
+  }
+
+  async function acquireNodeLease(node, owner, durationS) {
+    const trimmedOwner = String(owner || "").trim();
+    if (trimmedOwner) {
+      safeSetStorage(LEASE_OWNER_SLOT, trimmedOwner);
+    }
+    const payload = {
+      action: "acquire",
+      node,
+      unload_model: true,
+      duration_s: Number.isFinite(durationS) && durationS > 0 ? Math.floor(durationS) : 0,
+    };
+    if (trimmedOwner) payload.owner = trimmedOwner;
+    await postClusterLease(node, "acquire", payload, "Lease rejected");
+  }
+
+  async function releaseNodeLease(node) {
+    await postClusterLease(node, "release", { action: "release", node }, "Release failed");
   }
 
   async function setClusterMode(mode) {
