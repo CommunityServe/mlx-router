@@ -3760,10 +3760,10 @@
     const ctx = item.contextTokens || 0;
     const gen = item.generatedTokens || 0;
     const hasTokens = ctx > 0 || gen > 0;
-    const unconfirmedWait = (item.step.cls === "is-route" || item.step.cls === "is-queued") && item.contextApprox && item.reusedTokens == null && gen === 0;
+    const unconfirmedWait = (item.step.cls === "is-route" || item.step.cls === "is-queued" || item.step.cls === "is-pre") && item.reusedTokens == null && gen === 0;
     if (!hasTokens || unconfirmedWait) {
       const pulseW = item.step.cls === "is-queued" ? 18 : 28;
-      return el("div", { className: barClass, title: item.stepNote || item.step.label }, [
+      return el("div", { className: barClass, title: item.stepNote || (unconfirmedWait ? "Checking cache…" : item.step.label) }, [
         el("div", { className: "tb-live", style: "width:" + pulseW + "%" }),
       ]);
     }

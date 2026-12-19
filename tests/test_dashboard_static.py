@@ -1754,8 +1754,23 @@ sandbox.window.document = sandbox.document;
   inflightOverride[0].age_s = 1.2;
   intervalCb();
   await new Promise(r => setTimeout(r, 30));
-  const preCachedEarly = byId.get("overview-req-stream").querySelector(".is-live").querySelector(".trace-step");
+  const preCachedEarlyRow = byId.get("overview-req-stream").querySelector(".is-live");
+  const preCachedEarly = preCachedEarlyRow.querySelector(".trace-step");
   assert.strictEqual(preCachedEarly.textContent, "Prefilling", "early prefill without backend gauges must not fabricate 0/N, got: " + preCachedEarly.textContent);
+  assert(!preCachedEarlyRow.querySelector(".tb-new"), "early prefill with unknown cached_tokens must not flash solid orange full-prefill bar");
+  assert(preCachedEarlyRow.querySelector(".tb-live"), "early prefill with unknown cached_tokens must paint muted indeterminate bar");
+
+  // Exact prompt_tokens with unknown cached_tokens (null) must still paint muted bar until cache hit/miss is known.
+  inflightOverride[0].prompt_tokens_est = undefined;
+  inflightOverride[0].prompt_tokens = 250000;
+  inflightOverride[0].cached_tokens = undefined;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  const preUnknownExactRow = byId.get("overview-req-stream").querySelector(".is-live");
+  assert(!preUnknownExactRow.querySelector(".tb-new"), "exact prompt_tokens with unknown cached_tokens must not flash solid orange bar");
+  assert(preUnknownExactRow.querySelector(".tb-live"), "exact prompt_tokens with unknown cached_tokens must paint muted indeterminate bar");
+  inflightOverride[0].prompt_tokens = undefined;
+  inflightOverride[0].prompt_tokens_est = 8200;
 
   inflightOverride[0].age_s = 13.3;
   intervalCb();
