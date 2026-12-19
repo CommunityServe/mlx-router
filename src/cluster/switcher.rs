@@ -956,13 +956,14 @@ impl SwitchController {
         !inner.reserved.contains_key(backend_name) && self.mode_open_locked(&inner, backend_name)
     }
 
-    /// True if `backend_name` is currently reserved for an active layout transition or formation drain.
+    /// True if `backend_name` is currently reserved for an active layout transition, formation drain,
+    /// or planned (`demand`/`manual`) release drain so sticky traffic waits instead of spilling cold.
     pub fn is_reserved(&self, backend_name: &str) -> bool {
         let inner = self.lock();
         inner
             .reserved
             .get(backend_name)
-            .is_some_and(|r| !matches!(r, Reservation::ReleaseDrain { .. }))
+            .is_some_and(Reservation::holds_home)
     }
 
     /// Formed TP width served by `backend_name` (`2` for a formed TP2 leader, `4` for TP4, `1` otherwise).

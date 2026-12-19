@@ -3140,3 +3140,196 @@ async fn live_rdma_topology_gates_incomplete_tp4_and_updates_device_matrix() {
     assert_eq!(formed2.len(), 1);
     assert_eq!(formed2[0].0, "T4");
 }
+
+#[tokio::test]
+async fn demand_release_drain_holds_sticky_home_while_borrow_drain_spills() {
+    // S1 returns from borrow during an active S3 request on P34 (S2 idle).
+    let rig = Rig::new();
+    rig.host.parked.lock().unwrap().insert("S1".to_string());
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P34", 1));
+
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.host.active.store(1, Ordering::Relaxed);
+    rig.host.parked.lock().unwrap().remove("S1");
+    rig.tick().await;
+    assert_eq!(rig.stat("/desired"), json!(["T4"]));
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+
+    assert_eq!(rig.formed(), only("P34", 1), "P34 stays formed while draining");
+    assert!(!rig.ctl.admits("S3"), "S3 closes admission during demand ReleaseDrain");
+    assert!(
+        rig.ctl.is_reserved("S3"),
+        "demand ReleaseDrain must hold sticky traffic homed on S3"
+    );
+    assert_eq!(
+        rig.ctl.member_wait_budget(Some("S3"), false),
+        Some(rig.ctl.admission.down_drain_wait_s()),
+        "sticky S3 traffic earns the down-drain wait budget instead of spilling cold to S2"
+    );
+    assert_eq!(
+        rig.ctl.member_wait_budget(None, false),
+        None,
+        "new cold traffic can still route to idle S2 while P34 drains"
+    );
+
+    let waiter = rig.spawn_wait(Some("S3"), None, None);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while rig.stat("/member_waiters") != json!(1) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(rig.stat("/member_waiters"), json!(1));
+
+    // Mid-drain transition Demand -> Borrow flips holds_home false and wakes the parked waiter.
+    rig.host.parked.lock().unwrap().insert("S3".to_string());
+    rig.tick().await;
+    assert!(!rig.ctl.admits("S3"));
+    assert!(
+        !rig.ctl.is_reserved("S3"),
+        "borrow ReleaseDrain must not hold sticky traffic behind a leased box"
+    );
+    assert_eq!(
+        rig.ctl.member_wait_budget(Some("S3"), false),
+        None,
+        "borrow ReleaseDrain lets traffic spill immediately to idle S2"
+    );
+    assert!(within(waiter).await.unwrap().is_ok());
+
+    // Clearing borrow allows a fresh demand drain before testing re-borrow drain cancellation.
+    rig.host.parked.lock().unwrap().remove("S3");
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert!(rig.ctl.is_reserved("S3"));
+    assert_eq!(
+        rig.ctl.member_wait_budget(Some("S3"), false),
+        Some(rig.ctl.admission.down_drain_wait_s())
+    );
+
+    // Clearing demand drain while S1 is re-borrowed wakes a sticky waiter onto warm S3.
+    let waiter2 = rig.spawn_wait(Some("S3"), None, None);
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while rig.stat("/member_waiters") != json!(1) && tokio::time::Instant::now() < deadline2 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    rig.host.parked.lock().unwrap().insert("S1".to_string());
+    rig.host.inflight.lock().unwrap().clear();
+    rig.host.active.store(0, Ordering::Relaxed);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P34", 1));
+    assert!(rig.ctl.admits("S3"));
+    assert!(within(waiter2).await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn planned_release_drain_settle_keeps_post_drain_wait_budget() {
+    let mut cfg = group_cfg();
+    // Stay above the HTTP hold cleanup margin (~1.0s) so P34 forms normally while keeping the test fast.
+    cfg.hold_max_s = 2.0;
+    cfg.down_drain_s = 10.0;
+    let rig = Rig::build(cfg, [1; 4], |_, _| {});
+    rig.host.parked.lock().unwrap().insert("S1".to_string());
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P34", 1));
+
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.host.active.store(1, Ordering::Relaxed);
+    rig.host.parked.lock().unwrap().remove("S1");
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert!(rig.ctl.is_reserved("S3"));
+
+    let waiter = rig.spawn_wait(Some("S3"), None, None);
+    tokio::time::sleep(Duration::from_millis(2150)).await;
+    assert!(!waiter.is_finished(), "waiter stays held past hold_max_s during drain");
+
+    // Gate S3's tp1 release so ReleaseDrain settles into ReleaseHold while S3 remains reserved.
+    let gate = rig.fake.gate("S3", "tp1");
+    rig.host.inflight.lock().unwrap().clear();
+    rig.host.active.store(0, Ordering::Relaxed);
+    let tick = rig.spawn_tick();
+    gate.reached().await;
+
+    // Wait longer than MEMBER_WAIT_POLL_S (50ms): without post-drain deadline, waiter exits now.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        !waiter.is_finished(),
+        "waiter must not collapse to elapsed > hold_max_s right as ReleaseDrain settles"
+    );
+    gate.open();
+    within(tick).await.unwrap();
+    let res = within(waiter).await.unwrap();
+    assert!(res.is_ok());
+    assert!(
+        !rig.ctl.is_reserved("S3"),
+        "waiter must not exit while S3 is still reserved (formed={:?}, admits_S3={})",
+        rig.formed(),
+        rig.ctl.admits("S3")
+    );
+}
+
+#[tokio::test]
+async fn manual_release_drain_holds_sticky_home() {
+    let rig = Rig::new();
+    rig.host.parked.lock().unwrap().insert("S1".to_string());
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P34", 1));
+
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.host.active.store(1, Ordering::Relaxed);
+    rig.ctl.set_manual_mode("tp1").expect("pin tp1");
+    rig.tick().await;
+
+    assert!(!rig.ctl.admits("S3"));
+    assert!(
+        rig.ctl.is_reserved("S3"),
+        "manual ReleaseDrain must hold sticky home traffic"
+    );
+    assert_eq!(
+        rig.ctl.member_wait_budget(Some("S3"), false),
+        Some(rig.ctl.admission.down_drain_wait_s())
+    );
+
+    // Same pinned drain: Borrow drops holds_home, then ending Borrow re-arms it without restarting.
+    rig.host.parked.lock().unwrap().insert("S3".to_string());
+    rig.tick().await;
+    assert!(!rig.ctl.admits("S3"));
+    assert!(!rig.ctl.is_reserved("S3"));
+    assert_eq!(rig.ctl.member_wait_budget(Some("S3"), false), None);
+
+    rig.host.parked.lock().unwrap().remove("S3");
+    rig.tick().await;
+    assert!(!rig.ctl.admits("S3"));
+    assert!(
+        rig.ctl.is_reserved("S3"),
+        "ending Borrow during a pinned manual drain must re-arm sticky hold"
+    );
+    assert_eq!(
+        rig.ctl.member_wait_budget(Some("S3"), false),
+        Some(rig.ctl.admission.down_drain_wait_s())
+    );
+
+    let drains: Vec<(String, String)> = rig
+        .host
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"] == "down_drain")
+        .map(|e| {
+            (
+                e["phase"].as_str().unwrap_or("").to_string(),
+                e["reason"].as_str().unwrap_or("").to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(drains, vec![("start".to_string(), "manual".to_string())]);
+}

@@ -60,7 +60,7 @@ impl PromptScope {
 #[derive(Debug, Clone)]
 pub(super) enum Reservation {
     /// The formed group takes no new work and finishes what it has ahead of a release.
-    ReleaseDrain { group: String, n: u64, since: f64 },
+    ReleaseDrain { group: String, n: u64, since: f64, holds_home: bool },
     /// Held while the group formed at attempt `n` releases.
     ReleaseHold { group: String, n: u64 },
     /// A plain box finishing its turn ahead of a manual formation.
@@ -120,6 +120,12 @@ impl Reservation {
     /// True while a plain member is held for a formation.
     fn for_form(&self) -> bool {
         matches!(self, Self::FormDrain { .. } | Self::FormHold { .. })
+    }
+
+    /// True when sticky traffic homed on this member should wait for the reservation to clear
+    /// instead of spilling cold onto another backend.
+    pub(super) fn holds_home(&self) -> bool {
+        !matches!(self, Self::ReleaseDrain { holds_home: false, .. })
     }
 
     fn is(&self, group: &str, key: HoldKey) -> bool {
@@ -657,12 +663,28 @@ impl SwitchController {
         }
         let _counted = WaiterCount::new(&self.inner, prompt.then(|| home.map(String::from)));
         let arrival = Instant::now();
+        let mut saw_drain = false;
+        let mut post_drain_deadline: Option<f64> = None;
         loop {
-            let waited_ms = arrival.elapsed().as_millis() as u64;
-            let Some(budget_s) = self.member_wait_budget(home, prompt) else {
+            let elapsed = arrival.elapsed();
+            let elapsed_s = elapsed.as_secs_f64();
+            let waited_ms = elapsed.as_millis() as u64;
+            let Some((budget_s, waits_on_drain)) = self.member_wait_budget_inner(home, prompt) else {
                 return Ok(waited_ms);
             };
-            let left_s = budget_s - arrival.elapsed().as_secs_f64();
+            let effective_budget_s = if waits_on_drain {
+                saw_drain = true;
+                post_drain_deadline = None;
+                budget_s
+            } else if saw_drain {
+                let dl = *post_drain_deadline.get_or_insert_with(|| {
+                    (elapsed_s + self.config.hold_max_s).min(self.admission.down_drain_wait_s())
+                });
+                budget_s.max(dl)
+            } else {
+                budget_s
+            };
+            let left_s = effective_budget_s - elapsed_s;
             if left_s <= 0.0 {
                 return if prompt {
                     Err("hold_timeout".to_string())
@@ -729,11 +751,15 @@ impl SwitchController {
     /// Seconds a request may keep waiting, or `None` when nothing holds it. Only a drain the
     /// request itself waits on earns the long drain budget.
     pub(super) fn member_wait_budget(&self, home: Option<&str>, prompt: bool) -> Option<f64> {
+        self.member_wait_budget_inner(home, prompt).map(|(b, _)| b)
+    }
+
+    fn member_wait_budget_inner(&self, home: Option<&str>, prompt: bool) -> Option<(f64, bool)> {
         let (home_held, waits_on_drain, any_reserved, adopting) = {
             let inner = self.lock();
             let draining = |name: &String| inner.reserved.get(name).is_some_and(|r| r.draining_since().is_some());
             let home_res = home.and_then(|h| inner.reserved.get(h));
-            let home_held = home_res.is_some_and(|r| !matches!(r, Reservation::ReleaseDrain { .. }));
+            let home_held = home_res.is_some_and(Reservation::holds_home);
             let waits_on_drain = match home.and_then(|h| self.formed_group_of(&inner, h)) {
                 _ if home_res.is_some_and(|r| r.draining_since().is_some()) => true,
                 _ if home_held => false,
@@ -754,11 +780,12 @@ impl SwitchController {
         if !held && !stranded {
             return None;
         }
-        Some(if waits_on_drain {
+        let budget = if waits_on_drain {
             self.admission.down_drain_wait_s()
         } else {
             self.config.hold_max_s
-        })
+        };
+        Some((budget, waits_on_drain))
     }
 
     /// Tear `group` down, but only for the caller that still owns its attempt `n`.
@@ -1454,7 +1481,7 @@ impl SwitchController {
                 pre_held: pre_held_releases.remove(&g.name),
             };
             let (outcome, maybe_held) = self
-                .release_group_for(g, *n, reason.as_str(), &budget, opts)
+                .release_group_for(g, *n, *reason, &budget, opts)
                 .await;
             if outcome != "superseded:manual" {
                 held_legs.push((g, budget));
@@ -1972,7 +1999,7 @@ impl SwitchController {
         &self,
         g: &SwitchGroup,
         n: u64,
-        reason: &str,
+        reason: ReleaseReason,
         expected_epoch: Option<u64>,
         wait_idle: &[String],
     ) -> Result<HeldMembers<'_>, &'static str> {
@@ -2003,13 +2030,33 @@ impl SwitchController {
                     .filter(|r| r.group() == g.name)
                     .for_each(Reservation::settle);
             }
-            self.log_drain("down_drain", &g.name, "end", Some("idle"), Some(reason), Some(round_ms(now - since)));
+            self.log_drain("down_drain", &g.name, "end", Some("idle"), Some(reason.as_str()), Some(round_ms(now - since)));
             return Ok(HeldMembers::new(self, &g.name, HoldKey::Attempt(n), Vec::new()));
         }
         if now - since < self.config.down_drain_s {
+            let released_hold = {
+                let mut inner = self.lock();
+                if inner.superseded(expected_epoch) {
+                    return Err("superseded:manual");
+                }
+                let want_hold = reason.is_planned();
+                let mut flipped_off = false;
+                for r in inner.reserved.values_mut().filter(|r| r.is(&g.name, HoldKey::Attempt(n))) {
+                    if let Reservation::ReleaseDrain { holds_home, .. } = r {
+                        if *holds_home && !want_hold {
+                            flipped_off = true;
+                        }
+                        *holds_home = want_hold;
+                    }
+                }
+                flipped_off
+            };
+            if released_hold {
+                self.wake();
+            }
             return Err("draining");
         }
-        self.end_drain(&g.name, "timeout", Some(reason), self.config.calm_s);
+        self.end_drain(&g.name, "timeout", Some(reason.as_str()), self.config.calm_s);
         Err("drain_timeout")
     }
 
@@ -2018,7 +2065,7 @@ impl SwitchController {
         &self,
         g: &SwitchGroup,
         n: u64,
-        reason: &str,
+        reason: ReleaseReason,
         now: f64,
         expected_epoch: Option<u64>,
         wait_idle: &[String],
@@ -2039,10 +2086,15 @@ impl SwitchController {
             if taken || now < retry_at {
                 return Err("busy");
             }
-            let drain = Reservation::ReleaseDrain { group: g.name.clone(), n, since: now };
+            let drain = Reservation::ReleaseDrain {
+                group: g.name.clone(),
+                n,
+                since: now,
+                holds_home: reason.is_planned(),
+            };
             Self::insert_reservation(&mut inner, &g.members, &drain);
         }
-        self.log_drain("down_drain", &g.name, "start", None, Some(reason), None);
+        self.log_drain("down_drain", &g.name, "start", None, Some(reason.as_str()), None);
         self.wake();
         Err("draining")
     }
@@ -2125,7 +2177,7 @@ impl SwitchController {
         &'a self,
         g: &SwitchGroup,
         n: u64,
-        reason: &str,
+        reason: ReleaseReason,
         budget: &HoldBudget,
         opts: ReleaseOpts<'a>,
     ) -> (String, Option<HeldMembers<'a>>) {
@@ -2155,7 +2207,7 @@ impl SwitchController {
         };
         let from = format!("tp{}", g.size());
         let record = |why: &str| {
-            self.finish_record(n, &from, "tp1", reason, why, t0, Some(t0), json!({}), None, Some(&g.name));
+            self.finish_record(n, &from, "tp1", reason.as_str(), why, t0, Some(t0), json!({}), None, Some(&g.name));
         };
         let down = || Duration::from_secs_f64(self.tuning.down_s.max(0.1)).min(budget.left());
 
