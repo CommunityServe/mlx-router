@@ -25,6 +25,13 @@ const MAX_OWNER_CHARS: usize = 48;
 const STARTUP_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+#[cfg(target_os = "macos")]
+const O_NOFOLLOW: i32 = 0x0100;
+#[cfg(target_os = "linux")]
+const O_NOFOLLOW: i32 = 0x20000;
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+const O_NOFOLLOW: i32 = 0;
+
 const WAIT_SCRIPT: &str =
     "trap 'exit 0' TERM INT; while [ ! -e \"$1\" ] && [ \"$(date +%s)\" -lt \"$2\" ]; do sleep 2; done";
 
@@ -147,16 +154,16 @@ fn last_nonempty_line(path: &Path) -> Option<String> {
     Some(out)
 }
 
-fn open_log_file(path: &Path) -> io::Result<std::fs::File> {
+fn open_new_log_file(path: &Path) -> io::Result<std::fs::File> {
     OpenOptions::new()
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .write(true)
         .mode(0o600)
+        .custom_flags(O_NOFOLLOW)
         .open(path)
 }
 
-fn pid_looks_like_borrow(pid: i64, script: &Path) -> bool {
+fn pid_looks_like_borrow(pid: i64, script: &Path, borrow_id: &str, box_name: &str, group_name: &str) -> bool {
     if pid <= 1 {
         return false;
     }
@@ -174,7 +181,10 @@ fn pid_looks_like_borrow(pid: i64, script: &Path) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("ds41-tp2x2.sh");
-    cmd.contains(script_name) && cmd.contains("borrow")
+    let matches_target = cmd.split_whitespace().any(|tok| {
+        tok == borrow_id || tok == box_name || tok == group_name
+    });
+    cmd.contains(script_name) && cmd.contains("borrow") && matches_target
 }
 
 fn send_sigterm(pid: i64) -> bool {
@@ -218,8 +228,8 @@ pub fn acquire_lease(
     let seq = LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
     let token = format!("{now:x}-{:x}-{seq:x}", std::process::id());
     let release_path = layout_dir.join(format!("{RELEASE_PREFIX}{target}-{token}{RELEASE_SUFFIX}"));
-    let log_path = layout_dir.join(format!("{RELEASE_PREFIX}{target}.log"));
-    let log_file = open_log_file(&log_path)
+    let log_path = layout_dir.join(format!("{RELEASE_PREFIX}{target}-{token}.log"));
+    let log_file = open_new_log_file(&log_path)
         .map_err(|e| (500, format!("failed to open lease log: {e}")))?;
     let log_err = log_file
         .try_clone()
@@ -293,7 +303,15 @@ fn read_raw_borrow_cmd(layout_dir: &Path, borrow_id: &str) -> Option<String> {
         .map(String::from)
 }
 
-/// Release an active lease for `group_name` (touches sentinel, signals live holder, or runs `return`).
+/// True if `borrow.<borrow_id>` was created by the dashboard UI (`ui-lease:` marker or sentinel path).
+pub fn is_ui_borrow(layout_dir: &Path, borrow_id: &str, fallback_cmd: Option<&str>) -> bool {
+    let raw = read_raw_borrow_cmd(layout_dir, borrow_id);
+    let cmd = raw.as_deref().or(fallback_cmd);
+    cmd.is_some_and(|c| extract_ui_owner(c).is_some())
+        || extract_ui_release_path(layout_dir, cmd).is_some()
+}
+
+/// Release an active UI lease for `group_name` (refuses external CLI borrows).
 pub fn release_lease(
     layout_dir: &Path,
     script: &Path,
@@ -309,16 +327,27 @@ pub fn release_lease(
         }));
     };
     let raw_cmd = read_raw_borrow_cmd(layout_dir, &borrow_id);
+    let cmd_str = raw_cmd.as_deref().or(info.cmd.as_deref());
+    let rel_path = extract_ui_release_path(layout_dir, cmd_str);
+    let is_ui = cmd_str.is_some_and(|c| extract_ui_owner(c).is_some()) || rel_path.is_some();
+    if !is_ui {
+        return Err((
+            409,
+            format!(
+                "{group_name} is held by an external borrow ({borrow_id}); release it from the shell"
+            ),
+        ));
+    }
+
     let mut method = "none";
-    let touched_sentinel = if let Some(rel_path) =
-        extract_ui_release_path(layout_dir, raw_cmd.as_deref().or(info.cmd.as_deref()))
-    {
+    let touched_sentinel = if let Some(rel) = rel_path {
         OpenOptions::new()
             .create(true)
             .truncate(true)
             .write(true)
             .mode(0o600)
-            .open(&rel_path)
+            .custom_flags(O_NOFOLLOW)
+            .open(&rel)
             .map_err(|e| (500, format!("failed to write release sentinel: {e}")))?;
         method = "sentinel";
         true
@@ -326,48 +355,60 @@ pub fn release_lease(
         false
     };
 
-    let needs_signal = !touched_sentinel || info.phase.as_deref() != Some("stopped");
-    if needs_signal {
-        if let Some(holder) = info.holder {
-            if pid_looks_like_borrow(holder, script) && send_sigterm(holder) {
-                method = if touched_sentinel {
-                    "sentinel+sigterm"
-                } else {
-                    "sigterm"
-                };
-            } else if !touched_sentinel {
-                if !script.is_file() {
-                    return Err((404, "borrow script not found".to_string()));
+    let holder_alive = info
+        .holder
+        .is_some_and(|pid| pid_looks_like_borrow(pid, script, &borrow_id, box_name, group_name));
+
+    if holder_alive {
+        if !touched_sentinel || info.phase.as_deref() != Some("stopped") {
+            if let Some(holder) = info.holder {
+                if send_sigterm(holder) {
+                    method = if touched_sentinel {
+                        "sentinel+sigterm"
+                    } else {
+                        "sigterm"
+                    };
                 }
-                let log_target = if is_safe_name(box_name) {
-                    box_name
-                } else {
-                    group_name
-                };
-                let log_path = layout_dir.join(format!("{RELEASE_PREFIX}{log_target}-return.log"));
-                let log_file = open_log_file(&log_path)
-                    .map_err(|e| (500, format!("failed to open return log: {e}")))?;
-                let log_err = log_file
-                    .try_clone()
-                    .map_err(|e| (500, format!("failed to duplicate return log handle: {e}")))?;
-                let mut child = Command::new("bash")
-                    .arg(script)
-                    .arg("return")
-                    .arg(&borrow_id)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::from(log_file))
-                    .stderr(Stdio::from(log_err))
-                    .process_group(0)
-                    .spawn()
-                    .map_err(|e| (500, format!("failed to spawn return script: {e}")))?;
-                thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                method = "return";
             }
-        } else if !touched_sentinel {
-            return Err((409, format!("borrow {borrow_id} has no live holder or release sentinel")));
         }
+    } else {
+        // Stale borrow file whose holder already exited: run `ds41-tp2x2.sh return <id>` to clean up.
+        if !script.is_file() {
+            return Err((404, "borrow script not found".to_string()));
+        }
+        let log_target = if is_safe_name(box_name) {
+            box_name
+        } else {
+            group_name
+        };
+        let seq = LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let log_path = layout_dir.join(format!(
+            "{RELEASE_PREFIX}{log_target}-return-{:x}-{seq:x}.log",
+            unix_now_s()
+        ));
+        let log_file = open_new_log_file(&log_path)
+            .map_err(|e| (500, format!("failed to open return log: {e}")))?;
+        let log_err = log_file
+            .try_clone()
+            .map_err(|e| (500, format!("failed to duplicate return log handle: {e}")))?;
+        let mut child = Command::new("bash")
+            .arg(script)
+            .arg("return")
+            .arg(&borrow_id)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log_file))
+            .stderr(Stdio::from(log_err))
+            .process_group(0)
+            .spawn()
+            .map_err(|e| (500, format!("failed to spawn return script: {e}")))?;
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+        method = if touched_sentinel {
+            "sentinel+return"
+        } else {
+            "return"
+        };
     }
 
     Ok(json!({
@@ -514,5 +555,56 @@ fi
             thread::sleep(Duration::from_millis(100));
         }
         assert!(cleared, "expected borrow.studio4 to be removed after sentinel release");
+    }
+
+    #[test]
+    fn release_refuses_cli_borrow_and_recovers_stale_ui_borrow() {
+        let base = TempDir::new().unwrap();
+        let layout = base.path().join("layout");
+        fs::create_dir(&layout).unwrap();
+        let script = write_fake_script(
+            base.path(),
+            r#"#!/bin/bash
+set -euo pipefail
+LAYOUT="$(dirname "$0")/layout"
+if [ "$1" = "return" ]; then
+  rm -f "$LAYOUT/borrow.$2"
+fi
+"#,
+        );
+
+        // External CLI borrow must be refused with 409.
+        fs::write(
+            layout.join("borrow.studio4"),
+            "holder=999999\nphase=stopped\ngroups=S4\nboxes=studio4\ncmd=sprint-lease -- sleep 60\n",
+        )
+        .unwrap();
+        let err = release_lease(&layout, &script, "studio4", "S4")
+            .expect_err("CLI borrow must not be released by UI");
+        assert_eq!(err.0, 409);
+        assert!(layout.join("borrow.studio4").exists());
+
+        // Stale UI borrow (dead holder, phase=stopped) must invoke `return` fallback.
+        let rel_path = layout.join(".ui-lease-studio4-stale.release");
+        fs::write(
+            layout.join("borrow.studio4"),
+            format!(
+                "holder=999999\nphase=stopped\ngroups=S4\nboxes=studio4\ncmd=/bin/sh -c '...' ui-lease:sam {} 1\n",
+                rel_path.display()
+            ),
+        )
+        .unwrap();
+        let res = release_lease(&layout, &script, "studio4", "S4")
+            .expect("stale UI borrow must fall back to return");
+        assert_eq!(res["method"], "sentinel+return");
+        let mut cleared = false;
+        for _ in 0..40 {
+            if !layout.join("borrow.studio4").exists() {
+                cleared = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(cleared, "expected stale borrow.studio4 to be cleaned up by return");
     }
 }

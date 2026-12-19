@@ -2172,11 +2172,26 @@
   function renderOverviewNodes(force) {
     const wrap = document.getElementById("overview-nodes");
     if (!wrap) return;
-    if (!force && leaseFormNode !== null) return;
 
     const groups = (lastStats && lastStats.groups) || {};
     const backends = (lastBackends && lastBackends.backends) || {};
     const names = Array.from(new Set([...Object.keys(groups), ...Object.keys(backends)])).sort();
+
+    if (leaseFormNode !== null) {
+      const clCheck = (lastStats && lastStats.cluster) || {};
+      const layoutMapCheck = (lastStats && lastStats.layout && typeof lastStats.layout === "object")
+        ? lastStats.layout
+        : ((clCheck && clCheck.layout && typeof clCheck.layout === "object") ? clCheck.layout : {});
+      const formG = groups[leaseFormNode] || {};
+      const formB = backends[leaseFormNode] || {};
+      const formLay = layoutMapCheck[leaseFormNode] || layoutMapCheck[formB.box || formG.box || leaseFormNode] || null;
+      const formBorrowed = Boolean((formLay && formLay.borrowed) || formG.borrowed || formG.state === "borrowed");
+      if (!names.includes(leaseFormNode) || formBorrowed) {
+        leaseFormNode = null;
+      } else if (!force) {
+        return;
+      }
+    }
 
     // Exception-only header anomaly pill (Carbon #7: router health only, never sampler failures)
     const anomalyEl = document.getElementById("header-anomaly");
@@ -2634,25 +2649,28 @@
       const leaseErrMsg = leaseErrors.get(name) || null;
       const leaseBarChildren = [];
       if (leaseEnabled) {
+        const isUiLease = Boolean(lay && lay.ui_lease);
         if (isBorrowed) {
           const ph = lay && lay.phase ? String(lay.phase) : "leased";
           const statusText = pendingLeaseAct === "release"
             ? "releasing…"
-            : ph === "stopped"
-              ? "unloaded · RAM free"
-              : ph === "drain"
-                ? "draining…"
-                : ph === "hold"
-                  ? "holding Latch…"
-                  : "leased";
-          const relBtn = el("button", {
+            : !isUiLease
+              ? "CLI lease (" + ph + ")"
+              : ph === "stopped"
+                ? "unloaded · RAM free"
+                : ph === "drain"
+                  ? "draining…"
+                  : ph === "hold"
+                    ? "holding Latch…"
+                    : "leased";
+          const relBtn = isUiLease ? el("button", {
             type: "button",
             className: "node-lease-btn is-release",
             disabled: pendingLeaseAct !== null,
             textContent: pendingLeaseAct === "release" ? "Releasing…" : "Release",
             title: "Release Latch lease and return " + name + " to service",
-          });
-          relBtn.addEventListener("click", () => { releaseNodeLease(name); });
+          }) : null;
+          if (relBtn) relBtn.addEventListener("click", () => { releaseNodeLease(name); });
           leaseBarChildren.push(el("div", { className: "node-lease-row" }, [
             el("span", { className: "node-lease-state mono", textContent: statusText }),
             relBtn,

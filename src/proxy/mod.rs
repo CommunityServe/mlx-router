@@ -739,19 +739,32 @@ async fn handle_cluster_lease(
             "ds41-tp2x2.sh borrow always unloads models to free RAM",
         );
     }
-    if action == "acquire" && state.cluster.lease_enabled() {
+    if action == "acquire" {
+        if let Err(err) = crate::cluster::lease::validate_duration_s(duration_s) {
+            return error_reply(StatusCode::BAD_REQUEST, err);
+        }
+        if !state.cluster.lease_enabled() {
+            return error_reply(StatusCode::NOT_FOUND, "node leasing not enabled");
+        }
+        let Some(spec) = state
+            .router
+            .backend_by_name(node)
+            .or_else(|| state.router.backend_by_box(node))
+        else {
+            return error_reply(StatusCode::BAD_REQUEST, format!("unknown node {node}"));
+        };
+        if state.cluster.is_drained(&spec.name) {
+            return error_reply(
+                StatusCode::CONFLICT,
+                format!("{} is already drained or leased", spec.name),
+            );
+        }
         if let Some(sc) = state.sidecar.as_ref().filter(|s| s.enabled()) {
-            let target = state
-                .router
-                .backend_by_name(node)
-                .or_else(|| state.router.backend_by_box(node));
-            if let Some(spec) = target {
-                if let Err(err) = sc.reclaim_box_to_primary(&spec.name).await {
-                    return error_reply(
-                        StatusCode::CONFLICT,
-                        format!("sidecar unload failed: {err}"),
-                    );
-                }
+            if let Err(err) = sc.reclaim_box_to_primary(&spec.name).await {
+                return error_reply(
+                    StatusCode::CONFLICT,
+                    format!("sidecar unload failed: {err}"),
+                );
             }
         }
     }

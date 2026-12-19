@@ -428,10 +428,17 @@ pub fn remove_switch_on(layout_dir: &Path) -> std::io::Result<()> {
 
 /// Build `/stats.json["layout"][group]` object matching `ds41-router.py:2036-2044` plus lessee metadata.
 pub fn group_layout_stats(layout_dir: &Path, group: &str) -> Value {
-    let borrow = read_borrow(layout_dir, group);
+    let borrow_entry = read_borrow_with_id(layout_dir, group);
+    let ui_lease = borrow_entry
+        .as_ref()
+        .is_some_and(|(id, info)| {
+            crate::cluster::lease::is_ui_borrow(layout_dir, id, info.cmd.as_deref())
+        });
+    let borrow = borrow_entry.map(|(_, info)| info);
     let mut stats = json!({
         "borrowed": borrow.is_some(),
         "drained": has_drain_file(layout_dir, group),
+        "ui_lease": ui_lease,
     });
     if let (Some(stats), Ok(Value::Object(fields))) = (
         stats.as_object_mut(),

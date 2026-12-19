@@ -1861,9 +1861,18 @@ sandbox.window.document = sandbox.document;
   assert.strictEqual(leaseAcquire.body.duration_s, 900);
   assert.strictEqual(leaseAcquire.body.unload_model, true);
 
-  // Borrowed node shows unloaded/RAM free status + Release button.
+  // External CLI borrow shows CLI lease status without a Release button.
   clusterPayload.layout = {
-    S1: { borrowed: true, drained: true, phase: "stopped", lessee: "sam-eval", start: Math.floor(Date.now() / 1000) - 30, max_s: 900 },
+    S1: { borrowed: true, drained: true, ui_lease: false, phase: "stopped", lessee: "sprint-lease", start: Math.floor(Date.now() / 1000) - 30, max_s: 900 },
+  };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  assert(!byId.get("overview-nodes").querySelector(".is-release"), "external CLI borrow must not render Release button");
+  assert(byId.get("overview-nodes").textContent.includes("CLI lease"), "external CLI borrow must render CLI lease label");
+
+  // UI-managed borrowed node shows unloaded/RAM free status + Release button.
+  clusterPayload.layout = {
+    S1: { borrowed: true, drained: true, ui_lease: true, phase: "stopped", lessee: "sam-eval", start: Math.floor(Date.now() / 1000) - 30, max_s: 900 },
   };
   intervalCb();
   await new Promise(r => setTimeout(r, 30));
