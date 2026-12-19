@@ -46,23 +46,47 @@ impl WaiterSignal {
     }
 }
 
+/// What a queued request waits for. Only a switch hold carries a prompt reason.
+enum Waiter {
+    Switch { prompt_reason: Option<String> },
+    Recovery,
+}
+
 struct WaiterEntry {
-    kind: ReqKind,
+    waiter: Waiter,
     deadline: Instant,
-    prompt_reason: Option<String>,
     signal: Arc<WaiterSignal>,
 }
 
+impl WaiterEntry {
+    fn prompt_reason(&self) -> Option<&str> {
+        match &self.waiter {
+            Waiter::Switch { prompt_reason } => prompt_reason.as_deref(),
+            Waiter::Recovery => None,
+        }
+    }
+
+    fn is_recovery(&self) -> bool {
+        matches!(self.waiter, Waiter::Recovery)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HoldState {
+    Open,
+    Holding,
+    DownDraining,
+}
+
 struct AdmissionInner {
-    hold: bool,
-    down_draining: bool,
+    hold: HoldState,
     next_id: u64,
     waiters: BTreeMap<u64, WaiterEntry>,
 }
 
 impl AdmissionInner {
     fn recovery_waiters(&self) -> usize {
-        self.waiters.values().filter(|w| w.kind == ReqKind::Recovery).count()
+        self.waiters.values().filter(|w| w.is_recovery()).count()
     }
 }
 
@@ -128,8 +152,7 @@ impl AdmissionQueue {
             recover_hold_s,
             recover_hold_max,
             inner: Mutex::new(AdmissionInner {
-                hold: false,
-                down_draining: false,
+                hold: HoldState::Open,
                 next_id: 1,
                 waiters: BTreeMap::new(),
             }),
@@ -160,29 +183,31 @@ impl AdmissionQueue {
     /// Activate normal switch admission hold. Returns `true` if hold transitioned from inactive to active.
     pub fn begin_hold(&self) -> bool {
         let mut inner = self.lock();
-        let was_held = inner.hold;
-        inner.hold = true;
-        !was_held
+        let was_open = inner.hold == HoldState::Open;
+        if was_open {
+            inner.hold = HoldState::Holding;
+        }
+        was_open
     }
 
     /// Activate admission hold only if not already held and `total_inflight == 0`.
     pub fn begin_hold_if_idle(&self, total_inflight: u64) -> bool {
         let mut inner = self.lock();
-        if inner.hold || total_inflight > 0 {
+        if inner.hold != HoldState::Open || total_inflight > 0 {
             return false;
         }
-        inner.hold = true;
+        inner.hold = HoldState::Holding;
         true
     }
 
-    /// Activate down-drain hold and dynamically extend all active waiters' deadlines to at least `now + down_drain_s + 15s`.
+    /// Activate down-drain hold and extend every switch waiter's deadline to at least `now + down_drain_s + 15s`.
+    /// Recovery waiters keep their own budget.
     pub fn begin_down_drain(&self) -> bool {
         let mut inner = self.lock();
-        let was_draining = inner.down_draining;
-        inner.hold = true;
-        inner.down_draining = true;
+        let was_draining = inner.hold == HoldState::DownDraining;
+        inner.hold = HoldState::DownDraining;
         let floor = Instant::now() + clamp_duration_s(self.down_drain_wait_s());
-        for waiter in inner.waiters.values_mut() {
+        for waiter in inner.waiters.values_mut().filter(|w| !w.is_recovery()) {
             waiter.deadline = waiter.deadline.max(floor);
             waiter.signal.notify.notify_one();
         }
@@ -192,8 +217,7 @@ impl AdmissionQueue {
     /// Release all active holds and wake every waiting request.
     pub fn release_all(&self) {
         let mut inner = self.lock();
-        inner.hold = false;
-        inner.down_draining = false;
+        inner.hold = HoldState::Open;
         for entry in std::mem::take(&mut inner.waiters).into_values() {
             entry.signal.release();
         }
@@ -218,12 +242,12 @@ impl AdmissionQueue {
 
     /// Release all waiting prompt-gating requests without clearing an unrelated switch hold.
     pub fn release_prompt_waiters(&self) {
-        self.release_matching(|w| w.prompt_reason.is_some());
+        self.release_matching(|w| w.prompt_reason().is_some());
     }
 
     /// Release all `ReqKind::Recovery` waiters when a backend opens for recovery.
     pub fn release_recovery(&self) {
-        self.release_matching(|w| w.kind == ReqKind::Recovery);
+        self.release_matching(WaiterEntry::is_recovery);
     }
 
     fn lock(&self) -> MutexGuard<'_, AdmissionInner> {
@@ -232,12 +256,12 @@ impl AdmissionQueue {
 
     /// Whether a switch hold is currently active.
     pub fn hold_active(&self) -> bool {
-        self.lock().hold
+        self.lock().hold != HoldState::Open
     }
 
     /// Whether down-draining extension is currently active.
     pub fn down_draining(&self) -> bool {
-        self.lock().down_draining
+        self.lock().hold == HoldState::DownDraining
     }
 
     /// Number of currently queued waiters.
@@ -252,15 +276,15 @@ impl AdmissionQueue {
 
     /// First active prompt-waiter reason (e.g. `"prompt_limit:..."` or `"ablation"`), if any.
     pub fn active_prompt_reason(&self) -> Option<String> {
-        self.lock().waiters.values().find_map(|w| w.prompt_reason.clone())
+        self.lock().waiters.values().find_map(|w| w.prompt_reason().map(String::from))
     }
 
     /// Snapshot of queue state for `/stats.json`.
     pub fn stats(&self) -> Value {
         let inner = self.lock();
         json!({
-            "holding": inner.hold,
-            "down_draining": inner.down_draining,
+            "holding": inner.hold != HoldState::Open,
+            "down_draining": inner.hold == HoldState::DownDraining,
             "waiters": inner.waiters.len(),
             "recovery_waiters": inner.recovery_waiters(),
             "hold_max_s": self.hold_max_s,
@@ -328,10 +352,16 @@ impl AdmissionQueue {
                 }
             }
 
-            let budget_s = match req_kind {
-                ReqKind::Recovery => self.recover_hold_s,
-                ReqKind::Switch if inner.down_draining => self.down_drain_wait_s(),
-                ReqKind::Switch => self.hold_max_s.max(0.0),
+            let (budget_s, waiter) = match req_kind {
+                ReqKind::Recovery => (self.recover_hold_s, Waiter::Recovery),
+                ReqKind::Switch => {
+                    let budget_s = if inner.hold == HoldState::DownDraining {
+                        self.down_drain_wait_s()
+                    } else {
+                        self.hold_max_s.max(0.0)
+                    };
+                    (budget_s, Waiter::Switch { prompt_reason })
+                }
             };
 
             if !budget_s.is_finite() || budget_s <= 0.0 {
@@ -344,9 +374,8 @@ impl AdmissionQueue {
             inner.waiters.insert(
                 id,
                 WaiterEntry {
-                    kind: req_kind,
+                    waiter,
                     deadline: arrival + clamp_duration_s(budget_s),
-                    prompt_reason,
                     signal: signal.clone(),
                 },
             );
@@ -501,6 +530,21 @@ mod tests {
         // Wait past extended deadline (240ms) -> hold_timeout
         let res = handle.await.unwrap();
         assert_eq!(res, Err("hold_timeout".to_string()));
+    }
+
+    #[tokio::test]
+    async fn begin_down_drain_leaves_recovery_waiter_deadline_alone() {
+        let q = Arc::new(AdmissionQueue::new(0.05, 60.0, 0.1, 4).unwrap());
+        let (_tx, rx) = oneshot::channel();
+        let q2 = q.clone();
+        let waiter = tokio::spawn(async move { q2.wait(ReqKind::Recovery, rx).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(q.begin_down_drain());
+
+        let res = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("recovery keeps its own budget");
+        assert_eq!(res.unwrap(), Err("hold_timeout".to_string()));
     }
 
     #[tokio::test]
