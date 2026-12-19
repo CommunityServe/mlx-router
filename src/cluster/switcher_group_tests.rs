@@ -3271,4 +3271,35 @@ async fn planned_release_drain_settle_keeps_post_drain_wait_budget() {
     within(tick).await.unwrap();
     let res = within(waiter).await.unwrap();
     assert!(res.is_ok());
+    assert!(
+        !rig.ctl.is_reserved("S3"),
+        "waiter must not exit while S3 is still reserved (formed={:?}, admits_S3={})",
+        rig.formed(),
+        rig.ctl.admits("S3")
+    );
+}
+
+#[tokio::test]
+async fn manual_release_drain_holds_sticky_home() {
+    let rig = Rig::new();
+    rig.host.parked.lock().unwrap().insert("S1".to_string());
+    rig.tick().await;
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P34", 1));
+
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.host.active.store(1, Ordering::Relaxed);
+    rig.ctl.set_manual_mode("tp1").expect("pin tp1");
+    rig.tick().await;
+
+    assert!(!rig.ctl.admits("S3"));
+    assert!(
+        rig.ctl.is_reserved("S3"),
+        "manual ReleaseDrain must hold sticky home traffic"
+    );
+    assert_eq!(
+        rig.ctl.member_wait_budget(Some("S3"), false),
+        Some(rig.ctl.admission.down_drain_wait_s())
+    );
 }
