@@ -15,7 +15,7 @@ use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use http_body_util::{combinators::BoxBody, BodyExt, Empty, Full, Limited};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use serde_json::{Map, Value};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::mpsc;
 
 use crate::router::{is_memory_refusal, Router};
 use crate::types::BackendSpec;
@@ -108,18 +108,67 @@ pub fn empty_body() -> ProxyBody {
 /// For streaming responses, also incrementally captures Anthropic `message_start` (`message.usage`)
 /// and `message_delta` (`usage`) counts so long streams whose `message_start` rolls off the 8 KB
 /// tail still report accurate `input_tokens`, `cache_read_input_tokens`, and `output_tokens`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct UsageTail {
-    pub is_stream: bool,
-    data: Option<Vec<u8>>,
-    sse_line_buf: Vec<u8>,
-    sse_line_overflow: bool,
-    stream_usage: StreamUsage,
-    stream_model: Option<String>,
-    stream_refused: bool,
-    first_token_seen: bool,
-    first_token_lost: bool,
-    stream_delta_chunks: u64,
+    state: TailState,
+}
+
+#[derive(Debug, Clone)]
+enum TailState {
+    /// A whole non-streaming body; `None` once it outgrew `USAGE_BODY_MAX_BYTES`.
+    Buffered(Option<Vec<u8>>),
+    Stream(StreamTail),
+}
+
+#[derive(Debug, Clone, Default)]
+struct StreamTail {
+    tail_buf: Vec<u8>,
+    line: SseLineState,
+    first_token: FirstToken,
+    usage: StreamUsage,
+    model: Option<String>,
+    refused: bool,
+    delta_chunks: u64,
+}
+
+/// The SSE line being assembled; `Overflowed` drops bytes until the next newline.
+#[derive(Debug, Clone)]
+enum SseLineState {
+    Buffering(Vec<u8>),
+    Overflowed,
+}
+
+impl Default for SseLineState {
+    fn default() -> Self {
+        Self::Buffering(Vec::new())
+    }
+}
+
+impl SseLineState {
+    fn pending(&self) -> &[u8] {
+        match self {
+            Self::Buffering(line) => line,
+            Self::Overflowed => &[],
+        }
+    }
+}
+
+/// `Lost` when an oversized line went unscanned before any token was seen.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum FirstToken {
+    #[default]
+    Pending,
+    Seen,
+    Lost,
+}
+
+/// Which API's usage shape the stream speaks. `Anthropic` is sticky.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum UsageDialect {
+    #[default]
+    Unknown,
+    OpenAi,
+    Anthropic,
 }
 
 /// Token counts seen so far in an SSE stream.
@@ -129,7 +178,7 @@ struct StreamUsage {
     cached: Option<u64>,
     cache_creation: Option<u64>,
     output: Option<u64>,
-    anthropic: bool,
+    dialect: UsageDialect,
 }
 
 fn details_cached(usage: &Map<String, Value>) -> Option<&Value> {
@@ -147,7 +196,7 @@ impl StreamUsage {
         let set = |slot: &mut Option<u64>, seen: Option<u64>| *slot = seen.or(*slot);
         let message_usage = event.get("message").and_then(|m| m.get("usage"));
         if let Some(u) = message_usage.and_then(Value::as_object) {
-            self.anthropic = true;
+            self.dialect = UsageDialect::Anthropic;
             set(&mut self.input, first_count(u, &["input_tokens"]));
             set(
                 &mut self.cached,
@@ -168,12 +217,13 @@ impl StreamUsage {
         if u.contains_key("cache_read_input_tokens")
             || u.contains_key("cache_creation_input_tokens")
         {
-            self.anthropic = true;
-        } else if u.contains_key("prompt_tokens")
-            || u.contains_key("prompt_tokens_details")
-            || u.contains_key("input_tokens_details")
+            self.dialect = UsageDialect::Anthropic;
+        } else if self.dialect == UsageDialect::Unknown
+            && (u.contains_key("prompt_tokens")
+                || u.contains_key("prompt_tokens_details")
+                || u.contains_key("input_tokens_details"))
         {
-            self.anthropic = false;
+            self.dialect = UsageDialect::OpenAi;
         }
         set(
             &mut self.input,
@@ -194,10 +244,13 @@ impl StreamUsage {
     }
 }
 
+fn strip_cr(line: &[u8]) -> &[u8] {
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
 /// The payload of an SSE `data:` line, unless it is empty or `[DONE]`.
 fn sse_payload(line: &[u8]) -> Option<&str> {
-    let rest = line.strip_suffix(b"\r").unwrap_or(line);
-    let payload = std::str::from_utf8(rest.strip_prefix(b"data:")?)
+    let payload = std::str::from_utf8(strip_cr(line).strip_prefix(b"data:")?)
         .ok()?
         .trim();
     (!payload.is_empty() && payload != "[DONE]").then_some(payload)
@@ -246,68 +299,50 @@ fn sse_has_token_delta(obj: &Map<String, Value>) -> bool {
     typed || choices.into_iter().flatten().any(choice_has_token)
 }
 
-impl UsageTail {
-    pub fn new(is_stream: bool) -> Self {
-        Self {
-            is_stream,
-            data: Some(Vec::new()),
-            ..Self::default()
+impl StreamTail {
+    fn feed(&mut self, chunk: &[u8]) {
+        for &b in chunk {
+            if b == b'\n' {
+                self.flush_line();
+            } else {
+                self.push_byte(b);
+            }
+        }
+        self.tail_buf.extend_from_slice(chunk);
+        let excess = self.tail_buf.len().saturating_sub(USAGE_TAIL_BYTES);
+        self.tail_buf.drain(..excess);
+    }
+
+    fn push_byte(&mut self, b: u8) {
+        let SseLineState::Buffering(line) = &mut self.line else {
+            return;
+        };
+        if line.len() < MAX_SSE_SCAN_LINE_BYTES {
+            line.push(b);
+            return;
+        }
+        self.line = SseLineState::Overflowed;
+        if self.first_token == FirstToken::Pending {
+            self.first_token = FirstToken::Lost;
         }
     }
 
-    pub fn has_first_token(&self) -> bool {
-        self.first_token_seen && !self.first_token_lost
-    }
-
-    /// Best-effort live generated token count while streaming: prefers explicit
-    /// `usage.output_tokens`/`completion_tokens` when reported mid-stream,
-    /// otherwise falls back to the number of token-carrying SSE delta chunks.
-    pub fn live_generated_tokens(&self) -> u64 {
-        self.stream_usage
-            .output
-            .filter(|&v| v > 0)
-            .unwrap_or(self.stream_delta_chunks)
-    }
-
-    /// Best-effort live total prompt tokens when reported early in the stream
-    /// (e.g., Anthropic `message_start` usage).
-    pub fn live_prompt_tokens(&self) -> Option<u64> {
-        let u = &self.stream_usage;
-        if !u.anthropic {
-            return u.input;
+    fn flush_line(&mut self) {
+        if let SseLineState::Buffering(line) = std::mem::take(&mut self.line) {
+            self.inspect_line(&line);
         }
-        [u.input, u.cached, u.cache_creation]
-            .into_iter()
-            .flatten()
-            .reduce(u64::saturating_add)
     }
 
-    /// Best-effort live cached prompt tokens when reported early in the stream.
-    pub fn live_cached_tokens(&self) -> Option<u64> {
-        self.stream_usage.cached
-    }
-
-    pub fn flush_sse_line(&mut self) {
-        if self.is_stream && !self.sse_line_overflow && !self.sse_line_buf.is_empty() {
-            let line = std::mem::take(&mut self.sse_line_buf);
-            self.inspect_sse_line(&line);
-        } else {
-            self.sse_line_buf.clear();
-        }
-        self.sse_line_overflow = false;
-    }
-
-    fn inspect_sse_line(&mut self, line: &[u8]) {
+    fn inspect_line(&mut self, line: &[u8]) {
         let Some(payload) = sse_payload(line) else {
             return;
         };
-        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
-        if !self.stream_refused && is_memory_refusal(trimmed, true) {
-            self.stream_refused = true;
+        if !self.refused && is_memory_refusal(strip_cr(line), true) {
+            self.refused = true;
         }
         // Only JSON-parse SSE lines that can carry a token delta, model name, or usage.
-        let need_token = !self.first_token_seen && !self.first_token_lost;
-        let need_model = self.stream_model.is_none() && payload.contains("\"model\"");
+        let need_token = self.first_token == FirstToken::Pending;
+        let need_model = self.model.is_none() && payload.contains("\"model\"");
         let has_usage = payload.contains("\"usage\"");
         let may_have_delta = [
             "\"delta\"",
@@ -325,72 +360,36 @@ impl UsageTail {
             return;
         };
         if need_model {
-            self.stream_model = clean_model([
+            self.model = clean_model([
                 obj.get("model"),
                 obj.get("message").and_then(|m| m.get("model")),
                 obj.get("response").and_then(|r| r.get("model")),
             ]);
         }
         if (need_token || may_have_delta) && sse_has_token_delta(&obj) {
-            self.stream_delta_chunks = self.stream_delta_chunks.saturating_add(1);
+            self.delta_chunks = self.delta_chunks.saturating_add(1);
             if need_token {
-                self.first_token_seen = true;
+                self.first_token = FirstToken::Seen;
             }
         }
         if has_usage {
-            self.stream_usage.absorb(&obj);
+            self.usage.absorb(&obj);
         }
     }
 
-    pub fn feed(&mut self, chunk: &[u8]) {
-        if self.is_stream {
-            for &b in chunk {
-                if b == b'\n' {
-                    self.flush_sse_line();
-                } else if !self.sse_line_overflow {
-                    if self.sse_line_buf.len() < MAX_SSE_SCAN_LINE_BYTES {
-                        self.sse_line_buf.push(b);
-                    } else {
-                        self.sse_line_buf.clear();
-                        self.sse_line_overflow = true;
-                        if !self.first_token_seen {
-                            self.first_token_lost = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        let Some(buf) = self.data.as_mut() else {
-            return;
-        };
-        buf.extend_from_slice(chunk);
-        if self.is_stream {
-            let excess = buf.len().saturating_sub(USAGE_TAIL_BYTES);
-            if excess > 0 {
-                buf.drain(..excess);
-            }
-        } else if buf.len() > USAGE_BODY_MAX_BYTES {
-            self.data = None;
-        }
-    }
-
-    pub fn usage(&self) -> Option<Value> {
-        let buf = self.data.as_ref()?;
-        let base = extract_usage(buf, Some(self.is_stream));
-        if !self.is_stream {
-            return base;
-        }
+    fn usage(&self) -> Option<Value> {
+        let base = extract_usage(&self.tail_buf, Some(true));
 
         // Also inspect any trailing unterminated SSE line.
-        let mut seen = self.stream_usage;
-        let trailing = sse_payload(&self.sse_line_buf).filter(|_| !self.sse_line_overflow);
+        let mut seen = self.usage;
+        let trailing = sse_payload(self.line.pending());
         if let Some(Ok(Value::Object(obj))) = trailing.map(serde_json::from_str::<Value>) {
             seen.absorb(&obj);
         }
         if [seen.input, seen.cached, seen.cache_creation, seen.output] == [None; 4] {
             return base;
         }
+        let anthropic = seen.dialect == UsageDialect::Anthropic;
 
         let mut merged = match base {
             Some(Value::Object(map)) => map,
@@ -403,7 +402,7 @@ impl UsageTail {
         }
         if details_cached(&merged).is_none() && !merged.contains_key("cache_read_input_tokens") {
             if let Some(v) = seen.cached {
-                if seen.anthropic {
+                if anthropic {
                     merged.insert("cache_read_input_tokens".into(), v.into());
                 } else {
                     let details = serde_json::json!({ "cached_tokens": v });
@@ -411,7 +410,7 @@ impl UsageTail {
                 }
             }
         }
-        if seen.anthropic && !merged.contains_key("cache_creation_input_tokens") {
+        if anthropic && !merged.contains_key("cache_creation_input_tokens") {
             if let Some(v) = seen.cache_creation {
                 merged.insert("cache_creation_input_tokens".into(), v.into());
             }
@@ -424,33 +423,117 @@ impl UsageTail {
         (!merged.is_empty()).then_some(Value::Object(merged))
     }
 
+    fn has_refusal(&self) -> bool {
+        self.refused
+            || is_memory_refusal(strip_cr(self.line.pending()), true)
+            || is_memory_refusal(&self.tail_buf, true)
+    }
+}
+
+impl Default for UsageTail {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl UsageTail {
+    pub fn new(is_stream: bool) -> Self {
+        let state = if is_stream {
+            TailState::Stream(StreamTail::default())
+        } else {
+            TailState::Buffered(Some(Vec::new()))
+        };
+        Self { state }
+    }
+
+    pub fn is_stream(&self) -> bool {
+        matches!(self.state, TailState::Stream(_))
+    }
+
+    fn stream(&self) -> Option<&StreamTail> {
+        match &self.state {
+            TailState::Stream(stream) => Some(stream),
+            TailState::Buffered(_) => None,
+        }
+    }
+
+    pub fn has_first_token(&self) -> bool {
+        self.stream()
+            .is_some_and(|s| s.first_token == FirstToken::Seen)
+    }
+
+    /// Best-effort live generated token count while streaming: prefers explicit
+    /// `usage.output_tokens`/`completion_tokens` when reported mid-stream,
+    /// otherwise falls back to the number of token-carrying SSE delta chunks.
+    pub fn live_generated_tokens(&self) -> u64 {
+        self.stream().map_or(0, |s| {
+            s.usage.output.filter(|&v| v > 0).unwrap_or(s.delta_chunks)
+        })
+    }
+
+    /// Best-effort live total prompt tokens when reported early in the stream
+    /// (e.g., Anthropic `message_start` usage).
+    pub fn live_prompt_tokens(&self) -> Option<u64> {
+        let u = &self.stream()?.usage;
+        if u.dialect != UsageDialect::Anthropic {
+            return u.input;
+        }
+        [u.input, u.cached, u.cache_creation]
+            .into_iter()
+            .flatten()
+            .reduce(u64::saturating_add)
+    }
+
+    /// Best-effort live cached prompt tokens when reported early in the stream.
+    pub fn live_cached_tokens(&self) -> Option<u64> {
+        self.stream()?.usage.cached
+    }
+
+    pub fn flush_sse_line(&mut self) {
+        if let TailState::Stream(stream) = &mut self.state {
+            stream.flush_line();
+        }
+    }
+
+    pub fn feed(&mut self, chunk: &[u8]) {
+        match &mut self.state {
+            TailState::Stream(stream) => stream.feed(chunk),
+            TailState::Buffered(data) => {
+                let Some(buf) = data else {
+                    return;
+                };
+                buf.extend_from_slice(chunk);
+                if buf.len() > USAGE_BODY_MAX_BYTES {
+                    *data = None;
+                }
+            }
+        }
+    }
+
+    pub fn usage(&self) -> Option<Value> {
+        match &self.state {
+            TailState::Stream(stream) => stream.usage(),
+            TailState::Buffered(data) => extract_usage(data.as_deref()?, Some(false)),
+        }
+    }
+
     pub fn response_model(&self) -> Option<String> {
-        if let Some(m) = &self.stream_model {
-            return Some(m.clone());
+        match &self.state {
+            TailState::Stream(stream) => stream.model.clone(),
+            TailState::Buffered(data) => {
+                let body = serde_json::from_slice::<Value>(data.as_deref()?).ok()?;
+                clean_model([body.get("model")])
+            }
         }
-        if self.is_stream {
-            return None;
-        }
-        let body = serde_json::from_slice::<Value>(self.data.as_deref()?).ok()?;
-        clean_model([body.get("model")])
     }
 
     pub fn has_refusal(&self) -> bool {
-        if self.stream_refused {
-            return true;
+        match &self.state {
+            TailState::Stream(stream) => stream.has_refusal(),
+            TailState::Buffered(data) => data
+                .as_deref()
+                .is_some_and(|buf| is_memory_refusal(buf, false)),
         }
-        if self.is_stream && !self.sse_line_overflow && !self.sse_line_buf.is_empty() {
-            let trimmed = self
-                .sse_line_buf
-                .strip_suffix(b"\r")
-                .unwrap_or(&self.sse_line_buf);
-            if is_memory_refusal(trimmed, true) {
-                return true;
-            }
-        }
-        self.data
-            .as_deref()
-            .is_some_and(|buf| is_memory_refusal(buf, self.is_stream))
     }
 }
 
@@ -591,10 +674,26 @@ pub fn build_buffered_response(
 /// Callback invoked once the streaming relay finishes (clean EOF, upstream cut, or client_gone).
 pub type RelayFinalizeFn = Box<dyn FnOnce(RelayOutcome) + Send + 'static>;
 
+/// Where a live stream is: before or after its first token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayPhase {
+    Prefilling,
+    Generating,
+}
+
+impl RelayPhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Prefilling => "prefilling",
+            Self::Generating => "generating",
+        }
+    }
+}
+
 /// Live streaming progress snapshot emitted on phase transitions and throttled ticks.
 #[derive(Debug, Clone)]
 pub struct RelayProgress {
-    pub phase: &'static str,
+    pub phase: RelayPhase,
     pub ttft_ms: Option<f64>,
     pub generated_tokens: u64,
     pub decode_tps: Option<f64>,
@@ -607,26 +706,46 @@ pub struct RelayProgress {
 /// Callback invoked periodically while a streaming relay is active.
 pub type RelayProgressFn = Box<dyn FnMut(RelayProgress) + Send + 'static>;
 
+/// How a relay ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayEnd {
+    /// The whole upstream body was handed to the client.
+    Complete,
+    /// Upstream failed, timed out, or closed short of `Content-Length`.
+    UpstreamCut,
+    /// The client hung up.
+    ClientGone,
+    /// The client stopped reading for `read_timeout`.
+    ClientStalledCut,
+}
+
+impl RelayEnd {
+    pub fn client_gone(self) -> bool {
+        matches!(self, Self::ClientGone | Self::ClientStalledCut)
+    }
+
+    /// The client must see an aborted connection, never a clean EOF.
+    fn truncates(self) -> bool {
+        matches!(self, Self::UpstreamCut | Self::ClientStalledCut)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RelayOutcome {
     pub ttfb_ms: Option<f64>,
     pub ttft_ms: Option<f64>,
     pub duration_ms: f64,
     pub bytes_out: u64,
-    pub was_cut: bool,
-    pub client_gone: bool,
+    pub end: RelayEnd,
     pub tail: UsageTail,
 }
 
 /// Streaming `Body` wrapper driven by an upstream pump task.
-/// Dropping `RelayBody` before EOF immediately signals `client_gone` to the pump task.
+/// Dropping it closes the channel, which the pump task sees as `client_gone`.
 pub struct RelayBody {
     rx: mpsc::Receiver<Result<Frame<Bytes>, RelayCutError>>,
     bytes_delivered: Arc<AtomicU64>,
-    client_dropped: Arc<AtomicBool>,
     cut_flag: Arc<AtomicBool>,
-    cancel_notify: Arc<Notify>,
-    eos_reached: bool,
 }
 
 impl Body for RelayBody {
@@ -645,12 +764,8 @@ impl Body for RelayBody {
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
-            Poll::Ready(Some(Err(err))) => {
-                self.eos_reached = true;
-                Poll::Ready(Some(Err(err)))
-            }
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(err))),
             Poll::Ready(None) => {
-                self.eos_reached = true;
                 if self.cut_flag.load(Ordering::Acquire) {
                     Poll::Ready(Some(Err(RelayCutError)))
                 } else {
@@ -665,16 +780,6 @@ impl Body for RelayBody {
         // Leave upper bound as None so hyper HTTP/1.1 uses chunked transfer-encoding
         // and aborts cleanly without 0\r\n\r\n on RelayCutError.
         SizeHint::default()
-    }
-}
-
-impl Drop for RelayBody {
-    fn drop(&mut self) {
-        if !self.eos_reached {
-            self.client_dropped.store(true, Ordering::Release);
-            self.rx.close();
-            self.cancel_notify.notify_one();
-        }
     }
 }
 
@@ -723,8 +828,7 @@ pub fn start_streaming_relay_with_progress(
             ttft_ms: None,
             duration_ms: (router.now() - t0) * 1000.0,
             bytes_out: 0,
-            was_cut: false,
-            client_gone: false,
+            end: RelayEnd::Complete,
             tail: UsageTail::new(is_stream),
         };
         on_finish(outcome);
@@ -734,37 +838,23 @@ pub fn start_streaming_relay_with_progress(
     // Use small channel capacity so client disconnects back-pressure and bytes_delivered is tight.
     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, RelayCutError>>(2);
     let bytes_delivered = Arc::new(AtomicU64::new(0));
-    let client_dropped = Arc::new(AtomicBool::new(false));
     let cut_flag = Arc::new(AtomicBool::new(false));
-    let cancel_notify = Arc::new(Notify::new());
 
     let bytes_delivered_c = Arc::clone(&bytes_delivered);
-    let client_dropped_c = Arc::clone(&client_dropped);
     let cut_flag_c = Arc::clone(&cut_flag);
-    let cancel_notify_c = Arc::clone(&cancel_notify);
 
     tokio::spawn(async move {
         let mut tail = UsageTail::new(is_stream);
         let mut ttfb_ms: Option<f64> = None;
         let mut ttft_ms: Option<f64> = None;
         let mut bytes_from_upstream: u64 = 0;
-        let mut was_cut = false;
-        let mut client_gone = false;
         let mut last_progress_at: f64 = 0.0;
-        let mut last_progress_phase: &str = "";
+        let mut last_progress_phase: Option<RelayPhase> = None;
 
-        loop {
-            if client_dropped_c.load(Ordering::Acquire) {
-                client_gone = true;
-                break;
-            }
-
+        let end = loop {
             let next_frame = tokio::select! {
                 biased;
-                _ = cancel_notify_c.notified() => {
-                    client_gone = true;
-                    break;
-                }
+                _ = tx.closed() => break RelayEnd::ClientGone,
                 res = tokio::time::timeout(read_timeout, upstream_body.frame()) => res,
             };
 
@@ -780,16 +870,16 @@ pub fn start_streaming_relay_with_progress(
                         ttfb_ms = Some((now - t0) * 1000.0);
                     }
                     tail.feed(data);
-                    if is_stream && ttft_ms.is_none() && tail.has_first_token() {
+                    if ttft_ms.is_none() && tail.has_first_token() {
                         ttft_ms = Some((now - t0) * 1000.0);
                     }
                     if let Some(cb) = on_progress.as_mut() {
                         let phase = if ttft_ms.is_some() {
-                            "generating"
+                            RelayPhase::Generating
                         } else {
-                            "prefilling"
+                            RelayPhase::Prefilling
                         };
-                        if phase != last_progress_phase || (now - last_progress_at) >= 0.25 {
+                        if last_progress_phase != Some(phase) || (now - last_progress_at) >= 0.25 {
                             let gen_toks = tail.live_generated_tokens();
                             let decode_tps = ttft_ms
                                 .map(|ttft| (now - t0) - (ttft / 1000.0))
@@ -806,41 +896,22 @@ pub fn start_streaming_relay_with_progress(
                                 model: tail.response_model(),
                             });
                             last_progress_at = now;
-                            last_progress_phase = phase;
+                            last_progress_phase = Some(phase);
                         }
                     }
                     let send = tx.send(Ok(Frame::data(data.clone())));
-                    // `Ok(false)`: the client is gone. `Err`: it stalled past `read_timeout`.
-                    let sent = tokio::select! {
-                        biased;
-                        _ = cancel_notify_c.notified() => Ok(false),
-                        res = tokio::time::timeout(read_timeout, send) => res.map(|r| r.is_ok()),
-                    };
-                    match sent {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            client_gone = true;
-                            break;
-                        }
-                        Err(_) => {
-                            // Stalled slow-reader client: mark cut_flag so RelayBody never emits
-                            // a false clean EOF if the client resumes later, and release guards now.
-                            cut_flag_c.store(true, Ordering::Release);
-                            client_gone = true;
-                            break;
-                        }
+                    match tokio::time::timeout(read_timeout, send).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => break RelayEnd::ClientGone,
+                        Err(_) => break RelayEnd::ClientStalledCut,
                     }
                 }
-                Ok(Some(Err(_))) | Err(_) => {
-                    was_cut = true;
-                    break;
-                }
+                Ok(Some(Err(_))) | Err(_) => break RelayEnd::UpstreamCut,
                 Ok(None) => {
                     if expected_len.is_some_and(|cl| bytes_from_upstream < cl) {
-                        was_cut = true;
-                        break;
+                        break RelayEnd::UpstreamCut;
                     }
-                    if is_stream && ttft_ms.is_none() {
+                    if ttft_ms.is_none() {
                         tail.flush_sse_line();
                         if tail.has_first_token() {
                             ttft_ms = Some((router.now() - t0) * 1000.0);
@@ -849,30 +920,29 @@ pub fn start_streaming_relay_with_progress(
                     if ttfb_ms.is_none() {
                         ttfb_ms = Some((router.now() - t0) * 1000.0);
                     }
-                    break;
+                    break RelayEnd::Complete;
                 }
             }
-        }
+        };
 
-        if was_cut {
-            router.cut(&backend.name);
+        // Set before on_finish and drop(tx) so a client that resumes late never reads a clean EOF.
+        if end.truncates() {
             cut_flag_c.store(true, Ordering::Release);
+        }
+        if end == RelayEnd::UpstreamCut {
+            router.cut(&backend.name);
             let cut_send_wait = read_timeout.min(Duration::from_secs(2));
-            tokio::select! {
-                biased;
-                _ = cancel_notify_c.notified() => {}
-                _ = tokio::time::timeout(cut_send_wait, tx.send(Err(RelayCutError))) => {}
-            }
+            let _ = tokio::time::timeout(cut_send_wait, tx.send(Err(RelayCutError))).await;
         }
         drop(upstream_body);
-        if client_gone || was_cut {
+        if end != RelayEnd::Complete {
             if let Some(h) = upstream_conn {
                 h.abort();
             }
         }
         // Run on_finish BEFORE dropping tx so committed branch checkpoints, prompt credit,
         // and updated demand are visible with happens-before ordering before the client sees EOF.
-        let bytes_out = if client_gone {
+        let bytes_out = if end.client_gone() {
             bytes_delivered_c.load(Ordering::Relaxed)
         } else {
             bytes_from_upstream
@@ -883,8 +953,7 @@ pub fn start_streaming_relay_with_progress(
             ttft_ms,
             duration_ms: dur_ms,
             bytes_out,
-            was_cut,
-            client_gone,
+            end,
             tail,
         });
         drop(tx);
@@ -893,10 +962,7 @@ pub fn start_streaming_relay_with_progress(
     let relay_body = RelayBody {
         rx,
         bytes_delivered,
-        client_dropped,
         cut_flag,
-        cancel_notify,
-        eos_reached: false,
     };
     let boxed: ProxyBody = BodyExt::boxed(relay_body);
     builder.body(boxed).expect("valid streaming response")
@@ -1565,7 +1631,7 @@ mod tests {
 
         let mut oversized = UsageTail::new(false);
         oversized.feed(&vec![b'x'; USAGE_BODY_MAX_BYTES + 1]);
-        assert!(oversized.data.is_none());
+        assert!(matches!(oversized.state, TailState::Buffered(None)));
         assert_eq!(oversized.usage(), None);
         assert!(!oversized.has_refusal());
 
@@ -1576,7 +1642,7 @@ mod tests {
         }
         stream_tail.feed(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":31,\"completion_tokens\":7,\"prompt_tokens_details\":{\"cached_tokens\":12}}}\n\n");
         stream_tail.feed(b"data: [DONE]\n\n");
-        assert!(stream_tail.data.as_ref().unwrap().len() <= USAGE_TAIL_BYTES);
+        assert!(stream_tail.stream().unwrap().tail_buf.len() <= USAGE_TAIL_BYTES);
         assert_eq!(
             stream_tail.usage(),
             Some(serde_json::json!({"prompt_tokens": 31, "completion_tokens": 7, "prompt_tokens_details": {"cached_tokens": 12}}))
@@ -1598,5 +1664,80 @@ mod tests {
         let mut t4 = UsageTail::new(false);
         t4.feed(serde_json::json!({"choices": [{"message": {"content": "does not fit in GPU memory"}}]}).to_string().as_bytes());
         assert!(!t4.has_refusal());
+    }
+
+    #[test]
+    fn anthropic_stream_usage_survives_a_later_openai_shaped_event() {
+        let mut tail = UsageTail::new(true);
+        tail.feed(
+            b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":800,\"cache_creation_input_tokens\":200}}}\n\n",
+        );
+        tail.feed(
+            b"data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":45,\"input_tokens_details\":{\"cached_tokens\":800}}}\n\n",
+        );
+        let usage = tail.usage().expect("usage extracted");
+        assert_eq!(usage["cache_creation_input_tokens"], 200);
+        assert_eq!(tail.live_prompt_tokens(), Some(1100));
+    }
+
+    #[tokio::test]
+    async fn slow_reader_stall_ends_as_client_stalled_cut_and_never_as_clean_eof() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                        Transfer-Encoding: chunked\r\n\r\n";
+            let _ = sock.write_all(head.as_bytes()).await;
+            for _ in 0..8 {
+                let _ = sock.write_all(b"9\r\ndata: a\n\n\r\n").await;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                .await
+                .unwrap();
+        tokio::spawn(conn);
+        let request = http::Request::new(Empty::<Bytes>::new());
+        let (parts, body) = sender.send_request(request).await.unwrap().into_parts();
+
+        let router = Router::builder(vec![crate::router::test_support::make_spec(
+            "A",
+            addr.port(),
+            "studio1",
+        )])
+        .build();
+        let backend = router.backend_specs().remove(0);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let response = start_streaming_relay_with_progress(
+            Arc::clone(&router),
+            backend,
+            &parts.headers,
+            body,
+            None,
+            Duration::from_millis(200),
+            router.now(),
+            parts.status,
+            false,
+            None,
+            Box::new(move |outcome| {
+                let _ = done_tx.send(outcome.end);
+            }),
+        );
+
+        let end = tokio::time::timeout(Duration::from_secs(3), done_rx)
+            .await
+            .expect("stall must finalize")
+            .unwrap();
+        assert_eq!(end, RelayEnd::ClientStalledCut);
+        assert!(response.into_body().collect().await.is_err());
+        upstream.abort();
     }
 }
