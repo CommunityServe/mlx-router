@@ -259,24 +259,25 @@ fn is_width_promotion(
 fn should_rebalance_pair(
     src: &BackendMoverSnapshot,
     dst: &BackendMoverSnapshot,
-    dst_reserved_by_self: usize,
+    src_holds: usize,
+    dst_holds: usize,
 ) -> bool {
-    if is_width_promotion(src, dst, dst_reserved_by_self) {
+    if is_width_promotion(src, dst, dst_holds) {
         return true;
     }
-    let dst_inf = dst.inflight.saturating_sub(dst_reserved_by_self);
-    // Never rebalance onto a backend carrying more active requests than src.
-    if dst_inf > src.inflight {
+    let src_inf = src.inflight.saturating_sub(src_holds);
+    let dst_inf = dst.inflight.saturating_sub(dst_holds);
+    // Never rebalance onto a backend carrying more real active requests than src.
+    if dst_inf > src_inf {
         return false;
     }
-    // Shed active load when src leads dst by at least 2 inflight requests.
-    if src.inflight >= dst_inf + 2 {
+    // Shed active load when src leads dst by at least 2 real inflight requests.
+    if src_inf >= dst_inf + 2 {
         return true;
     }
     // Never yank work off a 1r node onto another active (>= 1r) node or flip 2r/1r -> 1r/2r.
-    // Only balance session counts when dst is idle (0r) and src holds at most 1r (so 0/0 and 1/0
-    // redistribute warm idle caches without swapping equal active pairs back and forth).
-    src.inflight <= 1 && dst_inf == 0 && src.active_sessions >= dst.active_sessions + 2
+    // Only balance session counts when dst is idle (0r) and src holds at most 1r.
+    src_inf <= 1 && dst_inf == 0 && src.active_sessions >= dst.active_sessions + 2
 }
 
 /// Result returned by `Mover::preimport`.
@@ -482,6 +483,24 @@ struct MoverState {
     /// Backends drained at the last scan, with when their idle evacuation began.
     drained: HashMap<String, Option<Instant>>,
     move_durations: VecDeque<f64>,
+}
+
+fn mover_holds_on(state: &MoverState, name: &str) -> usize {
+    state
+        .active
+        .values()
+        .filter(|mv| mv.src == name || mv.spec.reserved_dst() == Some(name))
+        .count()
+}
+
+fn best_rebalance_target_check(
+    src: &BackendMoverSnapshot,
+    dst: &BackendMoverSnapshot,
+    state: &MoverState,
+) -> bool {
+    let src_holds = mover_holds_on(state, &src.spec.name);
+    let dst_holds = mover_holds_on(state, &dst.spec.name);
+    should_rebalance_pair(src, dst, src_holds, dst_holds)
 }
 
 impl MoverState {
@@ -779,9 +798,8 @@ impl Mover {
         Self::ranked_targets_with_reserved(snapshots, &src.spec.name, &HashSet::new(), reserved_dst)
             .into_iter()
             .find(|b| {
-                let reserved = usize::from(reserved_dst == Some(b.spec.name.as_str()));
                 self.host.transfer_open(&b.spec.name)
-                    && should_rebalance_pair(src, b, reserved)
+                    && best_rebalance_target_check(src, b, state)
                     && state
                         .pair_block
                         .get(&(src.spec.name.clone(), b.spec.name.clone()))
@@ -912,7 +930,18 @@ impl Mover {
         let Some(min_active) = eligible.iter().map(|b| b.active_sessions).min() else {
             return;
         };
-        let min_inflight = eligible.iter().map(|b| b.inflight).min().unwrap_or(0);
+        let holds: HashMap<String, usize> = {
+            let state = self.state.lock().expect("mover mutex poisoned");
+            eligible
+                .iter()
+                .map(|b| (b.spec.name.clone(), mover_holds_on(&state, &b.spec.name)))
+                .collect()
+        };
+        let real_inf = |b: &BackendMoverSnapshot| {
+            let h = holds.get(&b.spec.name).copied().unwrap_or(0);
+            b.inflight.saturating_sub(h)
+        };
+        let min_inflight = eligible.iter().map(|b| real_inf(b)).min().unwrap_or(0);
         let mut woke = false;
         let candidates: Vec<(String, usize, Vec<String>)> = eligible
             .iter()
@@ -922,16 +951,21 @@ impl Mover {
                 } else {
                     0
                 };
-                let inflight_budget = if src.inflight >= min_inflight + 2 {
-                    (src.inflight - min_inflight) / 2
+                let src_inf = real_inf(src);
+                let inflight_budget = if src_inf >= min_inflight + 2 {
+                    (src_inf - min_inflight) / 2
                 } else {
                     0
                 };
                 let load_budget = active_budget.max(inflight_budget);
-                let promo_budget = if eligible
-                    .iter()
-                    .any(|dst| dst.spec.name != src.spec.name && is_width_promotion(src, dst, 0))
-                {
+                let promo_budget = if eligible.iter().any(|dst| {
+                    dst.spec.name != src.spec.name
+                        && is_width_promotion(
+                            src,
+                            dst,
+                            holds.get(&dst.spec.name).copied().unwrap_or(0),
+                        )
+                }) {
                     1
                 } else {
                     0
@@ -1169,9 +1203,7 @@ impl Mover {
         if kind != MoveKind::Rebalance {
             return None;
         }
-        let dst_reserved_by_self =
-            usize::from(mv.spec.reserved_dst() == Some(dst_snap.spec.name.as_str()));
-        if !should_rebalance_pair(src_snap, dst_snap, dst_reserved_by_self) {
+        if !best_rebalance_target_check(src_snap, dst_snap, state) {
             return Some(DropReason::Balanced);
         }
         if state
@@ -2506,22 +2538,25 @@ mod tests {
             active_sessions,
         };
         // Exact production bug: S3(1r, 5s) must NEVER rebalance to S4(1r, 1s) or S2(3r, 1s).
-        assert!(!should_rebalance_pair(&mk("S3", 1, 5), &mk("S4", 1, 1), 0));
-        assert!(!should_rebalance_pair(&mk("S3", 1, 5), &mk("S2", 3, 1), 0));
-        assert!(!should_rebalance_pair(&mk("S2", 2, 5), &mk("S4", 1, 1), 0));
-        assert!(!should_rebalance_pair(&mk("S3", 1, 1), &mk("S4", 0, 1), 0));
+        assert!(!should_rebalance_pair(&mk("S3", 1, 5), &mk("S4", 1, 1), 0, 0));
+        assert!(!should_rebalance_pair(&mk("S3", 1, 5), &mk("S2", 3, 1), 0, 0));
+        assert!(!should_rebalance_pair(&mk("S2", 2, 5), &mk("S4", 1, 1), 0, 0));
+        assert!(!should_rebalance_pair(&mk("S3", 1, 1), &mk("S4", 0, 1), 0, 0));
+
+        // Self-held slot on src (true 2r vs 1r, inflated to 3r vs 1r) must NOT falsely trigger a 2r -> 1r flip.
+        assert!(!should_rebalance_pair(&mk("S2", 3, 5), &mk("S4", 1, 1), 1, 0));
 
         // Shedding overloaded inflight MUST fire even when session counts match.
-        assert!(should_rebalance_pair(&mk("S2", 5, 5), &mk("S3", 0, 5), 0));
-        assert!(should_rebalance_pair(&mk("S2", 3, 5), &mk("S4", 1, 1), 0));
-        assert!(should_rebalance_pair(&mk("S2", 2, 5), &mk("S3", 0, 5), 0));
+        assert!(should_rebalance_pair(&mk("S2", 5, 5), &mk("S3", 0, 5), 0, 0));
+        assert!(should_rebalance_pair(&mk("S2", 3, 5), &mk("S4", 1, 1), 0, 0));
+        assert!(should_rebalance_pair(&mk("S2", 2, 5), &mk("S3", 0, 5), 0, 0));
 
         // Warm idle cache balancing still works when dst is idle.
-        assert!(should_rebalance_pair(&mk("S3", 0, 5), &mk("S4", 0, 1), 0));
-        assert!(should_rebalance_pair(&mk("S3", 1, 5), &mk("S4", 0, 1), 0));
+        assert!(should_rebalance_pair(&mk("S3", 0, 5), &mk("S4", 0, 1), 0, 0));
+        assert!(should_rebalance_pair(&mk("S3", 1, 5), &mk("S4", 0, 1), 0, 0));
 
         // Self-reserved slot on dst does not falsely suppress a valid rebalance move.
-        assert!(should_rebalance_pair(&mk("S2", 3, 5), &mk("S4", 2, 1), 1));
+        assert!(should_rebalance_pair(&mk("S2", 3, 5), &mk("S4", 2, 1), 0, 1));
     }
 
     #[test]

@@ -42,6 +42,7 @@ struct TortureState {
     tp_width: HashMap<String, u32>,
     admits: HashMap<String, bool>,
     homes: HashMap<String, String>,
+    real_inflight: HashMap<String, usize>,
     tokens: HashMap<String, u64>,
     last_ts: HashMap<String, f64>,
     moves: Vec<(u64, String, String, String)>,
@@ -147,7 +148,7 @@ impl MoverHost for TortureHost {
         let st = self.state.lock().unwrap();
         let sids = self.sids.lock().unwrap();
         let now = now_s();
-        let mut items: Vec<(bool, f64, String)> = st
+        let items: Vec<IdleCandidate> = st
             .homes
             .iter()
             .filter_map(|(k, h)| {
@@ -158,12 +159,14 @@ impl MoverHost for TortureHost {
                 if now - last > max_age_s {
                     return None;
                 }
-                let tok = st.tokens.get(k).copied().unwrap_or(0);
-                Some((tok >= 2048, last, k.clone()))
+                Some(IdleCandidate {
+                    key: k.clone(),
+                    tokens: st.tokens.get(k).copied(),
+                    last,
+                })
             })
             .collect();
-        items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.total_cmp(&a.1)));
-        items.into_iter().map(|(_, _, k)| k).collect()
+        mlx_router::server::order_active_session_keys(items)
     }
 
     fn idle_candidates(
@@ -239,17 +242,14 @@ impl MoveTransferExecutor for RecordingExec {
         _auth_headers: &HeaderMap,
         _timeout: Duration,
     ) -> PeerFetchResult {
-        let snaps = self.host.backends();
-        let src_inf = snaps
-            .iter()
-            .find(|b| b.spec.name == src.name)
-            .map_or(0, |b| b.inflight);
-        let dst_inf = snaps
-            .iter()
-            .find(|b| b.spec.name == dst.name)
-            .map_or(0, |b| b.inflight);
-        // Subtract Mover's own pre-reserved inflight slot on dst.
-        let dst_inf = dst_inf.saturating_sub(1);
+        // Measure TRUE real-request inflight (excluding all Mover holds on both src and dst).
+        let (src_inf, dst_inf) = {
+            let st = self.host.state.lock().unwrap();
+            (
+                st.real_inflight.get(&src.name).copied().unwrap_or(0),
+                st.real_inflight.get(&dst.name).copied().unwrap_or(0),
+            )
+        };
         self.moves.lock().unwrap().push((
             key.to_string(),
             src.name.clone(),
@@ -313,6 +313,7 @@ async fn routing_and_mover_torture_enforces_lease_load_and_no_ping_pong() {
             ("S4".into(), true),
         ]),
         homes: HashMap::new(),
+        real_inflight: HashMap::new(),
         tokens: HashMap::new(),
         last_ts: HashMap::new(),
         moves: Vec::new(),
@@ -396,6 +397,7 @@ async fn routing_and_mover_torture_enforces_lease_load_and_no_ping_pong() {
         let (chosen, _) = router.pick_route(Some(key), &skip, false, Some(forced), &[]);
         let b = chosen.unwrap().name;
         assert_eq!(b, forced);
+        *state.lock().unwrap().real_inflight.entry(b.clone()).or_insert(0) += 1;
         mover.begin_key_request(key, true);
         live.insert(rid.to_string(), (key.to_string(), b));
     }
@@ -421,15 +423,29 @@ async fn routing_and_mover_torture_enforces_lease_load_and_no_ping_pong() {
         cluster.note_route_move("c5");
     }
     let _ = claim;
+    *state
+        .lock()
+        .unwrap()
+        .real_inflight
+        .entry(spilled_name.clone())
+        .or_insert(0) += 1;
     mover.begin_key_request("c5", true);
     live.insert("r-c5".into(), ("c5".into(), spilled_name));
 
-    // Finish c5 on S3 and immediately trigger scan_rebalance -> cooldown MUST stop S3->S2/S4 ping-pong!
+    // Finish c5 on S3 and immediately trigger consider_key("c5") while S3=0r/6s and S4=0r/0s:
+    // without note_route_move("c5") cooldown, Mover would immediately bounce c5 off S3 onto S4.
     if let Some((k, b)) = live.remove("r-c5") {
+        let mut st = state.lock().unwrap();
+        if let Some(v) = st.real_inflight.get_mut(&b) {
+            *v = v.saturating_sub(1);
+        }
+        drop(st);
         mover.finish_key_request(&k);
         router.done(&b);
     }
-    mover.scan_rebalance();
+    let saved_e1 = state.lock().unwrap().homes.insert("e1".into(), "S2".into());
+    let saved_s4_inf = state.lock().unwrap().real_inflight.insert("S4".into(), 0);
+    mover.consider_key("c5");
     while mover.process_next().await {}
     {
         let st = state.lock().unwrap();
@@ -438,6 +454,12 @@ async fn routing_and_mover_torture_enforces_lease_load_and_no_ping_pong() {
             "c5 must not be ping-ponged by Mover right after route_move: {:?}",
             st.moves
         );
+    }
+    if let Some(h) = saved_e1 {
+        state.lock().unwrap().homes.insert("e1".into(), h);
+    }
+    if let Some(v) = saved_s4_inf {
+        state.lock().unwrap().real_inflight.insert("S4".into(), v);
     }
 
     // Phase 2: 200-step deterministic pseudo-random torture loop (arrivals, completions, rebalance, lease rotation).
@@ -450,6 +472,9 @@ async fn routing_and_mover_torture_enforces_lease_load_and_no_ping_pong() {
             let pick_i = rng.next_usize(live.len());
             let rid = live.keys().nth(pick_i).unwrap().clone();
             let (k, b) = live.remove(&rid).unwrap();
+            if let Some(v) = state.lock().unwrap().real_inflight.get_mut(&b) {
+                *v = v.saturating_sub(1);
+            }
             mover.finish_key_request(&k);
             router.done(&b);
         }
@@ -470,13 +495,16 @@ async fn routing_and_mover_torture_enforces_lease_load_and_no_ping_pong() {
                 !state.lock().unwrap().leased.contains(&b),
                 "tick {tick}: routed {k} onto leased node {b}"
             );
-            if let Some(p) = prev.filter(|p| p.name != b) {
+            {
                 let mut st = state.lock().unwrap();
-                st.homes.insert(k.to_string(), b.clone());
-                st.route_moves
-                    .push((tick, k.to_string(), p.name, b.clone()));
-                drop(st);
-                cluster.note_route_move(k);
+                *st.real_inflight.entry(b.clone()).or_insert(0) += 1;
+                if let Some(p) = prev.filter(|p| p.name != b) {
+                    st.homes.insert(k.to_string(), b.clone());
+                    st.route_moves
+                        .push((tick, k.to_string(), p.name, b.clone()));
+                    drop(st);
+                    cluster.note_route_move(k);
+                }
             }
             mover.begin_key_request(k, true);
             live.insert(format!("t{tick}-{k}"), (k.to_string(), b));
@@ -501,8 +529,9 @@ async fn routing_and_mover_torture_enforces_lease_load_and_no_ping_pong() {
         router.done(&b);
     }
 
-    // Hard invariant check over EVERY recorded Mover rebalance execution:
+    // Hard invariant check over EVERY recorded Mover rebalance execution (true real_inflight!):
     let executed = exec.moves.lock().unwrap();
+    assert!(!executed.is_empty(), "torture simulation must exercise Mover rebalance moves");
     for (k, src, dst, src_inf, dst_inf) in executed.iter() {
         assert!(
             dst_inf <= src_inf,
@@ -515,6 +544,10 @@ async fn routing_and_mover_torture_enforces_lease_load_and_no_ping_pong() {
             );
         }
     }
+    assert!(
+        !state.lock().unwrap().route_moves.is_empty(),
+        "torture simulation must exercise proxy route_move spills"
+    );
 
     // Confirm substantial-first ordering on S2's active keys (tiny u1 must NOT precede heavy sessions).
     let s2_keys = host.active_session_keys("S2", 600.0);

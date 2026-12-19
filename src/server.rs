@@ -269,6 +269,19 @@ impl ClusterMoverHost {
     }
 }
 
+/// Order active rebalance candidates with substantial sessions (`>= 2048` tok) ahead of tiny one-shots.
+pub fn order_active_session_keys(mut items: Vec<IdleCandidate>) -> Vec<String> {
+    const SUBSTANTIAL_TOKENS: u64 = 2048;
+    items.sort_by(|a, b| {
+        let a_big = a.tokens.is_some_and(|t| t >= SUBSTANTIAL_TOKENS);
+        let b_big = b.tokens.is_some_and(|t| t >= SUBSTANTIAL_TOKENS);
+        b_big
+            .cmp(&a_big)
+            .then_with(|| b.last.total_cmp(&a.last))
+    });
+    items.into_iter().map(|c| c.key).collect()
+}
+
 impl MoverHost for ClusterMoverHost {
     fn layout_dir(&self) -> &Path {
         &self.layout_dir
@@ -356,22 +369,13 @@ impl MoverHost for ClusterMoverHost {
     }
 
     fn active_session_keys(&self, backend_name: &str, max_age_s: f64) -> Vec<String> {
-        const SUBSTANTIAL_TOKENS: u64 = 2048;
-        let mut items: Vec<IdleCandidate> = self
+        let items: Vec<IdleCandidate> = self
             .recent_sessions(max_age_s)
             .into_iter()
             .filter(|(home, has_sid, _)| *has_sid && home == backend_name)
             .map(|(_, _, c)| c)
             .collect();
-        // Move real multi-turn/large sessions ahead of tiny utility one-shots.
-        items.sort_by(|a, b| {
-            let a_big = a.tokens.is_some_and(|t| t >= SUBSTANTIAL_TOKENS);
-            let b_big = b.tokens.is_some_and(|t| t >= SUBSTANTIAL_TOKENS);
-            b_big
-                .cmp(&a_big)
-                .then_with(|| b.last.total_cmp(&a.last))
-        });
-        items.into_iter().map(|c| c.key).collect()
+        order_active_session_keys(items)
     }
 
     fn idle_candidates(
