@@ -1789,17 +1789,14 @@ fn import_jsonl_backfill(
             let mut reader = BufReader::new(file);
             let mut line_buf = Vec::new();
             let mut line_no: u64 = 0;
-            loop {
-                let Some(complete) = read_capped_line(
-                    &mut reader,
-                    &mut line_buf,
-                    MAX_BACKFILL_LINE_BYTES,
-                    Some(shutting_down),
-                )
-                .map_err(|e| format!("read {} failed: {e}", src.display()))?
-                else {
-                    break;
-                };
+            while let Some(complete) = read_capped_line(
+                &mut reader,
+                &mut line_buf,
+                MAX_BACKFILL_LINE_BYTES,
+                Some(shutting_down),
+            )
+            .map_err(|e| format!("read {} failed: {e}", src.display()))?
+            {
                 line_no += 1;
                 if !complete {
                     skipped_lines += 1;
