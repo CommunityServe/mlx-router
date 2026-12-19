@@ -3549,6 +3549,11 @@
       return null;
     };
 
+    const inflightByNode = new Map();
+    for (const r of inflight) {
+      if (r.group) inflightByNode.set(r.group, (inflightByNode.get(r.group) || 0) + 1);
+    }
+
     const rows = [];
     for (const r of inflight) {
       const matched = matchSession(r);
@@ -3575,9 +3580,10 @@
       const bExpPre = (bLatest && Number.isFinite(bLatest.prefill_tokens_expected) && bLatest.prefill_tokens_expected > 0)
         ? bLatest.prefill_tokens_expected
         : null;
+      const soleInflightOnNode = !r.group || (inflightByNode.get(r.group) || 0) <= 1;
       const backendActivelyPrefilling = Boolean(
         (sess && normalizeActiveStep(sPhase).cls === "is-pre")
-        || (bLatest && ((bLatest.prefilling || 0) > 0 || (bLivePre != null && bLivePre > 0) || bExpPre != null))
+        || (soleInflightOnNode && bLatest && ((bLatest.prefilling || 0) > 0 || (bLivePre != null && bLivePre > 0) || bExpPre != null))
       );
 
       if (step.cls === "is-pre" && bLatest && !backendActivelyPrefilling) {
@@ -3640,16 +3646,18 @@
       let prefillDone = (sess && Number.isFinite(sess.prefill_done) && sess.prefill_done >= 0) ? sess.prefill_done : null;
       let prefillTotal = (sess && Number.isFinite(sess.prefill_total) && sess.prefill_total > 0) ? sess.prefill_total : null;
       if (step.cls === "is-pre") {
-        if (prefillTotal == null && bExpPre != null) prefillTotal = bExpPre;
-        if (prefillDone == null && bLivePre != null) prefillDone = bLivePre;
+        if (soleInflightOnNode) {
+          if (prefillTotal == null && bExpPre != null) prefillTotal = bExpPre;
+          if (prefillDone == null && bLivePre != null) prefillDone = bLivePre;
+        }
         // Only fall back to uncached newTokens (when backend reported cached_tokens) or exact prompt tokens while actively prefilling.
         // Never fabricate "0/N" from bytes_in prompt_tokens_est when the backend hasn't started prefilling or reported cache reuse.
         if (prefillTotal == null && newTokens != null && newTokens > 0) {
           prefillTotal = newTokens;
-          if (prefillDone == null) prefillDone = bLivePre != null ? bLivePre : 0;
+          if (prefillDone == null) prefillDone = (soleInflightOnNode && bLivePre != null) ? bLivePre : 0;
         } else if (prefillTotal == null && !contextApprox && backendActivelyPrefilling && contextTokens != null && contextTokens > 0) {
           prefillTotal = contextTokens;
-          if (prefillDone == null) prefillDone = bLivePre != null ? bLivePre : 0;
+          if (prefillDone == null) prefillDone = (soleInflightOnNode && bLivePre != null) ? bLivePre : 0;
         }
       }
 
@@ -3760,10 +3768,10 @@
     const ctx = item.contextTokens || 0;
     const gen = item.generatedTokens || 0;
     const hasTokens = ctx > 0 || gen > 0;
-    const unconfirmedWait = (item.step.cls === "is-route" || item.step.cls === "is-queued") && item.contextApprox && item.reusedTokens == null && gen === 0;
+    const unconfirmedWait = (item.step.cls === "is-route" || item.step.cls === "is-queued" || item.step.cls === "is-pre") && item.reusedTokens == null && gen === 0;
     if (!hasTokens || unconfirmedWait) {
       const pulseW = item.step.cls === "is-queued" ? 18 : 28;
-      return el("div", { className: barClass, title: item.stepNote || item.step.label }, [
+      return el("div", { className: barClass, title: item.stepNote || (unconfirmedWait ? "Checking cache…" : item.step.label) }, [
         el("div", { className: "tb-live", style: "width:" + pulseW + "%" }),
       ]);
     }

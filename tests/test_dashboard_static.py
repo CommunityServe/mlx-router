@@ -439,6 +439,9 @@ let backendS1MemGb = 64.5;
 let backendS1Dec = 44.2;
 let backendS1Pre = 310.5;
 let backendS1Wait = 0;
+let backendS1Prefilling = 0;
+let backendS1PreLive = null;
+let backendS1PreExp = null;
 let backendS1Model = "DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw";
 let backendS1Sessions = [{ model: "DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw", phase: "decode", context_tokens: 2048, cached_tokens: 1500, generated_tokens: 120, client: "127.0.0.1" }];
 let inflightOverride = null;
@@ -508,7 +511,7 @@ async function fakeFetch(url, opts) {
           backends: {
             S1: {
               at: "127.0.0.1:11311", box: "studio1", mem_total_gb: 128, model: backendS1Model, ok: backendsOk, note: backendsOk ? "" : "http 401", fetched_at: backendS1FetchedAt,
-              latest: { decode_tps: backendS1Dec, prefill_tps: backendS1Pre, running: 1, waiting: backendS1Wait, prefilling: 0, memory_gb: backendS1MemGb, gpu_pct: 78.0 },
+              latest: { decode_tps: backendS1Dec, prefill_tps: backendS1Pre, running: 1, waiting: backendS1Wait, prefilling: backendS1Prefilling, prefill_tokens_live: backendS1PreLive, prefill_tokens_expected: backendS1PreExp, memory_gb: backendS1MemGb, gpu_pct: 78.0 },
               series: { t: [998, 999, 1000], decode_tps: [40, 42, backendS1Dec], prefill_tps: [300, 305, backendS1Pre], running: [1, 1, 1], waiting: [0, 0, 0], memory_gb: [64, 64.2, backendS1MemGb], gpu_pct: [70, 75, 78] },
               window_5m: { ttft_p50_ms: 42.0, ttft_p90_ms: 88.0, cache_hit_rate: 0.75, requests: 12 },
               sessions: backendS1Sessions,
@@ -1754,8 +1757,46 @@ sandbox.window.document = sandbox.document;
   inflightOverride[0].age_s = 1.2;
   intervalCb();
   await new Promise(r => setTimeout(r, 30));
-  const preCachedEarly = byId.get("overview-req-stream").querySelector(".is-live").querySelector(".trace-step");
+  const preCachedEarlyRow = byId.get("overview-req-stream").querySelector(".is-live");
+  const preCachedEarly = preCachedEarlyRow.querySelector(".trace-step");
   assert.strictEqual(preCachedEarly.textContent, "Prefilling", "early prefill without backend gauges must not fabricate 0/N, got: " + preCachedEarly.textContent);
+  assert(!preCachedEarlyRow.querySelector(".tb-new"), "early prefill with unknown cached_tokens must not flash solid orange full-prefill bar");
+  assert(preCachedEarlyRow.querySelector(".tb-live"), "early prefill with unknown cached_tokens must paint muted indeterminate bar");
+
+  // Exact prompt_tokens with unknown cached_tokens (null) must still paint muted bar until cache hit/miss is known.
+  inflightOverride[0].prompt_tokens_est = undefined;
+  inflightOverride[0].prompt_tokens = 250000;
+  inflightOverride[0].cached_tokens = undefined;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  const preUnknownExactRow = byId.get("overview-req-stream").querySelector(".is-live");
+  assert(!preUnknownExactRow.querySelector(".tb-new"), "exact prompt_tokens with unknown cached_tokens must not flash solid orange bar");
+  assert(preUnknownExactRow.querySelector(".tb-live"), "exact prompt_tokens with unknown cached_tokens must paint muted indeterminate bar");
+  inflightOverride[0].prompt_tokens = undefined;
+  inflightOverride[0].prompt_tokens_est = 8200;
+
+  // Two concurrent inflight requests on the same node must NOT both copy the backend's aggregate prefill gauge.
+  backendS1Prefilling = 1;
+  backendS1PreLive = 137200;
+  backendS1PreExp = 369900;
+  inflightOverride = [
+    { id: "multi-pre-1", ts_start: 1020, age_s: 5, method: "POST", path: "/v1/chat/completions", phase: "prefilling", group: "S1", client: "10.0.0.1", ua: "omp", key: "mk1", prompt_tokens_est: 248900 },
+    { id: "multi-pre-2", ts_start: 1021, age_s: 4, method: "POST", path: "/v1/chat/completions", phase: "prefilling", group: "S1", client: "10.0.0.2", ua: "omp", key: "mk2", prompt_tokens_est: 50000 },
+  ];
+  backendS1Sessions = [];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  const multiSteps = byId.get("overview-req-stream").querySelectorAll(".is-live").map(r => r.querySelector(".trace-step").textContent);
+  assert.deepStrictEqual(multiSteps, ["Waiting", "Waiting"], "concurrent unmatched inflight rows must not clone backend-wide prefill gauge or claim Prefilling, got: " + JSON.stringify(multiSteps));
+  backendS1Prefilling = 0;
+  backendS1PreLive = null;
+  backendS1PreExp = null;
+  inflightOverride = [
+    { id: "pre-1", ts_start: 1020, age_s: 13.3, method: "POST", path: "/v1/chat/completions", phase: "prefilling", group: "S1", client: "10.0.0.1", ua: "omp", key: "pk1", prompt_tokens_est: 8200 },
+  ];
+  backendS1Sessions = [
+    { id: "99", model: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw", phase: "cached", context_tokens: 100000, cached_tokens: 100000, generated_tokens: 0 },
+  ];
 
   inflightOverride[0].age_s = 13.3;
   intervalCb();
