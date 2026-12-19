@@ -1370,6 +1370,7 @@ fn run_db_actor(
                     }));
                     if is_shutting_down() {
                         phase = ActorPhase::DrainingFailed(err_s);
+                        continue;
                     }
                 }
             }
@@ -1380,7 +1381,9 @@ fn run_db_actor(
             let mut had_error: Option<String> = None;
             pending_backfill.retain(|path| {
                 if is_shutting_down() {
-                    had_error = Some("backfill interrupted by shutdown".to_string());
+                    let msg = "backfill interrupted by shutdown".to_string();
+                    telemetry.record_backfill_incomplete(&msg);
+                    had_error = Some(msg);
                     return true;
                 }
                 match import_jsonl_backfill(&mut conn, path, &shutting_down) {

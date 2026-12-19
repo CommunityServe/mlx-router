@@ -128,6 +128,7 @@ struct StreamTail {
     usage: StreamUsage,
     model: Option<String>,
     refused: bool,
+    terminal_seen: bool,
     delta_chunks: u64,
 }
 
@@ -334,11 +335,22 @@ impl StreamTail {
     }
 
     fn inspect_line(&mut self, line: &[u8]) {
+        if let Some(raw_data) = strip_cr(line).strip_prefix(b"data:") {
+            if raw_data.trim_ascii() == b"[DONE]" {
+                self.terminal_seen = true;
+                return;
+            }
+        }
         let Some(payload) = sse_payload(line) else {
             return;
         };
         if !self.refused && is_memory_refusal(strip_cr(line), true) {
             self.refused = true;
+        }
+        if !self.terminal_seen
+            && (payload.contains("\"message_stop\"") || payload.contains("\"response.completed\""))
+        {
+            self.terminal_seen = true;
         }
         // Only JSON-parse SSE lines that can carry a token delta, model name, or usage.
         let need_token = self.first_token == FirstToken::Pending;
@@ -460,6 +472,10 @@ impl UsageTail {
     pub fn has_first_token(&self) -> bool {
         self.stream()
             .is_some_and(|s| s.first_token == FirstToken::Seen)
+    }
+
+    pub fn saw_terminal(&self) -> bool {
+        self.stream().is_some_and(|s| s.terminal_seen)
     }
 
     /// Best-effort live generated token count while streaming: prefers explicit
@@ -854,9 +870,8 @@ pub fn start_streaming_relay_with_progress(
 
         let end = loop {
             let next_frame = tokio::select! {
-                biased;
-                _ = tx.closed() => break RelayEnd::ClientGone,
                 res = tokio::time::timeout(read_timeout, upstream_body.frame()) => res,
+                _ = tx.closed() => break RelayEnd::ClientGone,
             };
 
             match next_frame {

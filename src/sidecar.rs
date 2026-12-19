@@ -407,10 +407,27 @@ impl SidecarPool {
         let auth = bearer(self.api_key.as_deref());
         let auth = auth.as_deref();
         let probes = self.ordered_entries().map(|(name, entry)| async move {
-            (name, probe_loaded_models(&entry.sidecar, auth).await)
+            (name, fetch_models(&entry.sidecar, auth).await)
         });
-        for (name, loaded) in join_all(probes).await {
-            let Some(loaded) = loaded else {
+        for (name, models) in join_all(probes).await {
+            let Some(models) = models else {
+                continue;
+            };
+            let Some(loaded) = parse_loaded_model_ids(&models) else {
+                let msg = format!("startup probe for {name} returned malformed /v1/models");
+                if let Some(bs) = self.lock().boxes.get_mut(name) {
+                    *bs = BoxPhase::NeedsReconcile {
+                        error: msg.clone(),
+                        retry_at: unix_now_s() + RECONCILE_BACKOFF_S,
+                        probing: false,
+                    };
+                }
+                emit_structured_log(&json!({
+                    "event": "sidecar_reconcile_malformed",
+                    "backend": name,
+                    "owner": "needs_reconcile",
+                    "error": msg,
+                }));
                 continue;
             };
             if loaded.is_empty() {
@@ -574,40 +591,32 @@ impl SidecarPool {
                 .await;
         }
 
+        // Also kick off background probes for due NeedsReconcile boxes under sidecar-only traffic.
+        self.spawn_due_reconciles();
+
         // Fast path: check already-Sidecar boxes without acquiring any switch lock.
         if let Some(warm) = self.try_pick_warm_sidecar(model, sticky_key, false) {
             return Ok(warm);
         }
 
         // Scale-out guard: count every non-Primary box (including SwitchingToPrimary and
-        // NeedsReconcile) so cancelled flips can never drain the entire cluster out of Primary.
-        let (non_primary_count, primary_count) = {
-            let st = self.lock();
-            let count = |wanted: fn(&BoxPhase) -> bool| {
-                st.boxes.values().filter(|bs| wanted(bs)).count()
-            };
-            (
-                count(|p| !p.is_primary()),
-                count(BoxPhase::is_primary),
-            )
-        };
-        let total_boxes = self.order.len();
-        let min_primary_keep = if total_boxes <= 1 {
-            0
-        } else {
-            total_boxes.div_ceil(2)
-        };
-        let allow_scale_out = non_primary_count == 0 || primary_count > min_primary_keep;
+        // NeedsReconcile) so cancelled flips or ambiguous unloads never drain all Primary boxes.
+        let (allow_scale_out, has_non_primary) = self.scale_out_state();
 
         // Need to flip an idle Primary box (either 0 non-Primary boxes exist, or all Sidecar boxes
         // have >= SIDECAR_SCALE_OUT_INFLIGHT concurrent requests and Primary headroom allows scale-out).
         let candidates = if allow_scale_out {
-            self.rank_primary_candidates_for_flip(router, cluster, non_primary_count > 0)
+            self.rank_primary_candidates_for_flip(router, cluster, has_non_primary)
         } else {
             Vec::new()
         };
         let mut last_err: Option<String> = None;
         for name in candidates {
+            // Re-check the Primary floor before each candidate so ambiguous failures stop at
+            // `min_primary_keep` instead of barring the entire cluster.
+            if !self.scale_out_state().0 {
+                break;
+            }
             match self
                 .acquire_specific_sidecar(router, cluster, &name, model, sticky_key)
                 .await
@@ -623,6 +632,22 @@ impl SidecarPool {
             .ok_or_else(|| {
                 last_err.unwrap_or_else(|| "no idle box available to load sidecar model".to_string())
             })
+    }
+
+    fn scale_out_state(&self) -> (bool, bool) {
+        let st = self.lock();
+        let non_primary_count = st.boxes.values().filter(|p| !p.is_primary()).count();
+        let primary_count = st.boxes.values().filter(|p| p.is_primary()).count();
+        let total_boxes = self.order.len();
+        let min_primary_keep = if total_boxes <= 1 {
+            0
+        } else {
+            total_boxes.div_ceil(2)
+        };
+        (
+            non_primary_count == 0 || primary_count > min_primary_keep,
+            non_primary_count > 0,
+        )
     }
 
     /// Ensure at least one Primary box is available for a DS4.1 request:
@@ -1148,11 +1173,6 @@ fn parse_loaded_model_ids(models: &Value) -> Option<Vec<String>> {
         }
     }
     Some(loaded)
-}
-
-async fn probe_loaded_models(spec: &BackendSpec, auth: Option<&str>) -> Option<Vec<String>> {
-    let models = fetch_models(spec, auth).await?;
-    parse_loaded_model_ids(&models)
 }
 
 async fn fetch_models(spec: &BackendSpec, auth: Option<&str>) -> Option<Value> {
@@ -1928,5 +1948,90 @@ mod tests {
         assert!(res.is_err());
         assert_eq!(pool.report()["boxes"]["S3"]["owner"], "primary");
         assert_eq!(pool.report()["boxes"]["S4"]["owner"], "primary");
+    }
+
+    #[tokio::test]
+    async fn ambiguous_unload_failures_stop_at_min_primary_keep() {
+        // Engine accepts TCP then closes immediately without sending HTTP status (ambiguous send/EOF).
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let drop_port = l.local_addr().unwrap().port();
+        let _dropper = tokio::spawn(async move {
+            while let Ok((sock, _)) = l.accept().await {
+                drop(sock);
+            }
+        });
+        let s = ok_engine(r#"{"data":[]}"#).await;
+        let specs = (1..=4)
+            .map(|i| make_spec(&format!("S{i}"), drop_port))
+            .collect::<Vec<_>>();
+        let mut backends = BTreeMap::new();
+        for i in 1..=4 {
+            backends.insert(format!("S{i}"), format!("http://127.0.0.1:{s}"));
+        }
+        let cfg = SidecarConfig {
+            enabled: true,
+            models: vec!["Qwen4".to_string()],
+            primary_model: "DS41".to_string(),
+            idle_reclaim_s: 0.0,
+            backends,
+        };
+        let router = Router::builder(specs.clone()).build();
+        let pool = SidecarPool::new(cfg, &specs, None).unwrap();
+        let res = pool
+            .acquire_for_sidecar(&router, &NoopCluster, "Qwen4", None, None)
+            .await;
+        assert!(res.is_err());
+        let rep = pool.report();
+        let primary_left = (1..=4)
+            .filter(|i| rep["boxes"][format!("S{i}")]["owner"] == "primary")
+            .count();
+        assert!(
+            primary_left >= 2,
+            "single request must not bar all 4 boxes from Primary (left={primary_left}): {rep}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sidecar_only_traffic_triggers_due_reconciles() {
+        let p = ok_engine(r#"{"data":[]}"#).await;
+        let s = ok_engine(r#"{"data":[]}"#).await;
+        let specs = (1..=4)
+            .map(|i| make_spec(&format!("S{i}"), p))
+            .collect::<Vec<_>>();
+        let mut backends = BTreeMap::new();
+        for i in 1..=4 {
+            backends.insert(format!("S{i}"), format!("http://127.0.0.1:{s}"));
+        }
+        let cfg = SidecarConfig {
+            enabled: true,
+            models: vec!["Qwen4".to_string()],
+            primary_model: "DS41".to_string(),
+            idle_reclaim_s: 0.0,
+            backends,
+        };
+        let router = Router::builder(specs.clone()).build();
+        let pool = SidecarPool::new(cfg, &specs, None).unwrap();
+        {
+            let mut st = pool.lock();
+            for name in ["S1", "S2"] {
+                st.boxes.insert(
+                    name.to_string(),
+                    BoxPhase::NeedsReconcile {
+                        error: "cancelled".to_string(),
+                        retry_at: unix_now_s() - 1.0,
+                        probing: false,
+                    },
+                );
+            }
+        }
+        // First call kicks off background reconcile; give it a moment to complete.
+        let _ = pool
+            .acquire_for_sidecar(&router, &NoopCluster, "Qwen4", None, None)
+            .await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let ok = pool
+            .acquire_for_sidecar(&router, &NoopCluster, "Qwen4", None, None)
+            .await;
+        assert!(ok.is_ok(), "due NeedsReconcile boxes should heal under sidecar-only traffic");
     }
 }

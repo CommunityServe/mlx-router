@@ -1583,13 +1583,13 @@ async fn proxy_request(
                 .headers
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok());
-            let use_auth = if auth_hdr.is_some() || client_ip.is_loopback() {
-                auth_hdr
-            } else {
-                None
-            };
-            if auth_hdr.is_some() || client_ip.is_loopback() {
-                if let Some(merged) = sc.merged_models_json(use_auth).await {
+            let has_x_api_key = parts.headers.contains_key("x-api-key");
+            let allowed = state.router.api_key().is_none()
+                || auth_hdr.is_some()
+                || has_x_api_key
+                || client_ip.is_loopback();
+            if allowed {
+                if let Some(merged) = sc.merged_models_json(auth_hdr).await {
                     return Ok(json_reply(StatusCode::OK, &merged));
                 }
             }
@@ -2163,7 +2163,14 @@ async fn proxy_request(
             let usage = outcome.tail.usage();
             let ok = (200..300).contains(&status_u16);
             let stream_refused = ok && outcome.tail.is_stream() && outcome.tail.has_refusal();
-            let completed = ok && outcome.end == RelayEnd::Complete;
+            // Commit on clean completion or when an SSE client disconnects after receiving the
+            // terminal event (`[DONE]`, `message_stop`, `response.completed`). Zero-byte and
+            // mid-stream disconnects remain uncommitted without penalizing the backend.
+            let completed = ok
+                && (outcome.end == RelayEnd::Complete
+                    || (outcome.end == RelayEnd::ClientGone
+                        && outcome.tail.is_stream()
+                        && outcome.tail.saw_terminal()));
             match &mut target {
                 AttemptTarget::Sidecar(guard) => {
                     if completed && !stream_refused {
@@ -4777,6 +4784,104 @@ mod tests {
             None,
             "chaining None must retain the earlier claim so drop reverts it"
         );
+    }
+
+    #[tokio::test]
+    async fn post_done_client_close_commits_branch_and_keeps_sticky_home() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let _ = sock.write_all(head.as_bytes()).await;
+            let ev = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
+            let chunk = format!("{:x}\r\n", ev.len());
+            let _ = sock.write_all(chunk.as_bytes()).await;
+            let _ = sock.write_all(ev).await;
+            let _ = sock.write_all(b"\r\n").await;
+            // Hold final 0-byte chunk open past client close to reproduce E4 / state-4.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        });
+
+        let router = Router::builder(vec![make_spec("A", port, "studio1")])
+            .prober(StaticProber::new(&[("A", true)]))
+            .build();
+        let (addr, tx, handle) = spawn_test_server(Arc::new(ProxyState::new(Arc::clone(&router)))).await;
+        let body = br#"{"messages":[{"role":"user","content":"done-close-test"}],"stream":true}"#;
+        let (key, _, _) = parse_request(body);
+        let key = key.unwrap();
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        client.write_all(body).await.unwrap();
+        let mut received = Vec::new();
+        let mut tmp = [0u8; 512];
+        while !String::from_utf8_lossy(&received).contains("[DONE]") {
+            let n = client.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            received.extend_from_slice(&tmp[..n]);
+        }
+        drop(client); // close immediately after [DONE], before 0\r\n\r\n
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            router.sticky_home(&key).as_deref(),
+            Some("A"),
+            "closing after [DONE] must still commit sticky home"
+        );
+        let _ = tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn zero_byte_client_gone_does_not_commit_sticky_home() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let _ = sock.write_all(head.as_bytes()).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        });
+
+        let router = Router::builder(vec![make_spec("A", port, "studio1")])
+            .prober(StaticProber::new(&[("A", true)]))
+            .build();
+        let (addr, tx, handle) = spawn_test_server(Arc::new(ProxyState::new(Arc::clone(&router)))).await;
+        let body = br#"{"messages":[{"role":"user","content":"zero-byte-close-test"}],"stream":true}"#;
+        let (key, _, _) = parse_request(body);
+        let key = key.unwrap();
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        client.write_all(body).await.unwrap();
+        let mut head = [0u8; 256];
+        let n = client.read(&mut head).await.unwrap();
+        assert!(String::from_utf8_lossy(&head[..n]).contains("200 OK"));
+        drop(client); // hang up immediately after 200 headers, 0 body bytes
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            router.sticky_home(&key),
+            None,
+            "0-byte client disconnect must not commit sticky home"
+        );
+        let _ = tx.send(true);
+        let _ = handle.await;
     }
 
     #[tokio::test]
