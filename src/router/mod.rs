@@ -819,7 +819,7 @@ impl RouterCore {
                     (home_inf >= 2 && home_inf > other_inf)
                         || (home_inf >= 1 && other_inf == 0 && other_act == 0)
                         || (home_inf >= 1
-                            && home_inf >= other_inf
+                            && home_inf > other_inf
                             && home_act >= other_act + 2)
                 });
                 Some(spill.unwrap_or(home_idx))

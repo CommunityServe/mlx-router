@@ -655,6 +655,9 @@ pub trait ClusterApi: Send + Sync {
     /// Notify switcher that the TP4 leader stalled (from `ProgressWatchdog`).
     fn leader_stalled(&self, _reason: &str) {}
 
+    /// Notify `Mover` that the proxy moved `key` to another backend, preventing rebalance ping-pong.
+    fn note_route_move(&self, _key: &str) {}
+
     /// Operator manual cluster TP mode override (`"auto"`, `"tp1"`, `"tp2"`, `"tp4"`, ...).
     fn set_cluster_mode(&self, _mode: &str) -> Result<Value, (u16, String)> {
         Err((404, "cluster switcher not enabled".to_string()))

@@ -356,11 +356,22 @@ impl MoverHost for ClusterMoverHost {
     }
 
     fn active_session_keys(&self, backend_name: &str, max_age_s: f64) -> Vec<String> {
-        self.recent_sessions(max_age_s)
+        const SUBSTANTIAL_TOKENS: u64 = 2048;
+        let mut items: Vec<IdleCandidate> = self
+            .recent_sessions(max_age_s)
             .into_iter()
             .filter(|(home, has_sid, _)| *has_sid && home == backend_name)
-            .map(|(_, _, c)| c.key)
-            .collect()
+            .map(|(_, _, c)| c)
+            .collect();
+        // Move real multi-turn/large sessions ahead of tiny utility one-shots.
+        items.sort_by(|a, b| {
+            let a_big = a.tokens.is_some_and(|t| t >= SUBSTANTIAL_TOKENS);
+            let b_big = b.tokens.is_some_and(|t| t >= SUBSTANTIAL_TOKENS);
+            b_big
+                .cmp(&a_big)
+                .then_with(|| b.last.total_cmp(&a.last))
+        });
+        items.into_iter().map(|c| c.key).collect()
     }
 
     fn idle_candidates(
@@ -1005,6 +1016,12 @@ impl ClusterApi for WiredCluster {
     fn leader_stalled(&self, reason: &str) {
         if self.cfg.switcher.enabled {
             self.switcher.leader_stalled(reason);
+        }
+    }
+
+    fn note_route_move(&self, key: &str) {
+        if self.cfg.mover.enabled {
+            self.mover.note_route_move(key);
         }
     }
 

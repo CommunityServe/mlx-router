@@ -2025,6 +2025,9 @@ async fn proxy_request(
             }
         }
         if let Some(src) = prev.as_ref().filter(|src| src.name != backend.name) {
+            if let Some(k) = key.as_deref() {
+                state.cluster.note_route_move(k);
+            }
             let (live_mode, live_n) = state.cluster.layout_mode_n();
             let snapshot = state.router.route_debug_snapshot(state.cluster.as_ref());
             crate::util::emit_structured_log(&json!({
