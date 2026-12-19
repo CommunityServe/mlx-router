@@ -175,134 +175,370 @@ impl Default for SwitchTuning {
     }
 }
 
-/// One member held out of routing while its group forms or releases.
-#[derive(Debug, Clone)]
-pub struct Reservation {
-    pub group: String,
-    pub n: u64,
-    /// Set while the group still serves its in-flight work ahead of a release or manual formation.
-    pub draining_since: Option<f64>,
-    /// True while holding plain-TP1 members to drain into a manual formation (or its preimport).
-    pub for_form: bool,
+/// Whether the model server on a box speaks the mode protocol.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Support {
+    #[default]
+    Unknown,
+    Supported,
+    Unsupported,
+}
+
+impl Support {
+    fn flag(self) -> Option<bool> {
+        match self {
+            Self::Unknown => None,
+            Self::Supported => Some(true),
+            Self::Unsupported => Some(false),
+        }
+    }
+}
+
+/// What the mode polls of one box have shown.
+#[derive(Default)]
+struct BackendPollState {
+    /// The last report that parsed. It outlives failed polls.
+    report: Option<ModeReport>,
+    misses: u64,
+    support: Support,
+    /// Whether the latest poll parsed.
+    poll_ok: bool,
+    seq: u64,
+    status: Option<u16>,
+    offset_ms: Option<f64>,
+}
+
+/// Where a box that needs recovery stands.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RecoveryState {
+    Needed,
+    /// An abort is out: a box still not in TP1 `abort_silent_s` after `since` is restarted.
+    Aborting { since: f64 },
+}
+
+/// The drain that precedes a TP4 step-down.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DrainState {
+    Ready,
+    /// Admission is held while in-flight work finishes.
+    Draining { since: f64 },
+    Cooldown { until: f64 },
+}
+
+/// The committed layout. A drain exists only for a formed 2-state TP4.
+#[derive(Debug)]
+enum Layout {
+    /// 2-state, every box plain TP1. `last_n` is the attempt of the last TP4.
+    Tp1 { last_n: u64 },
+    Tp4 { n: u64, drain: DrainState },
+    /// Committed groups and the attempt each one formed at.
+    Grouped { formed: BTreeMap<String, u64>, last_n: u64 },
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Self::Tp1 { last_n: 0 }
+    }
+}
+
+impl Layout {
+    fn n(&self) -> u64 {
+        match *self {
+            Self::Tp1 { last_n } | Self::Grouped { last_n, .. } => last_n,
+            Self::Tp4 { n, .. } => n,
+        }
+    }
+}
+
+/// The transition a 2-state controller is running. A grouped controller reads it off the
+/// reservations instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Up,
+    Down,
+}
+
+/// `layout_dir/switch.n`, the attempt counter.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum SwitchCounter {
+    #[default]
+    Unloaded,
+    Unavailable,
+    Loaded(u64),
+}
+
+impl SwitchCounter {
+    fn value(self) -> Option<u64> {
+        match self {
+            Self::Loaded(n) => Some(n),
+            Self::Unloaded | Self::Unavailable => None,
+        }
+    }
+}
+
+/// Whether the router has placed every box since it started.
+enum StartupAdoption {
+    /// `resolved` boxes are placed: adopted into a group, or left as plain TP1.
+    Pending { resolved: HashSet<String> },
+    Adopted,
+}
+
+impl Default for StartupAdoption {
+    fn default() -> Self {
+        Self::Pending {
+            resolved: HashSet::new(),
+        }
+    }
+}
+
+/// Automatic demand-driven switching, or the operator's pin.
+#[derive(Debug, Clone, Copy)]
+enum ControlMode {
+    Auto {
+        /// Latched once TP4 has seen two concurrent generations.
+        concurrent: bool,
+        idle_since: Option<f64>,
+        /// Width cap and deadline `(width, until)` held across a demand-driven step-down drain
+        /// and its target formation, so draining requests cannot cancel it.
+        step_down: Option<(u32, f64)>,
+    },
+    Manual { width: u32 },
+}
+
+impl Default for ControlMode {
+    fn default() -> Self {
+        Self::Auto {
+            concurrent: false,
+            idle_since: None,
+            step_down: None,
+        }
+    }
+}
+
+impl ControlMode {
+    fn pinned(self) -> Option<u32> {
+        match self {
+            Self::Manual { width } => Some(width),
+            Self::Auto { .. } => None,
+        }
+    }
+
+    fn step_down(self) -> Option<(u32, f64)> {
+        match self {
+            Self::Auto { step_down, .. } => step_down,
+            Self::Manual { .. } => None,
+        }
+    }
+
+    fn set_step_down(&mut self, latch: Option<(u32, f64)>) {
+        if let Self::Auto { step_down, .. } = self {
+            *step_down = latch;
+        }
+    }
+}
+
+/// Counts operator pin changes, so work planned under an older pin can tell.
+#[derive(Debug, Clone, Copy, Default)]
+struct ManualEpoch {
+    current: u64,
+    /// Latest `current` the policy loop has acted on.
+    applied: u64,
+}
+
+/// Whether `switch.pinned` turns switching off.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum PinState {
+    #[default]
+    Unpinned,
+    Persisted,
+    /// The breaker tripped and the file could not be written.
+    Unwritten,
+}
+
+/// The layout demand asks for, and when it may be acted on.
+struct DesiredTarget {
+    groups: Vec<String>,
+    due_at: f64,
+}
+
+/// What currently stops a formation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Blocker {
+    Prompt,
+    Off,
+    Manual,
+    Backoff,
+    Calm,
+    Box,
+    State,
+    Busy,
+    Counter,
+    Pinned,
+    Budget,
+    Cap,
+}
+
+impl Blocker {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Prompt => "prompt",
+            Self::Off => "off",
+            Self::Manual => "manual",
+            Self::Backoff => "backoff",
+            Self::Calm => "calm",
+            Self::Box => "box",
+            Self::State => "state",
+            Self::Busy => "busy",
+            Self::Counter => "counter",
+            Self::Pinned => "pinned",
+            Self::Budget => "budget",
+            Self::Cap => "cap",
+        }
+    }
 }
 
 /// Non-reentrant state protected by `std::sync::Mutex` (never held across `.await`).
 #[derive(Default)]
-pub struct SwitchInner {
-    pub mode: String,
-    pub n: u64,
-    pub since: f64,
-    pub phase_state: String,
-    pub switch_n: Option<u64>,
-    pub n_loaded: bool,
-    pub last_attempt: u64,
-    pub max_seen: u64,
-    pub adopted: bool,
-    pub reports: HashMap<String, ModeReport>,
-    pub misses: HashMap<String, u64>,
-    pub supported: HashMap<String, Option<bool>>,
-    pub last_poll_ok: HashMap<String, bool>,
-    pub poll_seq: HashMap<String, u64>,
-    pub poll_status: HashMap<String, u16>,
-    pub offsets_ms: HashMap<String, Option<f64>>,
-    pub recovery_needed: HashSet<String>,
-    pub abort_since: HashMap<String, f64>,
-    pub backoff_until: f64,
-    pub calm_until: f64,
-    pub idle_since: Option<f64>,
-    pub drain_since: Option<f64>,
-    pub drain_retry_at: f64,
-    pub concurrent: bool,
-    pub failures: Vec<f64>,
-    pub pin_persisted: bool,
-    pub unwritten_pin: Option<Value>,
-    pub switches_up: u64,
-    pub switches_down: u64,
-    pub aborts: u64,
-    pub failed_count: u64,
-    pub skipped_count: u64,
-    pub mixed_falls: u64,
-    pub restarts_ordered: u64,
-    pub history: VecDeque<Value>,
-    pub generation: u64,
-    pub prompt_waiters: usize,
-    /// Committed groups and the attempt each one formed at.
-    pub formed: BTreeMap<String, u64>,
-    pub reserved: HashMap<String, Reservation>,
+struct SwitchInner {
+    layout: Layout,
+    phase: Option<Phase>,
+    counter: SwitchCounter,
+    last_attempt: u64,
+    max_seen: u64,
+    adoption: StartupAdoption,
+    polls: HashMap<String, BackendPollState>,
+    recovery: HashMap<String, RecoveryState>,
+    backoff_until: f64,
+    calm_until: f64,
+    control: ControlMode,
+    epoch: ManualEpoch,
+    failures: Vec<f64>,
+    pin: PinState,
+    switches_up: u64,
+    switches_down: u64,
+    aborts: u64,
+    failed_count: u64,
+    skipped_count: u64,
+    mixed_falls: u64,
+    restarts_ordered: u64,
+    history: VecDeque<Value>,
+    generation: u64,
+    prompt_waiters: usize,
+    reserved: HashMap<String, Reservation>,
     /// Highest attempt sent to each member: its own fence floor.
-    pub sent_n: HashMap<String, u64>,
-    pub desired: Vec<String>,
-    pub desired_due_at: Option<f64>,
-    pub group_backoff: HashMap<String, f64>,
-    pub release_retry_at: HashMap<String, f64>,
-    pub form_drain_retry_at: HashMap<String, f64>,
-    pub member_waiters: usize,
+    sent_n: HashMap<String, u64>,
+    desired: Option<DesiredTarget>,
+    group_backoff: HashMap<String, f64>,
+    release_retry_at: HashMap<String, f64>,
+    form_drain_retry_at: HashMap<String, f64>,
+    member_waiters: usize,
     /// Sticky home of each request waiting to run as TP1 (`None`: no home yet).
-    pub prompt_homes: Vec<Option<String>>,
-    /// Boxes placed since the router started: adopted into a group, or left as plain TP1.
-    pub resolved: HashSet<String>,
+    prompt_homes: Vec<Option<String>>,
     /// Recent failure times per group, for the breaker that pins only that group.
-    pub group_failures: HashMap<String, Vec<f64>>,
+    group_failures: HashMap<String, Vec<f64>>,
     /// Groups pinned off whose pin file could not be written.
-    pub unwritten_group_pins: HashSet<String>,
+    unwritten_group_pins: HashSet<String>,
     /// Counts the role changes of each box: reserved, formed, adopted, released or fallen.
     /// Something observed on a box holds only while this number stays the same.
-    pub tenure: HashMap<String, u64>,
-    /// Operator-selected TP width override (`None` = automatic demand-driven switching, else `1`, `2`, `4`, ...).
-    pub manual_width: Option<u32>,
-    /// Monotonic counter incremented whenever `manual_width` actually changes.
-    pub manual_epoch: u64,
-    /// Latest `manual_epoch` already observed by the policy loop.
-    pub applied_manual_epoch: u64,
-    /// Latched width cap + deadline `(width, until)` held across a demand-driven step-down drain
-    /// and its immediate target formation so draining requests or waiter->guard handoffs cannot self-cancel.
-    pub demand_step_down: Option<(u32, f64)>,
+    tenure: HashMap<String, u64>,
     /// Last logged grouped policy-state signature so `policy_state` logs on every meaningful change without spam.
-    pub last_policy_sig: Option<String>,
+    last_policy_sig: Option<String>,
 }
 
+static NO_GROUPS: BTreeMap<String, u64> = BTreeMap::new();
+
 impl SwitchInner {
-    fn new() -> Self {
+    fn new(grouped: bool) -> Self {
+        let layout = if grouped {
+            Layout::Grouped {
+                formed: BTreeMap::new(),
+                last_n: 0,
+            }
+        } else {
+            Layout::default()
+        };
         Self {
-            mode: "tp1".to_string(),
-            phase_state: "idle".to_string(),
-            since: unix_now_s(),
+            layout,
             ..Self::default()
         }
     }
 
+    fn formed(&self) -> &BTreeMap<String, u64> {
+        match &self.layout {
+            Layout::Grouped { formed, .. } => formed,
+            Layout::Tp1 { .. } | Layout::Tp4 { .. } => &NO_GROUPS,
+        }
+    }
+
+    fn formed_mut(&mut self) -> Option<&mut BTreeMap<String, u64>> {
+        match &mut self.layout {
+            Layout::Grouped { formed, .. } => Some(formed),
+            Layout::Tp1 { .. } | Layout::Tp4 { .. } => None,
+        }
+    }
+
+    fn drain(&self) -> DrainState {
+        match self.layout {
+            Layout::Tp4 { drain, .. } => drain,
+            Layout::Tp1 { .. } | Layout::Grouped { .. } => DrainState::Ready,
+        }
+    }
+
+    fn set_drain(&mut self, next: DrainState) {
+        if let Layout::Tp4 { drain, .. } = &mut self.layout {
+            *drain = next;
+        }
+    }
+
+    fn report(&self, name: &str) -> Option<&ModeReport> {
+        self.polls.get(name)?.report.as_ref()
+    }
+
     fn misses_of(&self, name: &str) -> u64 {
-        self.misses.get(name).copied().unwrap_or(0)
+        self.polls.get(name).map_or(0, |p| p.misses)
     }
 
     fn polled(&self, name: &str) -> bool {
-        self.last_poll_ok.get(name).copied().unwrap_or(false)
+        self.polls.get(name).is_some_and(|p| p.poll_ok)
     }
 
-    fn support(&self, name: &str) -> Option<bool> {
-        self.supported.get(name).copied().flatten()
+    fn support(&self, name: &str) -> Support {
+        self.polls.get(name).map_or(Support::Unknown, |p| p.support)
+    }
+
+    /// True when the box has no mode endpoint at all.
+    fn answers_404(&self, name: &str) -> bool {
+        self.polls.get(name).is_some_and(|p| p.status == Some(404))
+    }
+
+    fn offset_ms(&self, name: &str) -> Option<f64> {
+        self.polls.get(name)?.offset_ms
     }
 
     /// The last report of a box that is still answering, healthy and taking work.
     fn admitting_report(&self, name: &str, miss_limit: u64) -> Option<&ModeReport> {
-        self.reports
-            .get(name)
+        self.report(name)
             .filter(|rep| self.misses_of(name) < miss_limit && !rep.quarantined && rep.admitting)
     }
 
     /// True when the operator changed the pin since `expected` was read.
     fn superseded(&self, expected: Option<u64>) -> bool {
-        expected.is_some_and(|epoch| self.manual_epoch != epoch)
+        expected.is_some_and(|epoch| self.epoch.current != epoch)
     }
 
-    pub fn new_tenure(&mut self, members: &[String]) {
+    /// True when the operator holds every box at TP1.
+    fn pinned_to_tp1(&self) -> bool {
+        self.control.pinned() == Some(1)
+    }
+
+    fn new_tenure(&mut self, members: &[String]) {
         for member in members {
             *self.tenure.entry(member.clone()).or_insert(0) += 1;
         }
     }
 
     fn floor(&self) -> u64 {
-        self.switch_n.unwrap_or(0)
+        self.counter.value().unwrap_or(0)
     }
 
     fn next_n(&self) -> u64 {
@@ -317,6 +553,26 @@ impl SwitchInner {
             .max(self.max_seen)
             .checked_add(1)
             .filter(|n| *n <= MAX_WIRE_N)
+    }
+}
+
+/// Owns the admission hold of a 2-state transition. Dropping it, also when the future
+/// running the transition is cancelled, reopens admission.
+struct TransitionGuard<'a> {
+    ctl: &'a SwitchController,
+}
+
+impl<'a> TransitionGuard<'a> {
+    fn new(ctl: &'a SwitchController, phase: Option<Phase>) -> Self {
+        ctl.lock().phase = phase;
+        Self { ctl }
+    }
+}
+
+impl Drop for TransitionGuard<'_> {
+    fn drop(&mut self) {
+        self.ctl.lock().phase = None;
+        self.ctl.admission.release_all();
     }
 }
 
@@ -367,8 +623,8 @@ impl SwitchController {
                     .map(|b| b.name.clone())
                     .unwrap_or_else(|| "S1".to_string())
             });
-        let inner = SwitchInner::new();
         let groups = resolve_switch_groups(&config);
+        let inner = SwitchInner::new(!groups.is_empty());
         Self {
             backends,
             layout_dir: layout_dir.into(),
@@ -427,8 +683,26 @@ impl SwitchController {
 
     /// Current `(mode, N)` tuple.
     pub fn layout_mode_n(&self) -> (String, u64) {
-        let inner = self.lock();
-        (inner.mode.clone(), inner.n)
+        self.mode_n(&self.lock())
+    }
+
+    fn mode_n(&self, inner: &SwitchInner) -> (String, u64) {
+        (self.mode_label(inner), inner.layout.n())
+    }
+
+    /// `"tp<width>"` of the widest committed layout.
+    fn mode_label(&self, inner: &SwitchInner) -> String {
+        match &inner.layout {
+            Layout::Tp1 { .. } => "tp1".to_string(),
+            Layout::Tp4 { .. } => "tp4".to_string(),
+            Layout::Grouped { formed, .. } => self
+                .groups
+                .iter()
+                .filter(|g| formed.contains_key(&g.name))
+                .map(|g| g.size())
+                .max()
+                .map_or_else(|| "tp1".to_string(), |size| format!("tp{size}")),
+        }
     }
 
     /// Backend names actively participating when a request is routed to `backend_name`
@@ -441,7 +715,7 @@ impl SwitchController {
             }
             return vec![backend_name.to_string()];
         }
-        if inner.mode == "tp4" && backend_name == self.leader_name {
+        if matches!(inner.layout, Layout::Tp4 { .. }) && backend_name == self.leader_name {
             return self.backends.iter().map(|b| b.name.clone()).collect();
         }
         vec![backend_name.to_string()]
@@ -500,23 +774,19 @@ impl SwitchController {
 
         let (changed, prev_label, current_mode) = {
             let mut inner = self.lock();
-            let prev_width = inner.manual_width;
+            let prev_width = inner.control.pinned();
             let changed = prev_width != next_width;
             if changed {
-                inner.manual_width = next_width;
-                inner.manual_epoch = inner.manual_epoch.saturating_add(1);
-                inner.demand_step_down = None;
+                inner.control = next_width.map_or_else(ControlMode::default, |width| ControlMode::Manual { width });
+                inner.epoch.current = inner.epoch.current.saturating_add(1);
                 inner.form_drain_retry_at.clear();
                 inner.release_retry_at.clear();
                 if next_width.is_some_and(|w| w > 1) {
                     // Explicit user step-up clears demand calm cooldown (fault backoffs stay intact).
                     inner.calm_until = 0.0;
-                    inner.concurrent = false;
-                } else if next_width == Some(1) {
-                    inner.idle_since = None;
                 }
             }
-            (changed, Self::manual_mode_label(prev_width), inner.mode.clone())
+            (changed, Self::manual_mode_label(prev_width), self.mode_label(&inner))
         };
 
         if changed {
@@ -566,7 +836,7 @@ impl SwitchController {
     }
 
     fn switch_on_with_inner(&self, inner: &SwitchInner) -> bool {
-        inner.unwritten_pin.is_none() && self.path("switch.on").exists() && !pin_on_disk(&self.layout_dir)
+        inner.pin != PinState::Unwritten && self.path("switch.on").exists() && !pin_on_disk(&self.layout_dir)
     }
 
     /// Borrowed, drained by the router, or marked `drain.<name>`.
@@ -589,17 +859,18 @@ impl SwitchController {
 
     /// Load `layout_dir/switch.n` once if not yet loaded.
     pub fn load_switch_n(&self) {
-        if self.lock().n_loaded {
+        if self.lock().counter != SwitchCounter::Unloaded {
             return;
         }
         let loaded = read_switch_n(&self.layout_dir);
         {
             let mut inner = self.lock();
-            if inner.n_loaded {
+            if inner.counter != SwitchCounter::Unloaded {
                 return;
             }
-            inner.switch_n = loaded.as_ref().ok().copied();
-            inner.n_loaded = true;
+            inner.counter = loaded
+                .as_ref()
+                .map_or(SwitchCounter::Unavailable, |n| SwitchCounter::Loaded(*n));
             inner.generation = inner.generation.saturating_add(1);
         }
         self.admission.notify_all();
@@ -621,8 +892,8 @@ impl SwitchController {
         }
         {
             let mut inner = self.lock();
-            if inner.switch_n != Some(n) {
-                inner.switch_n = Some(n);
+            if inner.counter != SwitchCounter::Loaded(n) {
+                inner.counter = SwitchCounter::Loaded(n);
                 inner.generation = inner.generation.saturating_add(1);
             }
         }
@@ -633,7 +904,7 @@ impl SwitchController {
     /// TP1 -> TP4 view of a box: the formed leader in TP4, else an open TP1 past the fence.
     fn box_open_inner(&self, inner: &SwitchInner, b: &BackendSpec) -> bool {
         inner.admitting_report(&b.name, self.tuning.miss_limit).is_some_and(|rep| {
-            if inner.mode == "tp4" {
+            if matches!(inner.layout, Layout::Tp4 { .. }) {
                 b.name == self.leader_name
                     && rep.mode == "tp4"
                     && rep.state == "formed"
@@ -651,13 +922,12 @@ impl SwitchController {
             return false;
         };
         match inner.support(backend_name) {
-            Some(true) => self.box_open(inner, b),
-            Some(false) => {
+            Support::Supported => self.box_open(inner, b),
+            Support::Unsupported => {
                 self.serves_tp1(inner, backend_name)
-                    && (!self.switch_on_with_inner(inner)
-                        || inner.poll_status.get(backend_name).copied() == Some(404))
+                    && (!self.switch_on_with_inner(inner) || inner.answers_404(backend_name))
             }
-            None => false,
+            Support::Unknown => false,
         }
     }
 
@@ -673,7 +943,7 @@ impl SwitchController {
         if self.grouped() {
             self.formed_group_of(inner, backend_name).is_none()
         } else {
-            inner.mode == "tp1"
+            matches!(inner.layout, Layout::Tp1 { .. })
         }
     }
 
@@ -692,7 +962,7 @@ impl SwitchController {
         inner
             .reserved
             .get(backend_name)
-            .is_some_and(|r| r.draining_since.is_none() || r.for_form)
+            .is_some_and(|r| !matches!(r, Reservation::ReleaseDrain { .. }))
     }
 
     /// Formed TP width served by `backend_name` (`2` for a formed TP2 leader, `4` for TP4, `1` otherwise).
@@ -703,7 +973,7 @@ impl SwitchController {
                 Some((g, _)) if g.leader() == backend_name => g.size().max(1),
                 _ => 1,
             }
-        } else if inner.mode == "tp4" && backend_name == self.leader_name {
+        } else if matches!(inner.layout, Layout::Tp4 { .. }) && backend_name == self.leader_name {
             self.backends.len().max(1) as u32
         } else {
             1
@@ -716,8 +986,7 @@ impl SwitchController {
             let inner = self.lock();
             let mode_open = self.mode_open_locked(&inner, backend_name);
             let polled = inner.polled(backend_name)
-                || (inner.support(backend_name) == Some(false)
-                    && inner.poll_status.get(backend_name).copied() == Some(404));
+                || (inner.support(backend_name) == Support::Unsupported && inner.answers_404(backend_name));
             (mode_open, polled)
         };
         polled && mode_open && (!check_cooldown || !self.host.is_backend_down(backend_name))
@@ -731,10 +1000,10 @@ impl SwitchController {
                 .formed_group_of(&inner, backend_name)
                 .is_some_and(|(g, _)| g.leader() != backend_name);
         }
-        if inner.mode != "tp4" || backend_name == self.leader_name {
+        if !matches!(inner.layout, Layout::Tp4 { .. }) || backend_name == self.leader_name {
             return false;
         }
-        match inner.reports.get(backend_name) {
+        match inner.report(backend_name) {
             None => true,
             Some(rep) => rep.mode == "tp4",
         }
@@ -747,8 +1016,10 @@ impl SwitchController {
             return false;
         }
         let inner = self.lock();
-        inner.reports.iter().any(|(name, rep)| {
-            TRANSIENT_STATES.contains(&rep.state.as_str())
+        inner.polls.iter().any(|(name, poll)| {
+            poll.report
+                .as_ref()
+                .is_some_and(|rep| TRANSIENT_STATES.contains(&rep.state.as_str()))
                 && inner.misses_of(name) < self.tuning.miss_limit
         })
     }
@@ -768,50 +1039,50 @@ impl SwitchController {
             return true;
         }
         let inner = self.lock();
-        inner.mode != "tp1" || !inner.reserved.is_empty() || !inner.recovery_needed.is_empty()
+        self.mode_label(&inner) != "tp1" || !inner.reserved.is_empty() || !inner.recovery.is_empty()
     }
 
     /// Check whether any condition currently blocks TP1 -> TP4 step-up.
-    pub fn up_blocker(
+    fn up_blocker(
         &self,
         inner: &SwitchInner,
         total_inflight: u64,
         switch_on: bool,
         any_borrowed_or_drained: bool,
-    ) -> Option<&'static str> {
+    ) -> Option<Blocker> {
         if inner.prompt_waiters > 0 || self.admission.active_prompt_reason().is_some() {
-            return Some("prompt");
+            return Some(Blocker::Prompt);
         }
-        if inner.switch_n.is_none() || !switch_on {
-            return Some("off");
+        if inner.counter.value().is_none() || !switch_on {
+            return Some(Blocker::Off);
         }
-        if inner.manual_width == Some(1) {
-            return Some("manual");
+        if inner.pinned_to_tp1() {
+            return Some(Blocker::Manual);
         }
         let now = (self.clock)();
         if now < inner.backoff_until {
-            return Some("backoff");
+            return Some(Blocker::Backoff);
         }
-        if inner.manual_width.is_none() && now < inner.calm_until {
-            return Some("calm");
+        if inner.control.pinned().is_none() && now < inner.calm_until {
+            return Some(Blocker::Calm);
         }
         if any_borrowed_or_drained {
-            return Some("box");
+            return Some(Blocker::Box);
         }
         let borrows = read_all_borrows(&self.layout_dir);
         for b in &self.backends {
-            if inner.support(&b.name) != Some(true)
+            if inner.support(&b.name) != Support::Supported
                 || !inner.polled(&b.name)
                 || !self.box_open_inner(inner, b)
             {
-                return Some("state");
+                return Some(Blocker::State);
             }
             if self.box_blocked(b, &borrows) {
-                return Some("box");
+                return Some(Blocker::Box);
             }
         }
         if total_inflight > 0 {
-            return Some("busy");
+            return Some(Blocker::Busy);
         }
         None
     }
@@ -823,6 +1094,7 @@ impl SwitchController {
         let inner = self.lock();
         let switch_on = self.switch_on_with_inner(&inner);
         self.up_blocker(&inner, total_inflight, switch_on, any_borrowed_or_drained)
+            .map(Blocker::as_str)
     }
 
     /// Check TP4 -> TP1 step-down triggers.
@@ -867,7 +1139,7 @@ impl SwitchController {
     pub fn stay_tp1(&self) {
         let target = (self.clock)() + self.config.calm_s;
         let mut inner = self.lock();
-        if inner.manual_width.is_none() && target > inner.calm_until {
+        if inner.control.pinned().is_none() && target > inner.calm_until {
             inner.calm_until = target;
         }
     }
@@ -882,8 +1154,7 @@ impl SwitchController {
         }
         let removed = {
             let mut inner = self.lock();
-            inner.abort_since.remove(backend_name);
-            inner.recovery_needed.remove(backend_name)
+            inner.recovery.remove(backend_name).is_some()
         };
         if removed {
             self.release_waiters();
@@ -918,47 +1189,59 @@ impl SwitchController {
 
         {
             let mut inner = self.lock();
-            let prev_hw_n = inner.reports.get(&b.name).map(|r| (r.n, r.high_water));
-            let prev_poll_status = inner.poll_status.get(&b.name).copied();
-            let prev_poll_ok = inner.polled(&b.name);
+            let held = self.admission.hold_active() || inner.reserved.contains_key(&b.name);
+            let mut recovery_change = None;
+            let mut seen_n = 0;
+            let poll = inner.polls.entry(b.name.clone()).or_default();
+            let prev_hw_n = poll.report.as_ref().map(|r| (r.n, r.high_water));
+            let prev_poll_ok = poll.poll_ok;
 
-            auth_error = matches!(status, 401 | 403) && prev_poll_status != Some(status);
-            inner.poll_status.insert(b.name.clone(), status);
-            inner.last_poll_ok.insert(b.name.clone(), parsed.is_some());
-            let seq = inner.poll_seq.entry(b.name.clone()).or_insert(0);
-            *seq = seq.saturating_add(1);
+            auth_error = matches!(status, 401 | 403) && poll.status != Some(status);
+            poll.status = Some(status);
+            poll.poll_ok = parsed.is_some();
+            poll.seq = poll.seq.saturating_add(1);
 
             if let Some(norm) = parsed {
                 invalidate_credit =
                     prev_hw_n.is_some_and(|(pn, phw)| norm.n < pn || norm.high_water < phw);
-                inner.supported.insert(b.name.clone(), Some(true));
-                inner.misses.insert(b.name.clone(), 0);
-                inner.max_seen = inner.max_seen.max(norm.n).max(norm.high_water);
+                poll.support = Support::Supported;
+                poll.misses = 0;
+                seen_n = norm.n.max(norm.high_water);
 
-                if TRANSIENT_STATES.contains(&norm.state.as_str())
-                    && !self.admission.hold_active()
-                    && !inner.reserved.contains_key(&b.name)
-                {
-                    inner.recovery_needed.insert(b.name.clone());
+                if TRANSIENT_STATES.contains(&norm.state.as_str()) && !held {
+                    recovery_change = Some(true);
                 } else if norm.mode == "tp1"
                     && OK_STATES.contains(&norm.state.as_str())
                     && !norm.quarantined
                 {
-                    inner.abort_since.remove(&b.name);
+                    recovery_change = Some(false);
                 }
 
-                let offset = norm
+                poll.offset_ms = norm
                     .clock_ms
                     .map(|c| round_dp(c as f64 - ((sent + recv) / 2.0) * 1000.0, 1));
-                inner.offsets_ms.insert(b.name.clone(), offset);
-                inner.reports.insert(b.name.clone(), norm);
+                poll.report = Some(norm);
             } else {
                 invalidate_credit = prev_poll_ok;
-                if status != 200 && inner.support(&b.name) != Some(true) {
-                    inner.supported.insert(b.name.clone(), Some(false));
+                if status != 200 && poll.support != Support::Supported {
+                    poll.support = Support::Unsupported;
                 }
-                let miss = inner.misses.entry(b.name.clone()).or_insert(0);
-                *miss = miss.saturating_add(1);
+                poll.misses = poll.misses.saturating_add(1);
+            }
+
+            inner.max_seen = inner.max_seen.max(seen_n);
+            match recovery_change {
+                // A box found mid-transition needs recovery.
+                Some(true) => {
+                    inner.recovery.entry(b.name.clone()).or_insert(RecoveryState::Needed);
+                }
+                // A verified TP1 report stops the abort clock; recovery still has to finish.
+                Some(false) => {
+                    if let Some(state) = inner.recovery.get_mut(&b.name) {
+                        *state = RecoveryState::Needed;
+                    }
+                }
+                None => {}
             }
         }
 
@@ -992,8 +1275,11 @@ impl SwitchController {
             let now = (self.clock)();
             let new_target = {
                 let mut inner = self.lock();
-                let inserted = inner.recovery_needed.insert(b.name.clone());
-                inner.abort_since.entry(b.name.clone()).or_insert(now);
+                let previous = inner.recovery.get(&b.name).copied();
+                if !matches!(previous, Some(RecoveryState::Aborting { .. })) {
+                    inner.recovery.insert(b.name.clone(), RecoveryState::Aborting { since: now });
+                }
+                let inserted = previous.is_none();
                 inner.aborts = inner.aborts.saturating_add(1);
                 inserted
             };
@@ -1051,7 +1337,7 @@ impl SwitchController {
             let inner = self.lock();
             targets
                 .iter()
-                .map(|b| (b.name.clone(), inner.poll_seq.get(&b.name).copied().unwrap_or(0)))
+                .map(|b| (b.name.clone(), inner.polls.get(&b.name).map_or(0, |p| p.seq)))
                 .collect()
         };
         let left = limit.saturating_duration_since(Instant::now());
@@ -1063,8 +1349,9 @@ impl SwitchController {
         }
         let mut inner = self.lock();
         for (name, seq) in before_seq {
-            if inner.poll_seq.get(&name).copied().unwrap_or(0) == seq {
-                inner.last_poll_ok.insert(name, false);
+            let poll = inner.polls.entry(name).or_default();
+            if poll.seq == seq {
+                poll.poll_ok = false;
             }
         }
         false
@@ -1103,19 +1390,18 @@ impl SwitchController {
             .collect()
     }
 
-    fn set_layout(&self, mode: &str, n: Option<u64>, preserve_leader: bool) {
+    /// Commit the 2-state layout back to TP1.
+    fn drop_to_tp1(&self, preserve_leader: bool) {
         let to_invalidate = if preserve_leader { self.followers() } else { self.names() };
         self.host.invalidate_prompt_credits(&to_invalidate);
         let left_tp4 = {
             let mut inner = self.lock();
-            let was_tp4 = inner.mode == "tp4";
-            inner.mode = mode.to_string();
-            if let Some(new_n) = n {
-                inner.n = new_n;
-            }
-            inner.since = unix_now_s();
+            let was_tp4 = matches!(inner.layout, Layout::Tp4 { .. });
+            inner.layout = Layout::Tp1 {
+                last_n: inner.layout.n(),
+            };
             inner.generation = inner.generation.saturating_add(1);
-            was_tp4 && mode != "tp4"
+            was_tp4
         };
         if left_tp4 {
             self.admission.release_prompt_waiters();
@@ -1123,12 +1409,8 @@ impl SwitchController {
         self.release_waiters();
     }
 
-    fn set_phase(&self, state: &str) {
-        self.lock().phase_state = state.to_string();
-    }
-
     pub fn is_adopted(&self) -> bool {
-        self.lock().adopted
+        matches!(self.lock().adoption, StartupAdoption::Adopted)
     }
 
     /// Perform one bounded startup poll + layout adoption before accepting HTTP traffic so
@@ -1146,30 +1428,34 @@ impl SwitchController {
     fn adopt(&self) {
         let adopted_tp4 = {
             let mut inner = self.lock();
-            if inner.adopted {
+            if matches!(inner.adoption, StartupAdoption::Adopted) {
                 return;
             }
-            let has_tp4 = inner.reports.values().any(|r| r.mode == "tp4");
+            let has_tp4 = self
+                .backends
+                .iter()
+                .any(|b| inner.report(&b.name).is_some_and(|r| r.mode == "tp4"));
             let ready = self.backends.iter().all(|b| {
-                inner.reports.contains_key(&b.name)
+                inner.report(&b.name).is_some()
                     || inner.misses_of(&b.name) >= self.tuning.miss_limit
-                    || (!has_tp4 && inner.support(&b.name) == Some(false))
+                    || (!has_tp4 && inner.support(&b.name) == Support::Unsupported)
             });
             if !ready {
                 return;
             }
-            inner.adopted = true;
+            inner.adoption = StartupAdoption::Adopted;
             // A formed TP4 is one where every box agrees with the first one's attempt.
             let tp4_n = self
                 .backends
                 .first()
-                .and_then(|b| inner.reports.get(&b.name))
+                .and_then(|b| inner.report(&b.name))
                 .map(|r| r.n)
                 .filter(|&n| self.tp4_fault_inner(&inner, n).is_none());
             if let Some(n) = tp4_n {
-                inner.mode = "tp4".to_string();
-                inner.n = n;
-                inner.since = unix_now_s();
+                inner.layout = Layout::Tp4 {
+                    n,
+                    drain: DrainState::Ready,
+                };
                 inner.generation = inner.generation.saturating_add(1);
             }
             tp4_n
@@ -1185,7 +1471,7 @@ impl SwitchController {
         self.backends.iter().find_map(|b| {
             let box_name = self.box_of(b);
             let live = inner.misses_of(&b.name) < self.tuning.miss_limit;
-            let Some(rep) = inner.reports.get(&b.name).filter(|_| live) else {
+            let Some(rep) = inner.report(&b.name).filter(|_| live) else {
                 return Some(format!("mixed: {box_name} missing"));
             };
             if rep.quarantined {
@@ -1202,16 +1488,15 @@ impl SwitchController {
 
     fn tp4_fault(&self) -> Option<String> {
         let inner = self.lock();
-        self.tp4_fault_inner(&inner, inner.n)
+        self.tp4_fault_inner(&inner, inner.layout.n())
     }
 
     /// Record whether `switch.pinned` reached disk; waiters re-check when that flips.
-    fn set_unwritten_pin(&self, unwritten: Option<Value>) {
+    fn set_pin(&self, pin: PinState) {
         let changed = {
             let mut inner = self.lock();
-            let changed = inner.unwritten_pin.is_some() != unwritten.is_some();
-            inner.pin_persisted = unwritten.is_none();
-            inner.unwritten_pin = unwritten;
+            let changed = (inner.pin == PinState::Unwritten) != (pin == PinState::Unwritten);
+            inner.pin = pin;
             changed
         };
         if changed {
@@ -1245,9 +1530,9 @@ impl SwitchController {
             return;
         };
         match self.write_private("switch.pinned", &pin.to_string()) {
-            Ok(()) => self.set_unwritten_pin(None),
+            Ok(()) => self.set_pin(PinState::Persisted),
             Err(e) => {
-                self.set_unwritten_pin(Some(pin.clone()));
+                self.set_pin(PinState::Unwritten);
                 self.emit("switch_pin_write_failed", json!({"level": "error", "error": e}));
             }
         }
@@ -1276,7 +1561,7 @@ impl SwitchController {
             boxes
                 .iter()
                 .map(|b| {
-                    let reported = inner.reports.get(&b.name).map(|r| r.n).filter(|&r| own && r > 0);
+                    let reported = inner.report(&b.name).map(|r| r.n).filter(|&r| own && r > 0);
                     (b.clone(), reported.unwrap_or(n))
                 })
                 .collect()
@@ -1296,49 +1581,50 @@ impl SwitchController {
         written
     }
 
-    /// Restart markers written by this controller since it started.
-    pub(crate) fn restarts_ordered(&self) -> u64 {
-        self.lock().restarts_ordered
-    }
-
     /// Commit the fall back to TP1: every box needs recovery. Returns the attempt that fell.
     fn fall_to_tp1(&self) -> u64 {
         let n = {
             let mut inner = self.lock();
-            inner.drain_since = None;
-            inner.recovery_needed.extend(self.names());
+            for name in self.names() {
+                inner.recovery.entry(name).or_insert(RecoveryState::Needed);
+            }
             inner.mixed_falls = inner.mixed_falls.saturating_add(1);
-            inner.n
+            inner.layout.n()
         };
-        self.set_layout("tp1", None, false);
+        self.drop_to_tp1(false);
         n
     }
 
     async fn fall_mixed(&self, reason: &str) {
         let n = self.fall_to_tp1();
+        let _reopen = TransitionGuard::new(self, None);
         self.record_failure(reason);
         self.emit("switch_failed", json!({"level": "warn", "N": n, "reason": reason}));
         self.abort_boxes(&self.backends, n, true).await;
-        self.admission.release_all();
     }
 
     /// Notify controller that the TP4 leader stalled (called by `ProgressWatchdog`).
-    pub async fn leader_stalled_async(&self, reason: &str) {
+    /// Returns true when this call ordered the leader's restart.
+    pub async fn leader_stalled_async(&self, reason: &str) -> bool {
         if self.grouped() {
-            if let Some(StallScope::Group { name, n }) = self.stall_scope(&self.leader_name) {
-                let _ = self.group_stalled(&self.leader_name, &name, n, reason, || {}).await;
-            }
-            return;
+            let Some(StallScope::Group { name, n }) = self.stall_scope(&self.leader_name) else {
+                return false;
+            };
+            let handled = self.group_stalled(&self.leader_name, &name, n, reason, || {}).await;
+            return handled == StallHandled::Handled { restarted: true };
         }
         let _guard = self.tick_lock.lock().await;
         let (mode, n) = self.layout_mode_n();
         if mode != "tp4" {
-            return;
+            return false;
         }
-        if let Some(leader) = self.backends.iter().find(|b| b.name == self.leader_name) {
-            self.order_restart(leader, &format!("leader_stall: {reason}"), n);
-        }
+        let restarted = self
+            .backends
+            .iter()
+            .find(|b| b.name == self.leader_name)
+            .is_some_and(|leader| self.order_restart(leader, &format!("leader_stall: {reason}"), n));
         self.fall_mixed(&format!("mixed: leader stall: {reason}")).await;
+        restarted
     }
 
     /// Synchronous entry point compatible with `ClusterApi::leader_stalled`.
@@ -1370,7 +1656,7 @@ impl SwitchController {
                 .iter()
                 .filter_map(|b| {
                     let floor = self.fence_floor(&inner, &b.name)?;
-                    let rep = inner.reports.get(&b.name)?;
+                    let rep = inner.report(&b.name)?;
                     (rep.high_water < floor && rep.state != "formed" && rep.state != "releasing")
                         .then(|| (b.clone(), floor.max(rep.n)))
                 })
@@ -1396,10 +1682,10 @@ impl SwitchController {
                 if grouped && self.in_transition_or_group(&inner, &b.name) {
                     continue;
                 }
-                let rep = inner.reports.get(&b.name).cloned();
+                let rep = inner.report(&b.name).cloned();
                 let missing = inner.misses_of(&b.name) >= self.tuning.miss_limit;
-                let needs_rec = inner.recovery_needed.contains(&b.name);
-                if !needs_rec && (rep.is_none() || missing) {
+                let recovery = inner.recovery.get(&b.name).copied();
+                if recovery.is_none() && (rep.is_none() || missing) {
                     continue;
                 }
                 let plain_ok = |r: &ModeReport| r.mode == "tp1" && OK_STATES.contains(&r.state.as_str());
@@ -1407,8 +1693,12 @@ impl SwitchController {
                     to_finish.push(b.name.clone());
                     continue;
                 }
-                let since = *inner.abort_since.entry(b.name.clone()).or_insert(now);
-                if needs_rec {
+                let since = match recovery {
+                    Some(RecoveryState::Aborting { since }) => since,
+                    Some(RecoveryState::Needed) | None => now,
+                };
+                if recovery.is_some() {
+                    inner.recovery.insert(b.name.clone(), RecoveryState::Aborting { since });
                     if rep.as_ref().is_some_and(|r| r.quarantined) {
                         to_restart.push((b.clone(), "quarantined"));
                     } else if now - since >= self.tuning.abort_silent_s {
@@ -1418,7 +1708,7 @@ impl SwitchController {
                 if let Some(r) = rep.as_ref().filter(|r| r.n > 0 && !missing) {
                     // A member already back in TP1 has nothing left to abort: only a restart clears it.
                     if grouped && plain_ok(r) {
-                        inner.recovery_needed.insert(b.name.clone());
+                        inner.recovery.insert(b.name.clone(), RecoveryState::Aborting { since });
                     } else {
                         to_resend.push((b.clone(), r.n));
                     }
@@ -1457,7 +1747,7 @@ impl SwitchController {
             Ok(v) if v > 0 => v,
             _ => return refuse("memory"),
         };
-        if targets.iter().any(|b| inner.support(&b.name) != Some(true)) {
+        if targets.iter().any(|b| inner.support(&b.name) != Support::Supported) {
             return refuse("unsupported");
         }
         if verified_tp1
@@ -1467,8 +1757,7 @@ impl SwitchController {
         }
         if targets.iter().any(|b| {
             inner
-                .reports
-                .get(&b.name)
+                .report(&b.name)
                 .and_then(|r| r.room_mib)
                 .is_none_or(|room| room < floor_mib)
         }) {
@@ -1477,7 +1766,7 @@ impl SwitchController {
         let mut offsets_map = serde_json::Map::new();
         let mut vals = Vec::with_capacity(targets.len());
         for b in &targets {
-            let off = inner.offsets_ms.get(&b.name).copied().flatten();
+            let off = inner.offset_ms(&b.name);
             offsets_map.insert(self.box_of(b), json!(off));
             let Some(v) = off else {
                 return Err(("skew".to_string(), json!({"offsets_ms": offsets_map})));
@@ -1512,15 +1801,16 @@ impl SwitchController {
     fn commit_tp4_if_allowed(&self, n: u64, start_gen: u64) -> Result<(), &'static str> {
         {
             let mut inner = self.lock();
-            if inner.manual_width == Some(1) {
+            if inner.pinned_to_tp1() {
                 return Err("superseded:manual");
             }
-            if inner.generation > start_gen.saturating_add(1) || inner.mode != "tp1" {
+            if inner.generation > start_gen.saturating_add(1) || !matches!(inner.layout, Layout::Tp1 { .. }) {
                 return Err("generation_changed");
             }
-            inner.mode = "tp4".to_string();
-            inner.n = n;
-            inner.since = unix_now_s();
+            inner.layout = Layout::Tp4 {
+                n,
+                drain: DrainState::Ready,
+            };
             inner.generation = inner.generation.saturating_add(1);
             inner.switches_up = inner.switches_up.saturating_add(1);
         }
@@ -1563,7 +1853,7 @@ impl SwitchController {
         };
         let pre = self.host.preimport(&leader, self.tuning.preimport_s).await;
 
-        if self.lock().manual_width == Some(1) {
+        if self.lock().pinned_to_tp1() {
             return "superseded:manual".to_string();
         }
 
@@ -1571,7 +1861,7 @@ impl SwitchController {
             return "busy".to_string();
         }
 
-        self.set_phase("up");
+        let transition = TransitionGuard::new(self, Some(Phase::Up));
         let t0 = unix_now_s();
         let (n, start_gen) = {
             let inner = self.lock();
@@ -1579,8 +1869,9 @@ impl SwitchController {
         };
 
         if !self.write_switch_n(n) {
-            self.admission.release_all();
-            self.set_phase("idle");
+            drop(transition);
+            self.finish_record(n, "tp1", "tp4", "policy", "switch_n", t0, None, json!({}), Some(pre), None);
+            self.record_failure("switch_n");
             return "failed:switch_n".to_string();
         }
         self.lock().last_attempt = n;
@@ -1590,7 +1881,7 @@ impl SwitchController {
 
         let mut t1 = None;
         let mut per_box = serde_json::Map::new();
-        let cancelled_before_form = self.lock().manual_width == Some(1);
+        let cancelled_before_form = self.lock().pinned_to_tp1();
         let formed = if cancelled_before_form {
             Err("superseded:manual".to_string())
         } else {
@@ -1607,8 +1898,7 @@ impl SwitchController {
             self.poll_all().await;
         }
 
-        self.admission.release_all();
-        self.set_phase("idle");
+        drop(transition);
         self.finish_record(n, "tp1", "tp4", "policy", &why, t0, t1, per_box.into(), Some(pre), None);
 
         if why == "ok" || why == "stale" || why == "superseded:manual" {
@@ -1788,12 +2078,10 @@ impl SwitchController {
             return held.to_string();
         }
 
-        self.set_phase("down");
+        let transition = TransitionGuard::new(self, Some(Phase::Down));
         let t0 = unix_now_s();
         let n = self.layout_mode_n().1;
         let Some(leader) = self.leader_or_first() else {
-            self.admission.release_all();
-            self.set_phase("idle");
             return "skipped:empty".to_string();
         };
         let record = |why: &str| {
@@ -1803,10 +2091,9 @@ impl SwitchController {
         let down = Duration::from_secs_f64(self.tuning.down_s.max(0.1));
         let (status, _) = self.command(&leader, "tp1", Some(json!({"n": n})), down).await;
         if status != 200 {
-            self.set_layout("tp1", None, false);
+            self.drop_to_tp1(false);
             self.abort_boxes(&self.backends, n, true).await;
-            self.admission.release_all();
-            self.set_phase("idle");
+            drop(transition);
             record(&format!("tp1_refused:{status}"));
             self.record_failure("tp1 refused");
             return format!("failed:tp1:{status}");
@@ -1823,9 +2110,8 @@ impl SwitchController {
             }
         }
         let preserve_leader = !missing.iter().any(|m| m == &leader.name);
-        self.set_layout("tp1", None, preserve_leader);
-        self.admission.release_all();
-        self.set_phase("idle");
+        self.drop_to_tp1(preserve_leader);
+        drop(transition);
 
         if missing.is_empty() {
             {
@@ -1844,24 +2130,21 @@ impl SwitchController {
     /// `"ok"` once the cluster is idle and held; otherwise why the step-down waits.
     fn hold_for_down(&self, reason: &str) -> &'static str {
         let now = (self.clock)();
-        let (drain_since, retry_at) = {
-            let inner = self.lock();
-            (inner.drain_since, inner.drain_retry_at)
-        };
-        let Some(since) = drain_since else {
+        let drain = self.lock().drain();
+        let DrainState::Draining { since } = drain else {
             if self.admission.begin_hold_if_idle(self.host.total_inflight()) {
                 return "ok";
             }
-            if now < retry_at {
+            if matches!(drain, DrainState::Cooldown { until } if now < until) {
                 return "busy";
             }
             self.admission.begin_down_drain();
-            self.lock().drain_since = Some(now);
+            self.lock().set_drain(DrainState::Draining { since: now });
             self.emit("down_drain", json!({"phase": "start", "reason": reason}));
             return "draining";
         };
         if self.host.total_inflight() == 0 {
-            self.lock().drain_since = None;
+            self.lock().set_drain(DrainState::Ready);
             self.log_down_drain_end("idle", Some(reason), now - since);
             return "ok";
         }
@@ -1883,16 +2166,16 @@ impl SwitchController {
         let now = (self.clock)();
         let since = {
             let mut inner = self.lock();
-            let prev = inner.drain_since.take();
-            if prev.is_some() {
-                inner.drain_retry_at = now + retry_after;
-            }
-            prev
+            let DrainState::Draining { since } = inner.drain() else {
+                return;
+            };
+            inner.set_drain(DrainState::Cooldown {
+                until: now + retry_after,
+            });
+            since
         };
-        if let Some(s) = since {
-            self.log_down_drain_end(outcome, reason, now - s);
-            self.admission.release_all();
-        }
+        self.log_down_drain_end(outcome, reason, now - since);
+        self.admission.release_all();
     }
 
     /// Names that have not reported a verified TP1 release of attempt `n` within `down_s`.
@@ -1914,7 +2197,7 @@ impl SwitchController {
                 targets
                     .iter()
                     .filter(|b| {
-                        !inner.reports.get(&b.name).is_some_and(|r| {
+                        !inner.report(&b.name).is_some_and(|r| {
                             let plain_tp1 = group.is_none() || (r.group.is_none() && r.role == "none");
                             inner.polled(&b.name)
                                 && plain_tp1
@@ -2002,14 +2285,13 @@ impl SwitchController {
 
     fn sync_pin_state(&self) {
         if pin_on_disk(&self.layout_dir) {
-            self.set_unwritten_pin(None);
+            self.set_pin(PinState::Persisted);
         } else {
             let mut inner = self.lock();
-            if inner.pin_persisted {
-                inner.pin_persisted = false;
+            if inner.pin == PinState::Persisted {
+                inner.pin = PinState::Unpinned;
                 inner.failures.clear();
                 inner.backoff_until = 0.0;
-                inner.group_backoff.clear();
             }
         }
     }
@@ -2024,19 +2306,21 @@ impl SwitchController {
 
         if mode == "tp4" {
             let peak = self.host.take_generation_peak();
-            let (concurrent, manual_width) = {
+            let (concurrent, pinned_tp1) = {
                 let mut inner = self.lock();
-                inner.applied_manual_epoch = inner.manual_epoch;
-                if inner.manual_width.is_none() {
-                    inner.concurrent = inner.concurrent || peak >= 2;
-                } else {
-                    inner.concurrent = false;
-                }
-                (inner.concurrent, inner.manual_width)
+                inner.epoch.applied = inner.epoch.current;
+                let concurrent = match &mut inner.control {
+                    ControlMode::Auto { concurrent, .. } => {
+                        *concurrent |= peak >= 2;
+                        *concurrent
+                    }
+                    ControlMode::Manual { .. } => false,
+                };
+                (concurrent, inner.pinned_to_tp1())
             };
             let reason = self
                 .down_reason(prompt_reason.as_deref(), switch_on, any_bd, concurrent)
-                .or_else(|| (manual_width == Some(1)).then(|| "manual".to_string()));
+                .or_else(|| pinned_tp1.then(|| "manual".to_string()));
             let Some(reason) = reason else {
                 self.release_drain("cleared", None, 0.0);
                 return;
@@ -2050,31 +2334,28 @@ impl SwitchController {
             return;
         }
 
-        self.release_drain("left_tp4", None, 0.0);
-
         let total_inflight = self.host.total_inflight();
         let now = (self.clock)();
         let ready = {
             let mut inner = self.lock();
-            inner.concurrent = false;
-            let epoch_changed = inner.applied_manual_epoch != inner.manual_epoch;
-            inner.applied_manual_epoch = inner.manual_epoch;
-            if self
+            let epoch_changed = inner.epoch.applied != inner.epoch.current;
+            inner.epoch.applied = inner.epoch.current;
+            let blocked = self
                 .up_blocker(&inner, total_inflight, switch_on, any_bd)
-                .is_some()
-            {
-                inner.idle_since = None;
-                false
-            } else if inner.manual_width == Some(4) || epoch_changed {
-                inner.idle_since = None;
-                true
-            } else {
-                let since = *inner.idle_since.get_or_insert(now);
-                if now - since < self.config.up_stable_s {
-                    false
-                } else {
-                    inner.idle_since = None;
-                    true
+                .is_some();
+            match &mut inner.control {
+                ControlMode::Manual { .. } => !blocked,
+                ControlMode::Auto { concurrent, idle_since, .. } => {
+                    *concurrent = false;
+                    if blocked || epoch_changed {
+                        *idle_since = None;
+                        !blocked
+                    } else if now - *idle_since.get_or_insert(now) < self.config.up_stable_s {
+                        false
+                    } else {
+                        *idle_since = None;
+                        true
+                    }
                 }
             }
         };
@@ -2127,7 +2408,7 @@ impl SwitchController {
             if prompt_reason.is_some() {
                 {
                     let mut inner = self.lock();
-                    if inner.mode == "tp4" {
+                    if self.mode_label(&inner) == "tp4" {
                         inner.prompt_waiters = inner.prompt_waiters.saturating_add(1);
                         _guard = Some(PromptWaiterGuard(self));
                     }
@@ -2196,6 +2477,15 @@ impl SwitchController {
         stats
     }
 
+    /// The transition in progress, read from what holds it.
+    fn state_label(inner: &SwitchInner) -> &'static str {
+        match inner.phase {
+            Some(Phase::Up) => "up",
+            Some(Phase::Down) => "down",
+            None => groups::reservation_state(inner),
+        }
+    }
+
     fn base_stats(&self) -> Value {
         let total_inflight = self.host.total_inflight();
         let any_bd = self.any_borrowed_or_drained();
@@ -2207,17 +2497,17 @@ impl SwitchController {
         let mut boxes = serde_json::Map::new();
         for b in &self.backends {
             let box_name = self.box_of(b);
-            let rep = inner.reports.get(&b.name);
+            let rep = inner.report(&b.name);
             let entry = json!({
                 "mode": rep.map(|r| r.mode.as_str()),
                 "N": rep.map(|r| r.n),
                 "hw": rep.map(|r| r.high_water),
                 "role": rep.map(|r| r.role.as_str()),
                 "state": rep.map(|r| r.state.as_str()),
-                "supported": inner.support(&b.name),
+                "supported": inner.support(&b.name).flag(),
                 "poll_ok": inner.polled(&b.name),
                 "misses": inner.misses_of(&b.name),
-                "offset_ms": inner.offsets_ms.get(&b.name).copied().flatten(),
+                "offset_ms": inner.offset_ms(&b.name),
                 "room_mib": rep.and_then(|r| r.room_mib),
                 "quarantined": rep.map(|r| r.quarantined),
                 "admitting": rep.map(|r| r.admitting),
@@ -2229,14 +2519,15 @@ impl SwitchController {
         let pending = |until: f64| (now < until).then_some(until);
         let backoff = pending(inner.backoff_until);
         let calm = pending(inner.calm_until);
+        let (mode, n) = self.mode_n(&inner);
         json!({
-            "mode": inner.mode,
-            "manual_mode": Self::manual_mode_label(inner.manual_width),
+            "mode": mode,
+            "manual_mode": Self::manual_mode_label(inner.control.pinned()),
             "available_modes": self.supported_modes(),
-            "N": inner.n,
-            "state": inner.phase_state,
+            "N": n,
+            "state": Self::state_label(&inner),
             "leader": self.leader_name,
-            "up_blocker": blocker,
+            "up_blocker": blocker.map(Blocker::as_str),
             "boxes": boxes,
             "switches_up": inner.switches_up,
             "switches_down": inner.switches_down,
@@ -3297,6 +3588,59 @@ mod tests {
         assert!(err.len() < 100, "error must not reflect unbounded mode input: {err}");
     }
 
+    /// Answers like `MockInternal`, except that no `drain` ever returns.
+    struct HangingDrain(MockInternal);
+
+    #[async_trait]
+    impl InternalApi for HangingDrain {
+        fn current_key(&self) -> Option<String> {
+            self.0.current_key()
+        }
+
+        async fn call(
+            &self,
+            backend: &BackendSpec,
+            method: &str,
+            path: &str,
+            payload: Option<&Value>,
+            timeout: Duration,
+        ) -> (u16, Option<Value>, Option<String>) {
+            if path.ends_with("/drain") {
+                std::future::pending::<()>().await;
+            }
+            self.0.call(backend, method, path, payload, timeout).await
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_step_up_reopens_admission() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("switch.on"), "1\n").unwrap();
+        std::fs::write(dir.path().join("switch.n"), "0\n").unwrap();
+        let internal = MockInternal::new(dir.path(), &["S1", "S2", "S3", "S4"]);
+        let admission = Arc::new(AdmissionQueue::default());
+        let ctl = SwitchController::new(
+            make_backends(),
+            dir.path(),
+            make_cfg(),
+            BTreeMap::new(),
+            Arc::new(HangingDrain(internal)),
+            admission.clone(),
+            Arc::new(TestHost::new()),
+        );
+        ctl.load_switch_n();
+        ctl.poll_all().await;
+
+        let mut up = Box::pin(ctl.run_up(false));
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut up).await.is_err());
+        assert!(admission.hold_active());
+        assert_eq!(ctl.stats()["state"], json!("up"));
+
+        drop(up);
+        assert!(!admission.hold_active(), "a dropped transition must not wedge admission");
+        assert_eq!(ctl.stats()["state"], json!("idle"));
+    }
+
     #[test]
     fn control_file_writers_fail_closed_when_layout_dir_missing() {
         let dir = TempDir::new().unwrap();
@@ -3320,7 +3664,7 @@ mod tests {
             ctl.record_failure("test_pin");
         }
         assert!(
-            ctl.lock().unwritten_pin.is_some(),
+            ctl.lock().pin == PinState::Unwritten,
             "record_failure must retain unwritten_pin when layout_dir is missing"
         );
         ctl.pin_group("P12", "test_group_pin");
@@ -3341,7 +3685,8 @@ mod tests {
 
 #[path = "switcher_groups.rs"]
 mod groups;
-pub use groups::StallScope;
+use groups::Reservation;
+pub use groups::{StallHandled, StallScope};
 
 #[cfg(test)]
 #[path = "switcher_group_tests.rs"]

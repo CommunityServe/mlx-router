@@ -2,6 +2,7 @@
 //! `tp2-pairs-plan.md` (F1..F17), driven against a fake 4-box cluster with a controlled clock.
 
 use super::*;
+use super::groups::{HeldMembers, HoldKey};
 use crate::types::SwitchGroupConfig;
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -835,6 +836,25 @@ async fn form_and_join_carry_group_rank_coordinator_and_devices_after_quiesce_an
 }
 
 #[tokio::test]
+async fn dropping_one_hold_leaves_the_state_of_the_other_leg() {
+    let rig = Rig::new();
+    {
+        let mut inner = rig.ctl.inner.lock().unwrap();
+        let release = Reservation::ReleaseHold { group: "P12".to_string(), n: 1 };
+        inner.reserved.insert("S1".to_string(), release);
+        let forming = Reservation::Forming { group: "P34".to_string(), n: 2 };
+        inner.reserved.insert("S3".to_string(), forming);
+    }
+    let release = HeldMembers::new(&rig.ctl, "P12", HoldKey::Attempt(1), Vec::new());
+    let forming = HeldMembers::new(&rig.ctl, "P34", HoldKey::Attempt(2), Vec::new());
+    assert_eq!(rig.stat("/state"), json!("up"));
+    drop(forming);
+    assert_eq!(rig.stat("/state"), json!("down"), "P12 is still held");
+    drop(release);
+    assert_eq!(rig.stat("/state"), json!("idle"));
+}
+
+#[tokio::test]
 async fn switch_n_persist_failure_sends_nothing_and_unreadable_counter_freezes_formations() {
     // Persist failure: switch.n cannot be replaced, so no member hears about the attempt.
     let rig = Rig::new();
@@ -847,6 +867,9 @@ async fn switch_n_persist_failure_sends_nothing_and_unreadable_counter_freezes_f
     assert!(rig.formed().is_empty());
     assert_eq!(rig.admitted(), NAMES);
     assert_eq!(rig.stat("/reserved"), json!([]));
+    assert_eq!(rig.stat("/state"), json!("idle"));
+    assert_eq!(rig.stat("/history/0/outcome"), json!("switch_n"), "the lost attempt is recorded");
+    assert_ne!(rig.stat("/failed"), json!(0), "and counted toward the group breaker");
 
     // Unreadable counter: healthy pairs are adopted and keep serving, nothing new forms.
     let rig = Rig::seeded(|dir, boxes| {
@@ -968,7 +991,7 @@ async fn f6_a_release_counts_only_a_current_report_of_plain_tp1() {
     rig.with_box("S4", |b| b.poll_status = Some(503));
     {
         let mut inner = rig.ctl.inner.lock().unwrap();
-        let cached = inner.reports.get_mut("S4").unwrap();
+        let cached = inner.polls.get_mut("S4").unwrap().report.as_mut().unwrap();
         cached.mode = "tp1".to_string();
         cached.state = "released".to_string();
         cached.group = None;
@@ -1215,7 +1238,10 @@ async fn f5_leader_death_or_wedge_never_routes_the_follower() {
         matches!(rig.ctl.stall_scope("S4"), Some(StallScope::Member { .. })),
         "a stalled follower takes no group down"
     );
-    assert!(rig.ctl.member_stalled_async("S3", observed, "progress stalled", || {}).await);
+    assert_ne!(
+        rig.ctl.member_stalled_async("S3", observed, "progress stalled", || {}).await,
+        StallHandled::Stale
+    );
     assert!(rig.restart_ordered("studio3"));
     assert_eq!(rig.formed(), only("P12", 1));
     assert_eq!(rig.sent_to(&["S3", "S4"]), ["S3:abort:2", "S4:abort:2"]);
@@ -1226,7 +1252,10 @@ async fn f5_leader_death_or_wedge_never_routes_the_follower() {
     let stale = StallScope::Group { name: "P12".to_string(), n: 7 };
     let acted = AtomicBool::new(false);
     let mark = || acted.store(true, Ordering::Relaxed);
-    assert!(!rig.ctl.member_stalled_async("S1", stale, "progress stalled", mark).await);
+    assert_eq!(
+        rig.ctl.member_stalled_async("S1", stale, "progress stalled", mark).await,
+        StallHandled::Stale
+    );
     assert!(!acted.load(Ordering::Relaxed), "a stale stall runs none of the caller's side effects");
     assert_eq!(rig.formed(), only("P12", 1));
     assert!(!rig.restart_ordered("studio1"));
@@ -1493,7 +1522,8 @@ async fn f9_a_stall_on_a_box_that_keeps_its_role_is_still_acted_on() {
 async fn still_acted_on(rig: &Rig, name: &str, seen: Option<StallScope>) -> bool {
     let acted = AtomicBool::new(false);
     let act = || acted.store(true, Ordering::Relaxed);
-    let owned = within(rig.ctl.member_stalled_async(name, seen.unwrap(), "progress stalled", act)).await;
+    let handled = within(rig.ctl.member_stalled_async(name, seen.unwrap(), "progress stalled", act)).await;
+    let owned = handled != StallHandled::Stale;
     assert_eq!(owned, acted.load(Ordering::Relaxed));
     owned
 }
@@ -1569,7 +1599,7 @@ async fn f9_a_sample_taken_across_a_layout_change_is_dropped() {
     // While the next sample is in flight, S1 becomes P12's leader at attempt 5.
     let ctl = rig.ctl.clone();
     *sampler.mid_sample.lock().unwrap() = Some(Box::new(move || {
-        ctl.inner.lock().unwrap().formed.insert("P12".to_string(), 5);
+        ctl.inner.lock().unwrap().formed_mut().unwrap().insert("P12".to_string(), 5);
     }));
     assert!(wd.check_once().await.is_empty());
     assert_eq!(effects.marked_down(), Vec::<String>::new(), "the sample describes neither layout");
@@ -1593,7 +1623,7 @@ async fn f9_a_refused_release_aborts_at_the_attempt_it_owns() {
     gate.reached().await;
 
     // A newer report for S4 lands in the cache while the release is in flight.
-    rig.ctl.inner.lock().unwrap().reports.get_mut("S4").unwrap().n = 9;
+    rig.ctl.inner.lock().unwrap().polls.get_mut("S4").unwrap().report.as_mut().unwrap().n = 9;
     gate.open();
     within(tick).await.unwrap();
 
@@ -2344,7 +2374,7 @@ async fn barred_leaders_enforces_cap_in_two_state_tp4_mode() {
     // including after cached credit is invalidated before the pick.
     {
         let mut inner = rig.ctl.inner.lock().unwrap();
-        inner.mode = "tp4".to_string();
+        inner.layout = Layout::Tp4 { n: 1, drain: DrainState::Ready };
     }
     assert_eq!(rig.ctl.barred_leaders(Some("S1"), 6000, 1500, false), Vec::<String>::new());
     assert_eq!(rig.ctl.barred_leaders(Some("S1"), 6000, 6000, false), ["S1"]);
@@ -2382,18 +2412,18 @@ async fn timed_out_poll_never_certifies_stale_formed_report() {
         boxes.insert("S2".to_string(), FakeBox::formed("P12", 2, 1, "follower"));
     }
     rig.ctl.poll_all().await;
-    assert!(rig.ctl.inner.lock().unwrap().last_poll_ok["S1"]);
+    assert!(rig.ctl.inner.lock().unwrap().polled("S1"));
 
     let gate = rig.fake.gate("S1", "mode");
     let deadline = Instant::now() + Duration::from_millis(60);
     let polled_all = rig.ctl.poll_targets_before(Some(&p12), Some(deadline)).await;
     assert!(!polled_all, "cancelled poll must report incomplete");
     assert!(
-        !rig.ctl.inner.lock().unwrap().last_poll_ok["S1"],
+        !rig.ctl.inner.lock().unwrap().polled("S1"),
         "timed-out member must not keep a stale last_poll_ok=true"
     );
     assert!(
-        rig.ctl.inner.lock().unwrap().last_poll_ok["S2"],
+        rig.ctl.inner.lock().unwrap().polled("S2"),
         "member that completed before timeout keeps its fresh poll"
     );
     gate.open();
@@ -2703,10 +2733,12 @@ async fn manual_step_up_holds_released_subgroup_atomically_and_allows_preimport_
         !rig.ctl.transfer_open("S3") && !rig.ctl.preimport_open("S3"),
         "transfer and preimport must stay closed while S3 is still actively draining"
     );
-    let saved_since = {
+    let saved_drain = {
         let mut inner = rig.ctl.inner.lock().unwrap();
         let r = inner.reserved.get_mut("S3").expect("S3 reserved");
-        r.draining_since.take()
+        let drain = r.clone();
+        r.settle();
+        drain
     };
     assert!(
         !rig.ctl.transfer_open("S3"),
@@ -2718,7 +2750,7 @@ async fn manual_step_up_holds_released_subgroup_atomically_and_allows_preimport_
     );
     {
         let mut inner = rig.ctl.inner.lock().unwrap();
-        inner.reserved.get_mut("S3").unwrap().draining_since = saved_since;
+        inner.reserved.insert("S3".to_string(), saved_drain);
     }
 
     // Gate T4 form right after S3 finishes: P12 releases with keep_held and T4 takes all 4
@@ -2757,7 +2789,7 @@ async fn form_drain_cancel_keeps_demand_step_down_and_timeout_does_not_block_for
     rig.ctl.set_manual_mode("auto").expect("switch auto");
     rig.tick().await;
     assert!(
-        rig.ctl.inner.lock().unwrap().demand_step_down.is_some(),
+        rig.ctl.inner.lock().unwrap().control.step_down().is_some(),
         "cancelling P34 for_form drain must not wipe demand_step_down"
     );
 
