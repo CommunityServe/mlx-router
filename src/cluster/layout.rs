@@ -398,26 +398,6 @@ pub fn read_switch_n(layout_dir: &Path) -> Result<u64, String> {
     }
 }
 
-/// Atomically write `layout_dir/switch.n` with mode `0o600` and fsync.
-pub fn write_switch_n(layout_dir: &Path, n: u64) -> std::io::Result<()> {
-    let text = format!("{n}\n");
-    crate::util::atomic_write_bytes_in_existing_dir(
-        &layout_dir.join("switch.n"),
-        text.as_bytes(),
-        Some(0o600),
-    )
-}
-
-/// Atomically write `layout_dir/switch.pinned` with mode `0o600`.
-pub fn write_switch_pinned(layout_dir: &Path, pin: &SwitchPin) -> std::io::Result<()> {
-    let json = serde_json::to_vec(pin).map_err(std::io::Error::other)?;
-    crate::util::atomic_write_bytes_in_existing_dir(
-        &layout_dir.join("switch.pinned"),
-        &json,
-        Some(0o600),
-    )
-}
-
 /// Remove `layout_dir/switch.on` if present.
 pub fn remove_switch_on(layout_dir: &Path) -> std::io::Result<()> {
     match fs::remove_file(layout_dir.join("switch.on")) {
@@ -689,6 +669,7 @@ async fn fetch_metrics(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::atomic_write_bytes;
     use crate::cluster::switcher::write_restart_marker;
     use std::convert::Infallible;
     #[cfg(unix)]
@@ -857,7 +838,7 @@ mod tests {
         fs::write(p.join("tp4.floor_mib"), "16384\n").unwrap();
         assert_eq!(read_tp4_floor_mib(p), Ok(Some(16384)));
 
-        write_switch_n(p, 31).unwrap();
+        atomic_write_bytes(&p.join("switch.n"), b"31\n", Some(0o600)).unwrap();
         assert_eq!(read_switch_n(p), Ok(31));
         #[cfg(unix)]
         {
@@ -875,7 +856,8 @@ mod tests {
             since: Some(1234.5),
             reason: "3 failures".to_string(),
         };
-        write_switch_pinned(p, &valid_pin).unwrap();
+        let pin_json = serde_json::to_vec(&valid_pin).unwrap();
+        atomic_write_bytes(&p.join("switch.pinned"), &pin_json, Some(0o600)).unwrap();
         assert_eq!(read_switch_pinned(p), Some(valid_pin));
 
         assert!(write_restart_marker(p, "studio2", "progress stalled", 7, |_| {}));
@@ -1066,18 +1048,5 @@ mod tests {
         leader_task.abort();
         win_task.abort();
         leader_win_task.abort();
-    }
-
-    #[test]
-    fn write_switch_state_fails_closed_when_layout_dir_missing() {
-        let dir = TempDir::new().unwrap();
-        let missing = dir.path().join("unmounted");
-        assert!(write_switch_n(&missing, 3).is_err());
-        let pin = SwitchPin {
-            since: Some(1.0),
-            reason: "test".to_string(),
-        };
-        assert!(write_switch_pinned(&missing, &pin).is_err());
-        assert!(!missing.exists());
     }
 }

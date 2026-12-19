@@ -302,14 +302,11 @@ fn publish_via_tmp<T>(
     path: &Path,
     data: &[u8],
     mode: Option<u32>,
-    create_dir: bool,
     publish: impl FnOnce(&Path) -> io::Result<T>,
 ) -> io::Result<T> {
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => {
-            if create_dir {
-                fs::create_dir_all(p)?;
-            }
+            fs::create_dir_all(p)?;
             p
         }
         _ => Path::new("."),
@@ -360,16 +357,7 @@ fn publish_via_tmp<T>(
 /// Atomically write `data` to `path` via a same-directory temp file, optional Unix mode,
 /// `sync_all`, and `rename`, cleaning up the temp file on any error.
 pub fn atomic_write_bytes(path: &Path, data: &[u8], mode: Option<u32>) -> Result<(), io::Error> {
-    publish_via_tmp(path, data, mode, true, |tmp| fs::rename(tmp, path))
-}
-
-/// Same as [`atomic_write_bytes`] but fails closed if the parent directory does not exist.
-pub fn atomic_write_bytes_in_existing_dir(
-    path: &Path,
-    data: &[u8],
-    mode: Option<u32>,
-) -> Result<(), io::Error> {
-    publish_via_tmp(path, data, mode, false, |tmp| fs::rename(tmp, path))
+    publish_via_tmp(path, data, mode, |tmp| fs::rename(tmp, path))
 }
 
 /// Atomically serialize `data` as compact UTF-8 JSON and write it to `path`.
@@ -455,7 +443,7 @@ pub fn atomic_write_if_absent(path: &Path, data: &[u8]) -> Result<bool, io::Erro
     if path.exists() {
         return Ok(false);
     }
-    publish_via_tmp(path, data, Some(0o644), true, |tmp| {
+    publish_via_tmp(path, data, Some(0o644), |tmp| {
         let created = match fs::hard_link(tmp, path) {
             Ok(()) => true,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => false,
@@ -539,12 +527,11 @@ impl Drop for AbortOnDrop {
 }
 
 /// Send one HTTP/1.1 request over an already-connected async stream, reading the body only when
-/// `read_body(status)` returns `true` and optionally ignoring post-header body errors/caps.
+/// `read_body(status)` returns `true`.
 pub async fn http_raw_on_io_with<IO>(
     stream: IO,
     req: &HttpRawReq<'_>,
     read_body: impl FnOnce(u16) -> bool,
-    ignore_body_err: bool,
 ) -> Result<HttpRawResp, HttpRawErr>
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -582,7 +569,6 @@ where
     }
     let body = match Limited::new(resp.into_body(), req.max_body_bytes).collect().await {
         Ok(c) => c.to_bytes(),
-        Err(_) if ignore_body_err => Bytes::new(),
         Err(e) => return Err(HttpRawErr::Body(e.to_string())),
     };
     Ok(HttpRawResp { status, body })
@@ -593,7 +579,7 @@ pub async fn http_raw_on_io<IO>(stream: IO, req: &HttpRawReq<'_>) -> Result<Http
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    http_raw_on_io_with(stream, req, |_| true, false).await
+    http_raw_on_io_with(stream, req, |_| true).await
 }
 
 /// Connect to `addr` (TCP or TLS) and send one HTTP/1.1 request with custom body read policy.
@@ -601,7 +587,6 @@ pub async fn http_raw_request_with(
     addr: &str,
     req: &HttpRawReq<'_>,
     read_body: impl FnOnce(u16) -> bool,
-    ignore_body_err: bool,
 ) -> Result<HttpRawResp, HttpRawErr> {
     let connect_dur = req.connect_timeout.unwrap_or(req.timeout).min(req.timeout);
     let op = async {
@@ -624,9 +609,9 @@ pub async fn http_raw_request_with(
                 .connect(sni, stream)
                 .await
                 .map_err(|e| HttpRawErr::Tls(e.to_string()))?;
-            http_raw_on_io_with(tls_stream, req, read_body, ignore_body_err).await
+            http_raw_on_io_with(tls_stream, req, read_body).await
         } else {
-            http_raw_on_io_with(stream, req, read_body, ignore_body_err).await
+            http_raw_on_io_with(stream, req, read_body).await
         }
     };
     tokio::time::timeout(req.timeout, op)
@@ -636,7 +621,7 @@ pub async fn http_raw_request_with(
 
 /// Connect to `addr` (TCP or TLS) and send one HTTP/1.1 request with bounded timeout and body size.
 pub async fn http_raw_request(addr: &str, req: &HttpRawReq<'_>) -> Result<HttpRawResp, HttpRawErr> {
-    http_raw_request_with(addr, req, |_| true, false).await
+    http_raw_request_with(addr, req, |_| true).await
 }
 
 #[cfg(test)]

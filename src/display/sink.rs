@@ -148,8 +148,7 @@ impl FrameSink {
         let status = match crate::util::http_raw_request_with(
             &self.addr,
             &request,
-            |s| (200..300).contains(&s),
-            true,
+            |_| false,
         )
         .await
         {

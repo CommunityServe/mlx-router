@@ -931,7 +931,7 @@ where
     let request = get_request("/metrics.json", host_header, &headers, MAX_METRICS_BODY_BYTES);
     decode_json(
         request.path,
-        crate::util::http_raw_on_io_with(stream, &request, |s| s == 200, false).await,
+        crate::util::http_raw_on_io_with(stream, &request, |s| s == 200).await,
     )
 }
 
@@ -950,7 +950,7 @@ async fn http_get_json(
     let request = get_request(path, &addr, &headers, max_body_bytes);
     decode_json(
         path,
-        crate::util::http_raw_request_with(&addr, &request, |s| s == 200, false).await,
+        crate::util::http_raw_request_with(&addr, &request, |s| s == 200).await,
     )
 }
 

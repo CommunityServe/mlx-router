@@ -2222,7 +2222,7 @@ fn execute_history_query(
     let ttft_p90_ms = query_percentile(conn, &where_sql, &params_vec, ttft_count, 0.90)?;
 
     // Cluster power totals over the same window (prorating any partial boundary minute).
-    let power_window: Option<(i64, f64)> = since.map(|s| {
+    let (pmin, frac) = since.map_or((i64::MIN, 1.0), |s| {
         let pmin = (s.floor() as i64).div_euclid(60) * 60;
         let frac = (((pmin + 60) as f64 - s) / 60.0).clamp(0.0, 1.0);
         (pmin, frac)
@@ -2233,31 +2233,17 @@ fn execute_history_query(
         f64,
         f64,
         i64,
-    ) = if let Some((pmin, frac)) = power_window {
-        conn.query_row(
-            "SELECT
-                COALESCE(SUM(CASE WHEN minute_ts = ?1 THEN total_wh * ?2 ELSE total_wh END), 0.0),
-                COALESCE(SUM(CASE WHEN minute_ts = ?1 THEN active_wh * ?2 ELSE active_wh END), 0.0),
-                COALESCE(SUM(CASE WHEN minute_ts = ?1 THEN idle_wh * ?2 ELSE idle_wh END), 0.0),
-                COALESCE(SUM(CASE WHEN minute_ts = ?1 THEN measured_s * ?2 ELSE measured_s END), 0.0),
-                COUNT(DISTINCT node)
-             FROM power_minutes WHERE minute_ts >= ?1",
-            params![pmin, frac],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-    } else {
-        conn.query_row(
-            "SELECT
-                COALESCE(SUM(total_wh), 0.0),
-                COALESCE(SUM(active_wh), 0.0),
-                COALESCE(SUM(idle_wh), 0.0),
-                COALESCE(SUM(measured_s), 0.0),
-                COUNT(DISTINCT node)
-             FROM power_minutes",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-    }
+    ) = conn.query_row(
+        "SELECT
+            COALESCE(SUM(CASE WHEN minute_ts = ?1 THEN total_wh * ?2 ELSE total_wh END), 0.0),
+            COALESCE(SUM(CASE WHEN minute_ts = ?1 THEN active_wh * ?2 ELSE active_wh END), 0.0),
+            COALESCE(SUM(CASE WHEN minute_ts = ?1 THEN idle_wh * ?2 ELSE idle_wh END), 0.0),
+            COALESCE(SUM(CASE WHEN minute_ts = ?1 THEN measured_s * ?2 ELSE measured_s END), 0.0),
+            COUNT(DISTINCT node)
+         FROM power_minutes WHERE minute_ts >= ?1",
+        params![pmin, frac],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )
     .map_err(|e| format!("power summary query error: {e}"))?;
 
     let has_cluster_power = power_measured_s > 0.0;
@@ -2290,7 +2276,7 @@ fn execute_history_query(
         now,
         span_s,
         bucket_s,
-        power_window,
+        (pmin, frac),
     )?;
     let by_model = query_by_model(conn, &where_sql, &params_vec, electricity_usd_per_kwh)?;
     let by_swarm = query_by_swarm(conn, &where_sql, &params_vec, electricity_usd_per_kwh)?;
@@ -2419,7 +2405,7 @@ fn query_time_series(
     now: f64,
     span_s: f64,
     bucket_s: i64,
-    power_window: Option<(i64, f64)>,
+    (pmin, frac): (i64, f64),
 ) -> Result<Vec<Value>, String> {
     let start_ts = since.unwrap_or(now - span_s);
     let start_bucket = (start_ts.floor() as i64).div_euclid(bucket_s) * bucket_s;
@@ -2496,13 +2482,7 @@ fn query_time_series(
             },
         )?;
     } else {
-        let where_sql = if power_window.is_some() {
-            "WHERE pm.minute_ts >= ?1"
-        } else {
-            ""
-        };
-        let sql = format!(
-            "SELECT pm.minute_ts, SUM(pm.active_wh), SUM(pm.idle_wh), SUM(pm.watts_sum),
+        let sql = "SELECT pm.minute_ts, SUM(pm.active_wh), SUM(pm.idle_wh), SUM(pm.watts_sum),
                     CASE
                         WHEN c.measured_s IS NOT NULL THEN c.measured_s
                         WHEN COUNT(*) = 1 THEN MAX(pm.measured_s)
@@ -2511,15 +2491,11 @@ fn query_time_series(
                     END
              FROM power_minutes pm
              LEFT JOIN power_minute_coverage c ON c.minute_ts = pm.minute_ts
-             {where_sql}
-             GROUP BY pm.minute_ts"
-        );
+             WHERE pm.minute_ts >= ?1
+             GROUP BY pm.minute_ts";
         let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<()> {
             let minute_ts: i64 = r.get(0)?;
-            let scale = match power_window {
-                Some((pmin, frac)) if minute_ts == pmin => frac,
-                _ => 1.0,
-            };
+            let scale = if minute_ts == pmin { frac } else { 1.0 };
             if let Some(entry) = buckets.get_mut(&(minute_ts.div_euclid(bucket_s) * bucket_s)) {
                 entry.cluster_active_wh += r.get::<_, f64>(1)? * scale;
                 entry.cluster_idle_wh += r.get::<_, f64>(2)? * scale;
@@ -2534,11 +2510,7 @@ fn query_time_series(
             }
             Ok(())
         };
-        if let Some((pmin, _)) = power_window {
-            query_vec(conn, &sql, params![pmin], "power series", map_row)?;
-        } else {
-            query_vec(conn, &sql, &[], "power series", map_row)?;
-        }
+        query_vec(conn, sql, params![pmin], "power series", map_row)?;
     }
 
     Ok(buckets
