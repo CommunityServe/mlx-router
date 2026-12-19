@@ -28,6 +28,7 @@ CANONICAL_ROUTES = {
     "/layout",
     "/ingest",
     "/cluster/mode",
+    "/cluster/lease",
 }
 
 
@@ -579,6 +580,17 @@ async function fakeFetch(url, opts) {
       ok: true, status: 200,
       async json() {
         return { ok: true, enabled: mirrorEnabled };
+      },
+    };
+  }
+  if (url === "/cluster/lease") {
+    const body = JSON.parse(opts.body);
+    posted.push({ url, body, headers: opts.headers || {} });
+    return {
+      ok: true,
+      status: 200,
+      async json() {
+        return { ok: true, action: body.action, node: body.node };
       },
     };
   }
@@ -1820,6 +1832,50 @@ sandbox.window.document = sandbox.document;
 
   sidecarPayload = null;
   inflightOverride = null;
+
+  // 19) Latch lease controls appear only when cluster.lease_enabled is true and submit acquire/release payloads.
+  assert(!byId.get("overview-nodes").querySelector(".node-lease-btn"), "lease button must stay hidden when lease_enabled is false");
+  clusterPayload.lease_enabled = true;
+  clusterPayload.layout = {};
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  const leaseBtns = byId.get("overview-nodes").querySelectorAll(".node-lease-btn");
+  assert(leaseBtns.length >= 1, "expected Lease button on node cards when lease_enabled is true");
+  await leaseBtns[0].trigger("click");
+  await new Promise(r => setTimeout(r, 15));
+  const leaseForm = byId.get("overview-nodes").querySelector(".node-lease-form");
+  assert(leaseForm, "clicking Lease must open inline lease form");
+  assert(leaseForm.textContent.includes("Unloads sushi & sidecar"), "lease form must state RAM unload behavior");
+  const ownerInput = leaseForm.querySelector(".node-lease-input");
+  ownerInput.value = "sam-eval";
+  await ownerInput.trigger("input");
+  const durSel = leaseForm.querySelector(".node-lease-select");
+  durSel.value = "900";
+  await durSel.trigger("change");
+  const submitLease = leaseForm.querySelector(".is-primary");
+  await submitLease.trigger("click");
+  await new Promise(r => setTimeout(r, 30));
+  const leaseAcquire = posted.filter(p => p.url === "/cluster/lease" && p.body.action === "acquire").pop();
+  assert(leaseAcquire, "expected POST /cluster/lease acquire");
+  assert.strictEqual(leaseAcquire.body.owner, "sam-eval");
+  assert.strictEqual(leaseAcquire.body.duration_s, 900);
+  assert.strictEqual(leaseAcquire.body.unload_model, true);
+
+  // Borrowed node shows unloaded/RAM free status + Release button.
+  clusterPayload.layout = {
+    S1: { borrowed: true, drained: true, phase: "stopped", lessee: "sam-eval", start: Math.floor(Date.now() / 1000) - 30, max_s: 900 },
+  };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  const relBtn = byId.get("overview-nodes").querySelector(".is-release");
+  assert(relBtn, "borrowed node must show Release button");
+  assert(byId.get("overview-nodes").textContent.includes("unloaded · RAM free"), "stopped borrow must note RAM free");
+  await relBtn.trigger("click");
+  await new Promise(r => setTimeout(r, 30));
+  const leaseRelease = posted.filter(p => p.url === "/cluster/lease" && p.body.action === "release").pop();
+  assert(leaseRelease && leaseRelease.body.node === "S1", "expected POST /cluster/lease release for S1");
+  delete clusterPayload.lease_enabled;
+  delete clusterPayload.layout;
 })();
 """
         proc = subprocess.run(
