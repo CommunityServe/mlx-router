@@ -53,7 +53,6 @@ const TYPED_INGEST_FIELDS: [TypedField; 5] = [
 struct DisplayInner {
     board: Board,
     mirror_enabled: bool,
-    tick_seq: u64,
     rgb_cache: HashMap<String, Vec<u8>>,
     png_cache: HashMap<String, Vec<u8>>,
     state_saved_at: f64,
@@ -186,7 +185,6 @@ impl DisplayService {
             inner: Mutex::new(DisplayInner {
                 board,
                 mirror_enabled: cfg.mirror.enabled,
-                tick_seq: 0,
                 rgb_cache: HashMap::new(),
                 png_cache: HashMap::new(),
                 state_saved_at: 0.0,
@@ -225,7 +223,11 @@ impl DisplayService {
         if let Some(saved_layout) = doc.get("layout").and_then(Value::as_str) {
             inner.board.pin(saved_layout);
         }
-        if let Some(saved_mirror) = doc.get("mirror_enabled").and_then(Value::as_bool) {
+        // A saved "on" means nothing without a sink to deliver frames to.
+        if let (Some(_), Some(saved_mirror)) = (
+            &self.sink,
+            doc.get("mirror_enabled").and_then(Value::as_bool),
+        ) {
             inner.mirror_enabled = saved_mirror;
         }
         if let Some(saved_peaks) = doc.get("peaks") {
@@ -238,7 +240,7 @@ impl DisplayService {
             return;
         };
         let body = json!({
-            "layout": inner.board.pinned,
+            "layout": inner.board.pinned(),
             "mirror_enabled": inner.mirror_enabled,
             "peaks": inner.board.peaks.dump_peaks(),
         });
@@ -317,10 +319,7 @@ impl DisplayService {
 
         let (mirror_enabled, rgb, now, power_samples) = {
             let mut inner = self.lock();
-            if !updates.is_empty() {
-                inner.board.apply_sampler_updates(updates);
-            }
-            inner.tick_seq += 1;
+            apply_sampler_updates_locked(&mut inner, updates);
             inner.rgb_cache.clear();
             inner.png_cache.clear();
             inner.board.tick();
@@ -409,6 +408,19 @@ fn resolve_layout_locked(inner: &DisplayInner, layout: Option<&str>) -> Result<S
     Ok(name)
 }
 
+/// Feed sampler readings to the board and drop frames rendered from the older readings.
+fn apply_sampler_updates_locked(
+    inner: &mut DisplayInner,
+    updates: Vec<(String, f64, NodeMetrics)>,
+) {
+    if updates.is_empty() {
+        return;
+    }
+    inner.board.apply_sampler_updates(updates);
+    inner.rgb_cache.clear();
+    inner.png_cache.clear();
+}
+
 impl DisplayApi for DisplayService {
     fn layouts(&self) -> Vec<&'static str> {
         LAYOUTS.to_vec()
@@ -418,14 +430,12 @@ impl DisplayApi for DisplayService {
         let updates = self.poll_sampler_updates();
 
         let mut inner = self.lock();
-        if !updates.is_empty() {
-            inner.board.apply_sampler_updates(updates);
-        }
+        apply_sampler_updates_locked(&mut inner, updates);
         let now = (self.clock)();
         let snap = inner.board.nodes_snapshot();
         let (dim_factor, _) = self.dim_factor_and_floor(now);
         let dim_status = self.dimmer.as_ref().and_then(|d| d.status(now, private));
-        let pinned = inner.board.pinned.clone();
+        let pinned = inner.board.pinned();
         let current = inner.board.layout(Some(now));
         let rotate_s = inner.board.rotate_s;
         let mirror_enabled = inner.mirror_enabled;
@@ -510,7 +520,7 @@ impl DisplayApi for DisplayService {
         self.save_state_locked(&mut inner);
         Ok(json!({
             "ok": true,
-            "layout": inner.board.pinned,
+            "layout": inner.board.pinned(),
             "current": inner.board.layout(None),
         }))
     }
@@ -723,6 +733,7 @@ mod tests {
 
         let mut cfg = base_cfg();
         cfg.state_file = Some(state_path.to_string_lossy().into_owned());
+        cfg.mirror.url = Some("http://127.0.0.1:9".into());
         let svc = DisplayService::with_clock(cfg.clone(), None, Arc::clone(&clk)).unwrap();
 
         assert!(svc.select("invalid").is_err());
@@ -748,11 +759,43 @@ mod tests {
         assert_eq!(saved["mirror_enabled"], true);
         assert!(saved["peaks"].get("studio1/1|dec").is_some());
 
-        let svc2 = DisplayService::with_clock(cfg, None, clk).unwrap();
+        let svc2 = DisplayService::with_clock(cfg.clone(), None, Arc::clone(&clk)).unwrap();
         let st2 = svc2.state(false);
         assert_eq!(st2["layout"], "quad");
         assert_eq!(st2["current"], "quad");
         assert_eq!(st2["mirror"]["enabled"], true);
+
+        // Without a sink the saved flag is not restored: nothing could deliver the frames.
+        let mut no_sink = cfg;
+        no_sink.mirror.url = None;
+        let svc3 = DisplayService::with_clock(no_sink, None, clk).unwrap();
+        assert_eq!(svc3.state(false)["mirror"]["enabled"], false);
+    }
+
+    #[tokio::test]
+    async fn state_poll_invalidates_cached_frames_when_sampler_data_arrives() {
+        let (_clk_ctrl, clk) = FakeClock::new(1000.0);
+        let sampler = Arc::new(FakeSampler::new());
+        let sampler_api: Arc<dyn SamplerApi> = sampler.clone();
+        let svc = DisplayService::with_clock(base_cfg(), Some(sampler_api), clk).unwrap();
+
+        let before_rgb = svc.frame_rgb(None).unwrap();
+        let before_png = svc.frame_png(None).unwrap();
+
+        sampler.data.lock().unwrap().insert(
+            "studio1".into(),
+            NodeMetrics {
+                fetched_at: Some(1000.0),
+                ok: true,
+                gpu_pct: Some(90.0),
+                busy: true,
+                ..NodeMetrics::default()
+            },
+        );
+        // `state()` ingests the sampler update; the next frame must reflect it, not the cache.
+        let _ = svc.state(false);
+        assert_ne!(svc.frame_rgb(None).unwrap(), before_rgb);
+        assert_ne!(svc.frame_png(None).unwrap(), before_png);
     }
 
     #[test]
