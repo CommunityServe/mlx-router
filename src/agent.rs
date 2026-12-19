@@ -1398,7 +1398,7 @@ pub async fn run_agent(args: AgentArgs) -> Result<(), String> {
             None => None,
         };
         let measured = rates.update(fetched.as_ref(), now);
-        let role = tp_watch.check(now, measured.serving);
+        let role = tp_watch.check(now, measured.serving());
         let gpu_pct = platform::read_gpu_percent();
         let watts = smc.read_watts();
         let temp = check_temp(&mut temp_cache, now, &mut smc);
@@ -1420,7 +1420,7 @@ pub async fn run_agent(args: AgentArgs) -> Result<(), String> {
             "dec_last_age": measured.dec_last_age,
             "pre_last_age": measured.pre_last_age,
             "running": measured.running,
-            "serving": measured.serving,
+            "serving": measured.serving(),
             "worker": role.is_worker(),
             "follows": role.follows(),
             "temp": temp,

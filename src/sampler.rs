@@ -25,6 +25,8 @@ pub const WINDOW_5M_S: f64 = 300.0;
 const MAX_METRICS_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PROPS_BODY_BYTES: usize = 512 * 1024;
 const MODELS_REFRESH_S: f64 = 60.0;
+/// Wait before asking `/props` or `/v1/models` again after a failed or empty answer.
+const METADATA_RETRY_S: f64 = 60.0;
 
 const TTFT_HIST_KEYS: &[&str] = &[
     "time_to_first_token_ms",
@@ -246,7 +248,13 @@ pub struct RateSample {
     pub dec_last_age: Option<f64>,
     pub pre_last_age: Option<f64>,
     pub running: Option<i64>,
-    pub serving: bool,
+}
+
+impl RateSample {
+    /// Whether the backend reported live rates, i.e. it is serving requests.
+    pub fn serving(&self) -> bool {
+        self.dec.is_some()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -350,7 +358,6 @@ impl Rates {
             dec_last_age: age(self.last_dec),
             pre_last_age: age(self.last_pre),
             running,
-            serving: dec.is_some(),
         }
     }
 
@@ -588,21 +595,95 @@ struct BackendState {
     gpu_cores: Option<u32>,
     model: Option<String>,
     max_context: Option<i64>,
-    props_fetched: bool,
-    models_fetched_at: Option<f64>,
+    props: MetadataFetch,
+    models: MetadataFetch,
     rates: Rates,
-    ok: bool,
-    note: String,
-    fetched_at: Option<f64>,
+    health: SampleHealth,
     latest: LatestMetrics,
     series: SeriesRing,
     win_samples: VecDeque<Window5mSample>,
     prev_cumulative: Option<CumulativeSnapshot>,
     window_5m: Window5mSummary,
-    sessions: Vec<SessionSummary>,
-    /// Unrounded form of `latest.memory_gb`.
-    raw_mem_gb: Option<f64>,
-    raw_progress: Option<RawProgressCounters>,
+}
+
+/// Outcome of the latest `/metrics.json` poll, with the data only a good poll can provide.
+#[derive(Debug, Default)]
+enum SampleHealth {
+    #[default]
+    Never,
+    Ok {
+        at: f64,
+        /// Unrounded form of `latest.memory_gb`.
+        raw_mem_gb: Option<f64>,
+        raw_progress: RawProgressCounters,
+        sessions: Vec<SessionSummary>,
+    },
+    Err {
+        note: String,
+        last_ok_at: Option<f64>,
+    },
+}
+
+impl SampleHealth {
+    fn is_ok(&self) -> bool {
+        matches!(self, Self::Ok { .. })
+    }
+
+    fn fetched_at(&self) -> Option<f64> {
+        match self {
+            Self::Ok { at, .. } => Some(*at),
+            Self::Err { last_ok_at, .. } => *last_ok_at,
+            Self::Never => None,
+        }
+    }
+
+    fn note(&self) -> &str {
+        match self {
+            Self::Err { note, .. } => note,
+            Self::Never | Self::Ok { .. } => "",
+        }
+    }
+}
+
+/// Progress of an optional metadata document (`/props`, `/v1/models`).
+///
+/// Only a real 2xx answer reaches `Done`; a timeout or error stays `Needed` and is retried
+/// after `retry_at`, so one bad poll never hides the document for good.
+#[derive(Debug, Clone, Copy)]
+enum MetadataFetch {
+    Needed { retry_at: f64 },
+    Done { at: f64 },
+}
+
+impl Default for MetadataFetch {
+    fn default() -> Self {
+        Self::Needed { retry_at: 0.0 }
+    }
+}
+
+impl MetadataFetch {
+    fn is_done(self) -> bool {
+        matches!(self, Self::Done { .. })
+    }
+
+    /// Whether the document should be requested at `now` (`Done` ones when stale).
+    fn due(self, now: f64) -> bool {
+        match self {
+            // A retry time far in the future means the clock stepped back.
+            Self::Needed { retry_at } => now >= retry_at || retry_at - now > METADATA_RETRY_S,
+            Self::Done { at } => (now - at).abs() >= MODELS_REFRESH_S,
+        }
+    }
+
+    fn record(&mut self, answered: bool, now: f64) {
+        *self = if answered {
+            Self::Done { at: now }
+        } else {
+            Self::Needed {
+                retry_at: now + METADATA_RETRY_S,
+            }
+        };
+    }
 }
 
 impl BackendState {
@@ -659,8 +740,8 @@ impl BackendState {
         let prev = self.prev_cumulative.as_ref();
         if prev.is_some_and(|prev| cumulative.restarted_since(prev)) {
             self.win_samples.clear();
-            self.props_fetched = false;
-            self.models_fetched_at = None;
+            self.props = MetadataFetch::default();
+            self.models = MetadataFetch::default();
             self.model = None;
         }
         self.prev_cumulative = Some(cumulative);
@@ -706,15 +787,36 @@ impl BackendState {
         self.gpu_cores = self.gpu_cores.or(hw.gpu_cores.filter(|&n| n > 0));
     }
 
+    fn sessions(&self) -> &[SessionSummary] {
+        match &self.health {
+            SampleHealth::Ok { sessions, .. } => sessions,
+            _ => &[],
+        }
+    }
+
+    fn raw_mem_gb(&self) -> Option<f64> {
+        match self.health {
+            SampleHealth::Ok { raw_mem_gb, .. } => raw_mem_gb,
+            _ => None,
+        }
+    }
+
+    fn raw_progress(&self) -> Option<RawProgressCounters> {
+        match self.health {
+            SampleHealth::Ok { raw_progress, .. } => Some(raw_progress),
+            _ => None,
+        }
+    }
+
     fn apply_success(&mut self, m: &Value, now: f64) {
-        let was_ok = self.ok;
+        let was_ok = self.health.is_ok();
         let g = m.get("gauges").and_then(Value::as_object);
         let c = m.get("counters").and_then(Value::as_object);
         let rates = self.rates.update(Some(m), now);
         self.update_window_5m(m, now);
         if !was_ok {
-            self.props_fetched = false;
-            self.models_fetched_at = None;
+            self.props = MetadataFetch::default();
+            self.models = MetadataFetch::default();
         }
         self.merge_hardware(&crate::hw::extract_hardware_from_json(m));
 
@@ -725,10 +827,7 @@ impl BackendState {
         let tokens = |key| non_neg_f64(gauge(key)).map(|v| v.round() as i64);
         let count = |v: i64| v.max(0) as u64;
 
-        self.ok = true;
-        self.note.clear();
-        self.fetched_at = Some(now);
-        self.raw_mem_gb = obj_num(g, "memory_gb")
+        let raw_mem_gb = obj_num(g, "memory_gb")
             .or_else(|| obj_num(g, "memory_mb").map(|mb| mb / 1024.0));
 
         let progress = [
@@ -737,14 +836,14 @@ impl BackendState {
             (g, "generation_tokens_live"),
             (g, "prefill_tokens_live"),
         ];
-        self.raw_progress = Some(RawProgressCounters {
+        let raw_progress = RawProgressCounters {
             fetched_at: now,
             inflight: count(running).saturating_add(count(waiting)),
             prefilling: count(prefilling),
             progress_sum: progress.into_iter().fold(0_u64, |sum, (obj, key)| {
                 sum.saturating_add(count(json_int_or_zero(obj.and_then(|o| o.get(key)))))
             }),
-        });
+        };
 
         self.latest = LatestMetrics {
             decode_tps: rates.dec,
@@ -752,7 +851,7 @@ impl BackendState {
             running,
             waiting,
             prefilling,
-            memory_gb: self.raw_mem_gb.map(|gb| rounded(gb, 3)),
+            memory_gb: raw_mem_gb.map(|gb| rounded(gb, 3)),
             gpu_pct: obj_num(g, "gpu_utilization_pct"),
             ttft_p50_ms: self.window_5m.ttft_p50_ms,
             ttft_p90_ms: self.window_5m.ttft_p90_ms,
@@ -770,7 +869,7 @@ impl BackendState {
         let series_pre = rates.pre.filter(|v| *v > 0.0).or(burst).or(rates.pre);
         self.series.push(now, &self.latest, series_pre);
 
-        self.sessions = m
+        let sessions: Vec<SessionSummary> = m
             .get("sessions")
             .and_then(Value::as_array)
             .into_iter()
@@ -786,20 +885,26 @@ impl BackendState {
         );
         self.max_context = top_max_ctx
             .or(self.max_context)
-            .or_else(|| self.sessions.iter().find_map(|s| s.max_context));
+            .or_else(|| sessions.iter().find_map(|s| s.max_context));
         let live_model = clean_model_name(m.get("model").and_then(Value::as_str))
-            .or_else(|| self.sessions.iter().find_map(|s| s.model.clone()));
+            .or_else(|| sessions.iter().find_map(|s| s.model.clone()));
         if live_model.is_some() {
             self.model = live_model;
         }
+        self.health = SampleHealth::Ok {
+            at: now,
+            raw_mem_gb,
+            raw_progress,
+            sessions,
+        };
     }
 
     fn apply_failure(&mut self, note: String, now: f64) {
         let rates = self.rates.update(None, now);
-        self.ok = false;
-        self.note = note;
-        self.raw_mem_gb = None;
-        self.raw_progress = None;
+        self.health = SampleHealth::Err {
+            note,
+            last_ok_at: self.health.fetched_at(),
+        };
         self.latest = LatestMetrics {
             prefill_last: rates.pre_last,
             prefill_last_age: rates.pre_last_age,
@@ -809,16 +914,15 @@ impl BackendState {
             ..LatestMetrics::default()
         };
         self.series.push(now, &self.latest, None);
-        self.sessions.clear();
     }
 
     fn to_snapshot_json(&self) -> Value {
         let head = [
             ("at", json!(self.at)),
             ("box", json!(self.box_name)),
-            ("ok", json!(self.ok)),
-            ("note", json!(self.note)),
-            ("fetched_at", json!(self.fetched_at)),
+            ("ok", json!(self.health.is_ok())),
+            ("note", json!(self.health.note())),
+            ("fetched_at", json!(self.health.fetched_at())),
         ];
         let known = [
             ("mem_total_gb", json!(self.mem_total_gb)),
@@ -832,7 +936,7 @@ impl BackendState {
             ("latest", json!(self.latest)),
             ("series", json!(self.series)),
             ("window_5m", json!(self.window_5m)),
-            ("sessions", json!(self.sessions)),
+            ("sessions", json!(self.sessions())),
         ];
         let fields = head
             .into_iter()
@@ -844,10 +948,10 @@ impl BackendState {
     fn to_node_metrics(&self, now: f64) -> NodeMetrics {
         let last = self.rates.sample(now, None, None, None);
         NodeMetrics {
-            fetched_at: self.fetched_at,
-            ok: self.ok,
+            fetched_at: self.health.fetched_at(),
+            ok: self.health.is_ok(),
             gpu_pct: self.latest.gpu_pct,
-            mem_gb: self.raw_mem_gb,
+            mem_gb: self.raw_mem_gb(),
             mem_total_gb: self.mem_total_gb,
             decode_tps: self.latest.decode_tps,
             prefill_tps: self.latest.prefill_tps,
@@ -1134,12 +1238,9 @@ impl BackendSampler {
             match res {
                 Ok((true, Some(payload), _)) => {
                     st.apply_success(&payload, now);
-                    let models_stale = st
-                        .models_fetched_at
-                        .is_none_or(|t| (now - t).abs() >= MODELS_REFRESH_S);
                     (
-                        !st.props_fetched && st.has_missing_hardware(),
-                        models_stale && (st.model.is_none() || st.sessions.is_empty()),
+                        !st.props.is_done() && st.props.due(now) && st.has_missing_hardware(),
+                        st.models.due(now) && (st.model.is_none() || st.sessions().is_empty()),
                     )
                 }
                 other => {
@@ -1159,10 +1260,10 @@ impl BackendSampler {
             let mut st = lock(&slot.state);
             if let Some(model) = models.as_ref().and_then(extract_model_from_models_json) {
                 st.model = Some(model);
-            } else if st.model.is_none() && !st.props_fetched {
+            } else if st.model.is_none() && !st.props.is_done() && st.props.due(now) {
                 need_props = true;
             }
-            st.models_fetched_at = Some(now);
+            st.models.record(models.is_some(), now);
         }
 
         if let Some(fetch) = self.props_fetcher.as_ref().filter(|_| need_props) {
@@ -1171,13 +1272,13 @@ impl BackendSampler {
                 .ok()
                 .flatten();
             let mut st = lock(&slot.state);
-            if let Some(val) = props {
-                st.merge_hardware(&crate::hw::extract_hardware_from_json(&val));
+            if let Some(val) = &props {
+                st.merge_hardware(&crate::hw::extract_hardware_from_json(val));
                 if st.model.is_none() {
-                    st.model = extract_model_from_props_json(&val);
+                    st.model = extract_model_from_props_json(val);
                 }
             }
-            st.props_fetched = true;
+            st.props.record(props.is_some(), now);
         }
     }
 
@@ -1233,14 +1334,14 @@ impl SamplerApi for BackendSampler {
 
     fn raw_progress(&self, backend_name: &str) -> Option<RawProgressCounters> {
         let st = self.state(backend_name)?;
-        if st.ok { st.raw_progress } else { None }
+        st.raw_progress()
     }
 
     fn primary_loaded_model(&self) -> Option<String> {
         healthy_or_first(self.slots.iter().filter_map(|slot| {
             let st = lock(&slot.state);
             let model = st.model.clone().filter(|m| !m.trim().is_empty())?;
-            Some((st.ok, model))
+            Some((st.health.is_ok(), model))
         }))
     }
 }
@@ -1366,7 +1467,7 @@ mod tests {
 
         // t=0: prefill begins, *_total counters are still 0
         let out0 = r.update(Some(&rates_metrics(1000.0, 0, 0, 0, 1, 0, 0, 0.0, 0.0)), 0.0);
-        assert!(out0.serving);
+        assert!(out0.serving());
         assert_eq!(out0.dec, Some(0.0));
         assert_eq!(out0.pre, Some(0.0));
 
@@ -1441,7 +1542,7 @@ mod tests {
         assert_eq!(outputs[4].pre, Some(0.0));
         assert_eq!(outputs[6].dec_last, Some(40.0));
         assert_eq!(outputs[6].pre_last, Some(900.0));
-        assert!(!outputs[7].serving);
+        assert!(!outputs[7].serving());
         assert_eq!(outputs[7].dec, None);
         assert_eq!(outputs[7].pre, None);
         assert_eq!(outputs[7].running, None);
@@ -2346,5 +2447,94 @@ mod tests {
         assert!(data.is_none());
         assert_eq!(err, "/metrics.json answered 500");
         let _ = srv.await;
+    }
+    #[tokio::test]
+    async fn props_timeout_or_error_does_not_suppress_retry() {
+        let now = Arc::new(Mutex::new(1000.0_f64));
+        let now_cl = Arc::clone(&now);
+        let clock: ClockFn = Arc::new(move || *now_cl.lock().unwrap());
+        let fetcher: FetcherFn = Arc::new(|_b, _key| {
+            Box::pin(async move {
+                (true, Some(json!({"gauges": {"requests_running": 0}, "counters": {}})), String::new())
+            })
+        });
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_cl = Arc::clone(&calls);
+        let props_fetcher: PropsFetcherFn = Arc::new(move |_b, _key| {
+            let n = calls_cl.fetch_add(1, AtomicOrdering::SeqCst);
+            Box::pin(async move {
+                match n {
+                    // First answer never arrives (times out), second is a 404-style miss.
+                    0 => {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                        None
+                    }
+                    1 => None,
+                    _ => Some(json!({"hardware": {"chip": "Apple M5 Max", "cpu_cores": 18, "gpu_cores": 40},
+                                     "memory": {"total_bytes": 137_438_953_472_u64}})),
+                }
+            })
+        });
+        let sampler = BackendSampler::new_with_all_hooks(
+            vec![spec("N1", "10.0.0.10", 11311, "mac1", None)],
+            None,
+            0.1,
+            10,
+            fetcher,
+            Some(props_fetcher),
+            None,
+            clock,
+            false,
+        );
+
+        sampler.sample_once().await;
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+        assert!(sampler.snapshot()["backends"]["N1"].get("chip").is_none());
+
+        // Inside the retry window nothing is re-requested.
+        *now.lock().unwrap() = 1001.0;
+        sampler.sample_once().await;
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 1);
+
+        // After it, a miss is retried again; a good answer is applied and then final.
+        *now.lock().unwrap() = 1000.0 + METADATA_RETRY_S;
+        sampler.sample_once().await;
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 2);
+        *now.lock().unwrap() = 1000.0 + 2.0 * METADATA_RETRY_S;
+        sampler.sample_once().await;
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 3);
+        assert_eq!(sampler.snapshot()["backends"]["N1"]["chip"], json!("M5 Max"));
+        *now.lock().unwrap() = 1000.0 + 3.0 * METADATA_RETRY_S;
+        sampler.sample_once().await;
+        assert_eq!(calls.load(AtomicOrdering::SeqCst), 3);
+    }
+
+    #[test]
+    fn failed_sample_after_success_keeps_last_ok_time_and_drops_sessions() {
+        let sampler = BackendSampler::new_with_hooks(
+            vec![spec("S1", "127.0.0.1", 11311, "studio1", Some(256.0))],
+            None,
+            1.0,
+            10,
+            Arc::new(|_b, _k| Box::pin(async { (false, None, String::new()) })),
+            Arc::new(|| 0.0),
+        );
+        let snap = sampler.snapshot();
+        assert_eq!(snap["backends"]["S1"]["ok"], json!(false));
+        assert!(snap["backends"]["S1"]["fetched_at"].is_null());
+
+        let payload = json!({
+            "gauges": {"requests_running": 1, "memory_gb": 4.0},
+            "sessions": [{"id": "a", "phase": "decode"}],
+        });
+        sampler.ingest_sample("S1", Some(payload), String::new(), 10.0);
+        assert_eq!(sampler.snapshot()["backends"]["S1"]["sessions"].as_array().unwrap().len(), 1);
+
+        sampler.ingest_sample("S1", None, "boom".to_string(), 11.0);
+        let snap = sampler.snapshot();
+        assert_eq!(snap["backends"]["S1"]["note"], json!("boom"));
+        assert_eq!(snap["backends"]["S1"]["fetched_at"], json!(10.0));
+        assert_eq!(snap["backends"]["S1"]["sessions"], json!([]));
+        assert!(sampler.raw_progress("S1").is_none());
     }
 }
