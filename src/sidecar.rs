@@ -47,23 +47,83 @@ const SIDECAR_SCALE_OUT_INFLIGHT: u64 = 2;
 /// concurrent requests and the Sidecar box has been idle >= `idle_reclaim_s`.
 const PRIMARY_PRESSURE_INFLIGHT: u64 = 2;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum EngineOwner {
-    #[default]
-    Primary,
-    SwitchingToSidecar,
-    Sidecar,
-    SwitchingToPrimary,
+/// Which engine owns a box's GPU, including the in-between and unknown states.
+///
+/// `unload_sent` records that `POST /v1/unload-model` has been issued, so a cancelled switch can
+/// tell "nothing happened yet, roll back" from "GPU state unknown, reconcile".
+#[derive(Debug, Clone)]
+enum BoxPhase {
+    Primary {
+        last_error: Option<String>,
+    },
+    SwitchingToSidecar {
+        unload_sent: bool,
+    },
+    Sidecar {
+        inflight: u64,
+        last_activity: Option<f64>,
+        loaded_models: HashSet<String>,
+        last_error: Option<String>,
+    },
+    SwitchingToPrimary {
+        unload_sent: bool,
+    },
+    NeedsReconcile {
+        error: String,
+    },
 }
 
-impl EngineOwner {
-    pub fn as_str(self) -> &'static str {
+impl Default for BoxPhase {
+    fn default() -> Self {
+        Self::Primary { last_error: None }
+    }
+}
+
+impl BoxPhase {
+    fn as_str(&self) -> &'static str {
         match self {
-            Self::Primary => "primary",
-            Self::SwitchingToSidecar => "switching_to_sidecar",
-            Self::Sidecar => "sidecar",
-            Self::SwitchingToPrimary => "switching_to_primary",
+            Self::Primary { .. } => "primary",
+            Self::SwitchingToSidecar { .. } => "switching_to_sidecar",
+            Self::Sidecar { .. } => "sidecar",
+            Self::SwitchingToPrimary { .. } => "switching_to_primary",
+            Self::NeedsReconcile { .. } => "needs_reconcile",
         }
+    }
+
+    fn is_primary(&self) -> bool {
+        matches!(self, Self::Primary { .. })
+    }
+
+    fn sidecar_inflight(&self) -> u64 {
+        match self {
+            Self::Sidecar { inflight, .. } => *inflight,
+            _ => 0,
+        }
+    }
+
+    fn set_error(&mut self, error: &str) {
+        match self {
+            Self::Primary { last_error } | Self::Sidecar { last_error, .. } => {
+                *last_error = Some(error.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    fn mark_unload_sent(&mut self) {
+        if let Self::SwitchingToSidecar { unload_sent } | Self::SwitchingToPrimary { unload_sent } =
+            self
+        {
+            *unload_sent = true;
+        }
+    }
+
+    fn unload_sent(&self) -> bool {
+        matches!(
+            self,
+            Self::SwitchingToSidecar { unload_sent: true }
+                | Self::SwitchingToPrimary { unload_sent: true }
+        )
     }
 }
 
@@ -75,11 +135,7 @@ struct BoxEntry {
 
 #[derive(Debug, Clone, Default)]
 struct BoxState {
-    owner: EngineOwner,
-    sidecar_inflight: u64,
-    last_sidecar_activity: f64,
-    loaded_models: HashSet<String>,
-    last_error: Option<String>,
+    phase: BoxPhase,
 }
 
 #[derive(Default)]
@@ -114,11 +170,17 @@ impl Drop for SidecarInflightGuard {
     fn drop(&mut self) {
         let now = unix_now_s();
         let mut st = self.pool.lock();
-        if let Some(bs) = st.boxes.get_mut(&self.backend_name) {
-            bs.sidecar_inflight = bs.sidecar_inflight.saturating_sub(1);
-            bs.last_sidecar_activity = now;
-            if self.succeeded && bs.owner == EngineOwner::Sidecar {
-                bs.loaded_models.insert(self.model.clone());
+        if let Some(BoxPhase::Sidecar {
+            inflight,
+            last_activity,
+            loaded_models,
+            ..
+        }) = st.boxes.get_mut(&self.backend_name).map(|bs| &mut bs.phase)
+        {
+            *inflight = inflight.saturating_sub(1);
+            *last_activity = Some(now);
+            if self.succeeded {
+                loaded_models.insert(self.model.clone());
             }
         }
         if let (true, Some(k)) = (self.succeeded, &self.sticky_key) {
@@ -127,6 +189,90 @@ impl Drop for SidecarInflightGuard {
             }
             st.sticky.insert(k.clone(), self.backend_name.clone());
         }
+    }
+}
+
+/// RAII ownership of a box's `Switching*` phase. Dropping it uncommitted (client disconnect,
+/// cancelled future) can never leave the box wedged in `Switching*`: it restores the prior phase
+/// if no unload was sent yet, otherwise marks the box `NeedsReconcile` (GPU state unknown).
+struct SwitchGuard<'a> {
+    pool: &'a SidecarPool,
+    backend_name: &'a str,
+    prior: Option<BoxPhase>,
+    committed: bool,
+}
+
+impl<'a> SwitchGuard<'a> {
+    fn enter(
+        pool: &'a SidecarPool,
+        backend_name: &'a str,
+        slot: &mut BoxPhase,
+        switching: BoxPhase,
+    ) -> Self {
+        Self {
+            pool,
+            backend_name,
+            prior: Some(std::mem::replace(slot, switching)),
+            committed: false,
+        }
+    }
+
+    /// Call immediately before issuing the first `/v1/unload-model`.
+    fn mark_unload_sent(&self) {
+        if let Some(bs) = self.pool.lock().boxes.get_mut(self.backend_name) {
+            bs.phase.mark_unload_sent();
+        }
+    }
+
+    /// Fail-closed refusal: restore the prior phase, record `error`, count the failure.
+    fn fail(mut self, error: &str) {
+        let pool = self.pool;
+        let mut st = pool.lock();
+        if let (Some(bs), Some(mut prior)) = (st.boxes.get_mut(self.backend_name), self.prior.take())
+        {
+            prior.set_error(error);
+            bs.phase = prior;
+        }
+        st.flip_failures += 1;
+        self.committed = true;
+    }
+
+    fn commit(mut self, next: BoxPhase, update: impl FnOnce(&mut PoolState)) {
+        let pool = self.pool;
+        let mut st = pool.lock();
+        if let Some(bs) = st.boxes.get_mut(self.backend_name) {
+            bs.phase = next;
+        }
+        update(&mut st);
+        self.committed = true;
+    }
+}
+
+impl Drop for SwitchGuard<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut st = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(bs) = st.boxes.get_mut(self.backend_name) else {
+            return;
+        };
+        let unload_sent = bs.phase.unload_sent();
+        bs.phase = match self.prior.take() {
+            Some(prior) if !unload_sent => prior,
+            _ => BoxPhase::NeedsReconcile {
+                error: "switch cancelled after unload was sent".to_string(),
+            },
+        };
+        emit_structured_log(&json!({
+            "event": "sidecar_switch_cancelled",
+            "backend": self.backend_name,
+            "owner": bs.phase.as_str(),
+        }));
     }
 }
 
@@ -233,19 +379,11 @@ impl SidecarPool {
         let probes = self.ordered_entries().map(|(name, entry)| async move {
             (name, probe_loaded_models(&entry.sidecar, auth).await)
         });
-        let now = unix_now_s();
         for (name, loaded) in join_all(probes).await {
             if loaded.is_empty() {
                 continue;
             }
-            if let Some(bs) = self.lock().boxes.get_mut(name) {
-                if bs.owner == EngineOwner::Primary && bs.sidecar_inflight == 0 {
-                    bs.owner = EngineOwner::Sidecar;
-                    bs.loaded_models = loaded.iter().cloned().collect();
-                    bs.last_sidecar_activity = now;
-                    bs.last_error = None;
-                }
-            }
+            self.apply_probe(name, &loaded);
             emit_structured_log(&json!({
                 "event": "sidecar_reconcile",
                 "backend": name,
@@ -253,6 +391,48 @@ impl SidecarPool {
                 "loaded_models": loaded,
             }));
         }
+    }
+
+    /// Fold a sidecar `/v1/models` probe into a `Primary` or `NeedsReconcile` box: resident
+    /// sidecar models mean the sidecar owns the GPU; an empty sidecar means Primary may have it.
+    fn apply_probe(&self, backend_name: &str, loaded: &[String]) {
+        let mut st = self.lock();
+        let Some(bs) = st.boxes.get_mut(backend_name) else {
+            return;
+        };
+        match (&bs.phase, loaded.is_empty()) {
+            (BoxPhase::Primary { .. } | BoxPhase::NeedsReconcile { .. }, false) => {
+                bs.phase = BoxPhase::Sidecar {
+                    inflight: 0,
+                    last_activity: Some(unix_now_s()),
+                    loaded_models: loaded.iter().cloned().collect(),
+                    last_error: None,
+                };
+            }
+            (BoxPhase::NeedsReconcile { error }, true) => {
+                bs.phase = BoxPhase::Primary {
+                    last_error: Some(error.clone()),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    /// Resolve a `NeedsReconcile` box by probing its sidecar. Call under the box's switch lock.
+    async fn reconcile_if_needed(&self, backend_name: &str, entry: &BoxEntry) -> Result<(), String> {
+        let needs = matches!(
+            self.lock().boxes.get(backend_name).map(|bs| &bs.phase),
+            Some(BoxPhase::NeedsReconcile { .. })
+        );
+        if !needs {
+            return Ok(());
+        }
+        let auth = bearer(self.api_key.as_deref());
+        let models = fetch_models(&entry.sidecar, auth.as_deref())
+            .await
+            .ok_or_else(|| format!("box {backend_name} needs reconcile: sidecar unreachable"))?;
+        self.apply_probe(backend_name, &loaded_model_ids(&models));
+        Ok(())
     }
 
     /// True if `model` should be served by the `mlx-serve` sidecar pool rather than primary `sushi`.
@@ -273,7 +453,7 @@ impl SidecarPool {
         self.lock()
             .boxes
             .get(backend_name)
-            .is_some_and(|bs| bs.owner != EngineOwner::Primary)
+            .is_some_and(|bs| !bs.phase.is_primary())
     }
 
     /// All backend names currently unavailable to Primary DS4.1 because they are sidecar-owned or switching.
@@ -281,7 +461,7 @@ impl SidecarPool {
         self.lock()
             .boxes
             .iter()
-            .filter(|(_, bs)| bs.owner != EngineOwner::Primary)
+            .filter(|(_, bs)| !bs.phase.is_primary())
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -315,12 +495,12 @@ impl SidecarPool {
         // burst evict warm DS4.1 caches down to a single node.
         let (sidecar_count, primary_count) = {
             let st = self.lock();
-            let count = |wanted: fn(EngineOwner) -> bool| {
-                st.boxes.values().filter(|bs| wanted(bs.owner)).count()
+            let count = |wanted: fn(&BoxPhase) -> bool| {
+                st.boxes.values().filter(|bs| wanted(&bs.phase)).count()
             };
             (
-                count(|o| matches!(o, EngineOwner::Sidecar | EngineOwner::SwitchingToSidecar)),
-                count(|o| o == EngineOwner::Primary),
+                count(|p| matches!(p, BoxPhase::Sidecar { .. } | BoxPhase::SwitchingToSidecar { .. })),
+                count(BoxPhase::is_primary),
             )
         };
         let total_boxes = self.order.len();
@@ -387,10 +567,17 @@ impl SidecarPool {
     fn reclaim_candidate(&self, router: &Router) -> Option<String> {
         let now = unix_now_s();
         let st = self.lock();
+        if let Some((name, _)) = st
+            .boxes
+            .iter()
+            .find(|(_, bs)| matches!(bs.phase, BoxPhase::NeedsReconcile { .. }))
+        {
+            return Some(name.clone());
+        }
         let inflight: Vec<u64> = st
             .boxes
             .iter()
-            .filter(|(_, bs)| bs.owner == EngineOwner::Primary)
+            .filter(|(_, bs)| bs.phase.is_primary())
             .map(|(name, _)| router.inflight_of(std::slice::from_ref(name)))
             .collect();
         let need_reclaim = inflight.is_empty()
@@ -402,11 +589,16 @@ impl SidecarPool {
         let require_idle_window = !inflight.is_empty();
         st.boxes
             .iter()
-            .filter(|(_, bs)| bs.owner == EngineOwner::Sidecar && bs.sidecar_inflight == 0)
-            .filter(|(_, bs)| {
-                !require_idle_window || (now - bs.last_sidecar_activity) >= self.cfg.idle_reclaim_s
+            .filter_map(|(name, bs)| match &bs.phase {
+                BoxPhase::Sidecar {
+                    inflight: 0,
+                    last_activity,
+                    ..
+                } => Some((name, last_activity.unwrap_or(0.0))),
+                _ => None,
             })
-            .min_by(|(_, a), (_, b)| a.last_sidecar_activity.total_cmp(&b.last_sidecar_activity))
+            .filter(|(_, last)| !require_idle_window || (now - last) >= self.cfg.idle_reclaim_s)
+            .min_by(|(_, a), (_, b)| a.total_cmp(b))
             .map(|(name, _)| name.clone())
     }
 
@@ -441,24 +633,35 @@ impl SidecarPool {
             .iter()
             .enumerate()
             .filter_map(|(idx, name)| {
-                let bs = st.boxes.get(name)?;
-                let full = !allow_overloaded && bs.sidecar_inflight >= SIDECAR_SCALE_OUT_INFLIGHT;
-                if bs.owner != EngineOwner::Sidecar || full {
+                let BoxPhase::Sidecar {
+                    inflight,
+                    loaded_models,
+                    ..
+                } = &st.boxes.get(name)?.phase
+                else {
+                    return None;
+                };
+                if !allow_overloaded && *inflight >= SIDECAR_SCALE_OUT_INFLIGHT {
                     return None;
                 }
                 let rank = (
-                    !bs.loaded_models.contains(model),
+                    !loaded_models.contains(model),
                     sticky_box != Some(name),
-                    bs.sidecar_inflight,
+                    *inflight,
                     idx,
                 );
                 Some((rank, name))
             })
             .min()?;
         let spec = self.entries.get(chosen)?.sidecar.clone();
-        if let Some(bs) = st.boxes.get_mut(chosen) {
-            bs.sidecar_inflight += 1;
-            bs.last_sidecar_activity = now;
+        if let Some(BoxPhase::Sidecar {
+            inflight,
+            last_activity,
+            ..
+        }) = st.boxes.get_mut(chosen).map(|bs| &mut bs.phase)
+        {
+            *inflight += 1;
+            *last_activity = Some(now);
         }
         drop(st);
         Some((spec, self.guard(chosen, model, sticky_key)))
@@ -506,7 +709,7 @@ impl SidecarPool {
                     .and_then(|b| b.get("down"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if st.boxes.get(name)?.owner != EngineOwner::Primary
+                if !st.boxes.get(name)?.phase.is_primary()
                     || cluster.is_drained(name)
                     || down
                     || router.inflight_of(std::slice::from_ref(name)) > 0
@@ -533,34 +736,43 @@ impl SidecarPool {
         sticky_key: Option<&str>,
     ) -> Result<(BackendSpec, SidecarInflightGuard), String> {
         let entry = self.entry(backend_name)?;
-        let _switch_guard = entry.switch_lock.lock().await;
+        let _switch_lock = entry.switch_lock.lock().await;
+        self.reconcile_if_needed(backend_name, entry).await?;
 
         // Re-check under the per-box switch lock.
-        let needs_flip = {
+        let flip = {
             let mut st = self.lock();
             let bs = st
                 .boxes
                 .get_mut(backend_name)
                 .ok_or_else(|| format!("missing sidecar state for {backend_name}"))?;
-            match bs.owner {
-                EngineOwner::Sidecar => {
-                    bs.sidecar_inflight += 1;
-                    bs.last_sidecar_activity = unix_now_s();
-                    false
+            match &mut bs.phase {
+                BoxPhase::Sidecar {
+                    inflight,
+                    last_activity,
+                    ..
+                } => {
+                    *inflight += 1;
+                    *last_activity = Some(unix_now_s());
+                    None
                 }
-                EngineOwner::Primary => {
-                    bs.owner = EngineOwner::SwitchingToSidecar;
-                    bs.last_error = None;
-                    true
-                }
-                EngineOwner::SwitchingToSidecar | EngineOwner::SwitchingToPrimary => {
+                BoxPhase::Primary { .. } => Some(SwitchGuard::enter(
+                    self,
+                    backend_name,
+                    &mut bs.phase,
+                    BoxPhase::SwitchingToSidecar { unload_sent: false },
+                )),
+                BoxPhase::SwitchingToSidecar { .. } | BoxPhase::SwitchingToPrimary { .. } => {
                     return Err(format!("box {backend_name} is mid-switch"));
+                }
+                BoxPhase::NeedsReconcile { .. } => {
+                    return Err(format!("box {backend_name} needs reconcile"));
                 }
             }
         };
 
-        if needs_flip {
-            self.flip_to_sidecar(router, cluster, backend_name, &entry.primary, model)
+        if let Some(switch) = flip {
+            self.flip_to_sidecar(router, cluster, switch, &entry.primary, model)
                 .await?;
         }
         Ok((
@@ -569,21 +781,21 @@ impl SidecarPool {
         ))
     }
 
-    /// Drain, evacuate and unload a box marked `SwitchingToSidecar`, claiming one inflight slot.
+    /// Drain, evacuate and unload a box in `SwitchingToSidecar`, claiming one inflight slot.
     async fn flip_to_sidecar(
         &self,
         router: &Router,
         cluster: &dyn ClusterApi,
-        backend_name: &str,
+        switch: SwitchGuard<'_>,
         primary: &BackendSpec,
         model: &str,
     ) -> Result<(), String> {
+        let backend_name = primary.name.as_str();
         // Wait briefly for any in-flight DS4.1 request on this box to finish.
         let deadline = tokio::time::Instant::now() + DRAIN_WAIT_MAX;
         while router.inflight_of(&[backend_name.to_string()]) > 0 {
             if tokio::time::Instant::now() >= deadline {
-                let error = "primary busy during drain";
-                self.record_flip_failure(backend_name, EngineOwner::Primary, error);
+                switch.fail("primary busy during drain");
                 return Err(format!("box {backend_name} primary remained busy"));
             }
             tokio::time::sleep(DRAIN_POLL).await;
@@ -605,8 +817,9 @@ impl SidecarPool {
 
         // Fail-closed: unload Primary DS4.1 model BEFORE allowing Sidecar to touch GPU RAM.
         let body = json!({ "model": self.cfg.primary_model });
+        switch.mark_unload_sent();
         if let Err(msg) = self.unload(primary, "primary unload", &body).await {
-            self.record_flip_failure(backend_name, EngineOwner::Primary, &msg);
+            switch.fail(&msg);
             emit_structured_log(&json!({
                 "event": "sidecar_flip_failed",
                 "backend": backend_name,
@@ -616,15 +829,15 @@ impl SidecarPool {
             return Err(msg);
         }
 
-        let now = unix_now_s();
-        let mut st = self.lock();
-        if let Some(bs) = st.boxes.get_mut(backend_name) {
-            bs.owner = EngineOwner::Sidecar;
-            bs.sidecar_inflight += 1;
-            bs.last_sidecar_activity = now;
-            bs.last_error = None;
-        }
-        st.flips_to_sidecar += 1;
+        switch.commit(
+            BoxPhase::Sidecar {
+                inflight: 1,
+                last_activity: Some(unix_now_s()),
+                loaded_models: HashSet::new(),
+                last_error: None,
+            },
+            |st| st.flips_to_sidecar += 1,
+        );
         emit_structured_log(&json!({
             "event": "sidecar_flip",
             "backend": backend_name,
@@ -656,56 +869,53 @@ impl SidecarPool {
         }
     }
 
-    /// Roll a box back to `owner` after a failed switch.
-    fn record_flip_failure(&self, backend_name: &str, owner: EngineOwner, error: &str) {
-        let mut st = self.lock();
-        if let Some(bs) = st.boxes.get_mut(backend_name) {
-            bs.owner = owner;
-            bs.last_error = Some(error.to_string());
-        }
-        st.flip_failures += 1;
-    }
-
     pub async fn reclaim_box_to_primary(&self, backend_name: &str) -> Result<(), String> {
         let entry = self.entry(backend_name)?;
-        let _switch_guard = entry.switch_lock.lock().await;
+        let _switch_lock = entry.switch_lock.lock().await;
+        self.reconcile_if_needed(backend_name, entry).await?;
 
-        {
+        let switch = {
             let mut st = self.lock();
             let bs = st
                 .boxes
                 .get_mut(backend_name)
                 .ok_or_else(|| format!("missing sidecar state for {backend_name}"))?;
-            match bs.owner {
-                EngineOwner::Primary => return Ok(()),
-                EngineOwner::Sidecar if bs.sidecar_inflight > 0 => {
+            match &bs.phase {
+                BoxPhase::Primary { .. } => return Ok(()),
+                BoxPhase::Sidecar { inflight, .. } if *inflight > 0 => {
                     return Err(format!("box {backend_name} sidecar busy"));
                 }
-                EngineOwner::Sidecar => bs.owner = EngineOwner::SwitchingToPrimary,
-                EngineOwner::SwitchingToSidecar | EngineOwner::SwitchingToPrimary => {
+                BoxPhase::Sidecar { .. } => {}
+                BoxPhase::SwitchingToSidecar { .. } | BoxPhase::SwitchingToPrimary { .. } => {
                     return Err(format!("box {backend_name} mid-switch"));
                 }
+                BoxPhase::NeedsReconcile { .. } => {
+                    return Err(format!("box {backend_name} needs reconcile"));
+                }
             }
-        }
+            SwitchGuard::enter(
+                self,
+                backend_name,
+                &mut bs.phase,
+                BoxPhase::SwitchingToPrimary { unload_sent: false },
+            )
+        };
 
         // Unload every configured sidecar model with if_idle: true before giving GPU back to Primary.
+        switch.mark_unload_sent();
         for model in &self.cfg.models {
             let body = json!({ "model": model, "if_idle": true });
             let what = format!("sidecar unload {model}");
             if let Err(msg) = self.unload(&entry.sidecar, &what, &body).await {
-                self.record_flip_failure(backend_name, EngineOwner::Sidecar, &msg);
+                switch.fail(&msg);
                 return Err(msg);
             }
         }
 
-        let mut st = self.lock();
-        if let Some(bs) = st.boxes.get_mut(backend_name) {
-            bs.owner = EngineOwner::Primary;
-            bs.loaded_models.clear();
-            bs.last_error = None;
-        }
-        st.sticky.retain(|_, b| b != backend_name);
-        st.flips_to_primary += 1;
+        switch.commit(BoxPhase::default(), |st| {
+            st.sticky.retain(|_, b| b != backend_name);
+            st.flips_to_primary += 1;
+        });
         emit_structured_log(&json!({
             "event": "sidecar_flip",
             "backend": backend_name,
@@ -764,19 +974,33 @@ impl SidecarPool {
             .order
             .iter()
             .filter_map(|name| {
-                let bs = st.boxes.get(name)?;
-                let mut loaded: Vec<&String> = bs.loaded_models.iter().collect();
-                loaded.sort();
-                let idle = bs.owner == EngineOwner::Sidecar
-                    && bs.sidecar_inflight == 0
-                    && bs.last_sidecar_activity > 0.0;
-                let idle_s = idle.then(|| round_dp((now - bs.last_sidecar_activity).max(0.0), 1));
+                let phase = &st.boxes.get(name)?.phase;
+                let (loaded, idle_s, last_error) = match phase {
+                    BoxPhase::Sidecar {
+                        inflight,
+                        last_activity,
+                        loaded_models,
+                        last_error,
+                    } => {
+                        let mut loaded: Vec<&String> = loaded_models.iter().collect();
+                        loaded.sort();
+                        let idle_s = last_activity
+                            .filter(|&at| *inflight == 0 && at > 0.0)
+                            .map(|at| round_dp((now - at).max(0.0), 1));
+                        (loaded, idle_s, last_error.as_deref())
+                    }
+                    BoxPhase::Primary { last_error } => (Vec::new(), None, last_error.as_deref()),
+                    BoxPhase::NeedsReconcile { error } => (Vec::new(), None, Some(error.as_str())),
+                    BoxPhase::SwitchingToSidecar { .. } | BoxPhase::SwitchingToPrimary { .. } => {
+                        (Vec::new(), None, None)
+                    }
+                };
                 let report = json!({
-                    "owner": bs.owner.as_str(),
-                    "sidecar_inflight": bs.sidecar_inflight,
+                    "owner": phase.as_str(),
+                    "sidecar_inflight": phase.sidecar_inflight(),
                     "loaded_models": loaded,
                     "idle_s": idle_s,
-                    "last_error": bs.last_error,
+                    "last_error": last_error,
                 });
                 Some((name.clone(), report))
             })
@@ -799,7 +1023,10 @@ fn bearer(api_key: Option<&str>) -> Option<String> {
 }
 
 async fn probe_loaded_models(spec: &BackendSpec, auth: Option<&str>) -> Vec<String> {
-    let models = fetch_models(spec, auth).await.unwrap_or_default();
+    loaded_model_ids(&fetch_models(spec, auth).await.unwrap_or_default())
+}
+
+fn loaded_model_ids(models: &Value) -> Vec<String> {
     models["data"]
         .as_array()
         .into_iter()
@@ -1277,8 +1504,10 @@ mod tests {
         {
             let mut st = pool.state.lock().unwrap();
             for name in ["S2", "S3"] {
-                if let Some(bs) = st.boxes.get_mut(name) {
-                    bs.last_sidecar_activity = unix_now_s() - 120.0;
+                if let Some(BoxPhase::Sidecar { last_activity, .. }) =
+                    st.boxes.get_mut(name).map(|bs| &mut bs.phase)
+                {
+                    *last_activity = Some(unix_now_s() - 120.0);
                 }
             }
         }
@@ -1298,5 +1527,143 @@ mod tests {
         );
         router.release_inflight("S4");
         router.release_inflight("S4");
+    }
+    /// Engine whose `/v1/unload-model` never answers, so a caller can be cancelled mid-unload.
+    async fn spawn_hanging_unload_engine(models_body: &'static str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| async move {
+                        let path = req.uri().path().to_string();
+                        let _ = req.into_body().collect().await;
+                        if path == "/v1/unload-model" {
+                            std::future::pending::<()>().await;
+                        }
+                        Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(models_body.as_bytes())))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        port
+    }
+
+    fn single_box_pool(primary_port: u16, sidecar_port: u16) -> (Arc<SidecarPool>, Arc<Router>) {
+        let primaries = vec![make_spec("S1", primary_port)];
+        let router = Router::builder(primaries.clone()).build();
+        let mut backends = BTreeMap::new();
+        backends.insert("S1".to_string(), format!("http://127.0.0.1:{sidecar_port}"));
+        let cfg = SidecarConfig {
+            enabled: true,
+            models: vec!["Qwen4".to_string()],
+            primary_model: "DS41".to_string(),
+            idle_reclaim_s: 0.0,
+            backends,
+        };
+        (SidecarPool::new(cfg, &primaries, None).unwrap(), router)
+    }
+
+    async fn ok_engine(models_body: &str) -> u16 {
+        let (port, _h) = spawn_mock_engine(
+            Arc::new(AtomicU16::new(200)),
+            Arc::new(AtomicUsize::new(0)),
+            models_body.to_string(),
+        )
+        .await;
+        port
+    }
+
+    #[tokio::test]
+    async fn cancelled_flip_before_unload_rolls_back_to_primary() {
+        let p = ok_engine(r#"{"data":[]}"#).await;
+        let s = ok_engine(r#"{"data":[]}"#).await;
+        let (pool, router) = single_box_pool(p, s);
+
+        // A held Primary request makes the flip sit in its drain loop (no unload sent yet).
+        let (picked, _) = router.pick_route(Some("k"), &HashSet::new(), false, Some("S1"), &[]);
+        assert_eq!(picked.unwrap().name, "S1");
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(300),
+            pool.acquire_for_sidecar(&router, &NoopCluster, "Qwen4", None, Some("S1")),
+        )
+        .await;
+        assert!(cancelled.is_err(), "flip should still be draining");
+        assert_eq!(pool.report()["boxes"]["S1"]["owner"], "primary");
+        assert!(!pool.is_sidecar_owned("S1"));
+
+        // Not wedged: once the Primary request finishes the same box flips normally.
+        router.release_inflight("S1");
+        let (spec, _g) = pool
+            .acquire_for_sidecar(&router, &NoopCluster, "Qwen4", None, Some("S1"))
+            .await
+            .unwrap();
+        assert_eq!(spec.name, "S1");
+        assert_eq!(pool.report()["boxes"]["S1"]["owner"], "sidecar");
+    }
+
+    #[tokio::test]
+    async fn cancelled_flip_after_unload_sent_needs_reconcile_then_recovers() {
+        let p = spawn_hanging_unload_engine(r#"{"data":[]}"#).await;
+        let s = ok_engine(r#"{"data":[]}"#).await;
+        let (pool, router) = single_box_pool(p, s);
+
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(500),
+            pool.acquire_for_sidecar(&router, &NoopCluster, "Qwen4", None, Some("S1")),
+        )
+        .await;
+        assert!(cancelled.is_err(), "primary unload hangs");
+        let rep = pool.report();
+        assert_eq!(rep["boxes"]["S1"]["owner"], "needs_reconcile");
+        assert!(rep["boxes"]["S1"]["last_error"].is_string());
+        assert!(pool.is_sidecar_owned("S1"), "must stay barred from Primary routing");
+
+        // Sidecar holds nothing, so reconciliation hands the box back to Primary.
+        pool.reclaim_box_to_primary("S1").await.unwrap();
+        assert_eq!(pool.report()["boxes"]["S1"]["owner"], "primary");
+        assert!(!pool.is_sidecar_owned("S1"));
+    }
+
+    #[tokio::test]
+    async fn cancelled_reclaim_after_unload_sent_reconciles_to_loaded_sidecar() {
+        let p = ok_engine(r#"{"data":[]}"#).await;
+        let s = spawn_hanging_unload_engine(
+            r#"{"data":[{"id":"Qwen4","loaded":true,"bytes_resident":1}]}"#,
+        )
+        .await;
+        let (pool, router) = single_box_pool(p, s);
+        let (_, g) = pool
+            .acquire_for_sidecar(&router, &NoopCluster, "Qwen4", None, Some("S1"))
+            .await
+            .unwrap();
+        drop(g);
+
+        let cancelled =
+            tokio::time::timeout(Duration::from_millis(500), pool.reclaim_box_to_primary("S1"))
+                .await;
+        assert!(cancelled.is_err(), "sidecar unload hangs");
+        assert_eq!(pool.report()["boxes"]["S1"]["owner"], "needs_reconcile");
+
+        // Reconcile sees resident sidecar weights and keeps the box with the sidecar.
+        let (spec, _g) = pool
+            .acquire_for_sidecar(&router, &NoopCluster, "Qwen4", None, Some("S1"))
+            .await
+            .unwrap();
+        assert_eq!(spec.port, s);
+        let rep = pool.report();
+        assert_eq!(rep["boxes"]["S1"]["owner"], "sidecar");
+        assert_eq!(rep["boxes"]["S1"]["loaded_models"], json!(["Qwen4"]));
     }
 }
