@@ -259,10 +259,25 @@ fn is_width_promotion(
 fn should_rebalance_pair(
     src: &BackendMoverSnapshot,
     dst: &BackendMoverSnapshot,
-    dst_reserved_by_self: usize,
+    src_holds: usize,
+    dst_holds: usize,
 ) -> bool {
-    src.active_sessions >= dst.active_sessions + 2
-        || is_width_promotion(src, dst, dst_reserved_by_self)
+    if is_width_promotion(src, dst, dst_holds) {
+        return true;
+    }
+    let src_inf = src.inflight.saturating_sub(src_holds);
+    let dst_inf = dst.inflight.saturating_sub(dst_holds);
+    // Never rebalance onto a backend carrying more real active requests than src.
+    if dst_inf > src_inf {
+        return false;
+    }
+    // Shed active load when src leads dst by at least 2 real inflight requests.
+    if src_inf >= dst_inf + 2 {
+        return true;
+    }
+    // Never yank work off a 1r node onto another active (>= 1r) node or flip 2r/1r -> 1r/2r.
+    // Only balance session counts when dst is idle (0r) and src holds at most 1r.
+    src_inf <= 1 && dst_inf == 0 && src.active_sessions >= dst.active_sessions + 2
 }
 
 /// Result returned by `Mover::preimport`.
@@ -441,6 +456,8 @@ enum KeyMovePhase {
 struct ActiveMove {
     src: String,
     spec: MoveSpec,
+    /// Destination slot currently held by `ReservedInflightGuard` (follows retargets).
+    held_dst: Option<String>,
     phase: KeyMovePhase,
     /// A request arrived since the transfer was claimed, so its copy may be stale.
     touched: bool,
@@ -468,6 +485,30 @@ struct MoverState {
     /// Backends drained at the last scan, with when their idle evacuation began.
     drained: HashMap<String, Option<Instant>>,
     move_durations: VecDeque<f64>,
+}
+
+fn mover_holds_on(state: &MoverState, name: &str) -> usize {
+    state
+        .active
+        .values()
+        .filter(|mv| mv.src == name || mv.held_dst.as_deref() == Some(name))
+        .count()
+}
+
+fn set_held_dst(state: &mut MoverState, key: &str, dst: Option<&str>) {
+    if let Some(mv) = state.active.get_mut(key) {
+        mv.held_dst = dst.map(ToString::to_string);
+    }
+}
+
+fn best_rebalance_target_check(
+    src: &BackendMoverSnapshot,
+    dst: &BackendMoverSnapshot,
+    state: &MoverState,
+) -> bool {
+    let src_holds = mover_holds_on(state, &src.spec.name);
+    let dst_holds = mover_holds_on(state, &dst.spec.name);
+    should_rebalance_pair(src, dst, src_holds, dst_holds)
 }
 
 impl MoverState {
@@ -627,9 +668,11 @@ impl Mover {
         if spec.kind() == MoveKind::Evacuate {
             state.evacuations += 1;
         }
+        let held_dst = spec.reserved_dst().map(ToString::to_string);
         let mv = ActiveMove {
             src: src.to_string(),
             spec,
+            held_dst,
             phase: KeyMovePhase::Queued,
             touched: false,
         };
@@ -762,12 +805,11 @@ impl Mover {
         reserved_dst: Option<&str>,
         now: Instant,
     ) -> Option<&'a BackendMoverSnapshot> {
-        Self::ranked_targets(snapshots, &src.spec.name, &HashSet::new())
+        Self::ranked_targets_with_reserved(snapshots, &src.spec.name, &HashSet::new(), reserved_dst)
             .into_iter()
             .find(|b| {
-                let reserved = usize::from(reserved_dst == Some(b.spec.name.as_str()));
                 self.host.transfer_open(&b.spec.name)
-                    && should_rebalance_pair(src, b, reserved)
+                    && best_rebalance_target_check(src, b, state)
                     && state
                         .pair_block
                         .get(&(src.spec.name.clone(), b.spec.name.clone()))
@@ -775,12 +817,35 @@ impl Mover {
             })
     }
 
+    /// Record a proxy `route_move` so rebalance does not immediately ping-pong the same key back.
+    pub fn note_route_move(&self, key: &str) {
+        if !self.enabled() {
+            return;
+        }
+        let now = Instant::now();
+        let mut state = self.state.lock().expect("mover mutex poisoned");
+        state.cooldown.retain(|_, &mut exp| exp > now);
+        state.cooldown.insert(
+            key.to_string(),
+            now + Duration::from_secs_f64(self.tuning.move_cooldown_s),
+        );
+    }
+
     fn ranked_targets<'a>(
         snapshots: &'a [BackendMoverSnapshot],
         src_name: &str,
         tried: &HashSet<String>,
     ) -> Vec<&'a BackendMoverSnapshot> {
-        let mut cands: Vec<&BackendMoverSnapshot> = snapshots
+        Self::ranked_targets_with_reserved(snapshots, src_name, tried, None)
+    }
+
+    fn ranked_targets_with_reserved<'a>(
+        snapshots: &'a [BackendMoverSnapshot],
+        src_name: &str,
+        tried: &HashSet<String>,
+        reserved_dst: Option<&str>,
+    ) -> Vec<&'a BackendMoverSnapshot> {
+        let mut cands: Vec<&'a BackendMoverSnapshot> = snapshots
             .iter()
             .filter(|b| {
                 b.spec.name != src_name
@@ -791,9 +856,12 @@ impl Mover {
             })
             .collect();
         cands.sort_by_key(|b| {
+            let eff_inf = b
+                .inflight
+                .saturating_sub(usize::from(reserved_dst == Some(b.spec.name.as_str())));
             (
+                eff_inf,
                 b.active_sessions,
-                b.inflight,
                 std::cmp::Reverse(b.tp_width.max(1)),
                 b.routed,
             )
@@ -872,19 +940,42 @@ impl Mover {
         let Some(min_active) = eligible.iter().map(|b| b.active_sessions).min() else {
             return;
         };
+        let holds: HashMap<String, usize> = {
+            let state = self.state.lock().expect("mover mutex poisoned");
+            eligible
+                .iter()
+                .map(|b| (b.spec.name.clone(), mover_holds_on(&state, &b.spec.name)))
+                .collect()
+        };
+        let real_inf = |b: &BackendMoverSnapshot| {
+            let h = holds.get(&b.spec.name).copied().unwrap_or(0);
+            b.inflight.saturating_sub(h)
+        };
+        let min_inflight = eligible.iter().map(|b| real_inf(b)).min().unwrap_or(0);
         let mut woke = false;
         let candidates: Vec<(String, usize, Vec<String>)> = eligible
             .iter()
             .filter_map(|src| {
-                let load_budget = if src.active_sessions >= min_active + 2 {
+                let active_budget = if src.active_sessions >= min_active + 2 {
                     (src.active_sessions - min_active) / 2
                 } else {
                     0
                 };
-                let promo_budget = if eligible
-                    .iter()
-                    .any(|dst| dst.spec.name != src.spec.name && is_width_promotion(src, dst, 0))
-                {
+                let src_inf = real_inf(src);
+                let inflight_budget = if src_inf >= min_inflight + 2 {
+                    (src_inf - min_inflight) / 2
+                } else {
+                    0
+                };
+                let load_budget = active_budget.max(inflight_budget);
+                let promo_budget = if eligible.iter().any(|dst| {
+                    dst.spec.name != src.spec.name
+                        && is_width_promotion(
+                            src,
+                            dst,
+                            holds.get(&dst.spec.name).copied().unwrap_or(0),
+                        )
+                }) {
                     1
                 } else {
                     0
@@ -1122,9 +1213,7 @@ impl Mover {
         if kind != MoveKind::Rebalance {
             return None;
         }
-        let dst_reserved_by_self =
-            usize::from(mv.spec.reserved_dst() == Some(dst_snap.spec.name.as_str()));
-        if !should_rebalance_pair(src_snap, dst_snap, dst_reserved_by_self) {
+        if !best_rebalance_target_check(src_snap, dst_snap, state) {
             return Some(DropReason::Balanced);
         }
         if state
@@ -1370,17 +1459,23 @@ impl Mover {
             mv.spec.reserved_dst().map(ToString::to_string),
         );
 
+        if kind == MoveKind::Rebalance {
+            inflight_guard.retarget(None);
+            set_held_dst(
+                &mut self.state.lock().expect("mover mutex poisoned"),
+                &mv.key,
+                None,
+            );
+        }
         let snapshots = self.host.backends();
         let now = Instant::now();
 
         let claim = {
             let mut state = self.state.lock().expect("mover mutex poisoned");
-            if kind == MoveKind::Rebalance {
-                inflight_guard.retarget(None);
-            }
             let claim = self.claim_locked(&mut state, &mv, &snapshots, now);
             if let Claim::Ready(pair) = &claim {
                 inflight_guard.retarget(Some(pair.1.name.clone()));
+                set_held_dst(&mut state, &mv.key, Some(&pair.1.name));
             }
             claim
         };
@@ -1413,6 +1508,7 @@ impl Mover {
                     return;
                 };
                 inflight_guard.retarget(Some(next_dst.name.clone()));
+                set_held_dst(&mut self.state.lock().expect("mover mutex poisoned"), &mv.key, Some(&next_dst.name));
                 dst_spec = next_dst;
                 continue;
             }
@@ -1477,6 +1573,7 @@ impl Mover {
                         message: &res.message,
                     });
                     inflight_guard.retarget(Some(next_dst.name.clone()));
+                    set_held_dst(&mut self.state.lock().expect("mover mutex poisoned"), &mv.key, Some(&next_dst.name));
                     dst_spec = next_dst;
                     continue;
                 }
@@ -2429,5 +2526,130 @@ mod tests {
             "TP2 session must not oscillate back to idle TP1 backend"
         );
         assert_eq!(host.table_home("k1").as_deref(), Some("S3"));
+    }
+
+    fn test_spec(name: &str, port: u16) -> BackendSpec {
+        BackendSpec {
+            name: name.to_string(),
+            url: format!("http://127.0.0.1:{port}"),
+            scheme: "http".to_string(),
+            host: "127.0.0.1".to_string(),
+            port,
+            box_name: name.to_string(),
+            mem_total_gb: None,
+            chip: None,
+            cpu_cores: None,
+            gpu_cores: None,
+        }
+    }
+
+    #[test]
+    fn should_rebalance_pair_respects_inflight_and_prevents_ping_pong() {
+        let mk = |name: &str, inflight: usize, active_sessions: usize| BackendMoverSnapshot {
+            spec: test_spec(name, 11311),
+            down: false,
+            drained: false,
+            admits: true,
+            tp_width: 1,
+            inflight,
+            routed: 0,
+            active_sessions,
+        };
+        // Exact production bug: S3(1r, 5s) must NEVER rebalance to S4(1r, 1s) or S2(3r, 1s).
+        assert!(!should_rebalance_pair(&mk("S3", 1, 5), &mk("S4", 1, 1), 0, 0));
+        assert!(!should_rebalance_pair(&mk("S3", 1, 5), &mk("S2", 3, 1), 0, 0));
+        assert!(!should_rebalance_pair(&mk("S2", 2, 5), &mk("S4", 1, 1), 0, 0));
+        assert!(!should_rebalance_pair(&mk("S3", 1, 1), &mk("S4", 0, 1), 0, 0));
+
+        // Self-held slot on src (true 2r vs 1r, inflated to 3r vs 1r) must NOT falsely trigger a 2r -> 1r flip.
+        assert!(!should_rebalance_pair(&mk("S2", 3, 5), &mk("S4", 1, 1), 1, 0));
+
+        // Shedding overloaded inflight MUST fire even when session counts match.
+        assert!(should_rebalance_pair(&mk("S2", 5, 5), &mk("S3", 0, 5), 0, 0));
+        assert!(should_rebalance_pair(&mk("S2", 3, 5), &mk("S4", 1, 1), 0, 0));
+        assert!(should_rebalance_pair(&mk("S2", 2, 5), &mk("S3", 0, 5), 0, 0));
+
+        // Warm idle cache balancing still works when dst is idle.
+        assert!(should_rebalance_pair(&mk("S3", 0, 5), &mk("S4", 0, 1), 0, 0));
+        assert!(should_rebalance_pair(&mk("S3", 1, 5), &mk("S4", 0, 1), 0, 0));
+
+        // Self-reserved slot on dst does not falsely suppress a valid rebalance move.
+        assert!(should_rebalance_pair(&mk("S2", 3, 5), &mk("S4", 2, 1), 0, 1));
+    }
+
+    #[test]
+    fn ranked_targets_prefers_least_inflight_before_active_sessions() {
+        let snaps = vec![
+            BackendMoverSnapshot {
+                spec: test_spec("S2", 11312),
+                down: false,
+                drained: false,
+                admits: true,
+                tp_width: 1,
+                inflight: 4,
+                routed: 10,
+                active_sessions: 5,
+            },
+            BackendMoverSnapshot {
+                spec: test_spec("S3", 11313),
+                down: false,
+                drained: false,
+                admits: true,
+                tp_width: 1,
+                inflight: 0,
+                routed: 10,
+                active_sessions: 5,
+            },
+            BackendMoverSnapshot {
+                spec: test_spec("S4", 11314),
+                down: false,
+                drained: false,
+                admits: true,
+                tp_width: 1,
+                inflight: 1,
+                routed: 1,
+                active_sessions: 1,
+            },
+        ];
+        let ranked = Mover::ranked_targets(&snaps, "S2", &HashSet::new());
+        assert_eq!(ranked[0].spec.name, "S3", "idle S3 (0r) must beat busy S4 (1r)");
+        assert_eq!(ranked[1].spec.name, "S4");
+    }
+
+    #[tokio::test]
+    async fn note_route_move_blocks_immediate_mover_ping_pong() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("fetch.on"), "").unwrap();
+        let host = Arc::new(MockHost::new(dir.path().to_path_buf(), &["S2", "S3"]));
+        {
+            let mut snaps = host.backends.lock().unwrap();
+            snaps[0].active_sessions = 5; // S2
+            snaps[1].active_sessions = 0; // S3
+        }
+        host.table.lock().unwrap().insert("hot".into(), "S2".into());
+        host.sids.lock().unwrap().insert("hot".into(), "sid-hot".into());
+        host.active_keys
+            .lock()
+            .unwrap()
+            .insert("hot".into(), (100.0, "S2".into()));
+
+        let exec = Arc::new(ScriptedExecutor::new(|_k, _src, _dst| ok_res()));
+        let mover = Arc::new(Mover::new(
+            MoverConfig {
+                enabled: true,
+                interval_s: 0.1,
+                max_concurrent: 1,
+            },
+            Arc::clone(&host) as Arc<dyn MoverHost>,
+            Arc::clone(&exec) as Arc<dyn MoveTransferExecutor>,
+        ));
+
+        mover.note_route_move("hot");
+        mover.scan_rebalance();
+        assert!(
+            !mover.process_next().await,
+            "key recently moved by proxy route_move must stay in cooldown"
+        );
+        assert_eq!(host.table_home("hot").as_deref(), Some("S2"));
     }
 }

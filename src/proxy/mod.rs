@@ -2024,6 +2024,7 @@ async fn proxy_request(
                 }
             }
         }
+        let route_moved = prev.as_ref().is_some_and(|src| src.name != backend.name);
         if let Some(src) = prev.as_ref().filter(|src| src.name != backend.name) {
             let (live_mode, live_n) = state.cluster.layout_mode_n();
             let snapshot = state.router.route_debug_snapshot(state.cluster.as_ref());
@@ -2227,6 +2228,11 @@ async fn proxy_request(
                                 }
                             } else {
                                 router.confirm_route_claim(Some(k), &served.name);
+                            }
+                        }
+                        if route_moved {
+                            if let Some(k) = &key {
+                                cluster.note_route_move(k);
                             }
                         }
                         holds.route_claim.disarm();
