@@ -121,10 +121,49 @@ pub async fn direct_rows(
     build_direct_report(backend, status, &data)
 }
 
+type FetchRx = watch::Receiver<Option<DirectReport>>;
+
 #[derive(Default)]
 struct DirectCacheState {
+    /// Expiry, report map and the call sequence number that produced them.
     cache: Option<(f64, BTreeMap<String, DirectReport>)>,
-    fetches: HashMap<String, watch::Receiver<Option<DirectReport>>>,
+    /// Sequence number of the `snapshot` call that wrote `cache`.
+    cache_seq: u64,
+    next_seq: u64,
+    next_fetch_id: u64,
+    /// In-flight fetch per backend, as `(fetch id, result channel)`.
+    fetches: HashMap<String, (u64, FetchRx)>,
+}
+
+impl DirectCacheState {
+    fn begin_call(&mut self) -> u64 {
+        self.next_seq += 1;
+        self.next_seq
+    }
+
+    /// Cache `value` unless a call that started later has already published a result.
+    fn publish(&mut self, seq: u64, expires_at: f64, value: &BTreeMap<String, DirectReport>) {
+        if seq > self.cache_seq {
+            self.cache_seq = seq;
+            self.cache = Some((expires_at, value.clone()));
+        }
+    }
+}
+
+/// Removes a finished fetch from `fetches`, unless a newer fetch has replaced it.
+struct FetchSlot {
+    state: Arc<Mutex<DirectCacheState>>,
+    backend: String,
+    id: u64,
+}
+
+impl Drop for FetchSlot {
+    fn drop(&mut self) {
+        let mut st = lock(&self.state);
+        if st.fetches.get(&self.backend).is_some_and(|(id, _)| *id == self.id) {
+            st.fetches.remove(&self.backend);
+        }
+    }
 }
 
 /// Parallel, deadline-bounded TTL cache for direct-to-server request rows.
@@ -136,7 +175,7 @@ pub struct DirectCache {
     deadline: Duration,
     fetcher: FetchFn,
     clock: Arc<dyn Fn() -> f64 + Send + Sync>,
-    state: Mutex<DirectCacheState>,
+    state: Arc<Mutex<DirectCacheState>>,
 }
 
 impl std::fmt::Debug for DirectCache {
@@ -201,14 +240,14 @@ impl DirectCache {
             deadline,
             fetcher,
             clock,
-            state: Mutex::default(),
+            state: Arc::default(),
         }
     }
 
     /// Return per-backend direct request reports, polling expired caches in parallel without
     /// holding any mutex across `.await`.
     pub async fn snapshot(&self) -> BTreeMap<String, DirectReport> {
-        let pending: Vec<(BackendSpec, watch::Receiver<Option<DirectReport>>)> = {
+        let (seq, pending): (u64, Vec<(BackendSpec, FetchRx)>) = {
             let mut st = lock(&self.state);
             let now = (self.clock)();
             if let Some((expires_at, ref cached)) = st.cache {
@@ -216,21 +255,30 @@ impl DirectCache {
                     return cached.clone();
                 }
             }
+            let seq = st.begin_call();
             let mut list = Vec::with_capacity(self.backends.len());
             for backend in &self.backends {
                 let reuse = st
                     .fetches
                     .get(&backend.name)
-                    .filter(|rx| rx.borrow().is_none() && rx.has_changed().is_ok())
-                    .cloned();
+                    .filter(|(_, rx)| rx.borrow().is_none() && rx.has_changed().is_ok())
+                    .map(|(_, rx)| rx.clone());
                 let rx = reuse.unwrap_or_else(|| {
                     let (tx, rx) = watch::channel(None);
-                    st.fetches.insert(backend.name.clone(), rx.clone());
+                    st.next_fetch_id += 1;
+                    let slot = FetchSlot {
+                        state: Arc::clone(&self.state),
+                        backend: backend.name.clone(),
+                        id: st.next_fetch_id,
+                    };
+                    st.fetches
+                        .insert(backend.name.clone(), (slot.id, rx.clone()));
                     let spec = backend.clone();
                     let key = self.api_key.clone();
                     let timeout = self.timeout;
                     let fetcher = Arc::clone(&self.fetcher);
                     tokio::spawn(async move {
+                        let _slot = slot;
                         let (status, body) = fetcher(spec.clone(), key, timeout).await;
                         let _ = tx.send(Some(build_direct_report(&spec, status, &body)));
                     });
@@ -238,7 +286,7 @@ impl DirectCache {
                 });
                 list.push((backend.clone(), rx));
             }
-            list
+            (seq, list)
         };
 
         let deadline_at = crate::util::safe_tokio_deadline(self.deadline);
@@ -261,9 +309,8 @@ impl DirectCache {
         let value: BTreeMap<String, DirectReport> =
             join_all(waiters).await.into_iter().collect();
 
-        let mut st = lock(&self.state);
         let expires_at = (self.clock)() + self.ttl_s;
-        st.cache = Some((expires_at, value.clone()));
+        lock(&self.state).publish(seq, expires_at, &value);
         value
     }
 }
@@ -569,5 +616,51 @@ mod tests {
         assert!(elapsed < Duration::from_millis(280), "elapsed: {:?}", elapsed);
         assert!(snap["A"].available);
         assert!(snap["B"].available);
+    }
+    #[test]
+    fn older_call_cannot_overwrite_newer_cache_entry() {
+        let report = |note: &str| unavailable(&make_backend("A", "127.0.0.1", 1), note);
+        let fresh = BTreeMap::from([("A".to_string(), report("fresh"))]);
+        let timed_out = BTreeMap::from([("A".to_string(), report("timed out"))]);
+
+        let mut st = DirectCacheState::default();
+        let older = st.begin_call();
+        let newer = st.begin_call();
+        st.publish(newer, 10.0, &fresh);
+        st.publish(older, 20.0, &timed_out);
+        let (expires_at, cached) = st.cache.clone().unwrap();
+        assert_eq!(expires_at, 10.0);
+        assert_eq!(cached["A"].note, "fresh");
+
+        let newest = st.begin_call();
+        st.publish(newest, 30.0, &timed_out);
+        assert_eq!(st.cache.unwrap().1["A"].note, "timed out");
+    }
+
+    #[tokio::test]
+    async fn completed_fetches_are_removed_from_state() {
+        let fetcher: FetchFn = Arc::new(|backend, _key, _timeout| {
+            Box::pin(async move {
+                let body = json!({"recent_requests": [{"id": backend.name}]}).to_string();
+                (200, Bytes::from(body))
+            })
+        });
+        let cache = DirectCache::with_hooks(
+            vec![make_backend("A", "127.0.0.1", 1111)],
+            None,
+            0.0,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            fetcher,
+            Arc::new(unix_now_s),
+        );
+        assert!(cache.snapshot().await["A"].available);
+        for _ in 0..50 {
+            if lock(&cache.state).fetches.is_empty() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("finished fetch receiver was never removed");
     }
 }

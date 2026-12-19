@@ -35,8 +35,8 @@ use relay::{
     attach_request_meta, build_buffered_response, connection_hop_headers, content_length,
     empty_body, extract_normalized_usage_counts, extract_request_meta, extract_usage_counts,
     full_body, is_hop_header, peek_client_gone, read_buffered_400,
-    start_streaming_relay_with_progress, Buffered400, ProxyBody, RelayOutcome, RelayProgress,
-    RequestMeta, UsageTail, PIN_GROUP_HEADER, SESSION_KEY_HEADER,
+    start_streaming_relay_with_progress, Buffered400, ProxyBody, RelayEnd, RelayOutcome,
+    RelayPhase, RelayProgress, RequestMeta, UsageTail, PIN_GROUP_HEADER, SESSION_KEY_HEADER,
 };
 use crate::feed::tail::REQUEST_ID_HEADER;
 
@@ -733,7 +733,11 @@ fn upstream_request(
         .header(header::HOST, addr);
     for (name, value) in &parts.headers {
         let lower = name.as_str();
-        if !is_hop_header(lower) && !conn_hops.contains(lower) && lower != "x-ds41-request-id" {
+        if !is_hop_header(lower)
+            && !conn_hops.contains(lower)
+            && lower != "x-ds41-request-id"
+            && lower != "x-session-key"
+        {
             req = req.header(name, value);
         }
     }
@@ -760,9 +764,15 @@ fn upstream_request(
 /// Aborts the task on drop unless it was taken.
 struct AbortOnDrop(Option<JoinHandle<()>>);
 
+impl AbortOnDrop {
+    fn take(&mut self) -> Option<JoinHandle<()>> {
+        self.0.take()
+    }
+}
+
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
-        if let Some(task) = self.0.take() {
+        if let Some(task) = self.take() {
             task.abort();
         }
     }
@@ -774,8 +784,12 @@ type Upstream = (
 );
 
 /// Dial and HTTP/1.1-handshake a backend. The error is `(router failure, sidecar 502 detail)`.
-async fn connect_backend(addr: &str) -> Result<Upstream, (String, String)> {
-    let dial = TcpStream::connect(addr);
+async fn connect_backend(backend: &BackendSpec) -> Result<Upstream, (String, String)> {
+    if backend.scheme != "http" {
+        let reason = format!("unsupported scheme: {}", backend.scheme);
+        return Err((reason.clone(), reason));
+    }
+    let dial = TcpStream::connect(backend.addr());
     let connect_err = match tokio::time::timeout(Duration::from_secs_f64(CONNECT_S), dial).await {
         Ok(Ok(stream)) => {
             let _ = stream.set_nodelay(true);
@@ -800,31 +814,28 @@ async fn connect_backend(addr: &str) -> Result<Upstream, (String, String)> {
     Err((connect_err, detail))
 }
 
-fn spawn_client_gone_monitor(
-    stream: Option<&Arc<TcpStream>>,
-) -> (Option<oneshot::Receiver<()>>, Option<AbortOnDrop>) {
-    let Some(s) = stream else {
-        return (None, None);
-    };
-    let (tx, rx) = oneshot::channel();
+/// Resolves once `stream` is seen closed. The poller exits when the receiver is dropped.
+fn spawn_client_gone_monitor(stream: Option<&Arc<TcpStream>>) -> Option<oneshot::Receiver<()>> {
+    let s = stream?;
+    let (mut tx, rx) = oneshot::channel();
     if peek_client_gone(s) {
         let _ = tx.send(());
-        return (Some(rx), None);
+        return Some(rx);
     }
     let s = Arc::clone(s);
-    let task = tokio::spawn(async move {
+    tokio::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            if peek_client_gone(&s) {
-                let _ = tx.send(());
-                break;
+            tokio::select! {
+                _ = tx.closed() => return,
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
             }
-            if tx.is_closed() {
+            if peek_client_gone(&s) {
                 break;
             }
         }
+        let _ = tx.send(());
     });
-    (Some(rx), Some(AbortOnDrop(Some(task))))
+    Some(rx)
 }
 
 /// Resolve `fut`, or `None` if the client hangs up first.
@@ -832,8 +843,7 @@ async fn unless_client_gone<F: std::future::Future>(
     stream: Option<&Arc<TcpStream>>,
     fut: F,
 ) -> Option<F::Output> {
-    let (rx, _monitor) = spawn_client_gone_monitor(stream);
-    let Some(rx) = rx else {
+    let Some(rx) = spawn_client_gone_monitor(stream) else {
         return Some(fut.await);
     };
     tokio::select! {
@@ -875,13 +885,118 @@ struct Trail {
     t0: f64,
     held_ms: u64,
     moved_from: Option<String>,
-    fetch_note: String,
-    fetch_ms: Option<f64>,
+    fetch: FetchNote,
 }
 
-/// How one request ended. `group` is the backend that served it, if one was picked.
-#[derive(Default)]
+/// Outcome of the peer KV-cache fetch for a moved key: the log's `fetch` and `fetch_ms`.
+enum FetchNote {
+    None,
+    Cancelled,
+    Imported { ms: f64 },
+    Skipped { outcome: String, ms: f64 },
+    Failed { stage: String, ms: f64 },
+}
+
+impl FetchNote {
+    fn label(&self) -> String {
+        match self {
+            Self::None => "none".to_string(),
+            Self::Cancelled => "cancelled".to_string(),
+            Self::Imported { .. } => "imported".to_string(),
+            Self::Skipped { outcome, .. } => outcome.clone(),
+            Self::Failed { stage, .. } => format!("failed:{stage}"),
+        }
+    }
+
+    fn ms(&self) -> Option<f64> {
+        match self {
+            Self::None | Self::Cancelled => None,
+            Self::Imported { ms } | Self::Skipped { ms, .. } | Self::Failed { ms, .. } => Some(*ms),
+        }
+    }
+}
+
+/// Feed-row phases before the relay reports its own `RelayPhase`.
+#[derive(Clone, Copy)]
+enum FeedPhase {
+    Routing,
+    Queued,
+    Switching,
+}
+
+impl FeedPhase {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Routing => "routing",
+            Self::Queued => "queued",
+            Self::Switching => "switching",
+        }
+    }
+}
+
+/// How one request ended; the log's `error`, `cut`, `client_gone`, `refused` and `reason` follow.
+#[derive(Clone, Copy)]
+enum FinishKind<'a> {
+    /// Upstream headers arrived and the body was relayed.
+    Relayed { end: RelayEnd, refused: bool },
+    /// The router or upstream failed the request; the reason names a router-side rejection.
+    HttpError(Option<&'a str>),
+    /// A 400 body truncated before headers committed.
+    Cut,
+    /// A memory-refusal 400 relayed to the client.
+    Refused,
+    /// The client hung up before upstream headers.
+    ClientGone,
+    /// The router's own 503.
+    Unavailable(Option<&'a str>),
+}
+
+impl<'a> FinishKind<'a> {
+    fn is_error(self, status: Option<u16>) -> bool {
+        match self {
+            Self::Relayed { end, refused } => {
+                refused || end == RelayEnd::UpstreamCut || status.is_some_and(|s| s >= 400)
+            }
+            _ => true,
+        }
+    }
+
+    fn cut(self) -> bool {
+        matches!(
+            self,
+            Self::Cut
+                | Self::Relayed {
+                    end: RelayEnd::UpstreamCut,
+                    ..
+                }
+        )
+    }
+
+    fn client_gone(self) -> bool {
+        match self {
+            Self::ClientGone => true,
+            Self::Unavailable(reason) => reason == Some("client_gone"),
+            Self::Relayed { end, .. } => end.client_gone(),
+            _ => false,
+        }
+    }
+
+    fn refused(self) -> bool {
+        matches!(self, Self::Refused | Self::Relayed { refused: true, .. })
+    }
+
+    fn reason(self) -> Option<&'a str> {
+        match self {
+            Self::HttpError(reason) | Self::Unavailable(reason) => reason,
+            Self::ClientGone => Some("client_gone"),
+            _ => None,
+        }
+    }
+}
+
+/// The log fields of one finished request. `group` is the backend that served it, if picked.
 struct Finish<'a> {
+    kind: FinishKind<'a>,
     status: Option<u16>,
     group: Option<&'a str>,
     ttfb_ms: Option<f64>,
@@ -889,38 +1004,38 @@ struct Finish<'a> {
     /// Defaults to the time since `Trail::t0`.
     dur_ms: Option<f64>,
     bytes_out: u64,
-    is_error: bool,
-    cut: bool,
-    client_gone: bool,
-    refused: bool,
-    reason: Option<&'a str>,
     usage: Option<&'a Value>,
     /// Supplies the model name when the request named none.
     response: Option<&'a UsageTail>,
 }
 
 impl<'a> Finish<'a> {
-    fn error(status: Option<u16>, group: Option<&'a str>) -> Self {
+    fn new(kind: FinishKind<'a>, status: Option<u16>, group: Option<&'a str>) -> Self {
         Self {
+            kind,
             status,
             group,
-            is_error: true,
-            ..Self::default()
+            ttfb_ms: None,
+            ttft_ms: None,
+            dur_ms: None,
+            bytes_out: 0,
+            usage: None,
+            response: None,
         }
     }
 
     fn client_gone(group: &'a str) -> Self {
-        Self {
-            client_gone: true,
-            reason: Some("client_gone"),
-            ..Self::error(None, Some(group))
-        }
+        Self::new(FinishKind::ClientGone, None, Some(group))
     }
 }
 
 impl RequestLogCtx {
     fn update_feed(&self, patch: Value) {
         self.feed.rows().update(&self.rid, patch);
+    }
+
+    fn set_phase(&self, phase: FeedPhase) {
+        self.update_feed(json!({"phase": phase.as_str()}));
     }
 
     /// Count the request against the router, then `log` it.
@@ -930,7 +1045,7 @@ impl RequestLogCtx {
             .get_or_insert_with(|| (self.router.now() - trail.t0) * 1000.0);
         self.router.record(
             end.group,
-            end.is_error,
+            end.kind.is_error(end.status),
             end.ttfb_ms,
             Some(dur_ms),
             self.bytes_in,
@@ -956,9 +1071,9 @@ impl RequestLogCtx {
             "dur_ms": end.dur_ms,
             "total_ms": (self.router.now() - self.t_req_start) * 1000.0,
             "status": end.status,
-            "error": end.is_error,
-            "cut": end.cut,
-            "client_gone": end.client_gone,
+            "error": end.kind.is_error(end.status),
+            "cut": end.kind.cut(),
+            "client_gone": end.kind.client_gone(),
             "bytes_in": self.bytes_in,
             "bytes_out": end.bytes_out,
             "path": self.path,
@@ -966,16 +1081,16 @@ impl RequestLogCtx {
             "group": end.group,
             "moved_from": trail.moved_from,
             "inflight": self.inflight,
-            "fetch": trail.fetch_note,
-            "fetch_ms": trail.fetch_ms,
+            "fetch": trail.fetch.label(),
+            "fetch_ms": trail.fetch.ms(),
             "mode": self.mode,
             "N": self.n,
             "held_ms": trail.held_ms,
         });
-        if end.refused {
+        if end.kind.refused() {
             entry["refused"] = true.into();
         }
-        if let Some(reason) = end.reason {
+        if let Some(reason) = end.kind.reason() {
             entry["reason"] = reason.into();
         }
         if end.usage.is_some() {
@@ -1040,15 +1155,47 @@ impl RequestLogCtx {
             Finish {
                 dur_ms,
                 bytes_out: body.to_string().len() as u64,
-                client_gone: reason == Some("client_gone"),
-                reason,
-                ..Finish::error(Some(503), None)
+                ..Finish::new(FinishKind::Unavailable(reason), Some(503), None)
             },
         );
         match retry_after {
             Some(secs) => with_header(resp, header::RETRY_AFTER, secs),
             None => resp,
         }
+    }
+
+    /// Log and build a 400 the router answers itself.
+    fn rejected(&self, trail: &Trail, reason: &str) -> Response<ProxyBody> {
+        let body = json!({"error": reason});
+        self.log(
+            trail,
+            Finish {
+                dur_ms: Some((self.router.now() - self.t_req_start) * 1000.0),
+                bytes_out: body.to_string().len() as u64,
+                ..Finish::new(FinishKind::HttpError(Some(reason)), Some(400), None)
+            },
+        );
+        json_reply(StatusCode::BAD_REQUEST, &body)
+    }
+
+    /// Log and build the 502/504 for a backend that was picked but failed.
+    fn gateway_error(
+        &self,
+        trail: &Trail,
+        backend: &str,
+        status: StatusCode,
+        error: String,
+    ) -> Response<ProxyBody> {
+        let body = json!({"error": error});
+        let kind = FinishKind::HttpError(None);
+        self.finish(
+            trail,
+            Finish {
+                bytes_out: body.to_string().len() as u64,
+                ..Finish::new(kind, Some(status.as_u16()), Some(backend))
+            },
+        );
+        json_reply(status, &body)
     }
 
     /// Relay a fully buffered upstream 400, logging its usage.
@@ -1064,15 +1211,19 @@ impl RequestLogCtx {
         self.router.status(backend, 400);
         let ttfb_ms = (self.router.now() - trail.t0) * 1000.0;
         let usage = extract_usage(&body, Some(false));
+        let kind = if refused {
+            FinishKind::Refused
+        } else {
+            FinishKind::HttpError(None)
+        };
         self.finish(
             trail,
             Finish {
                 ttfb_ms: Some(ttfb_ms),
                 dur_ms: Some(ttfb_ms),
                 bytes_out: body.len() as u64,
-                refused,
                 usage: usage.as_ref(),
-                ..Finish::error(Some(400), Some(backend))
+                ..Finish::new(kind, Some(400), Some(backend))
             },
         );
         build_buffered_response(StatusCode::BAD_REQUEST, headers, backend, body, false)
@@ -1143,8 +1294,8 @@ struct RouteClaimGuard {
 }
 
 impl RouteClaimGuard {
-    fn chain(&mut self, next: Option<crate::router::RouteClaim>, before_gen: Option<u64>) {
-        self.claim = crate::router::RouteClaim::chain(self.claim.take(), next, before_gen);
+    fn chain(&mut self, next: Option<crate::router::RouteClaim>) {
+        self.claim = next.or(self.claim.take());
     }
 
     fn revert_now(&mut self) {
@@ -1161,6 +1312,84 @@ impl Drop for RouteClaimGuard {
     fn drop(&mut self) {
         self.revert_now();
     }
+}
+
+/// The holds of a primary-routed request. Field order is drop order: the branch goes before the
+/// route claim (`AGENTS.md`), then the slot, the generation count and the key request.
+struct PrimaryHolds {
+    branch: Option<InflightBranchGuard>,
+    route_claim: RouteClaimGuard,
+    inflight: Option<InflightGuard>,
+    generation: Option<GenerationGuard>,
+    key_request: Option<KeyRequestGuard>,
+}
+
+impl PrimaryHolds {
+    /// Give back a pick that cannot serve, before picking again.
+    fn abandon_pick(&mut self) {
+        self.branch = None;
+        self.route_claim.revert_now();
+        self.inflight = None;
+    }
+}
+
+/// What a relayed response holds until it finishes.
+enum AttemptTarget {
+    Sidecar(SidecarInflightGuard),
+    Primary(PrimaryHolds),
+}
+
+/// What a proxied request is, decided once before admission.
+enum RequestKind {
+    Other,
+    /// A generation request for the primary engine other than chat completions.
+    PrimaryGen,
+    PrimaryChat,
+    Sidecar {
+        model: String,
+    },
+}
+
+impl RequestKind {
+    fn classify(is_post: bool, path: &str, sidecar_model: Option<String>) -> Self {
+        match sidecar_model {
+            Some(model) => Self::Sidecar { model },
+            None if !is_post || !GENERATION_PATHS.contains(&path) => Self::Other,
+            None if path == "/v1/chat/completions" => Self::PrimaryChat,
+            None => Self::PrimaryGen,
+        }
+    }
+
+    fn is_primary_generation(&self) -> bool {
+        matches!(self, Self::PrimaryGen | Self::PrimaryChat)
+    }
+
+    fn is_primary_chat(&self) -> bool {
+        matches!(self, Self::PrimaryChat)
+    }
+}
+
+/// The one extra admission wait a request gets if its home is reserved before the first pick.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WaitState {
+    Fresh,
+    /// The first wait held and the home is still reserved: waiting again would double the budget.
+    HeldStillReserved,
+    Rewaited,
+}
+
+/// A moved key's cache is fetched at most once, after the first successful pick.
+#[derive(Clone, Copy)]
+enum FetchPhase {
+    Pending,
+    Done,
+}
+
+/// The home the key had at the first pick, which `moved_from` is measured against.
+enum RetryOrigin {
+    Unpicked,
+    NoPrev,
+    Prev(BackendSpec),
 }
 
 fn resolve_live_primary_model(state: &ProxyState) -> Option<String> {
@@ -1184,7 +1413,6 @@ async fn wait_admission(
     prompt_tokens: usize,
     uncached: usize,
 ) -> Result<u64, String> {
-    let (cancel_rx, _monitor) = spawn_client_gone_monitor(peek);
     state
         .cluster
         .wait_admission_for(
@@ -1192,7 +1420,7 @@ async fn wait_admission(
             prompt_tokens,
             uncached,
             None,
-            cancel_rx,
+            spawn_client_gone_monitor(peek),
             ADMISSION_MAX_WAIT,
         )
         .await
@@ -1200,7 +1428,7 @@ async fn wait_admission(
 
 fn progress_patch(p: RelayProgress) -> Value {
     let mut patch = json!({
-        "phase": p.phase,
+        "phase": p.phase.as_str(),
         "generated_tokens": p.generated_tokens,
         "bytes_out": p.bytes_out,
     });
@@ -1252,6 +1480,18 @@ pub async fn handle_request(
     state: Arc<ProxyState>,
 ) -> std::io::Result<Response<ProxyBody>> {
     handle_request_with_stream(req, client_ip, state, None).await
+}
+
+fn models_sidecar_allowed(
+    router_key: Option<&str>,
+    auth_hdr: Option<&str>,
+    x_api_key: Option<&str>,
+    client_ip: std::net::IpAddr,
+) -> bool {
+    router_key.is_none()
+        || auth_hdr.is_some()
+        || check_api_key(x_api_key, router_key)
+        || is_loopback_ip(client_ip)
 }
 
 async fn handle_request_with_stream(
@@ -1340,6 +1580,39 @@ async fn proxy_request(
             }
         }
     }
+    let pin_group = parts
+        .headers
+        .get(PIN_GROUP_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    // Answered locally, so it never opens a feed row.
+    if method == Method::GET && path == "/v1/models" && pin_group.is_none() {
+        if let Some(sc) = state.sidecar.as_ref().filter(|sc| sc.enabled()) {
+            let auth_hdr = parts
+                .headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok());
+            let x_api_key = parts
+                .headers
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok());
+            let allowed = models_sidecar_allowed(
+                state.router.api_key(),
+                auth_hdr,
+                x_api_key,
+                client_ip,
+            );
+            if allowed {
+                if let Some(merged) = sc.merged_models_json(auth_hdr).await {
+                    return Ok(json_reply(StatusCode::OK, &merged));
+                }
+            }
+        }
+    }
+
     let key_hash = key
         .as_deref()
         .map(|k| hex::encode(&Sha256::digest(k.as_bytes())[..8]));
@@ -1381,7 +1654,7 @@ async fn proxy_request(
             "ts_start": ts_start,
             "method": method.as_str(),
             "path": ctx.path,
-            "phase": "routing",
+            "phase": FeedPhase::Routing.as_str(),
             "bytes_in": received_len,
             "group": null,
             "key": ctx.key_hash,
@@ -1396,43 +1669,30 @@ async fn proxy_request(
         t0: t_req_start,
         held_ms: 0,
         moved_from: None,
-        fetch_note: "none".to_string(),
-        fetch_ms: None,
+        fetch: FetchNote::None,
     };
 
-    let pin_group = parts
-        .headers
-        .get(PIN_GROUP_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(String::from);
     if pin_group
         .as_deref()
         .is_some_and(|pg| !state.router.has_backend(pg))
     {
-        let reason = "unknown pinned group";
-        let resp = error_reply(StatusCode::BAD_REQUEST, reason);
-        ctx.log(
-            &trail,
-            Finish {
-                dur_ms: Some((state.router.now() - t_req_start) * 1000.0),
-                bytes_out: json!({"error": reason}).to_string().len() as u64,
-                reason: Some(reason),
-                ..Finish::error(Some(400), None)
-            },
-        );
-        return Ok(resp);
+        return Ok(ctx.rejected(&trail, "unknown pinned group"));
     }
 
-    let is_chat = is_post && ctx.path == "/v1/chat/completions";
-    let is_generation = is_post && GENERATION_PATHS.contains(&ctx.path.as_str());
-    let prompt_tokens = if is_generation {
+    let sidecar_model = ctx.meta.model.clone().filter(|m| {
+        is_post
+            && state
+                .sidecar
+                .as_ref()
+                .is_some_and(|sc| sc.is_sidecar_model(m))
+    });
+    let kind = RequestKind::classify(is_post, &ctx.path, sidecar_model);
+    let prompt_tokens = if kind.is_primary_generation() {
         body_bytes.len().div_ceil(4)
     } else {
         0
     };
-    let variant = if is_generation {
+    let variant = if kind.is_primary_chat() {
         chat_cache_variant(&body_bytes)
     } else {
         Default::default()
@@ -1452,7 +1712,7 @@ async fn proxy_request(
     };
     // Judged live on every pick (before admission AND under the held route slot):
     // re-peeks the current committed branch so concurrent advances cannot authorize stale credit.
-    let uncached_now = || match (is_chat, key.as_deref(), messages.as_deref()) {
+    let uncached_now = || match (kind.is_primary_chat(), key.as_deref(), messages.as_deref()) {
         (true, Some(k), Some(msgs)) => match state.router.peek_session(k, msgs, Some(&variant)) {
             Some(live_sid) => uncached_on_home(k, &live_sid),
             None => prompt_tokens,
@@ -1460,41 +1720,23 @@ async fn proxy_request(
         (true, Some(k), None) => uncached_on_home(k, k),
         _ => prompt_tokens,
     };
-    let uncached_est = uncached_now();
-
-    if method == Method::GET && ctx.path == "/v1/models" && pin_group.is_none() {
-        if let Some(sc) = state.sidecar.as_ref().filter(|sc| sc.enabled()) {
-            let auth_hdr = parts
-                .headers
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok());
-            if let Some(merged) = sc.merged_models_json(auth_hdr).await {
-                return Ok(json_reply(StatusCode::OK, &merged));
-            }
-        }
-    }
-
-    let sidecar_model: Option<String> = ctx.meta.model.clone().filter(|m| {
-        is_post
-            && state
-                .sidecar
-                .as_ref()
-                .is_some_and(|sc| sc.is_sidecar_model(m))
-    });
-    let primary_generation = is_generation && sidecar_model.is_none();
 
     // Wait for cluster admission if switching is active (Primary DS4.1 only).
-    let mut initial_wait_still_reserved = false;
-    if primary_generation {
-        ctx.update_feed(json!({"phase": "queued"}));
+    let mut wait_state = WaitState::Fresh;
+    if kind.is_primary_generation() {
+        ctx.set_phase(FeedPhase::Queued);
         let t_wait = state.router.now();
-        match wait_admission(&state, peek, home.as_deref(), prompt_tokens, uncached_est).await {
+        let uncached = uncached_now();
+        match wait_admission(&state, peek, home.as_deref(), prompt_tokens, uncached).await {
             Ok(ms) => {
                 trail.held_ms = ms;
-                initial_wait_still_reserved = ms > 0
+                let still_reserved = ms > 0
                     && home
                         .as_deref()
                         .is_some_and(|h| state.cluster.is_home_reserved(h));
+                if still_reserved {
+                    wait_state = WaitState::HeldStillReserved;
+                }
             }
             Err(reason) => {
                 let dur_ms = (state.router.now() - t_wait) * 1000.0;
@@ -1517,229 +1759,225 @@ async fn proxy_request(
 
     trail.t0 = state.router.now();
     let mut skip: HashSet<String> = HashSet::new();
-    let mut first_prev: Option<Option<BackendSpec>> = None;
-    let mut route_claim = RouteClaimGuard {
-        router: Arc::clone(&state.router),
-        key: key.clone(),
-        claim: None,
+    let mut origin = RetryOrigin::Unpicked;
+    let mut holds = PrimaryHolds {
+        branch: None,
+        route_claim: RouteClaimGuard {
+            router: Arc::clone(&state.router),
+            key: key.clone(),
+            claim: None,
+        },
+        inflight: None,
+        generation: kind
+            .is_primary_generation()
+            .then(|| state.router.generation_guard()),
+        key_request: None,
     };
     let mut last_refusal: Option<(BackendSpec, HeaderMap, Bytes)> = None;
-    let mut can_fetch = is_chat && sidecar_model.is_none();
-    let mut gen_guard: Option<GenerationGuard> =
-        primary_generation.then(|| state.router.generation_guard());
-    let mut key_guard: Option<KeyRequestGuard> = None;
+    let mut fetch_phase = if kind.is_primary_chat() {
+        FetchPhase::Pending
+    } else {
+        FetchPhase::Done
+    };
     let mut recovery_zero_retries: usize = 0;
     let mut recovery_attempts: usize = 0;
-    let mut reserved_rewaits: usize = 0;
 
     loop {
-        let mut sidecar_guard: Option<SidecarInflightGuard> = None;
-        let (backend, inflight_guard, prev): (BackendSpec, Option<InflightGuard>, _) =
-            if let Some(sc_model) = &sidecar_model {
-                let sc = state.sidecar.as_ref().expect("sidecar present");
-                ctx.update_feed(json!({"phase": "switching"}));
-                let acquired = sc
-                    .acquire_for_sidecar(
-                        &state.router,
-                        state.cluster.as_ref(),
-                        sc_model,
-                        key.as_deref(),
-                        pin_group.as_deref(),
-                    )
-                    .await;
-                match acquired {
-                    Ok((spec, guard)) => {
-                        sidecar_guard = Some(guard);
-                        (spec, None, None)
-                    }
-                    Err(reason) => {
-                        return Ok(ctx.unavailable(
-                            &trail,
-                            None,
-                            "sidecar unavailable",
-                            Some(&reason),
-                            Some("2"),
-                        ));
-                    }
-                }
-            } else {
-                if is_generation
-                    && skip.is_empty()
-                    && !initial_wait_still_reserved
-                    && reserved_rewaits < 1
-                    && home
-                        .as_deref()
-                        .is_some_and(|h| state.cluster.is_home_reserved(h))
-                {
-                    reserved_rewaits += 1;
-                    gen_guard = None;
-                    let t_rewait = state.router.now();
-                    let uncached = uncached_now();
-                    match wait_admission(&state, peek, home.as_deref(), prompt_tokens, uncached)
-                        .await
-                    {
-                        Ok(ms) => {
-                            trail.held_ms = trail.held_ms.saturating_add(ms);
-                            trail.t0 = state.router.now();
-                            continue;
-                        }
-                        Err(reason) => {
-                            let wait_ms = (state.router.now() - t_rewait) * 1000.0;
-                            trail.held_ms = trail
-                                .held_ms
-                                .saturating_add(wait_ms.max(0.0).round() as u64);
-                            return Ok(ctx.unavailable(
-                                &trail,
-                                Some(wait_ms),
-                                "no backend reachable",
-                                Some(&reason),
-                                Some("1"),
-                            ));
-                        }
-                    }
-                }
-                if key_guard.is_none() {
-                    if let Some(k) = &key {
-                        state.cluster.begin_key_request(k, is_chat);
-                        key_guard = Some(KeyRequestGuard {
-                            cluster: Arc::clone(&state.cluster),
-                            key: k.clone(),
-                        });
-                    }
-                }
-                if is_generation && gen_guard.is_none() {
-                    gen_guard = Some(state.router.generation_guard());
-                }
-                let strict_live = last_refusal.is_some();
-                // Cap and credit are read together, before the pick, under the slot, and again once
-                // the branch SID is claimed so a concurrent ancestor claim cannot authorize stale
-                // credit.
-                let barred = || {
-                    let mut out = if is_generation {
-                        let uncached = uncached_now();
-                        state.cluster.barred_backends(
-                            home.as_deref(),
-                            prompt_tokens,
-                            uncached,
-                            None,
-                        )
-                    } else {
-                        Vec::new()
-                    };
-                    if let Some(sc) = state.sidecar.as_ref().filter(|sc| sc.enabled()) {
-                        for name in sc.barred_for_primary() {
-                            if !out.contains(&name) {
-                                out.push(name);
-                            }
-                        }
-                    }
-                    out
-                };
-                let (chosen, prev, next_claim, before_gen) = state.router.pick_route_for_request(
-                    key.as_deref(),
-                    &skip,
-                    strict_live,
-                    pin_group.as_deref(),
+        let (backend, sidecar_guard, prev) = if let RequestKind::Sidecar { model } = &kind {
+            let sc = state.sidecar.as_ref().expect("sidecar present");
+            ctx.set_phase(FeedPhase::Switching);
+            let acquired = sc
+                .acquire_for_sidecar(
+                    &state.router,
                     state.cluster.as_ref(),
-                    &barred,
-                    is_chat,
-                );
-                route_claim.chain(next_claim, before_gen);
-                let origin = first_prev.get_or_insert_with(|| prev.clone());
-                if trail.moved_from.is_none() {
-                    trail.moved_from = origin
-                        .as_ref()
-                        .zip(chosen.as_ref())
-                        .filter(|(from, to)| from.name != to.name)
-                        .map(|(from, _)| from.name.clone());
-                }
-
-                let Some(backend) = chosen else {
-                    if let Some((refuser, headers, body)) = last_refusal {
-                        route_claim.revert_now();
-                        trail.moved_from = None;
-                        return Ok(ctx.buffered_400(&trail, &refuser.name, &headers, body, true));
-                    }
-
-                    let mut failure_reason: Option<String> = None;
-                    if is_generation
-                        && pin_group.is_none()
-                        && skip.is_empty()
-                        && state.cluster.should_hold_recovery()
-                    {
-                        key_guard = None;
-                        gen_guard = None;
-                        let (cancel_rx, _monitor) = spawn_client_gone_monitor(peek);
-                        match state.cluster.wait_recovery(cancel_rx).await {
-                            Ok(ms) => {
-                                trail.held_ms = trail.held_ms.saturating_add(ms);
-                                recovery_attempts += 1;
-                                recovery_zero_retries = if ms == 0 {
-                                    recovery_zero_retries + 1
-                                } else {
-                                    0
-                                };
-                                if recovery_zero_retries <= 2 && recovery_attempts <= 3 {
-                                    trail.t0 = state.router.now();
-                                    continue;
-                                }
-                            }
-                            Err(reason) if reason == "no_recovery" => {}
-                            Err(reason) => failure_reason = Some(reason),
-                        }
-                    }
+                    model,
+                    key.as_deref(),
+                    pin_group.as_deref(),
+                )
+                .await;
+            match acquired {
+                Ok((spec, guard)) => (spec, Some(guard), None),
+                Err(reason) => {
                     return Ok(ctx.unavailable(
                         &trail,
                         None,
-                        "no backend reachable",
-                        failure_reason.as_deref(),
-                        is_generation.then_some("1"),
+                        "sidecar unavailable",
+                        Some(&reason),
+                        Some("2"),
                     ));
+                }
+            }
+        } else {
+            if kind.is_primary_generation()
+                && skip.is_empty()
+                && wait_state == WaitState::Fresh
+                && home
+                    .as_deref()
+                    .is_some_and(|h| state.cluster.is_home_reserved(h))
+            {
+                wait_state = WaitState::Rewaited;
+                holds.generation = None;
+                let t_rewait = state.router.now();
+                let uncached = uncached_now();
+                match wait_admission(&state, peek, home.as_deref(), prompt_tokens, uncached).await {
+                    Ok(ms) => {
+                        trail.held_ms = trail.held_ms.saturating_add(ms);
+                        trail.t0 = state.router.now();
+                        continue;
+                    }
+                    Err(reason) => {
+                        let wait_ms = (state.router.now() - t_rewait) * 1000.0;
+                        trail.held_ms = trail
+                            .held_ms
+                            .saturating_add(wait_ms.max(0.0).round() as u64);
+                        return Ok(ctx.unavailable(
+                            &trail,
+                            Some(wait_ms),
+                            "no backend reachable",
+                            Some(&reason),
+                            Some("1"),
+                        ));
+                    }
+                }
+            }
+            if holds.key_request.is_none() {
+                if let Some(k) = &key {
+                    state.cluster.begin_key_request(k, kind.is_primary_chat());
+                    holds.key_request = Some(KeyRequestGuard {
+                        cluster: Arc::clone(&state.cluster),
+                        key: k.clone(),
+                    });
+                }
+            }
+            if kind.is_primary_generation() && holds.generation.is_none() {
+                holds.generation = Some(state.router.generation_guard());
+            }
+            let strict_live = last_refusal.is_some();
+            // Cap and credit are read together, before the pick, under the slot, and again once
+            // the branch SID is claimed so a concurrent ancestor claim cannot authorize stale
+            // credit.
+            let barred = || {
+                let mut out = if kind.is_primary_generation() {
+                    let uncached = uncached_now();
+                    state
+                        .cluster
+                        .barred_backends(home.as_deref(), prompt_tokens, uncached, None)
+                } else {
+                    Vec::new()
                 };
-
-                let guard = state.router.wrap_acquired_inflight(&backend.name);
-                (backend, Some(guard), prev)
+                if let Some(sc) = state.sidecar.as_ref().filter(|sc| sc.enabled()) {
+                    for name in sc.barred_for_primary() {
+                        if !out.contains(&name) {
+                            out.push(name);
+                        }
+                    }
+                }
+                out
             };
+            let (chosen, prev, next_claim) = state.router.pick_route_for_request(
+                key.as_deref(),
+                &skip,
+                strict_live,
+                pin_group.as_deref(),
+                state.cluster.as_ref(),
+                &barred,
+                kind.is_primary_chat(),
+            );
+            holds.route_claim.chain(next_claim);
+            if matches!(origin, RetryOrigin::Unpicked) {
+                origin = prev.clone().map_or(RetryOrigin::NoPrev, RetryOrigin::Prev);
+            }
+            if trail.moved_from.is_none() {
+                if let (RetryOrigin::Prev(from), Some(to)) = (&origin, &chosen) {
+                    trail.moved_from = (from.name != to.name).then(|| from.name.clone());
+                }
+            }
+
+            let Some(backend) = chosen else {
+                if let Some((refuser, headers, body)) = last_refusal {
+                    holds.route_claim.revert_now();
+                    trail.moved_from = None;
+                    return Ok(ctx.buffered_400(&trail, &refuser.name, &headers, body, true));
+                }
+
+                let mut failure_reason: Option<String> = None;
+                if kind.is_primary_generation()
+                    && pin_group.is_none()
+                    && skip.is_empty()
+                    && state.cluster.should_hold_recovery()
+                {
+                    holds.key_request = None;
+                    holds.generation = None;
+                    let cancel_rx = spawn_client_gone_monitor(peek);
+                    match state.cluster.wait_recovery(cancel_rx).await {
+                        Ok(ms) => {
+                            trail.held_ms = trail.held_ms.saturating_add(ms);
+                            recovery_attempts += 1;
+                            recovery_zero_retries = if ms == 0 {
+                                recovery_zero_retries + 1
+                            } else {
+                                0
+                            };
+                            if recovery_zero_retries <= 2 && recovery_attempts <= 3 {
+                                trail.t0 = state.router.now();
+                                continue;
+                            }
+                        }
+                        Err(reason) if reason == "no_recovery" => {}
+                        Err(reason) => failure_reason = Some(reason),
+                    }
+                }
+                return Ok(ctx.unavailable(
+                    &trail,
+                    None,
+                    "no backend reachable",
+                    failure_reason.as_deref(),
+                    kind.is_primary_generation().then_some("1"),
+                ));
+            };
+
+            holds.inflight = Some(state.router.wrap_acquired_inflight(&backend.name));
+            (backend, None, prev)
+        };
 
         // After admission and route pick, resolve/allocate the branch ID and hold an RAII
         // in-flight branch guard that releases automatically on retry, refusal, error, or EOF.
-        let chat_branch = is_chat && sidecar_model.is_none();
-        let (session_id, branch_guard): (Option<String>, Option<InflightBranchGuard>) =
-            match (key.as_deref().filter(|_| chat_branch), messages.as_deref()) {
-                (Some(k), Some(msgs)) => {
-                    let (sid, guard) = state.router.claim_branch_for_backend(
+        let session_id: Option<String> = match key.as_deref().filter(|_| kind.is_primary_chat()) {
+            Some(k) => {
+                let (sid, guard) = match messages.as_deref() {
+                    Some(msgs) => state.router.claim_branch_for_backend(
                         k,
                         msgs,
                         Some(&variant),
                         &backend.name,
-                    );
-                    (Some(sid), Some(guard))
-                }
-                (Some(k), None) => {
-                    let guard = state.router.acquire_inflight_branch(k, k, &backend.name);
-                    (Some(k.to_string()), Some(guard))
-                }
-                _ => (key.clone(), None),
-            };
+                    ),
+                    None => {
+                        let guard = state.router.acquire_inflight_branch(k, k, &backend.name);
+                        (k.to_string(), guard)
+                    }
+                };
+                holds.branch = Some(guard);
+                Some(sid)
+            }
+            None => None,
+        };
         // Re-check prompt cap against the actual claimed SID under both the held route slot and
         // branch guard so a concurrent branch claiming the ancestor cannot authorize stale credit.
-        if let (Some(k), Some(sid), true) = (key.as_deref(), session_id.as_deref(), chat_branch) {
+        if let (Some(k), Some(sid)) = (key.as_deref(), session_id.as_deref()) {
             let uncached = uncached_on_home(k, sid);
             if state
                 .cluster
                 .barred_backends(home.as_deref(), prompt_tokens, uncached, None)
                 .contains(&backend.name)
             {
-                drop(branch_guard);
-                drop(inflight_guard);
-                route_claim.revert_now();
+                holds.abandon_pick();
                 skip.insert(backend.name.clone());
                 continue;
             }
         }
 
         // Peer KV-cache fetch when moving sticky key off a previous backend.
-        if let (true, Some(k), Some(src)) = (can_fetch, key.as_deref(), prev.as_ref()) {
+        if let (FetchPhase::Pending, Some(k), Some(src)) = (fetch_phase, key.as_deref(), &prev) {
             if src.name != backend.name && state.cluster.fetch_enabled() {
                 let sid = state.router.fetch_sid_for_messages(
                     k,
@@ -1757,14 +1995,13 @@ async fn proxy_request(
                 );
                 let fetch = state.cluster.peer_fetch(k, &sid, src, &backend, &auth_hdrs);
                 let Some(fetched) = unless_client_gone(peek, fetch).await else {
-                    trail.fetch_note = "cancelled".to_string();
+                    trail.fetch = FetchNote::Cancelled;
                     ctx.finish(&trail, Finish::client_gone(&backend.name));
-                    drop(inflight_guard);
                     return Err(client_disconnected("client disconnected during peer fetch"));
                 };
                 if let Some(res) = fetched {
-                    trail.fetch_ms = Some(res.total_ms);
-                    trail.fetch_note = if res.ok {
+                    let ms = res.total_ms;
+                    trail.fetch = if res.ok {
                         if let Some(cr) = credit {
                             state.router.remember_imported_prompt(
                                 k,
@@ -1774,11 +2011,15 @@ async fn proxy_request(
                                 cr,
                             );
                         }
-                        "imported".to_string()
+                        FetchNote::Imported { ms }
                     } else if res.outcome.starts_with("skipped:") {
-                        res.outcome
+                        FetchNote::Skipped {
+                            outcome: res.outcome,
+                            ms,
+                        }
                     } else {
-                        format!("failed:{}", res.stage.as_deref().unwrap_or("fetch"))
+                        let stage = res.stage.unwrap_or_else(|| "fetch".to_string());
+                        FetchNote::Failed { stage, ms }
                     };
                 }
             }
@@ -1793,8 +2034,8 @@ async fn proxy_request(
                 "key": ctx.key_hash,
                 "src": src.name,
                 "dst": backend.name,
-                "fetch": trail.fetch_note,
-                "fetch_ms": trail.fetch_ms,
+                "fetch": trail.fetch.label(),
+                "fetch_ms": trail.fetch.ms(),
                 "held_ms": trail.held_ms,
                 "mode": live_mode,
                 "N": live_n,
@@ -1803,40 +2044,35 @@ async fn proxy_request(
                 "snapshot": snapshot,
             }));
         }
-        can_fetch = false;
+        fetch_phase = FetchPhase::Done;
 
-        if backend.scheme != "http" {
-            let reason = format!("unsupported scheme: {}", backend.scheme);
-            state.router.failed(&backend.name, reason);
-            skip.insert(backend.name.clone());
-            drop(inflight_guard);
-            continue;
-        }
-        let addr = backend.addr();
-        let (mut sender, mut upstream_conn) = match connect_backend(&addr).await {
+        let (mut sender, mut upstream_conn) = match connect_backend(&backend).await {
             Ok(upstream) => upstream,
             Err((failure, detail)) => {
-                if sidecar_model.is_some() {
-                    drop(sidecar_guard);
-                    drop(inflight_guard);
-                    let msg = format!("sidecar {} {detail}", backend.name);
-                    return Ok(error_reply(StatusCode::BAD_GATEWAY, msg));
+                if sidecar_guard.is_some() {
+                    let error = format!("sidecar {} {detail}", backend.name);
+                    let status = StatusCode::BAD_GATEWAY;
+                    return Ok(ctx.gateway_error(&trail, &backend.name, status, error));
                 }
                 state.router.failed(&backend.name, failure);
                 skip.insert(backend.name.clone());
-                drop(inflight_guard);
+                holds.abandon_pick();
                 continue;
             }
         };
 
-        let session = session_id.as_deref().filter(|_| is_chat);
-        let built = upstream_request(&parts, &ctx, &addr, client_ip, session, body_bytes.clone());
-        ctx.update_feed(json!({"group": backend.name, "phase": "prefilling"}));
+        let built = upstream_request(
+            &parts,
+            &ctx,
+            &backend.addr(),
+            client_ip,
+            session_id.as_deref(),
+            body_bytes.clone(),
+        );
         let Ok(out_req) = built else {
-            drop(inflight_guard);
-            let resp = error_reply(StatusCode::BAD_REQUEST, "invalid request");
-            return Ok(closing(resp));
+            return Ok(closing(ctx.rejected(&trail, "invalid request")));
         };
+        ctx.update_feed(json!({"group": backend.name, "phase": RelayPhase::Prefilling.as_str()}));
 
         // Upstream request sent; durable checkpoint + demand commit happens in on_finish on 2xx.
         // Attach serving nodes for power attribution ONLY after branch-cap, connect, and HTTP
@@ -1857,7 +2093,6 @@ async fn proxy_request(
         let Some(resp_res) = unless_client_gone(peek, send).await else {
             drop(sender);
             drop(prefill_cancel);
-            drop(inflight_guard);
             return Err(client_disconnected(
                 "client disconnected before upstream headers",
             ));
@@ -1879,17 +2114,8 @@ async fn proxy_request(
         let upstream_resp = match failure {
             Ok(r) => r,
             Err((status, msg)) => {
-                let body = json!({"error": msg});
                 state.router.status(&backend.name, status.as_u16());
-                ctx.finish(
-                    &trail,
-                    Finish {
-                        bytes_out: body.to_string().len() as u64,
-                        ..Finish::error(Some(status.as_u16()), Some(&backend.name))
-                    },
-                );
-                drop(inflight_guard);
-                return Ok(json_reply(status, &body));
+                return Ok(ctx.gateway_error(&trail, &backend.name, status, msg));
             }
         };
 
@@ -1904,12 +2130,8 @@ async fn proxy_request(
                     state.router.proxied(&backend.name);
                     state.router.status(&backend.name, 400);
                     state.router.cut(&backend.name);
-                    let cut = Finish {
-                        cut: true,
-                        ..Finish::error(None, Some(&backend.name))
-                    };
+                    let cut = Finish::new(FinishKind::Cut, None, Some(&backend.name));
                     ctx.finish(&trail, cut);
-                    drop(inflight_guard);
                     // Return Err BEFORE headers commit so hyper aborts the TCP socket immediately.
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
@@ -1917,16 +2139,16 @@ async fn proxy_request(
                     ));
                 }
                 Buffered400::Complete { headers, body } => {
-                    if is_memory_refusal(&body, false) {
+                    let refused = is_memory_refusal(&body, false);
+                    // A sidecar acquire ignores `skip`, so retrying would pick it again forever.
+                    if refused && sidecar_guard.is_none() {
                         state.router.refused(&backend.name);
                         skip.insert(backend.name.clone());
                         last_refusal = Some((backend, headers, body));
-                        drop(inflight_guard);
+                        holds.abandon_pick();
                         continue;
                     }
-                    let resp = ctx.buffered_400(&trail, &backend.name, &headers, body, false);
-                    drop(inflight_guard);
-                    return Ok(resp);
+                    return Ok(ctx.buffered_400(&trail, &backend.name, &headers, body, refused));
                 }
             }
         }
@@ -1944,8 +2166,11 @@ async fn proxy_request(
                 .update(&rid_progress, progress_patch(p));
         });
 
-        // Ownership of ctx, the branch, route claim, inflight, generation, key, and sidecar guards
-        // moves into the streaming finalizer.
+        // Ownership of ctx and the attempt's holds moves into the streaming finalizer.
+        let mut target = match sidecar_guard {
+            Some(guard) => AttemptTarget::Sidecar(guard),
+            None => AttemptTarget::Primary(holds),
+        };
         let cluster = Arc::clone(&state.cluster);
         let served = backend.clone();
         let t0 = trail.t0;
@@ -1954,76 +2179,81 @@ async fn proxy_request(
             let router = &ctx.router;
             let usage = outcome.tail.usage();
             let ok = (200..300).contains(&status_u16);
-            let stream_refused = ok && outcome.tail.is_stream && outcome.tail.has_refusal();
-            if let Some(guard) = sidecar_guard.as_mut() {
-                if ok && !outcome.was_cut && !stream_refused {
-                    guard.mark_succeeded();
-                }
-            } else if stream_refused {
-                router.refused(&served.name);
-                let drained = router.collect_drained_from(cluster.as_ref());
-                if router
-                    .rehome_after_refusal(key.as_deref(), &served.name, &drained)
-                    .is_some()
-                {
-                    route_claim.disarm();
-                }
-            } else {
-                let mut committed_sid = session_id.clone();
-                if ok && !outcome.was_cut {
-                    if let Some(k) = &key {
-                        router.clear_refusals(Some(k));
-                        if is_chat {
-                            if let Some(msgs) = &messages {
-                                let cand = session_id.as_deref().unwrap_or(k);
-                                committed_sid = Some(router.commit_session_branch(
-                                    k,
-                                    cand,
-                                    msgs,
-                                    Some(&variant),
-                                    &served.name,
-                                ));
-                            } else if let Some(sid) = &session_id {
-                                router.commit_non_msg_chat_tag(k, sid, &served.name);
-                            }
-                            if let Some(sid) = &committed_sid {
-                                router.remember_prompt(k, sid, &served.box_name, prompt_tokens);
-                            }
-                        } else {
-                            router.confirm_route_claim(Some(k), &served.name);
-                        }
+            let stream_refused = ok && outcome.tail.is_stream() && outcome.tail.has_refusal();
+            // Commit on clean completion or when an SSE client disconnects after receiving the
+            // terminal event (`[DONE]`, `message_stop`, `response.completed`). Zero-byte and
+            // mid-stream disconnects remain uncommitted without penalizing the backend.
+            let completed = ok
+                && (outcome.end == RelayEnd::Complete
+                    || (outcome.end == RelayEnd::ClientGone
+                        && outcome.tail.is_stream()
+                        && outcome.tail.saw_terminal()));
+            match &mut target {
+                AttemptTarget::Sidecar(guard) => {
+                    if completed && !stream_refused {
+                        guard.mark_succeeded();
                     }
-                    route_claim.disarm();
                 }
-                if let Some(k) = &key {
-                    router.record_key_usage(k, &served.name, usage.as_ref());
+                AttemptTarget::Primary(holds) if stream_refused => {
+                    router.refused(&served.name);
+                    let drained = router.collect_drained_from(cluster.as_ref());
+                    if router
+                        .rehome_after_refusal(key.as_deref(), &served.name, &drained)
+                        .is_some()
+                    {
+                        holds.route_claim.disarm();
+                    }
+                }
+                AttemptTarget::Primary(holds) => {
+                    let mut committed_sid = session_id.clone();
+                    if completed {
+                        if let Some(k) = &key {
+                            router.clear_refusals(Some(k));
+                            if kind.is_primary_chat() {
+                                if let Some(msgs) = &messages {
+                                    let cand = session_id.as_deref().unwrap_or(k);
+                                    committed_sid = Some(router.commit_session_branch(
+                                        k,
+                                        cand,
+                                        msgs,
+                                        Some(&variant),
+                                        &served.name,
+                                    ));
+                                } else if let Some(sid) = &session_id {
+                                    router.commit_non_msg_chat_tag(k, sid, &served.name);
+                                }
+                                if let Some(sid) = &committed_sid {
+                                    router.remember_prompt(k, sid, &served.box_name, prompt_tokens);
+                                }
+                            } else {
+                                router.confirm_route_claim(Some(k), &served.name);
+                            }
+                        }
+                        holds.route_claim.disarm();
+                    }
+                    if let Some(k) = &key {
+                        router.record_key_usage(k, &served.name, usage.as_ref());
+                    }
                 }
             }
 
+            let relayed = FinishKind::Relayed {
+                end: outcome.end,
+                refused: stream_refused,
+            };
             ctx.finish(
                 &trail,
                 Finish {
-                    status: Some(status_u16),
-                    group: Some(&served.name),
                     ttfb_ms: outcome.ttfb_ms,
                     ttft_ms: outcome.ttft_ms,
                     dur_ms: Some(outcome.duration_ms),
                     bytes_out: outcome.bytes_out,
-                    is_error: status_u16 >= 400 || outcome.was_cut || stream_refused,
-                    cut: outcome.was_cut,
-                    client_gone: outcome.client_gone,
-                    refused: stream_refused,
-                    reason: None,
                     usage: usage.as_ref(),
                     response: Some(&outcome.tail),
+                    ..Finish::new(relayed, Some(status_u16), Some(&served.name))
                 },
             );
-            drop(branch_guard);
-            drop(route_claim);
-            drop(inflight_guard);
-            drop(gen_guard);
-            drop(key_guard);
-            drop(sidecar_guard);
+            drop(target);
         });
 
         return Ok(start_streaming_relay_with_progress(
@@ -2031,7 +2261,7 @@ async fn proxy_request(
             backend,
             &up_parts.headers,
             up_body,
-            upstream_conn.0.take(),
+            upstream_conn.take(),
             state.read_timeout,
             t0,
             status,
@@ -3165,7 +3395,7 @@ mod tests {
         let client_sock = TcpStream::connect(probe_addr).await.unwrap();
         let (server_sock, _) = probe_listener.accept().await.unwrap();
         let server_arc = Arc::new(server_sock);
-        let (cancel_rx, _monitor_guard) = spawn_client_gone_monitor(Some(&server_arc));
+        let cancel_rx = spawn_client_gone_monitor(Some(&server_arc));
         let q = crate::cluster::admission::AdmissionQueue::new(1.0, 2.0, 5.0, 4).unwrap();
         q.begin_hold();
         drop(client_sock);
@@ -4308,5 +4538,409 @@ mod tests {
             .to_bytes();
         let val: Value = serde_json::from_slice(&body).unwrap();
         assert!(val.get("recent_requests").is_none(), "got {val}");
+    }
+
+    fn http_response(status: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// Stub answering every request with `reply(head)`; records each request head, lowercased.
+    async fn raw_stub(
+        reply: impl Fn(&str) -> String + Send + Sync + 'static,
+    ) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen);
+        let reply = Arc::new(reply);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (seen, reply) = (Arc::clone(&seen_c), Arc::clone(&reply));
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                    seen.lock().unwrap().push(head.clone());
+                    let _ = sock.write_all(reply(&head).as_bytes()).await;
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    fn dead_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    /// One box `S1` whose sidecar on `sidecar_port` serves model `Qwen4`.
+    fn sidecar_state(primary_port: u16, sidecar_port: u16) -> ProxyState {
+        sidecar_state_at(primary_port, format!("http://127.0.0.1:{sidecar_port}"))
+    }
+
+    fn sidecar_state_at(primary_port: u16, sidecar_url: String) -> ProxyState {
+        let router = Router::builder(vec![make_spec("S1", primary_port, "studio1")])
+            .prober(StaticProber::new(&[("S1", true)]))
+            .build();
+        let cfg = crate::types::SidecarConfig {
+            enabled: true,
+            models: vec!["Qwen4".to_string()],
+            primary_model: "DS41".to_string(),
+            idle_reclaim_s: 60.0,
+            backends: BTreeMap::from([("S1".to_string(), sidecar_url)]),
+        };
+        let pool = SidecarPool::new(cfg, &router.backend_specs(), None).unwrap();
+        ProxyState::new(router).with_sidecar(pool)
+    }
+
+    async fn post_chat(addr: SocketAddr, body: &[u8]) -> u16 {
+        let send = http_send(addr, "POST", "/v1/chat/completions", &[], Some(body));
+        tokio::time::timeout(Duration::from_secs(5), send)
+            .await
+            .expect("request must finish")
+            .unwrap()
+            .0
+    }
+
+    const QWEN_CHAT: &[u8] = br#"{"model":"Qwen4","messages":[{"role":"user","content":"hi"}]}"#;
+
+    #[tokio::test]
+    async fn only_primary_chat_forwards_the_session_key() {
+        let (primary, primary_seen) = raw_stub(|_| http_response("200 OK", "{}")).await;
+        let (sidecar, sidecar_seen) = raw_stub(|_| http_response("200 OK", "{}")).await;
+
+        let (addr, tx, handle) = spawn_test_server(Arc::new(sidecar_state(primary, sidecar))).await;
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Session-Key", "victim-sid"),
+            ],
+            Some(QWEN_CHAT),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
+        let chat_head = |seen: &Arc<Mutex<Vec<String>>>| {
+            let seen = seen.lock().unwrap();
+            seen.iter()
+                .find(|h| h.starts_with("post /v1/chat/completions"))
+                .cloned()
+                .expect("chat forwarded")
+        };
+        assert!(!chat_head(&sidecar_seen).contains("x-session-key"));
+        let _ = tx.send(true);
+        let _ = handle.await;
+
+        let router = Router::builder(vec![make_spec("S1", primary, "studio1")])
+            .prober(StaticProber::new(&[("S1", true)]))
+            .build();
+        let (addr, tx, handle) = spawn_test_server(Arc::new(ProxyState::new(router))).await;
+        primary_seen.lock().unwrap().clear();
+        assert_eq!(post_chat(addr, QWEN_CHAT).await, 200);
+        assert!(chat_head(&primary_seen).contains("x-session-key"));
+        let _ = tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn sidecar_memory_refusal_is_relayed_instead_of_retried_forever() {
+        let (primary, _) = raw_stub(|_| http_response("200 OK", "{}")).await;
+        let (sidecar, sidecar_seen) = raw_stub(|_| {
+            http_response(
+                "400 Bad Request",
+                r#"{"error":{"reason":"memory_refused"}}"#,
+            )
+        })
+        .await;
+        let (addr, tx, handle) = spawn_test_server(Arc::new(sidecar_state(primary, sidecar))).await;
+        assert_eq!(post_chat(addr, QWEN_CHAT).await, 400);
+        assert_eq!(sidecar_seen.lock().unwrap().len(), 1);
+        let (_, _, raw) = http_send(addr, "GET", "/requests.json", &[], None)
+            .await
+            .unwrap();
+        let report: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(report["recent"][0]["refused"], true);
+        let _ = tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn sidecar_connect_failure_keeps_its_feed_row() {
+        let (primary, _) = raw_stub(|_| http_response("200 OK", "{}")).await;
+        let (addr, tx, handle) =
+            spawn_test_server(Arc::new(sidecar_state(primary, dead_port()))).await;
+        assert_eq!(post_chat(addr, QWEN_CHAT).await, 502);
+        let (_, _, raw) = http_send(addr, "GET", "/requests.json", &[], None)
+            .await
+            .unwrap();
+        let report: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(report["recent"][0]["status"], 502, "got {report}");
+        assert_eq!(report["recent"][0]["error"], true);
+        let _ = tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn sidecar_url_the_proxy_cannot_dial_fails_instead_of_retrying_forever() {
+        let (primary, _) = raw_stub(|_| http_response("200 OK", "{}")).await;
+        let url = format!("https://127.0.0.1:{}", dead_port());
+        let (addr, tx, handle) = spawn_test_server(Arc::new(sidecar_state_at(primary, url))).await;
+        assert_eq!(post_chat(addr, QWEN_CHAT).await, 502);
+        let _ = tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn merged_models_listing_never_opens_a_feed_row() {
+        let feed = Arc::new(RequestFeed::default());
+        let rows_during_fetch = Arc::new(Mutex::new(Vec::new()));
+        let (feed_c, rows_c) = (Arc::clone(&feed), Arc::clone(&rows_during_fetch));
+        let (port, _) = raw_stub(move |_| {
+            rows_c
+                .lock()
+                .unwrap()
+                .push(feed_c.snapshot(10).inflight.len());
+            http_response("200 OK", r#"{"object":"list","data":[{"id":"Qwen4"}]}"#)
+        })
+        .await;
+        let state = sidecar_state(port, port).with_feed(feed);
+        let (addr, tx, handle) = spawn_test_server(Arc::new(state)).await;
+        let (status, _, _) = http_send(addr, "GET", "/v1/models", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        let rows = rows_during_fetch.lock().unwrap().clone();
+        assert!(
+            !rows.is_empty() && rows.iter().all(|&n| n == 0),
+            "rows {rows:?}"
+        );
+        let _ = tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn connect_failure_reverts_the_route_claim_before_the_next_pick() {
+        struct StickyProbe {
+            router: Arc<Router>,
+            key: String,
+            homes: Mutex<Vec<Option<String>>>,
+        }
+        #[async_trait]
+        impl ClusterApi for StickyProbe {
+            fn barred_backends(
+                &self,
+                _home: Option<&str>,
+                _prompt_tokens: usize,
+                _uncached_tokens: usize,
+                _tp1_only: Option<&str>,
+            ) -> Vec<String> {
+                let home = self.router.sticky_home(&self.key);
+                self.homes.lock().unwrap().push(home);
+                Vec::new()
+            }
+        }
+        let router = Router::builder(vec![
+            make_spec("A", dead_port(), "studio1"),
+            make_spec("B", dead_port(), "studio2"),
+        ])
+        .prober(StaticProber::new(&[("A", true), ("B", true)]))
+        .build();
+        let probe = Arc::new(StickyProbe {
+            router: Arc::clone(&router),
+            key: parse_request(QWEN_CHAT).0.expect("routing key"),
+            homes: Mutex::new(Vec::new()),
+        });
+        let state = ProxyState::new(Arc::clone(&router)).with_cluster(probe.clone());
+        let (addr, tx, handle) = spawn_test_server(Arc::new(state)).await;
+        assert_eq!(post_chat(addr, QWEN_CHAT).await, 503);
+        let homes = probe.homes.lock().unwrap().clone();
+        assert!(
+            homes.windows(2).any(|w| w[0].is_some() && w[1].is_none()),
+            "claim on a dead backend must be reverted before the retry: {homes:?}"
+        );
+        assert_eq!(router.sticky_home(&probe.key), None);
+        let _ = tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[test]
+    fn route_claim_guard_chain_keeps_earlier_claim_when_next_is_none() {
+        let router = Router::builder(vec![make_spec("A", 11311, "s1"), make_spec("B", 11312, "s2")])
+            .prober(StaticProber::new(&[("A", true), ("B", true)]))
+            .build();
+        let (picked, _, claim) = router.pick_route_for_request(
+            Some("chain-k"),
+            &HashSet::new(),
+            false,
+            None,
+            &NoopCluster,
+            &Vec::new,
+            true,
+        );
+        assert!(picked.is_some());
+        router.done(&picked.unwrap().name);
+        let mut guard = RouteClaimGuard {
+            router: Arc::clone(&router),
+            key: Some("chain-k".to_string()),
+            claim: None,
+        };
+        guard.chain(claim);
+        guard.chain(None);
+        drop(guard);
+        assert_eq!(
+            router.sticky_home("chain-k"),
+            None,
+            "chaining None must retain the earlier claim so drop reverts it"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_done_client_close_commits_branch_and_keeps_sticky_home() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let _ = sock.write_all(head.as_bytes()).await;
+            let ev = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n\n";
+            let chunk = format!("{:x}\r\n", ev.len());
+            let _ = sock.write_all(chunk.as_bytes()).await;
+            let _ = sock.write_all(ev).await;
+            let _ = sock.write_all(b"\r\n").await;
+            // Hold final 0-byte chunk open past client close to reproduce E4 / state-4.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        });
+
+        let router = Router::builder(vec![make_spec("A", port, "studio1")])
+            .prober(StaticProber::new(&[("A", true)]))
+            .build();
+        let (addr, tx, handle) = spawn_test_server(Arc::new(ProxyState::new(Arc::clone(&router)))).await;
+        let body = br#"{"messages":[{"role":"user","content":"done-close-test"}],"stream":true}"#;
+        let (key, _, _) = parse_request(body);
+        let key = key.unwrap();
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        client.write_all(body).await.unwrap();
+        let mut received = Vec::new();
+        let mut tmp = [0u8; 512];
+        while !String::from_utf8_lossy(&received).contains("[DONE]") {
+            let n = client.read(&mut tmp).await.unwrap();
+            assert!(n > 0);
+            received.extend_from_slice(&tmp[..n]);
+        }
+        drop(client); // close immediately after [DONE], before 0\r\n\r\n
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            router.sticky_home(&key).as_deref(),
+            Some("A"),
+            "closing after [DONE] must still commit sticky home"
+        );
+        let _ = tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn zero_byte_client_gone_does_not_commit_sticky_home() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+            let _ = sock.write_all(head.as_bytes()).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        });
+
+        let router = Router::builder(vec![make_spec("A", port, "studio1")])
+            .prober(StaticProber::new(&[("A", true)]))
+            .build();
+        let (addr, tx, handle) = spawn_test_server(Arc::new(ProxyState::new(Arc::clone(&router)))).await;
+        let body = br#"{"messages":[{"role":"user","content":"zero-byte-close-test"}],"stream":true}"#;
+        let (key, _, _) = parse_request(body);
+        let key = key.unwrap();
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        client.write_all(req.as_bytes()).await.unwrap();
+        client.write_all(body).await.unwrap();
+        let mut head = [0u8; 256];
+        let n = client.read(&mut head).await.unwrap();
+        assert!(String::from_utf8_lossy(&head[..n]).contains("200 OK"));
+        drop(client); // hang up immediately after 200 headers, 0 body bytes
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            router.sticky_home(&key),
+            None,
+            "0-byte client disconnect must not commit sticky home"
+        );
+        let _ = tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[test]
+    fn remote_models_request_with_bogus_x_api_key_does_not_use_router_key() {
+        let remote_ip: std::net::IpAddr = "10.0.0.9".parse().unwrap();
+        let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(!models_sidecar_allowed(Some("router-secret"), None, Some("bogus"), remote_ip));
+        assert!(models_sidecar_allowed(Some("router-secret"), None, Some("router-secret"), remote_ip));
+        assert!(models_sidecar_allowed(Some("router-secret"), Some("Bearer caller"), None, remote_ip));
+        assert!(models_sidecar_allowed(Some("router-secret"), None, None, loopback));
+        assert!(models_sidecar_allowed(None, None, None, remote_ip));
+    }
+
+    #[tokio::test]
+    async fn an_upstream_error_releases_the_generation_slot_before_the_key_request() {
+        struct KeyProbe {
+            router: Arc<Router>,
+            held_at_key_release: Mutex<Vec<(u64, u64)>>,
+        }
+        #[async_trait]
+        impl ClusterApi for KeyProbe {
+            fn finish_key_request(&self, _key: &str) {
+                let held = (
+                    self.router.total_inflight(),
+                    self.router.active_generations(),
+                );
+                self.held_at_key_release.lock().unwrap().push(held);
+            }
+        }
+        let (port, _) = raw_stub(|_| String::new()).await;
+        let router = Router::builder(vec![make_spec("A", port, "studio1")])
+            .prober(StaticProber::new(&[("A", true)]))
+            .build();
+        let probe = Arc::new(KeyProbe {
+            router: Arc::clone(&router),
+            held_at_key_release: Mutex::new(Vec::new()),
+        });
+        let state = ProxyState::new(router).with_cluster(probe.clone());
+        let (addr, tx, handle) = spawn_test_server(Arc::new(state)).await;
+        assert_eq!(post_chat(addr, QWEN_CHAT).await, 502);
+        assert_eq!(*probe.held_at_key_release.lock().unwrap(), vec![(0, 0)]);
+        let _ = tx.send(true);
+        let _ = handle.await;
     }
 }

@@ -1,6 +1,7 @@
 //! Background Mover for idle evacuation, rebalancing, and preimport (owned by V2-U6).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -62,27 +63,96 @@ pub struct IdleCandidate {
     pub last: f64,
 }
 
-/// Classify a peer-fetch outcome into a `Mover` verdict (`"flip"`, `"mixed-build"`, `"pair"`, `"unmovable"`, `"key"`).
-pub fn move_verdict(outcome: &str, import_message: &str) -> &'static str {
-    if outcome == "imported" {
-        return "flip";
-    }
-    if outcome == "mixed_build" {
-        return "mixed-build";
-    }
-    if outcome == "import_409" || outcome == "pull_409" {
-        let lower = import_message.to_ascii_lowercase();
-        if lower.contains("stale or duplicate") || lower == "duplicate" {
-            return "flip";
+/// What a finished peer fetch means for the key, the pair, and the sticky table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveVerdict {
+    Flip,
+    MixedBuild,
+    Pair,
+    Unmovable,
+    Key,
+}
+
+impl MoveVerdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MoveVerdict::Flip => "flip",
+            MoveVerdict::MixedBuild => "mixed-build",
+            MoveVerdict::Pair => "pair",
+            MoveVerdict::Unmovable => "unmovable",
+            MoveVerdict::Key => "key",
         }
     }
-    if outcome == "import_422" || outcome == "pull_422" {
-        return "pair";
+}
+
+fn names_duplicate(import_message: &str) -> bool {
+    let lower = import_message.to_ascii_lowercase();
+    lower.contains("stale or duplicate") || lower == "duplicate"
+}
+
+/// Classify a peer-fetch outcome into a `Mover` verdict.
+pub fn move_verdict(outcome: &str, import_message: &str) -> MoveVerdict {
+    match outcome {
+        "imported" => MoveVerdict::Flip,
+        "mixed_build" => MoveVerdict::MixedBuild,
+        "import_409" | "pull_409" if names_duplicate(import_message) => MoveVerdict::Flip,
+        "import_422" | "pull_422" => MoveVerdict::Pair,
+        "export_422" | "offer_422" => MoveVerdict::Unmovable,
+        _ => MoveVerdict::Key,
     }
-    if outcome == "export_422" || outcome == "offer_422" {
-        return "unmovable";
+}
+
+/// A verdict after the flip itself was attempted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppliedVerdict {
+    Flipped,
+    /// The import landed, but a request touched the key or the table moved under it.
+    Touched,
+    Refused(MoveVerdict),
+}
+
+impl AppliedVerdict {
+    fn as_str(self) -> &'static str {
+        match self {
+            AppliedVerdict::Flipped => "flip",
+            AppliedVerdict::Touched => "drop",
+            AppliedVerdict::Refused(verdict) => verdict.as_str(),
+        }
     }
-    "key"
+}
+
+/// Why a popped move was given up without a transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropReason {
+    Disabled,
+    Busy,
+    Moved,
+    Closed,
+    Stopped,
+    NoRoom,
+    NoTarget,
+    Balanced,
+    PairBlocked,
+    EvacBudget,
+    Undrained,
+}
+
+impl DropReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            DropReason::Disabled => "disabled",
+            DropReason::Busy => "busy",
+            DropReason::Moved => "moved",
+            DropReason::Closed => "closed",
+            DropReason::Stopped => "stopped",
+            DropReason::NoRoom => "no_room",
+            DropReason::NoTarget => "no_target",
+            DropReason::Balanced => "balanced",
+            DropReason::PairBlocked => "pair_blocked",
+            DropReason::EvacBudget => "evac_budget",
+            DropReason::Undrained => "undrained",
+        }
+    }
 }
 
 /// True if an import/pull failure represents destination GPU memory exhaustion.
@@ -134,10 +204,7 @@ pub fn idle_candidates_within_budget(
 
 /// True while `group`'s borrow is in the `stopped` phase, so it cannot export.
 fn is_stopped(layout_dir: &Path, group: &str) -> bool {
-    read_borrow(layout_dir, group)
-        .and_then(|info| info.phase)
-        .as_deref()
-        == Some("stopped")
+    read_borrow(layout_dir, group).is_some_and(|info| info.is_stopped())
 }
 
 /// Kind of background move.
@@ -317,23 +384,80 @@ impl MoveTransferExecutor for CoordinatorMoveExecutor {
     }
 }
 
+/// What a move is for, with the destination it holds a slot on while it waits.
 #[derive(Debug, Clone)]
+enum MoveSpec {
+    Rebalance { hint: Option<String> },
+    Evacuate,
+    EvacuateIdle,
+    Preimport { leader: String },
+}
+
+impl MoveSpec {
+    /// `None` for a preimport without a leader. Evacuations pick their destination when they run.
+    fn new(kind: MoveKind, dst: Option<&str>) -> Option<Self> {
+        let dst = dst.map(ToString::to_string);
+        match kind {
+            MoveKind::Rebalance => Some(MoveSpec::Rebalance { hint: dst }),
+            MoveKind::Evacuate => Some(MoveSpec::Evacuate),
+            MoveKind::EvacuateIdle => Some(MoveSpec::EvacuateIdle),
+            MoveKind::Preimport => dst.map(|leader| MoveSpec::Preimport { leader }),
+        }
+    }
+
+    fn kind(&self) -> MoveKind {
+        match self {
+            MoveSpec::Rebalance { .. } => MoveKind::Rebalance,
+            MoveSpec::Evacuate => MoveKind::Evacuate,
+            MoveSpec::EvacuateIdle => MoveKind::EvacuateIdle,
+            MoveSpec::Preimport { .. } => MoveKind::Preimport,
+        }
+    }
+
+    fn reserved_dst(&self) -> Option<&str> {
+        match self {
+            MoveSpec::Rebalance { hint } => hint.as_deref(),
+            MoveSpec::Preimport { leader } => Some(leader),
+            MoveSpec::Evacuate | MoveSpec::EvacuateIdle => None,
+        }
+    }
+}
+
+/// A move taken off the queue.
 struct QueuedMove {
     key: String,
     src: String,
-    dst: Option<String>,
-    kind: MoveKind,
+    spec: MoveSpec,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyMovePhase {
+    Queued,
+    Running,
+    /// Evacuation waiting for the key's requests to finish; keeps its slots.
+    Parked,
+}
+
+struct ActiveMove {
+    src: String,
+    spec: MoveSpec,
+    phase: KeyMovePhase,
+    /// A request arrived since the transfer was claimed, so its copy may be stale.
+    touched: bool,
+}
+
+struct ActiveKeyReq {
+    count: NonZeroUsize,
+    /// Any of the key's live requests can be exported, so the key is worth rebalancing.
+    exportable: bool,
 }
 
 #[derive(Default)]
 struct MoverState {
-    queue: VecDeque<QueuedMove>,
-    pending: HashSet<String>,
-    pending_src: HashMap<String, String>,
-    parked: HashMap<String, QueuedMove>,
-    touched: HashSet<String>,
-    key_inflight: HashMap<String, usize>,
-    chat_keys: HashSet<String>,
+    /// Keys of `active` in `Queued` phase, in service order.
+    queue: VecDeque<String>,
+    active: HashMap<String, ActiveMove>,
+    key_reqs: HashMap<String, ActiveKeyReq>,
     cooldown: HashMap<String, Instant>,
     pair_block: HashMap<(String, String), Instant>,
     unmovable: HashMap<String, Instant>,
@@ -341,57 +465,90 @@ struct MoverState {
     dropped: u64,
     failed: HashMap<String, u64>,
     evacuations: u64,
-    drain_state: HashMap<String, bool>,
-    evac_started: HashMap<String, Instant>,
+    /// Backends drained at the last scan, with when their idle evacuation began.
+    drained: HashMap<String, Option<Instant>>,
     move_durations: VecDeque<f64>,
+}
+
+impl MoverState {
+    fn busy(&self, key: &str) -> bool {
+        self.key_reqs.contains_key(key)
+    }
+
+    /// Put `key` back at the head of the queue if its move is in phase `from`.
+    fn requeue(&mut self, key: &str, from: KeyMovePhase) -> bool {
+        let Some(mv) = self.active.get_mut(key).filter(|mv| mv.phase == from) else {
+            return false;
+        };
+        mv.phase = KeyMovePhase::Queued;
+        self.queue.push_front(key.to_string());
+        true
+    }
+
+    fn pop_queued(&mut self) -> Option<QueuedMove> {
+        let key = self.queue.pop_front()?;
+        let mv = self.active.get_mut(&key)?;
+        mv.phase = KeyMovePhase::Running;
+        Some(QueuedMove {
+            src: mv.src.clone(),
+            spec: mv.spec.clone(),
+            key,
+        })
+    }
 }
 
 struct ReservedInflightGuard {
     host: Arc<dyn MoverHost>,
-    src: String,
-    dst: Option<String>,
-    disarmed: bool,
+    /// Held `(src, dst)` slots; `None` once a parked move has taken them over.
+    slots: Option<(String, Option<String>)>,
 }
 
 impl ReservedInflightGuard {
     fn new(host: Arc<dyn MoverHost>, src: String, dst: Option<String>) -> Self {
         Self {
             host,
-            src,
-            dst,
-            disarmed: false,
+            slots: Some((src, dst)),
         }
     }
 
     fn retarget(&mut self, next_dst: Option<String>) {
-        if self.dst == next_dst {
+        let Some((_, dst)) = self.slots.as_mut() else {
+            return;
+        };
+        if *dst == next_dst {
             return;
         }
-        if let Some(ref prev) = self.dst {
+        if let Some(ref prev) = dst {
             self.host.release_inflight(prev);
         }
         if let Some(ref next) = next_dst {
             self.host.acquire_inflight(next);
         }
-        self.dst = next_dst;
+        *dst = next_dst;
     }
 
     /// Keep inflight reservations intact (used when parking an active-request evacuation).
     fn keep_parked(mut self) {
-        self.disarmed = true;
+        self.slots = None;
     }
 }
 
 impl Drop for ReservedInflightGuard {
     fn drop(&mut self) {
-        if self.disarmed {
+        let Some((src, dst)) = self.slots.take() else {
             return;
-        }
-        self.host.release_inflight(&self.src);
-        if let Some(ref d) = self.dst {
-            self.host.release_inflight(d);
+        };
+        self.host.release_inflight(&src);
+        if let Some(d) = dst {
+            self.host.release_inflight(&d);
         }
     }
+}
+
+enum Claim {
+    Ready(Box<(BackendSpec, BackendSpec)>),
+    Parked,
+    Dropped(Option<String>, DropReason),
 }
 
 struct MoveLog<'a> {
@@ -399,7 +556,7 @@ struct MoveLog<'a> {
     src: &'a str,
     dst: Option<&'a str>,
     kind: MoveKind,
-    verdict: &'a str,
+    verdict: &'static str,
     outcome: &'a str,
     started: Instant,
     message: &'a str,
@@ -431,19 +588,12 @@ impl Mover {
         host: Arc<dyn MoverHost>,
         executor: Arc<dyn MoveTransferExecutor>,
     ) -> Self {
-        let mut drain_state = HashMap::new();
-        for b in host.backends() {
-            drain_state.insert(b.spec.name, false);
-        }
         Self {
             config,
             tuning,
             host,
             executor,
-            state: std::sync::Mutex::new(MoverState {
-                drain_state,
-                ..Default::default()
-            }),
+            state: std::sync::Mutex::default(),
             wake: Arc::new(Notify::new()),
             pending_done: Arc::new(Notify::new()),
         }
@@ -458,42 +608,44 @@ impl Mover {
         host: &dyn MoverHost,
         key: &str,
         src: &str,
-        dst: Option<&str>,
-        kind: MoveKind,
+        spec: MoveSpec,
         front: bool,
     ) -> bool {
         let now = Instant::now();
-        if state.pending.contains(key) || state.unmovable.get(key).is_some_and(|&exp| exp > now) {
+        if state.active.contains_key(key) || state.unmovable.get(key).is_some_and(|&exp| exp > now) {
             return false;
         }
-        let mv = QueuedMove {
-            key: key.to_string(),
-            src: src.to_string(),
-            dst: dst.map(ToString::to_string),
-            kind,
-        };
         if front {
-            state.queue.push_front(mv);
+            state.queue.push_front(key.to_string());
         } else {
-            state.queue.push_back(mv);
+            state.queue.push_back(key.to_string());
         }
-        state.pending.insert(key.to_string());
-        state.pending_src.insert(key.to_string(), src.to_string());
         host.acquire_inflight(src);
-        if let Some(d) = dst {
+        if let Some(d) = spec.reserved_dst() {
             host.acquire_inflight(d);
         }
-        if kind == MoveKind::Evacuate {
+        if spec.kind() == MoveKind::Evacuate {
             state.evacuations += 1;
         }
+        let mv = ActiveMove {
+            src: src.to_string(),
+            spec,
+            phase: KeyMovePhase::Queued,
+            touched: false,
+        };
+        state.active.insert(key.to_string(), mv);
         true
     }
 
-    /// Enqueue a background move. Holds `src` (and `dst` if provided) inflight until processed or dropped.
+    /// Enqueue a background move. Holds `src` inflight until processed or dropped, plus `dst` for a
+    /// rebalance or preimport. A preimport without `dst` is refused.
     pub fn enqueue(&self, key: &str, src: &str, dst: Option<&str>, kind: MoveKind, front: bool) -> bool {
+        let Some(spec) = MoveSpec::new(kind, dst) else {
+            return false;
+        };
         let ok = {
             let mut state = self.state.lock().expect("mover mutex poisoned");
-            Self::enqueue_locked(&mut state, self.host.as_ref(), key, src, dst, kind, front)
+            Self::enqueue_locked(&mut state, self.host.as_ref(), key, src, spec, front)
         };
         if ok {
             self.wake.notify_one();
@@ -504,12 +656,19 @@ impl Mover {
     /// Track request arrival for `key` so active-key evacuations park and in-flight flips are suppressed.
     pub fn begin_key_request(&self, key: &str, exportable: bool) {
         let mut state = self.state.lock().expect("mover mutex poisoned");
-        *state.key_inflight.entry(key.to_string()).or_insert(0) += 1;
-        if exportable {
-            state.chat_keys.insert(key.to_string());
-        }
-        if state.pending.contains(key) {
-            state.touched.insert(key.to_string());
+        state
+            .key_reqs
+            .entry(key.to_string())
+            .and_modify(|req| {
+                req.count = req.count.saturating_add(1);
+                req.exportable |= exportable;
+            })
+            .or_insert(ActiveKeyReq {
+                count: NonZeroUsize::MIN,
+                exportable,
+            });
+        if let Some(mv) = state.active.get_mut(key) {
+            mv.touched = true;
         }
     }
 
@@ -518,15 +677,16 @@ impl Mover {
         let mut should_wake = false;
         {
             let mut state = self.state.lock().expect("mover mutex poisoned");
-            let count = state.key_inflight.get(key).copied().unwrap_or(0);
-            if count > 1 {
-                state.key_inflight.insert(key.to_string(), count - 1);
-                return;
+            let mut had_chat = false;
+            if let Some(req) = state.key_reqs.get_mut(key) {
+                if let Some(rest) = NonZeroUsize::new(req.count.get() - 1) {
+                    req.count = rest;
+                    return;
+                }
+                had_chat = req.exportable;
+                state.key_reqs.remove(key);
             }
-            state.key_inflight.remove(key);
-            let had_chat = state.chat_keys.remove(key);
-            if let Some(parked_mv) = state.parked.remove(key) {
-                state.queue.push_front(parked_mv);
+            if state.requeue(key, KeyMovePhase::Parked) {
                 should_wake = true;
             } else if had_chat {
                 should_wake = self.consider_locked(&mut state, key);
@@ -552,7 +712,7 @@ impl Mover {
     fn consider_locked(&self, state: &mut MoverState, key: &str) -> bool {
         let now = Instant::now();
         if !self.enabled()
-            || state.pending.contains(key)
+            || state.active.contains_key(key)
             || state.unmovable.get(key).is_some_and(|&exp| exp > now)
         {
             return false;
@@ -587,8 +747,9 @@ impl Mover {
             self.host.as_ref(),
             key,
             &home_name,
-            Some(&target.spec.name),
-            MoveKind::Rebalance,
+            MoveSpec::Rebalance {
+                hint: Some(target.spec.name.clone()),
+            },
             false,
         )
     }
@@ -651,13 +812,13 @@ impl Mover {
             let mut state = self.state.lock().expect("mover mutex poisoned");
             for b in &snapshots {
                 let name = &b.spec.name;
-                let drained = b.drained || is_drained(layout_dir, name);
-                let was_drained = state.drain_state.get(name).copied().unwrap_or(false);
-                state.drain_state.insert(name.clone(), drained);
-                if !drained {
-                    state.evac_started.remove(name);
+                if !(b.drained || is_drained(layout_dir, name)) {
+                    state.drained.remove(name);
+                    continue;
                 }
-                if !enabled || !drained || was_drained {
+                let was_drained = state.drained.contains_key(name);
+                state.drained.entry(name.clone()).or_insert(None);
+                if !enabled || was_drained {
                     continue;
                 }
                 // Stopped source cannot export over HTTP; skip queuing doomed exports.
@@ -667,12 +828,11 @@ impl Mover {
 
                 let active_keys = self.host.active_session_keys(name, self.tuning.evac_active_s);
                 for key in &active_keys {
-                    let kind = MoveKind::Evacuate;
                     let host = self.host.as_ref();
-                    woke |= Self::enqueue_locked(&mut state, host, key, name, None, kind, false);
+                    woke |= Self::enqueue_locked(&mut state, host, key, name, MoveSpec::Evacuate, false);
                 }
                 let mut exclude: HashSet<String> = active_keys.into_iter().collect();
-                exclude.extend(state.pending.iter().cloned());
+                exclude.extend(state.active.keys().cloned());
                 let idle = self
                     .host
                     .idle_candidates(name, self.tuning.evac_idle_max_s, &exclude);
@@ -683,9 +843,9 @@ impl Mover {
                 };
                 for key in idle_candidates_within_budget(&idle, estimate, self.tuning.evac_budget_s)
                 {
-                    let kind = MoveKind::EvacuateIdle;
+                    let spec = MoveSpec::EvacuateIdle;
                     let host = self.host.as_ref();
-                    woke |= Self::enqueue_locked(&mut state, host, &key, name, None, kind, false);
+                    woke |= Self::enqueue_locked(&mut state, host, &key, name, spec, false);
                 }
             }
         }
@@ -746,9 +906,9 @@ impl Mover {
             let mut state = self.state.lock().expect("mover mutex poisoned");
             for (src_name, budget, keys) in candidates {
                 let pending_for_src = state
-                    .pending_src
+                    .active
                     .values()
-                    .filter(|s| s.as_str() == src_name.as_str())
+                    .filter(|mv| mv.src == src_name)
                     .count();
                 let mut need = budget.saturating_sub(pending_for_src);
                 if need == 0 {
@@ -758,7 +918,7 @@ impl Mover {
                     if need == 0 {
                         break;
                     }
-                    if state.key_inflight.get(&key).copied().unwrap_or(0) > 0 {
+                    if state.busy(&key) {
                         continue;
                     }
                     if self.host.table_home(&key).as_deref() != Some(src_name.as_str()) {
@@ -815,8 +975,9 @@ impl Mover {
                         self.host.as_ref(),
                         key,
                         src,
-                        Some(leader_name),
-                        MoveKind::Preimport,
+                        MoveSpec::Preimport {
+                            leader: leader_name.to_string(),
+                        },
                         false,
                     );
                 }
@@ -863,8 +1024,7 @@ impl Mover {
                     self.host.as_ref(),
                     key,
                     backend_name,
-                    None,
-                    MoveKind::Evacuate,
+                    MoveSpec::Evacuate,
                     true,
                 );
             }
@@ -883,7 +1043,7 @@ impl Mover {
     async fn wait_for_pending(&self, keys: &[String], budget: Duration) {
         let deadline = tokio::time::Instant::now() + budget;
         loop {
-            // Register for pending_done BEFORE inspecting state.pending so notify_waiters()
+            // Register for pending_done BEFORE inspecting state.active so notify_waiters()
             // cannot fire in between and cause a lost wakeup until `deadline`.
             let notified = self.pending_done.notified();
             tokio::pin!(notified);
@@ -891,7 +1051,7 @@ impl Mover {
 
             let any_pending = {
                 let state = self.state.lock().expect("mover mutex poisoned");
-                keys.iter().any(|k| state.pending.contains(k))
+                keys.iter().any(|k| state.active.contains_key(k))
             };
             if !any_pending || tokio::time::Instant::now() >= deadline {
                 break;
@@ -915,8 +1075,8 @@ impl Mover {
         src: &str,
         now: Instant,
     ) -> f64 {
-        match state.evac_started.get(src) {
-            Some(&started) => evac_budget_s - now.saturating_duration_since(started).as_secs_f64(),
+        match state.drained.get(src).copied().flatten() {
+            Some(started) => evac_budget_s - now.saturating_duration_since(started).as_secs_f64(),
             None => evac_budget_s,
         }
     }
@@ -928,50 +1088,51 @@ impl Mover {
         dst: Option<&BackendMoverSnapshot>,
         snapshots: &[BackendMoverSnapshot],
         now: Instant,
-    ) -> Option<&'static str> {
+    ) -> Option<DropReason> {
         if !self.enabled() {
-            return Some("disabled");
+            return Some(DropReason::Disabled);
         }
-        if state.key_inflight.get(&mv.key).copied().unwrap_or(0) > 0 {
-            return Some("busy");
+        if state.busy(&mv.key) {
+            return Some(DropReason::Busy);
         }
         if self.host.table_home(&mv.key).as_deref() != Some(mv.src.as_str()) {
-            return Some("moved");
+            return Some(DropReason::Moved);
         }
         let Some(src_snap) = snapshots.iter().find(|b| b.spec.name == mv.src) else {
-            return Some("moved");
+            return Some(DropReason::Moved);
         };
         if src_snap.down {
-            return Some("moved");
+            return Some(DropReason::Moved);
         }
-        let open = |name: &str| self.is_open(mv.kind, name);
+        let kind = mv.spec.kind();
+        let open = |name: &str| self.is_open(kind, name);
         if !open(&mv.src) || dst.is_some_and(|d| !open(&d.spec.name)) {
-            return Some("closed");
+            return Some(DropReason::Closed);
         }
-        if mv.kind.is_evacuation() && is_stopped(self.host.layout_dir(), &mv.src) {
-            return Some("stopped");
+        if kind.is_evacuation() && is_stopped(self.host.layout_dir(), &mv.src) {
+            return Some(DropReason::Stopped);
         }
         let Some(dst_snap) = dst else {
-            return Some(if mv.kind == MoveKind::EvacuateIdle {
-                "no_room"
+            return Some(if kind == MoveKind::EvacuateIdle {
+                DropReason::NoRoom
             } else {
-                "no_target"
+                DropReason::NoTarget
             });
         };
-        if mv.kind != MoveKind::Rebalance {
+        if kind != MoveKind::Rebalance {
             return None;
         }
         let dst_reserved_by_self =
-            usize::from(mv.dst.as_deref() == Some(dst_snap.spec.name.as_str()));
+            usize::from(mv.spec.reserved_dst() == Some(dst_snap.spec.name.as_str()));
         if !should_rebalance_pair(src_snap, dst_snap, dst_reserved_by_self) {
-            return Some("balanced");
+            return Some(DropReason::Balanced);
         }
         if state
             .pair_block
             .get(&(mv.src.clone(), dst_snap.spec.name.clone()))
             .is_some_and(|&exp| exp > now)
         {
-            return Some("pair_blocked");
+            return Some(DropReason::PairBlocked);
         }
         None
     }
@@ -983,16 +1144,16 @@ impl Mover {
         dst: &str,
         sid: &str,
         credit: Option<PromptCredit>,
-        verdict: &'static str,
-    ) -> &'static str {
+        verdict: MoveVerdict,
+    ) -> AppliedVerdict {
         let now = Instant::now();
         let mut state = self.state.lock().expect("mover mutex poisoned");
-        if verdict == "mixed-build" {
+        if verdict == MoveVerdict::MixedBuild {
             let expiry = now + Duration::from_secs_f64(self.tuning.mixed_build_pair_block_s);
             let pair = (src.to_string(), dst.to_string());
             let until = state.pair_block.entry(pair).or_insert(expiry);
             *until = expiry.max(*until);
-            return verdict;
+            return AppliedVerdict::Refused(verdict);
         }
 
         state.cooldown.retain(|_, &mut exp| exp > now);
@@ -1001,31 +1162,30 @@ impl Mover {
             now + Duration::from_secs_f64(self.tuning.move_cooldown_s),
         );
 
-        if verdict == "pair" {
+        if verdict == MoveVerdict::Pair {
             state.pair_block.insert(
                 (src.to_string(), dst.to_string()),
                 now + Duration::from_secs_f64(self.tuning.move_cooldown_s),
             );
         }
-        if verdict == "unmovable" {
+        if verdict == MoveVerdict::Unmovable {
             state.unmovable.retain(|_, &mut exp| exp > now);
             state.unmovable.insert(
                 key.to_string(),
                 now + Duration::from_secs_f64(self.tuning.unmovable_s),
             );
         }
-        if verdict != "flip" {
-            return verdict;
+        if verdict != MoveVerdict::Flip {
+            return AppliedVerdict::Refused(verdict);
         }
 
-        let busy = state.key_inflight.get(key).copied().unwrap_or(0) > 0;
-        let touched = state.touched.contains(key);
-        if busy || touched || !self.host.commit_flip(key, src, dst, sid, credit) {
+        let touched = state.active.get(key).is_some_and(|mv| mv.touched);
+        if state.busy(key) || touched || !self.host.commit_flip(key, src, dst, sid, credit) {
             state.dropped += 1;
-            return "drop";
+            return AppliedVerdict::Touched;
         }
         state.moved += 1;
-        "flip"
+        AppliedVerdict::Flipped
     }
 
     fn log_move(&self, log: MoveLog<'_>) {
@@ -1054,9 +1214,27 @@ impl Mover {
     fn release_pending(&self, key: &str) {
         {
             let mut state = self.state.lock().expect("mover mutex poisoned");
-            state.pending.remove(key);
-            state.pending_src.remove(key);
-            state.touched.remove(key);
+            state.active.remove(key);
+        }
+        self.pending_done.notify_waiters();
+    }
+
+    /// On shutdown, give back the slots of every move still queued or parked.
+    fn abandon_unstarted(&self) {
+        {
+            let mut state = self.state.lock().expect("mover mutex poisoned");
+            state.queue.clear();
+            state.active.retain(|_, mv| {
+                if mv.phase == KeyMovePhase::Running {
+                    return true;
+                }
+                drop(ReservedInflightGuard::new(
+                    Arc::clone(&self.host),
+                    mv.src.clone(),
+                    mv.spec.reserved_dst().map(ToString::to_string),
+                ));
+                false
+            });
         }
         self.pending_done.notify_waiters();
     }
@@ -1076,7 +1254,7 @@ impl Mover {
         mv: &QueuedMove,
         inflight_guard: ReservedInflightGuard,
         dst: Option<&str>,
-        reason: &'static str,
+        reason: DropReason,
         started: Instant,
     ) {
         self.state.lock().expect("mover mutex poisoned").dropped += 1;
@@ -1086,9 +1264,9 @@ impl Mover {
             key: &mv.key,
             src: &mv.src,
             dst,
-            kind: mv.kind,
-            verdict: "drop",
-            outcome: reason,
+            kind: mv.spec.kind(),
+            verdict: AppliedVerdict::Touched.as_str(),
+            outcome: reason.as_str(),
             started,
             message: "",
         });
@@ -1101,7 +1279,77 @@ impl Mover {
 
     fn pop_queued(&self) -> Option<QueuedMove> {
         let mut state = self.state.lock().expect("mover mutex poisoned");
-        state.queue.pop_front()
+        state.pop_queued()
+    }
+
+    /// The destination a popped move would use now.
+    fn choose_destination<'a>(
+        &self,
+        state: &MoverState,
+        mv: &QueuedMove,
+        snapshots: &'a [BackendMoverSnapshot],
+        now: Instant,
+    ) -> Option<&'a BackendMoverSnapshot> {
+        match &mv.spec {
+            MoveSpec::Preimport { leader } => snapshots.iter().find(|b| b.spec.name == *leader),
+            MoveSpec::Rebalance { hint } => {
+                let src = snapshots.iter().find(|b| b.spec.name == mv.src)?;
+                self.best_rebalance_target(state, snapshots, src, hint.as_deref(), now)
+            }
+            MoveSpec::Evacuate | MoveSpec::EvacuateIdle => {
+                Self::ranked_targets(snapshots, &mv.src, &HashSet::new())
+                    .into_iter()
+                    .find(|b| self.host.transfer_open(&b.spec.name))
+            }
+        }
+    }
+
+    /// Decide whether a popped move transfers, parks, or is dropped.
+    fn claim_locked(
+        &self,
+        state: &mut MoverState,
+        mv: &QueuedMove,
+        snapshots: &[BackendMoverSnapshot],
+        now: Instant,
+    ) -> Claim {
+        if matches!(mv.spec, MoveSpec::Evacuate) && state.busy(&mv.key) && self.enabled() {
+            if let Some(active) = state.active.get_mut(&mv.key) {
+                active.phase = KeyMovePhase::Parked;
+            }
+            return Claim::Parked;
+        }
+        if matches!(mv.spec, MoveSpec::EvacuateIdle) {
+            let src_live_drained = snapshots
+                .iter()
+                .find(|b| b.spec.name == mv.src)
+                .is_some_and(|b| b.drained);
+            if !src_live_drained {
+                return Claim::Dropped(None, DropReason::Undrained);
+            }
+            let Some(clock) = state.drained.get_mut(&mv.src) else {
+                return Claim::Dropped(None, DropReason::Undrained);
+            };
+            clock.get_or_insert(now);
+            let budget = self.tuning.evac_budget_s;
+            if Self::evacuation_budget_remaining(state, budget, &mv.src, now) <= 0.0 {
+                return Claim::Dropped(None, DropReason::EvacBudget);
+            }
+        }
+        let chosen = self.choose_destination(state, mv, snapshots, now);
+        if let Some(reason) = self.drop_reason(state, mv, chosen, snapshots, now) {
+            return Claim::Dropped(chosen.map(|b| b.spec.name.clone()), reason);
+        }
+        let src_spec = snapshots
+            .iter()
+            .find(|b| b.spec.name == mv.src)
+            .expect("drop_reason checked src exists")
+            .spec
+            .clone();
+        let dst_spec = chosen.expect("drop_reason checked dst exists").spec.clone();
+        if let Some(active) = state.active.get_mut(&mv.key) {
+            active.touched = false;
+        }
+        Claim::Ready(Box::new((src_spec, dst_spec)))
     }
 
     /// Process a single queued move if one is available. Returns `true` if a move was popped and handled.
@@ -1115,93 +1363,31 @@ impl Mover {
 
     async fn process_move(&self, mv: QueuedMove) {
         let started = Instant::now();
-        let mut inflight_guard =
-            ReservedInflightGuard::new(Arc::clone(&self.host), mv.src.clone(), mv.dst.clone());
+        let kind = mv.spec.kind();
+        let mut inflight_guard = ReservedInflightGuard::new(
+            Arc::clone(&self.host),
+            mv.src.clone(),
+            mv.spec.reserved_dst().map(ToString::to_string),
+        );
 
         let snapshots = self.host.backends();
         let now = Instant::now();
 
-        enum Claim {
-            Ready(Box<(BackendSpec, BackendSpec)>),
-            Parked,
-            Dropped(Option<String>, &'static str),
-        }
-
         let claim = {
             let mut state = self.state.lock().expect("mover mutex poisoned");
-            if mv.kind == MoveKind::Rebalance {
+            if kind == MoveKind::Rebalance {
                 inflight_guard.retarget(None);
             }
-            if mv.kind == MoveKind::Evacuate
-                && state.key_inflight.get(&mv.key).copied().unwrap_or(0) > 0
-                && self.enabled()
-            {
-                state.parked.insert(mv.key.clone(), mv.clone());
-                Claim::Parked
-            } else {
-                if mv.kind == MoveKind::EvacuateIdle {
-                    state.evac_started.entry(mv.src.clone()).or_insert(now);
-                }
-                if mv.kind == MoveKind::EvacuateIdle
-                    && Self::evacuation_budget_remaining(
-                        &state,
-                        self.tuning.evac_budget_s,
-                        &mv.src,
-                        now,
-                    ) <= 0.0
-                {
-                    Claim::Dropped(None, "evac_budget")
-                } else {
-                    let chosen_dst_snap: Option<&BackendMoverSnapshot> =
-                        if mv.kind == MoveKind::Preimport {
-                            mv.dst
-                                .as_deref()
-                                .and_then(|d| snapshots.iter().find(|b| b.spec.name == d))
-                        } else if mv.kind == MoveKind::Rebalance {
-                            snapshots
-                                .iter()
-                                .find(|b| b.spec.name == mv.src)
-                                .and_then(|src_snap| {
-                                    self.best_rebalance_target(
-                                        &state,
-                                        &snapshots,
-                                        src_snap,
-                                        mv.dst.as_deref(),
-                                        now,
-                                    )
-                                })
-                        } else {
-                            Self::ranked_targets(&snapshots, &mv.src, &HashSet::new())
-                                .into_iter()
-                                .find(|b| self.host.transfer_open(&b.spec.name))
-                        };
-
-                    if let Some(reason) =
-                        self.drop_reason(&state, &mv, chosen_dst_snap, &snapshots, now)
-                    {
-                        Claim::Dropped(chosen_dst_snap.map(|b| b.spec.name.clone()), reason)
-                    } else {
-                        let src_spec = snapshots
-                            .iter()
-                            .find(|b| b.spec.name == mv.src)
-                            .expect("drop_reason checked src exists")
-                            .spec
-                            .clone();
-                        let dst_spec = chosen_dst_snap
-                            .expect("drop_reason checked dst exists")
-                            .spec
-                            .clone();
-                        inflight_guard.retarget(Some(dst_spec.name.clone()));
-                        state.touched.remove(&mv.key);
-                        Claim::Ready(Box::new((src_spec, dst_spec)))
-                    }
-                }
+            let claim = self.claim_locked(&mut state, &mv, &snapshots, now);
+            if let Claim::Ready(pair) = &claim {
+                inflight_guard.retarget(Some(pair.1.name.clone()));
             }
+            claim
         };
 
         let (src_spec, mut dst_spec) = match claim {
             Claim::Parked => {
-                // Keep src.inflight & pending reserved while parked!
+                // The parked entry keeps `src` inflight reserved.
                 inflight_guard.keep_parked();
                 return;
             }
@@ -1217,13 +1403,13 @@ impl Mover {
         let (res, last_sid, last_credit) = loop {
             // Both slots are held here. A layout transition reserves a box and then reads its
             // slots, so one that began after this destination was chosen is visible now.
-            let src_open = self.is_open(mv.kind, &src_spec.name);
-            if !src_open || !self.is_open(mv.kind, &dst_spec.name) {
+            let src_open = self.is_open(kind, &src_spec.name);
+            if !src_open || !self.is_open(kind, &dst_spec.name) {
                 tried.insert(dst_spec.name.clone());
-                let retarget = src_open && mv.kind.is_evacuation();
+                let retarget = src_open && kind.is_evacuation();
                 let Some(next_dst) = retarget.then(|| self.next_target(&mv.src, &tried)).flatten() else {
                     let dst = Some(dst_spec.name.as_str());
-                    self.drop_claimed(&mv, inflight_guard, dst, "closed", started);
+                    self.drop_claimed(&mv, inflight_guard, dst, DropReason::Closed, started);
                     return;
                 };
                 inflight_guard.retarget(Some(next_dst.name.clone()));
@@ -1232,7 +1418,7 @@ impl Mover {
             }
 
             let mut timeout_s = self.tuning.move_fetch_s;
-            if mv.kind == MoveKind::EvacuateIdle {
+            if kind == MoveKind::EvacuateIdle {
                 let rem_budget = {
                     let state = self.state.lock().expect("mover mutex poisoned");
                     Self::evacuation_budget_remaining(
@@ -1245,7 +1431,7 @@ impl Mover {
                 timeout_s = timeout_s.min(rem_budget);
                 if timeout_s <= 0.0 {
                     let dst = Some(dst_spec.name.as_str());
-                    self.drop_claimed(&mv, inflight_guard, dst, "evac_budget", started);
+                    self.drop_claimed(&mv, inflight_guard, dst, DropReason::EvacBudget, started);
                     return;
                 }
             }
@@ -1277,14 +1463,14 @@ impl Mover {
             let is_mem_refusal =
                 res.memory_refused || import_memory_refusal(&res.outcome, &res.message);
 
-            if !res.ok && mv.kind.is_evacuation() && is_mem_refusal {
+            if !res.ok && kind.is_evacuation() && is_mem_refusal {
                 if let Some(next_dst) = self.next_target(&mv.src, &tried) {
                     self.count_failure(&res.outcome);
                     self.log_move(MoveLog {
                         key: &mv.key,
                         src: &mv.src,
                         dst: Some(&dst_spec.name),
-                        kind: mv.kind,
+                        kind,
                         verdict: "retry",
                         outcome: &res.outcome,
                         started,
@@ -1306,8 +1492,8 @@ impl Mover {
             state.move_durations.push_back(started.elapsed().as_secs_f64());
         }
 
-        let verdict_kind = if res.ok || res.duplicate {
-            "flip"
+        let verdict = if res.ok || res.duplicate {
+            MoveVerdict::Flip
         } else {
             move_verdict(&res.outcome, &res.message)
         };
@@ -1317,16 +1503,16 @@ impl Mover {
             &dst_spec.name,
             &last_sid,
             last_credit,
-            verdict_kind,
+            verdict,
         );
-        if applied != "flip" {
+        if applied != AppliedVerdict::Flipped {
             self.count_failure(&res.outcome);
         }
 
         self.release_pending(&mv.key);
         drop(inflight_guard);
 
-        let logged_outcome = if applied == "drop" {
+        let logged_outcome = if applied == AppliedVerdict::Touched {
             "touched"
         } else if res.ok {
             "imported"
@@ -1337,8 +1523,8 @@ impl Mover {
             key: &mv.key,
             src: &src_spec.name,
             dst: Some(&dst_spec.name),
-            kind: mv.kind,
-            verdict: applied,
+            kind,
+            verdict: applied.as_str(),
             outcome: logged_outcome,
             started,
             message: &res.message,
@@ -1357,34 +1543,35 @@ impl Mover {
         let max_conc = self.config.max_concurrent.max(1);
         let sem = Arc::new(tokio::sync::Semaphore::new(max_conc));
 
+        let mut spawned = tokio::task::JoinSet::new();
+
         while !*shutdown.borrow() {
+            while spawned.try_join_next().is_some() {}
             if let Some(mv) = self.pop_queued() {
                 let permit = tokio::select! {
-                    // A free slot wins over shutdown, so a serial mover always has one.
                     biased;
-                    p = Arc::clone(&sem).acquire_owned() => p.ok(),
                     _ = shutdown.changed() => None,
+                    p = Arc::clone(&sem).acquire_owned() => p.ok(),
                 };
                 let Some(permit) = permit else {
-                    // Release pending and inflight reservations held for this popped move on shutdown.
-                    let _guard = ReservedInflightGuard::new(
-                        Arc::clone(&self.host),
-                        mv.src.clone(),
-                        mv.dst.clone(),
-                    );
-                    self.release_pending(&mv.key);
+                    let mut state = self.state.lock().expect("mover mutex poisoned");
+                    state.requeue(&mv.key, KeyMovePhase::Running);
                     break;
                 };
+                if *shutdown.borrow() {
+                    let mut state = self.state.lock().expect("mover mutex poisoned");
+                    state.requeue(&mv.key, KeyMovePhase::Running);
+                    break;
+                }
                 let me = Arc::clone(&self);
                 let task = async move {
                     let _permit = permit;
                     me.process_move(mv).await;
                 };
-                // A serial mover finishes its move before it looks at shutdown again.
                 if max_conc == 1 {
                     task.await;
                 } else {
-                    tokio::spawn(task);
+                    spawned.spawn(task);
                 }
                 continue;
             }
@@ -1397,6 +1584,8 @@ impl Mover {
                 _ = self.wake.notified() => {}
             }
         }
+        while spawned.join_next().await.is_some() {}
+        self.abandon_unstarted();
     }
 
     /// Snapshot for `/stats.json["cluster"]["mover"]` (and legacy `/stats.json["mover"]`).
@@ -1405,7 +1594,11 @@ impl Mover {
         json!({
             "enabled": self.enabled(),
             "queued": state.queue.len(),
-            "parked": state.parked.len(),
+            "parked": state
+                .active
+                .values()
+                .filter(|mv| mv.phase == KeyMovePhase::Parked)
+                .count(),
             "moved": state.moved,
             "dropped": state.dropped,
             "failed": state.failed,
@@ -1717,16 +1910,18 @@ mod tests {
 
     #[test]
     fn verdict_and_idle_ordering_helpers() {
-        assert_eq!(move_verdict("imported", ""), "flip");
+        let verdict = |outcome, message| move_verdict(outcome, message).as_str();
+        assert_eq!(verdict("imported", ""), "flip");
         assert_eq!(
-            move_verdict("import_409", "cache import refused: stale or duplicate entry"),
+            verdict("import_409", "cache import refused: stale or duplicate entry"),
             "flip"
         );
-        assert_eq!(move_verdict("pull_409", "duplicate"), "flip");
-        assert_eq!(move_verdict("import_422", "bad"), "pair");
-        assert_eq!(move_verdict("export_422", "media"), "unmovable");
-        assert_eq!(move_verdict("mixed_build", ""), "mixed-build");
-        assert_eq!(move_verdict("import_503", ""), "key");
+        assert_eq!(verdict("pull_409", "duplicate"), "flip");
+        assert_eq!(verdict("import_409", "busy"), "key");
+        assert_eq!(verdict("import_422", "bad"), "pair");
+        assert_eq!(verdict("export_422", "media"), "unmovable");
+        assert_eq!(verdict("mixed_build", ""), "mixed-build");
+        assert_eq!(verdict("import_503", ""), "key");
 
         assert!(import_memory_refusal("import_507", ""));
         assert!(import_memory_refusal("import_400", "import_no_room"));
@@ -1932,6 +2127,79 @@ mod tests {
         assert!(mover.process_next().await);
         assert_eq!(host.table_home("k-park").as_deref(), Some("B"));
         assert_eq!(host.inflight_of("A"), 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_returns_the_slots_of_parked_and_queued_moves() {
+        let (_dir, host, _exec, mover) = evacuation_rig(&["A", "B"]);
+        let mover = Arc::new(mover);
+        mover.begin_key_request("k1", true);
+        assert!(mover.enqueue("k1", "A", None, MoveKind::Evacuate, false));
+        assert!(mover.process_next().await);
+        assert!(mover.enqueue("k2", "A", Some("B"), MoveKind::Preimport, false));
+        assert_eq!((host.inflight_of("A"), host.inflight_of("B")), (2, 1));
+
+        let (tx_stop, rx_stop) = watch::channel(true);
+        Arc::clone(&mover).run(rx_stop).await;
+        drop(tx_stop);
+
+        assert_eq!((host.inflight_of("A"), host.inflight_of("B")), (0, 0));
+        let st = mover.stats();
+        assert_eq!((st["queued"].as_u64(), st["parked"].as_u64()), (Some(0), Some(0)));
+        mover.finish_key_request("k1");
+        assert!(!mover.process_next().await, "an abandoned move never comes back");
+    }
+
+    #[tokio::test]
+    async fn idle_evacuations_left_over_from_a_lifted_drain_are_dropped() {
+        let (dir, host, exec, mover) = evacuation_rig(&["A", "C"]);
+        host.key_meta
+            .lock()
+            .unwrap()
+            .insert("k1".into(), (unix_now_s(), Some(10)));
+
+        fs::write(dir.path().join("drain.A"), "").unwrap();
+        mover.scan_drains();
+        assert_eq!(mover.stats()["queued"], 1);
+
+        fs::remove_file(dir.path().join("drain.A")).unwrap();
+        mover.scan_drains();
+        assert!(mover.process_next().await);
+
+        assert!(exec.attempts.lock().unwrap().is_empty());
+        assert_eq!(host.table_home("k1").as_deref(), Some("A"));
+        assert_eq!((host.inflight_of("A"), host.inflight_of("C")), (0, 0));
+        assert_eq!(host.logs.lock().unwrap()[0]["outcome"], "undrained");
+    }
+
+    #[tokio::test]
+    async fn idle_evacuation_dropped_even_without_rescan_after_drain_lift() {
+        let (dir, host, exec, mover) = evacuation_rig(&["A", "C"]);
+        host.key_meta
+            .lock()
+            .unwrap()
+            .insert("k1".into(), (unix_now_s(), Some(10)));
+
+        fs::write(dir.path().join("drain.A"), "").unwrap();
+        mover.scan_drains();
+        assert_eq!(mover.stats()["queued"], 1);
+
+        // Remove drain.A WITHOUT calling scan_drains(); claim_locked must check live drained state.
+        fs::remove_file(dir.path().join("drain.A")).unwrap();
+        assert!(mover.process_next().await);
+
+        assert!(exec.attempts.lock().unwrap().is_empty());
+        assert_eq!(host.table_home("k1").as_deref(), Some("A"));
+        assert_eq!((host.inflight_of("A"), host.inflight_of("C")), (0, 0));
+        assert_eq!(host.logs.lock().unwrap()[0]["outcome"], "undrained");
+    }
+
+    #[test]
+    fn a_preimport_without_a_leader_is_refused_and_holds_nothing() {
+        let (_dir, host, _exec, mover) = evacuation_rig(&["A", "B"]);
+        assert!(!mover.enqueue("k1", "A", None, MoveKind::Preimport, false));
+        assert_eq!(host.inflight_of("A"), 0);
+        assert_eq!(mover.stats()["queued"], 0);
     }
 
     #[tokio::test]

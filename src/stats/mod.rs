@@ -90,20 +90,6 @@ impl StatsWindow {
         Self::Lifetime,
     ];
 
-    /// `(name, duration_s, bucket_s)` indexed by discriminant; `Lifetime` derives its bucket from the span.
-    const TABLE: [(&'static str, Option<f64>, i64); 10] = [
-        ("5m", Some(300.0), 10),
-        ("15m", Some(900.0), 30),
-        ("1h", Some(3600.0), 60),
-        ("8h", Some(28_800.0), 600),
-        ("1d", Some(86_400.0), 1800),
-        ("7d", Some(604_800.0), 7200),
-        ("30d", Some(2_592_000.0), 43_200),
-        ("90d", Some(7_776_000.0), 86_400),
-        ("365d", Some(31_536_000.0), 604_800),
-        ("lifetime", None, 0),
-    ];
-
     pub fn parse(raw: &str) -> Option<Self> {
         let key = raw.trim().to_ascii_lowercase();
         let key = if key == "all" {
@@ -115,26 +101,54 @@ impl StatsWindow {
     }
 
     pub fn as_str(self) -> &'static str {
-        Self::TABLE[self as usize].0
+        match self {
+            Self::M5 => "5m",
+            Self::M15 => "15m",
+            Self::H1 => "1h",
+            Self::H8 => "8h",
+            Self::D1 => "1d",
+            Self::D7 => "7d",
+            Self::D30 => "30d",
+            Self::D90 => "90d",
+            Self::D365 => "365d",
+            Self::Lifetime => "lifetime",
+        }
+    }
+
+    /// `(duration_s, bucket_s)` of a trailing window; `Lifetime` has neither.
+    fn trailing(self) -> Option<(f64, i64)> {
+        match self {
+            Self::M5 => Some((300.0, 10)),
+            Self::M15 => Some((900.0, 30)),
+            Self::H1 => Some((3600.0, 60)),
+            Self::H8 => Some((28_800.0, 600)),
+            Self::D1 => Some((86_400.0, 1800)),
+            Self::D7 => Some((604_800.0, 7200)),
+            Self::D30 => Some((2_592_000.0, 43_200)),
+            Self::D90 => Some((7_776_000.0, 86_400)),
+            Self::D365 => Some((31_536_000.0, 604_800)),
+            Self::Lifetime => None,
+        }
     }
 
     pub fn duration_s(self) -> Option<f64> {
-        Self::TABLE[self as usize].1
+        self.trailing().map(|(duration, _)| duration)
     }
 
+    /// Series bucket width; `Lifetime` derives it from the span.
     pub fn bucket_s(self, span_s: f64) -> i64 {
-        match Self::TABLE[self as usize].2 {
-            0 => [
-                (2.0, 3600),
-                (14.0, 21_600),
-                (120.0, 86_400),
-                (730.0, 604_800),
-            ]
-            .into_iter()
-            .find(|&(days, _)| span_s <= days * 86_400.0)
-            .map_or(2_592_000, |(_, bucket)| bucket),
-            bucket => bucket,
+        if let Some((_, bucket)) = self.trailing() {
+            return bucket;
         }
+        [
+            (2.0, 3600),
+            (14.0, 21_600),
+            (120.0, 86_400),
+            (730.0, 604_800),
+        ]
+        .into_iter()
+        .find(|&(days, _)| span_s <= days * 86_400.0)
+        .map_or(2_592_000, |(_, bucket)| bucket)
     }
 }
 
@@ -236,19 +250,36 @@ struct Power10sDelta {
 #[derive(Debug, Clone)]
 struct InflightEnergy {
     nodes: Vec<String>,
-    wh: f64,
-    has_power: bool,
+    /// `None` until a fresh watts reading has been attributed.
+    energy_wh: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct WattsReading {
+    ts: f64,
+    watts: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Interval {
+    start: f64,
+    end: f64,
+}
+
+#[derive(Debug, Default)]
+struct NodePowerState {
+    last_attr_ts: Option<f64>,
+    last_watts: Option<WattsReading>,
+    /// Disjoint monotonic routed-activity intervals. Exact interval intersection prevents
+    /// stale activity from unsampled gaps from leaking into returning ticks or across
+    /// minute/10s boundaries.
+    active_intervals: Vec<Interval>,
 }
 
 #[derive(Debug, Default)]
 struct LivePowerState {
     last_cluster_tick_ts: Option<f64>,
-    last_attr_ts: HashMap<String, f64>,
-    last_watts: HashMap<String, (f64, f64)>,
-    /// Disjoint monotonic routed-activity intervals `(start_ts, end_ts)` per node.
-    /// Exact interval intersection prevents stale activity from unsampled gaps from
-    /// leaking into returning ticks or across minute/10s boundaries.
-    active_intervals: HashMap<String, Vec<(f64, f64)>>,
+    nodes: HashMap<String, NodePowerState>,
     inflight: HashMap<String, InflightEnergy>,
 }
 
@@ -269,13 +300,36 @@ struct PendingQuery {
     reply: mpsc::SyncSender<Result<Value, String>>,
 }
 
+/// Losses observed in memory that SQLite has not recorded yet.
+#[derive(Debug, Default, Clone, Copy)]
+struct UnpersistedGaps {
+    requests: u64,
+    power_deltas: u64,
+    /// Backfill failures seen, and how many of them SQLite has acknowledged. An ack only covers
+    /// the failures in its snapshot, so one arriving during a commit stays pending.
+    backfill_failures: u64,
+    backfill_acked: u64,
+    last_gap_ts: u64,
+}
+
+impl UnpersistedGaps {
+    fn backfill_incomplete(&self) -> bool {
+        self.backfill_failures > self.backfill_acked
+    }
+
+    fn is_empty(&self) -> bool {
+        self.requests == 0 && self.power_deltas == 0 && !self.backfill_incomplete()
+    }
+
+    fn stamp(&mut self) {
+        self.last_gap_ts = self.last_gap_ts.max(unix_now_s().max(0.0) as u64);
+    }
+}
+
 #[derive(Debug, Default)]
 struct GapTelemetry {
     write_errors: AtomicU64,
-    unpersisted_gap_requests: AtomicU64,
-    unpersisted_gap_power_deltas: AtomicU64,
-    unpersisted_backfill_incomplete: AtomicBool,
-    last_gap_ts: AtomicU64,
+    unpersisted: Mutex<UnpersistedGaps>,
     last_write_error: Mutex<Option<String>>,
 }
 
@@ -285,53 +339,41 @@ impl GapTelemetry {
         *lock_unpoisoned(&self.last_write_error) = Some(err.chars().take(240).collect());
     }
 
-    fn stamp_gap(&self) {
-        let ts = unix_now_s().max(0.0) as u64;
-        self.last_gap_ts.fetch_max(ts, Ordering::AcqRel);
-    }
-
     fn record_backfill_incomplete(&self, err: &str) {
-        self.unpersisted_backfill_incomplete
-            .store(true, Ordering::Release);
-        self.stamp_gap();
-        self.record_write_error(err);
-    }
-
-    fn record_dropped(&self, counter: &AtomicU64, count: u64, err: &str) {
-        if count > 0 {
-            counter.fetch_add(count, Ordering::AcqRel);
-            self.stamp_gap();
+        {
+            let mut gaps = lock_unpoisoned(&self.unpersisted);
+            gaps.backfill_failures += 1;
+            gaps.stamp();
         }
         self.record_write_error(err);
     }
 
-    fn record_dropped_batch(&self, reqs: u64, pwr: u64, err: &str) {
-        if reqs > 0 {
-            self.record_dropped(&self.unpersisted_gap_requests, reqs, err);
+    fn record_dropped_batch(&self, requests: u64, power_deltas: u64, err: &str) {
+        if requests > 0 || power_deltas > 0 {
+            let mut gaps = lock_unpoisoned(&self.unpersisted);
+            gaps.requests += requests;
+            gaps.power_deltas += power_deltas;
+            gaps.stamp();
         }
-        if pwr > 0 {
-            self.record_dropped(&self.unpersisted_gap_power_deltas, pwr, err);
-        }
+        self.record_write_error(err);
     }
 
-    fn snapshot_unpersisted(&self) -> (u64, u64, bool, u64) {
-        (
-            self.unpersisted_gap_requests.load(Ordering::Acquire),
-            self.unpersisted_gap_power_deltas.load(Ordering::Acquire),
-            self.unpersisted_backfill_incomplete.load(Ordering::Acquire),
-            self.last_gap_ts.load(Ordering::Acquire),
-        )
+    fn snapshot_unpersisted(&self) -> UnpersistedGaps {
+        *lock_unpoisoned(&self.unpersisted)
     }
 
-    fn mark_persisted(&self, reqs: u64, pwr: u64, bf_inc: bool) {
-        self.unpersisted_gap_requests
-            .fetch_sub(reqs, Ordering::AcqRel);
-        self.unpersisted_gap_power_deltas
-            .fetch_sub(pwr, Ordering::AcqRel);
-        if bf_inc {
-            self.unpersisted_backfill_incomplete
-                .store(false, Ordering::Release);
-        }
+    /// Acknowledge exactly what `snapshot` carried into a committed transaction.
+    fn mark_persisted(&self, snapshot: &UnpersistedGaps) {
+        let mut gaps = lock_unpoisoned(&self.unpersisted);
+        gaps.requests = gaps.requests.saturating_sub(snapshot.requests);
+        gaps.power_deltas = gaps.power_deltas.saturating_sub(snapshot.power_deltas);
+        gaps.backfill_acked = gaps.backfill_acked.max(snapshot.backfill_failures);
+    }
+
+    /// Acknowledge the backfill failures in `snapshot` once every pending path has succeeded.
+    fn mark_backfill_recovered(&self, snapshot: &UnpersistedGaps) {
+        let mut gaps = lock_unpoisoned(&self.unpersisted);
+        gaps.backfill_acked = gaps.backfill_acked.max(snapshot.backfill_failures);
     }
 
     fn last_error(&self) -> Option<String> {
@@ -349,33 +391,47 @@ fn queue_err_reason<T>(err: &TrySendError<T>) -> &'static str {
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKFILL_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
+struct Worker {
+    tx: SyncSender<DbMsg>,
+    handle: JoinHandle<Result<(), String>>,
+    done_rx: mpsc::Receiver<Result<(), String>>,
+}
+
+enum WorkerState {
+    Running(Worker),
+    ShuttingDown(tokio::sync::watch::Receiver<Option<Result<(), String>>>),
+    Stopped(Result<(), String>),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SendPolicy {
+    /// `:memory:` stores apply backpressure so nothing is ever dropped.
+    Blocking,
+    /// File-backed stores never stall the proxy; drops are counted as gaps.
+    DropWhenFull,
+}
+
 /// Thread-safe, bounded-memory SQLite WAL stats store backed by a dedicated writer/reader actor.
 pub struct StatsStore {
-    tx: Mutex<Option<SyncSender<DbMsg>>>,
+    worker: Mutex<WorkerState>,
     live: Mutex<LivePowerState>,
-    worker: Mutex<Option<JoinHandle<Result<(), String>>>>,
-    done_rx: Mutex<Option<mpsc::Receiver<Result<(), String>>>>,
     electricity_usd_per_kwh: f64,
     telemetry: Arc<GapTelemetry>,
     shutting_down: Arc<AtomicBool>,
+    send_policy: SendPolicy,
     db_path: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for StatsStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let t = &self.telemetry;
+        let gaps = t.snapshot_unpersisted();
         f.debug_struct("StatsStore")
             .field("db_path", &self.db_path)
             .field("electricity_usd_per_kwh", &self.electricity_usd_per_kwh)
             .field("write_errors", &t.write_errors.load(Ordering::Relaxed))
-            .field(
-                "unpersisted_gap_requests",
-                &t.unpersisted_gap_requests.load(Ordering::Relaxed),
-            )
-            .field(
-                "unpersisted_gap_power_deltas",
-                &t.unpersisted_gap_power_deltas.load(Ordering::Relaxed),
-            )
+            .field("unpersisted_gap_requests", &gaps.requests)
+            .field("unpersisted_gap_power_deltas", &gaps.power_deltas)
             .finish()
     }
 }
@@ -400,28 +456,37 @@ impl StatsStore {
             })
             .map_err(|e| format!("failed spawning stats db thread: {e}"))?;
 
+        let send_policy = match db_path {
+            Some(_) => SendPolicy::DropWhenFull,
+            None => SendPolicy::Blocking,
+        };
         Ok(Arc::new(Self {
-            tx: Mutex::new(Some(tx)),
+            worker: Mutex::new(WorkerState::Running(Worker {
+                tx,
+                handle,
+                done_rx,
+            })),
             live: Mutex::new(LivePowerState::default()),
-            worker: Mutex::new(Some(handle)),
-            done_rx: Mutex::new(Some(done_rx)),
             electricity_usd_per_kwh,
             telemetry,
             shutting_down,
+            send_policy,
             db_path,
         }))
     }
 
     fn send_msg(&self, msg: DbMsg) -> Result<(), TrySendError<DbMsg>> {
-        // Clone the SyncSender and release self.tx BEFORE send/try_send so a blocked
-        // :memory: producer can never hold self.tx and stall shutdown_checked().
-        let tx_opt = lock_unpoisoned(&self.tx).clone();
-        match tx_opt {
-            Some(tx) if self.db_path.is_none() => {
-                tx.send(msg).map_err(|e| TrySendError::Disconnected(e.0))
+        // Clone the SyncSender and release self.worker BEFORE send/try_send so a blocked
+        // :memory: producer can never hold the lock and stall shutdown_checked().
+        let tx = match &*lock_unpoisoned(&self.worker) {
+            WorkerState::Running(worker) => worker.tx.clone(),
+            WorkerState::ShuttingDown(_) | WorkerState::Stopped(_) => {
+                return Err(TrySendError::Disconnected(msg))
             }
-            Some(tx) => tx.try_send(msg),
-            None => Err(TrySendError::Disconnected(msg)),
+        };
+        match self.send_policy {
+            SendPolicy::Blocking => tx.send(msg).map_err(|e| TrySendError::Disconnected(e.0)),
+            SendPolicy::DropWhenFull => tx.try_send(msg),
         }
     }
 
@@ -430,28 +495,11 @@ impl StatsStore {
         let _ = self.send_msg(DbMsg::BackfillJsonl(jsonl_path.to_path_buf()));
     }
 
-    /// Register an active routed request so event-time power settlement attributes exact active Wh to it.
-    pub fn begin_request(&self, rid: &str, nodes: Vec<String>, now: f64) {
-        let dedup = dedup_nodes(nodes);
-        if dedup.is_empty() || !now.is_finite() {
-            return;
-        }
-        let mut live = lock_unpoisoned(&self.live);
-        settle_nodes(&mut live, &dedup, now);
-        live.inflight.insert(
-            rid.to_string(),
-            InflightEnergy {
-                nodes: dedup,
-                wh: 0.0,
-                has_power: false,
-            },
-        );
-    }
-
     /// Snapshot `(unpersisted_gap_requests, unpersisted_gap_power_deltas, write_errors)` for shutdown logging.
     pub fn gap_snapshot(&self) -> (u64, u64, u64) {
-        let (r, p, _, _) = self.telemetry.snapshot_unpersisted();
-        (r, p, self.telemetry.write_errors.load(Ordering::Relaxed))
+        let gaps = self.telemetry.snapshot_unpersisted();
+        let write_errors = self.telemetry.write_errors.load(Ordering::Relaxed);
+        (gaps.requests, gaps.power_deltas, write_errors)
     }
 
     /// Attach or update the serving nodes for an active request after connect/handshake succeeds.
@@ -470,24 +518,19 @@ impl StatsStore {
                 rid.to_string(),
                 InflightEnergy {
                     nodes: dedup,
-                    wh: 0.0,
-                    has_power: false,
+                    energy_wh: None,
                 },
             );
         }
     }
 
     /// Detach a rejected or retried upstream attempt: first settle shared nodes up to `now`
-    /// so concurrent peers receive their exact split for the shared sub-interval, then clear
-    /// `rid`'s own provisional energy so a subsequent retry starts with a clean slate.
+    /// so concurrent peers receive their exact split for the shared sub-interval, then drop
+    /// `rid` so a subsequent retry starts with a clean slate.
     pub fn discard_request_attempt(&self, rid: &str, now: f64) {
         let mut live = lock_unpoisoned(&self.live);
         settle_rid(&mut live, rid, now);
-        if let Some(entry) = live.inflight.get_mut(rid) {
-            entry.nodes.clear();
-            entry.wh = 0.0;
-            entry.has_power = false;
-        }
+        live.inflight.remove(rid);
     }
 
     /// Remove an aborted/unlogged request from in-flight power tracking after settling its nodes.
@@ -502,8 +545,7 @@ impl StatsStore {
     pub fn finish_request_energy(&self, rid: &str, now: f64) -> Option<f64> {
         let mut live = lock_unpoisoned(&self.live);
         settle_rid(&mut live, rid, now);
-        let entry = live.inflight.remove(rid)?;
-        entry.has_power.then_some(entry.wh)
+        live.inflight.remove(rid)?.energy_wh
     }
 
     /// Feed a 1 Hz batch of per-node power samples from `DisplayService`.
@@ -568,25 +610,20 @@ impl StatsStore {
             for sample in valid_samples {
                 // Settle active request attribution up to `now` using this tick's watts.
                 settle_node_attribution(&mut live, &sample.node, now, Some(sample.watts));
+                let state = live.nodes.entry(sample.node.clone()).or_default();
                 // Update last_watts only monotonically (never replace newer reading with older).
-                if live
-                    .last_watts
-                    .get(&sample.node)
-                    .is_none_or(|(ts, _)| now >= *ts)
-                {
-                    live.last_watts
-                        .insert(sample.node.clone(), (now, sample.watts));
+                if state.last_watts.is_none_or(|reading| now >= reading.ts) {
+                    state.last_watts = Some(WattsReading {
+                        ts: now,
+                        watts: sample.watts,
+                    });
                 }
 
-                let intervals = live
-                    .active_intervals
-                    .get(&sample.node)
-                    .cloned()
-                    .unwrap_or_default();
-                let had_routed = interval_overlap_s(&intervals, tick_start, now) > 0.0;
+                let intervals = &state.active_intervals;
+                let had_routed = interval_overlap_s(intervals, tick_start, now) > 0.0;
                 let split = |seg_start: f64, seg_end: f64, seg_dt: f64| {
                     let active_s = if had_routed {
-                        interval_overlap_s(&intervals, seg_start, seg_end).min(seg_dt)
+                        interval_overlap_s(intervals, seg_start, seg_end).min(seg_dt)
                     } else if sample.active {
                         seg_dt
                     } else {
@@ -627,17 +664,14 @@ impl StatsStore {
                     );
                 });
 
-                if let Some(list) = live.active_intervals.get_mut(&sample.node) {
-                    list.retain(|&(_, end)| end > now);
-                }
+                state.active_intervals.retain(|interval| interval.end > now);
             }
 
             // Prune stale intervals on absent nodes older than the current tick window so
             // returning nodes never charge earlier unsampled activity into a later interval.
-            live.active_intervals.retain(|_, list| {
-                list.retain(|&(_, end)| end > tick_start);
-                !list.is_empty()
-            });
+            for state in live.nodes.values_mut() {
+                state.active_intervals.retain(|interval| interval.end > tick_start);
+            }
 
             (
                 tick_power.into_values().collect::<Vec<_>>(),
@@ -649,10 +683,9 @@ impl StatsStore {
         if !power.is_empty() || !coverage.is_empty() || !power_10s.is_empty() {
             let delta_count = power.len() as u64;
             if let Err(err) = self.send_msg(DbMsg::UpsertPower(power, coverage, power_10s)) {
-                // Never perform blocking stderr I/O on the caller hot path; record atomically.
-                let counter = &self.telemetry.unpersisted_gap_power_deltas;
+                // Never perform blocking stderr I/O on the caller hot path; only count it.
                 self.telemetry
-                    .record_dropped(counter, delta_count, queue_err_reason(&err));
+                    .record_dropped_batch(0, delta_count, queue_err_reason(&err));
             }
         }
     }
@@ -660,10 +693,9 @@ impl StatsStore {
     /// Enqueue a finished request row without blocking the proxy hot path.
     pub fn record_request(&self, row: RequestStatsRow) {
         if let Err(err) = self.send_msg(DbMsg::InsertRequest(Box::new(row))) {
-            // Never perform blocking stderr I/O on the Tokio proxy hot path; record atomically.
-            let counter = &self.telemetry.unpersisted_gap_requests;
+            // Never perform blocking stderr I/O on the Tokio proxy hot path; only count it.
             self.telemetry
-                .record_dropped(counter, 1, queue_err_reason(&err));
+                .record_dropped_batch(1, 0, queue_err_reason(&err));
         }
     }
 
@@ -696,48 +728,79 @@ impl StatsStore {
     /// returning an error if SQLite could not commit remaining queued writes or gap metadata.
     pub fn shutdown_checked(&self) -> Result<(), String> {
         self.shutting_down.store(true, Ordering::Release);
-        // Closing the sender signals EOF after queued writes drain, so join can never deadlock.
-        lock_unpoisoned(&self.tx).take();
-        let handle_opt = lock_unpoisoned(&self.worker).take();
-        let done_opt = lock_unpoisoned(&self.done_rx).take();
-        let Some(handle) = handle_opt else {
-            return Ok(());
-        };
-        if let Some(done_rx) = done_opt {
-            match done_rx.recv_timeout(SHUTDOWN_JOIN_TIMEOUT) {
-                Ok(res) => {
-                    let _ = handle.join();
+        let (tx, handle, done_rx, done_tx) = {
+            let mut w = lock_unpoisoned(&self.worker);
+            match std::mem::replace(&mut *w, WorkerState::Stopped(Ok(()))) {
+                WorkerState::Running(Worker {
+                    tx,
+                    handle,
+                    done_rx,
+                }) => {
+                    let (done_tx, done_rx_shared) = tokio::sync::watch::channel(None);
+                    *w = WorkerState::ShuttingDown(done_rx_shared);
+                    (tx, handle, done_rx, done_tx)
+                }
+                WorkerState::ShuttingDown(rx) => {
+                    *w = WorkerState::ShuttingDown(rx.clone());
+                    drop(w);
+                    let deadline = std::time::Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+                    loop {
+                        if let Some(res) = rx.borrow().clone() {
+                            return res;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            return Err(format!(
+                                "stats db worker shutdown timed out after {}s",
+                                SHUTDOWN_JOIN_TIMEOUT.as_secs()
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                        let _ = rx.has_changed();
+                    }
+                }
+                WorkerState::Stopped(res) => {
+                    *w = WorkerState::Stopped(res.clone());
                     return res;
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let msg = format!(
-                        "stats db worker shutdown timed out after {}s (detached)",
-                        SHUTDOWN_JOIN_TIMEOUT.as_secs()
-                    );
-                    self.telemetry.record_backfill_incomplete(&msg);
-                    emit_structured_log(&json!({
-                        "event": "stats_db_shutdown_timeout",
-                        "error": msg,
-                    }));
-                    // Detach handle so a hung blocking read syscall cannot stall process exit forever.
-                    return Err(msg);
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {}
             }
-        }
-        handle
-            .join()
-            .unwrap_or_else(|_| Err("stats db worker thread panicked".to_string()))
+        };
+        // Closing the sender signals EOF after queued writes drain, so join can never deadlock.
+        drop(tx);
+        let res = match done_rx.recv_timeout(SHUTDOWN_JOIN_TIMEOUT) {
+            Ok(res) => {
+                let _ = handle.join();
+                res
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let msg = format!(
+                    "stats db worker shutdown timed out after {}s (detached)",
+                    SHUTDOWN_JOIN_TIMEOUT.as_secs()
+                );
+                self.telemetry.record_backfill_incomplete(&msg);
+                emit_structured_log(&json!({
+                    "event": "stats_db_shutdown_timeout",
+                    "error": msg,
+                }));
+                Err(msg)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => handle
+                .join()
+                .unwrap_or_else(|_| Err("stats db worker thread panicked".to_string())),
+        };
+        *lock_unpoisoned(&self.worker) = WorkerState::Stopped(res.clone());
+        let _ = done_tx.send(Some(res.clone()));
+        res
     }
 
     /// Close the channel and join the DB worker cleanly, logging any terminal flush failure.
     pub fn shutdown(&self) {
         if let Err(err) = self.shutdown_checked() {
+            let gaps = self.telemetry.snapshot_unpersisted();
             emit_structured_log(&json!({
                 "event": "stats_db_shutdown_error",
                 "error": err,
-                "unpersisted_gap_requests": self.telemetry.unpersisted_gap_requests.load(Ordering::Acquire),
-                "unpersisted_gap_power_deltas": self.telemetry.unpersisted_gap_power_deltas.load(Ordering::Acquire),
+                "unpersisted_gap_requests": gaps.requests,
+                "unpersisted_gap_power_deltas": gaps.power_deltas,
             }));
         }
     }
@@ -755,55 +818,45 @@ fn settle_node_attribution(
     now: f64,
     watts_override: Option<f64>,
 ) {
+    let state = live.nodes.entry(node.to_string()).or_default();
     // Advance last_attr_ts strictly monotonically so an earlier ts_end passed to
     // finish_request_energy after a 1 Hz power tick never moves settlement backwards.
-    let prev_ts = match live.last_attr_ts.get(node).copied() {
-        Some(prev) if now > prev => {
-            live.last_attr_ts.insert(node.to_string(), now);
-            prev
-        }
-        Some(_) => return,
-        None => {
-            live.last_attr_ts.insert(node.to_string(), now);
-            return;
-        }
+    if state.last_attr_ts.is_some_and(|prev| now <= prev) {
+        return;
+    }
+    let Some(prev_ts) = state.last_attr_ts.replace(now) else {
+        return;
     };
     let dt = (now - prev_ts).clamp(0.0, POWER_MAX_TICK_DT_S);
     if dt <= 0.0 {
         return;
     }
-    let matching: Vec<String> = live
-        .inflight
-        .iter()
-        .filter(|(_, infl)| infl.nodes.iter().any(|n| n == node))
-        .map(|(rid, _)| rid.clone())
-        .collect();
-    if matching.is_empty() {
+    let serves = |infl: &InflightEnergy| infl.nodes.iter().any(|n| n == node);
+    let sharers = live.inflight.values().filter(|infl| serves(infl)).count();
+    if sharers == 0 {
         return;
     }
     // Record the exact monotonic routed-activity interval `(now - dt, now)` for exact
     // tick/minute/10s intersection (keeping at most recent intervals within POWER_MAX_TICK_DT_S).
-    let list = live.active_intervals.entry(node.to_string()).or_default();
     let keep_after = now - POWER_MAX_TICK_DT_S - 1.0;
-    list.retain(|&(_, end)| end > keep_after);
-    list.push((now - dt, now));
-    let watts = match watts_override {
-        Some(w) if w.is_finite() && w >= 0.0 => w,
-        _ => match live.last_watts.get(node) {
-            Some(&(ts, w))
-                if (now - ts) <= POWER_LAST_WATTS_FRESH_S && w.is_finite() && w >= 0.0 =>
-            {
-                w
-            }
-            _ => return,
-        },
+    state.active_intervals.retain(|interval| interval.end > keep_after);
+    state.active_intervals.push(Interval {
+        start: now - dt,
+        end: now,
+    });
+    let fresh_reading = state
+        .last_watts
+        .filter(|reading| (now - reading.ts) <= POWER_LAST_WATTS_FRESH_S)
+        .map(|reading| reading.watts);
+    let Some(watts) = watts_override
+        .filter(|w| w.is_finite() && *w >= 0.0)
+        .or(fresh_reading.filter(|w| w.is_finite() && *w >= 0.0))
+    else {
+        return;
     };
-    let share_wh = (watts * dt / 3600.0) / (matching.len() as f64);
-    for rid in matching {
-        if let Some(infl) = live.inflight.get_mut(&rid) {
-            infl.wh += share_wh;
-            infl.has_power = true;
-        }
+    let share_wh = (watts * dt / 3600.0) / (sharers as f64);
+    for infl in live.inflight.values_mut().filter(|infl| serves(infl)) {
+        *infl.energy_wh.get_or_insert(0.0) += share_wh;
     }
 }
 
@@ -853,13 +906,13 @@ fn coverage_deltas(map: HashMap<i64, f64>) -> Vec<CoverageMinuteDelta> {
         .collect()
 }
 
-fn interval_overlap_s(intervals: &[(f64, f64)], start: f64, end: f64) -> f64 {
+fn interval_overlap_s(intervals: &[Interval], start: f64, end: f64) -> f64 {
     if end <= start || intervals.is_empty() {
         return 0.0;
     }
     let mut total = 0.0;
-    for &(a, b) in intervals {
-        let ov = b.min(end) - a.max(start);
+    for interval in intervals {
+        let ov = interval.end.min(end) - interval.start.max(start);
         if ov > 0.0 {
             total += ov;
         }
@@ -1160,15 +1213,27 @@ fn persist_unpersisted_gaps(
     conn: &mut Connection,
     telemetry: &GapTelemetry,
 ) -> rusqlite::Result<()> {
-    let (snap_r, snap_p, snap_bf, snap_ts) = telemetry.snapshot_unpersisted();
-    if snap_r == 0 && snap_p == 0 && !snap_bf {
+    let gaps = telemetry.snapshot_unpersisted();
+    if gaps.is_empty() {
         return Ok(());
     }
     let tx = conn.transaction()?;
-    write_gap_meta_tx(&tx, snap_r, snap_p, snap_bf.then_some(true), snap_ts)?;
+    write_gap_meta_tx(
+        &tx,
+        gaps.requests,
+        gaps.power_deltas,
+        gaps.backfill_incomplete().then_some(true),
+        gaps.last_gap_ts,
+    )?;
     tx.commit()?;
-    telemetry.mark_persisted(snap_r, snap_p, snap_bf);
+    telemetry.mark_persisted(&gaps);
     Ok(())
+}
+
+enum ActorPhase {
+    Active,
+    /// A write failed during shutdown: stop touching SQLite and tally what is left as gaps.
+    DrainingFailed(String),
 }
 
 fn run_db_actor(
@@ -1177,8 +1242,7 @@ fn run_db_actor(
     telemetry: Arc<GapTelemetry>,
     shutting_down: Arc<AtomicBool>,
 ) -> Result<(), String> {
-    let mut shutdown_busy_lowered = false;
-    let mut shutdown_failed_err: Option<String> = None;
+    let mut phase = ActorPhase::Active;
     let mut pending_backfill: Vec<PathBuf> = Vec::new();
     let mut logged_gap_reqs: u64 = 0;
     let mut logged_gap_pwr: u64 = 0;
@@ -1191,9 +1255,7 @@ fn run_db_actor(
 
     loop {
         let needs_retry = !pending_backfill.is_empty()
-            || telemetry
-                .unpersisted_backfill_incomplete
-                .load(Ordering::Acquire);
+            || telemetry.snapshot_unpersisted().backfill_incomplete();
         let first_msg = if needs_retry && !is_shutting_down() {
             match rx.recv_timeout(BACKFILL_RETRY_INTERVAL) {
                 Ok(m) => Some(m),
@@ -1206,9 +1268,8 @@ fn run_db_actor(
                 Err(_) => break,
             }
         };
-        if is_shutting_down() && !shutdown_busy_lowered {
+        if is_shutting_down() {
             let _ = conn.busy_timeout(Duration::from_millis(100));
-            shutdown_busy_lowered = true;
         }
 
         let mut reqs: Vec<RequestStatsRow> = Vec::new();
@@ -1254,22 +1315,24 @@ fn run_db_actor(
         }
 
         // Emit structured drop telemetry from the actor thread (never blocking Tokio proxy tasks).
-        let (cur_unp_r, cur_unp_p, _, _) = telemetry.snapshot_unpersisted();
-        if cur_unp_r > logged_gap_reqs || cur_unp_p > logged_gap_pwr {
+        let observed = telemetry.snapshot_unpersisted();
+        if observed.requests > logged_gap_reqs || observed.power_deltas > logged_gap_pwr {
             emit_structured_log(&json!({
                 "event": "stats_db_queue_drops_observed",
-                "unpersisted_gap_requests": cur_unp_r,
-                "unpersisted_gap_power_deltas": cur_unp_p,
+                "unpersisted_gap_requests": observed.requests,
+                "unpersisted_gap_power_deltas": observed.power_deltas,
                 "last_error": telemetry.last_error(),
             }));
-            logged_gap_reqs = cur_unp_r;
-            logged_gap_pwr = cur_unp_p;
+            logged_gap_reqs = observed.requests;
+            logged_gap_pwr = observed.power_deltas;
         }
 
         // Once a write fails during shutdown, stop blocking on SQLite and tally all remaining
         // queued messages into the gap counters so shutdown finishes promptly.
-        if let Some(ref err_msg) = shutdown_failed_err {
-            telemetry.record_dropped_batch(reqs.len() as u64, power_delta_count, err_msg);
+        if let ActorPhase::DrainingFailed(ref err_msg) = phase {
+            if !reqs.is_empty() || power_delta_count > 0 {
+                telemetry.record_dropped_batch(reqs.len() as u64, power_delta_count, err_msg);
+            }
             if let Some(pq) = query_opt {
                 let _ = pq
                     .reply
@@ -1282,29 +1345,23 @@ fn run_db_actor(
             let power_slice: Vec<PowerMinuteDelta> = power_map.into_values().collect();
             let cov_slice = coverage_deltas(cov_map);
             let b10_slice: Vec<Power10sDelta> = b10_map.into_values().collect();
-            let (snap_r, snap_p, snap_bf, snap_ts) = telemetry.snapshot_unpersisted();
+            let gaps = telemetry.snapshot_unpersisted();
             match commit_write_batch(
                 &mut conn,
                 &reqs,
                 &power_slice,
                 &cov_slice,
                 &b10_slice,
-                snap_r,
-                snap_p,
-                snap_bf,
-                snap_ts,
+                &gaps,
             ) {
                 Ok(()) => {
-                    telemetry.mark_persisted(snap_r, snap_p, snap_bf);
-                    logged_gap_reqs = logged_gap_reqs.saturating_sub(snap_r);
-                    logged_gap_pwr = logged_gap_pwr.saturating_sub(snap_p);
+                    telemetry.mark_persisted(&gaps);
+                    logged_gap_reqs = logged_gap_reqs.saturating_sub(gaps.requests);
+                    logged_gap_pwr = logged_gap_pwr.saturating_sub(gaps.power_deltas);
                 }
                 Err(err) => {
                     let err_s = err.to_string();
                     telemetry.record_dropped_batch(reqs.len() as u64, power_delta_count, &err_s);
-                    if reqs.is_empty() && power_delta_count == 0 {
-                        telemetry.record_write_error(&err_s);
-                    }
                     emit_structured_log(&json!({
                         "event": "stats_db_write_error",
                         "error": err_s,
@@ -1312,7 +1369,8 @@ fn run_db_actor(
                         "dropped_power_deltas": power_delta_count,
                     }));
                     if is_shutting_down() {
-                        shutdown_failed_err = Some(err_s);
+                        phase = ActorPhase::DrainingFailed(err_s);
+                        continue;
                     }
                 }
             }
@@ -1323,7 +1381,9 @@ fn run_db_actor(
             let mut had_error: Option<String> = None;
             pending_backfill.retain(|path| {
                 if is_shutting_down() {
-                    had_error = Some("backfill interrupted by shutdown".to_string());
+                    let msg = "backfill interrupted by shutdown".to_string();
+                    telemetry.record_backfill_incomplete(&msg);
+                    had_error = Some(msg);
                     return true;
                 }
                 match import_jsonl_backfill(&mut conn, path, &shutting_down) {
@@ -1341,32 +1401,27 @@ fn run_db_actor(
                 }
             });
             if let Some(err) = had_error {
-                // Best-effort immediate meta commit; if DB is still locked,
-                // unpersisted_backfill_incomplete remains true and commits on next recovery tx.
+                // Best-effort immediate meta commit; if DB is still locked, the failure stays
+                // pending and commits on the next recovery tx.
                 let _ = persist_unpersisted_gaps(&mut conn, &telemetry);
-                if is_shutting_down() && shutdown_failed_err.is_none() {
-                    shutdown_failed_err = Some(err);
+                if is_shutting_down() && matches!(phase, ActorPhase::Active) {
+                    phase = ActorPhase::DrainingFailed(err);
                 }
             } else {
                 // All pending backfill paths succeeded: clear backfill_incomplete in a checked tx.
+                let recovered = telemetry.snapshot_unpersisted();
                 match conn.transaction().and_then(|tx| {
                     write_gap_meta_tx(&tx, 0, 0, Some(false), 0)?;
                     tx.commit()
                 }) {
-                    Ok(()) => telemetry
-                        .unpersisted_backfill_incomplete
-                        .store(false, Ordering::Release),
+                    Ok(()) => telemetry.mark_backfill_recovered(&recovered),
                     Err(err) => telemetry.record_write_error(&err.to_string()),
                 }
             }
         }
 
         // Retry persisting any unpersisted backfill_incomplete marker on idle/tick recovery.
-        if pending_backfill.is_empty()
-            && telemetry
-                .unpersisted_backfill_incomplete
-                .load(Ordering::Acquire)
-        {
+        if pending_backfill.is_empty() && telemetry.snapshot_unpersisted().backfill_incomplete() {
             persist_gaps(&mut conn);
         }
 
@@ -1380,24 +1435,26 @@ fn run_db_actor(
         }
     }
 
-    if shutdown_failed_err.is_none() {
-        let _ = conn.busy_timeout(Duration::from_millis(100));
-        if !pending_backfill.is_empty() {
-            let msg = format!(
-                "backfill did not complete before shutdown ({} path(s) pending)",
-                pending_backfill.len()
-            );
-            telemetry.record_backfill_incomplete(&msg);
-            shutdown_failed_err = Some(msg);
-        }
-        if let Err(err) = persist_unpersisted_gaps(&mut conn, &telemetry) {
-            let err_s = err.to_string();
-            telemetry.record_write_error(&err_s);
-            shutdown_failed_err.get_or_insert(err_s);
-        }
+    if let ActorPhase::DrainingFailed(err) = phase {
+        return Err(err);
+    }
+    let _ = conn.busy_timeout(Duration::from_millis(100));
+    let mut failure: Option<String> = None;
+    if !pending_backfill.is_empty() {
+        let msg = format!(
+            "backfill did not complete before shutdown ({} path(s) pending)",
+            pending_backfill.len()
+        );
+        telemetry.record_backfill_incomplete(&msg);
+        failure = Some(msg);
+    }
+    if let Err(err) = persist_unpersisted_gaps(&mut conn, &telemetry) {
+        let err_s = err.to_string();
+        telemetry.record_write_error(&err_s);
+        failure.get_or_insert(err_s);
     }
 
-    shutdown_failed_err.map_or(Ok(()), Err)
+    failure.map_or(Ok(()), Err)
 }
 
 const REQUEST_INSERT_HEAD: &str = "(
@@ -1482,26 +1539,22 @@ impl RequestStatsRow {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn commit_write_batch(
     conn: &mut Connection,
     reqs: &[RequestStatsRow],
     power: &[PowerMinuteDelta],
     coverage: &[CoverageMinuteDelta],
     power_10s: &[Power10sDelta],
-    gap_reqs: u64,
-    gap_pwr: u64,
-    backfill_incomplete: bool,
-    last_gap_ts: u64,
+    gaps: &UnpersistedGaps,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     write_batch_in_tx(&tx, reqs, power, coverage, power_10s)?;
     write_gap_meta_tx(
         &tx,
-        gap_reqs,
-        gap_pwr,
-        backfill_incomplete.then_some(true),
-        last_gap_ts,
+        gaps.requests,
+        gaps.power_deltas,
+        gaps.backfill_incomplete().then_some(true),
+        gaps.last_gap_ts,
     )?;
     tx.commit()
 }
@@ -1857,6 +1910,44 @@ pub fn row_from_log_entry(entry: &Value, active_wh: Option<f64>) -> Option<Reque
     Some(row)
 }
 
+/// How much of a logged request's prompt size is known.
+enum PromptTokenCount {
+    Missing,
+    Exact(u64),
+    /// Legacy `/v1/messages` rows that never logged cache-creation tokens.
+    AtLeast(u64),
+}
+
+impl PromptTokenCount {
+    fn of(path: &str, cached: Option<u64>, uint: impl Fn(&str) -> Option<u64>) -> Self {
+        if let Some(normalized) = uint("stats_prompt_tokens") {
+            return Self::Exact(normalized);
+        }
+        let raw = uint("prompt_tokens");
+        if path != "/v1/messages" {
+            return raw.map_or(Self::Missing, Self::Exact);
+        }
+        let input_and_cached = raw.unwrap_or(0).saturating_add(cached.unwrap_or(0));
+        // Legacy `/v1/messages` logs dropped `cache_creation_input_tokens`. Reconstruct the exact
+        // total when `cache_creation_tokens` was logged; otherwise keep the lower bound so the
+        // summary surfaces incompleteness and excludes it from cache hit rate ratios.
+        match uint("cache_creation_tokens") {
+            Some(created) => Self::Exact(input_and_cached.saturating_add(created)),
+            None if raw.is_some() || cached.is_some() => Self::AtLeast(input_and_cached),
+            None => Self::Missing,
+        }
+    }
+
+    /// The `(prompt_tokens, prompt_tokens_incomplete)` column pair.
+    fn columns(self) -> (Option<u64>, bool) {
+        match self {
+            Self::Missing => (None, false),
+            Self::Exact(n) => (Some(n), false),
+            Self::AtLeast(n) => (Some(n), true),
+        }
+    }
+}
+
 fn parse_jsonl_row(
     obj: &serde_json::Map<String, Value>,
     source_line: Option<(&str, u64, &str)>,
@@ -1909,31 +2000,9 @@ fn parse_jsonl_row(
         }
     };
 
-    let raw_cached = uint("cached_tokens");
-    let (prompt_tokens, cached_tokens, prompt_tokens_incomplete) =
-        if let Some(norm_pt) = uint("stats_prompt_tokens") {
-            (Some(norm_pt), raw_cached, false)
-        } else {
-            let raw_pt = uint("prompt_tokens");
-            if path != "/v1/messages" {
-                (raw_pt, raw_cached, false)
-            } else if let Some(cc) = uint("cache_creation_tokens") {
-                // Legacy `/v1/messages` logs dropped `cache_creation_input_tokens`. Reconstruct the
-                // exact total when `cache_creation_tokens` was logged; otherwise keep the known
-                // lower bound (`input + cached`) and flag `prompt_tokens_incomplete = true` so the
-                // summary surfaces incompleteness and excludes it from cache hit rate ratios.
-                let total = raw_pt
-                    .unwrap_or(0)
-                    .saturating_add(raw_cached.unwrap_or(0))
-                    .saturating_add(cc);
-                (Some(total), raw_cached, false)
-            } else if raw_pt.is_some() || raw_cached.is_some() {
-                let lower_bound = raw_pt.unwrap_or(0).saturating_add(raw_cached.unwrap_or(0));
-                (Some(lower_bound), raw_cached, true)
-            } else {
-                (None, raw_cached, false)
-            }
-        };
+    let cached_tokens = uint("cached_tokens");
+    let (prompt_tokens, prompt_tokens_incomplete) =
+        PromptTokenCount::of(&path, cached_tokens, uint).columns();
 
     Some(RequestStatsRow {
         id,
@@ -1978,40 +2047,58 @@ struct SqlFilter {
     params: Vec<rusqlite::types::Value>,
 }
 
+/// One column constraint of a history query.
+#[derive(Debug, Clone, Copy)]
+enum FieldFilter<'a> {
+    Any,
+    /// The column is SQL `NULL`.
+    Missing,
+    Eq(&'a str),
+}
+
+impl<'a> FieldFilter<'a> {
+    fn new(value: Option<&'a str>, missing: bool) -> Self {
+        match (missing, value) {
+            (true, _) => Self::Missing,
+            (false, Some(v)) => Self::Eq(v),
+            (false, None) => Self::Any,
+        }
+    }
+}
+
 impl SqlFilter {
-    fn build(
-        since: Option<f64>,
-        model: Option<&str>,
-        model_missing: bool,
-        swarm: Option<&str>,
-        member: Option<&str>,
-        member_missing: bool,
-        session: Option<&str>,
-    ) -> Self {
+    fn since(since: Option<f64>) -> Self {
         let mut f = Self::default();
         if let Some(s) = since {
             f.push_cmp("ts_end >= ?", rusqlite::types::Value::Real(s));
         }
-        if model_missing {
-            f.clauses.push("model IS NULL".to_string());
-        } else if let Some(m) = model {
-            f.push_cmp("model = ?", rusqlite::types::Value::Text(m.to_string()));
-        }
-        if let Some(sw) = swarm {
-            f.push_cmp("swarm = ?", rusqlite::types::Value::Text(sw.to_string()));
-        }
-        if member_missing {
-            f.clauses.push("member IS NULL".to_string());
-        } else if let Some(mb) = member {
-            f.push_cmp("member = ?", rusqlite::types::Value::Text(mb.to_string()));
-        }
-        if let Some(sess) = session {
-            f.push_cmp(
-                "COALESCE(session_id, sticky_key) = ?",
-                rusqlite::types::Value::Text(sess.to_string()),
-            );
-        }
         f
+    }
+
+    fn for_query(q: &HistoryQuery, since: Option<f64>) -> Self {
+        let mut f = Self::since(since);
+        f.push_field("model", FieldFilter::new(q.model.as_deref(), q.model_missing));
+        f.push_field("swarm", FieldFilter::new(q.swarm.as_deref(), false));
+        f.push_field(
+            "member",
+            FieldFilter::new(q.member.as_deref(), q.member_missing),
+        );
+        f.push_field(
+            "COALESCE(session_id, sticky_key)",
+            FieldFilter::new(q.session.as_deref(), false),
+        );
+        f
+    }
+
+    fn push_field(&mut self, column: &str, filter: FieldFilter<'_>) {
+        match filter {
+            FieldFilter::Any => {}
+            FieldFilter::Missing => self.clauses.push(format!("{column} IS NULL")),
+            FieldFilter::Eq(value) => self.push_cmp(
+                &format!("{column} = ?"),
+                rusqlite::types::Value::Text(value.to_string()),
+            ),
+        }
     }
 
     fn push_cmp(&mut self, expr: &str, val: rusqlite::types::Value) {
@@ -2156,12 +2243,13 @@ fn execute_history_query(
         query_scalar::<Option<i64>>(conn, "SELECT MIN(minute_ts) FROM power_minutes")?
             .map(|v| v as f64);
 
-    let (unpersisted_r, unpersisted_p, unpersisted_bf, unpersisted_ts) =
-        telemetry.snapshot_unpersisted();
-    let gap_requests = read_meta_u64(conn, "gap_requests")?.saturating_add(unpersisted_r);
-    let gap_power_deltas = read_meta_u64(conn, "gap_power_deltas")?.saturating_add(unpersisted_p);
-    let backfill_incomplete = read_meta_u64(conn, "backfill_incomplete")? != 0 || unpersisted_bf;
-    let last_gap_ts_raw = read_meta_u64(conn, "last_gap_ts")?.max(unpersisted_ts);
+    let pending = telemetry.snapshot_unpersisted();
+    let gap_requests = read_meta_u64(conn, "gap_requests")?.saturating_add(pending.requests);
+    let gap_power_deltas =
+        read_meta_u64(conn, "gap_power_deltas")?.saturating_add(pending.power_deltas);
+    let backfill_incomplete =
+        read_meta_u64(conn, "backfill_incomplete")? != 0 || pending.backfill_incomplete();
+    let last_gap_ts_raw = read_meta_u64(conn, "last_gap_ts")?.max(pending.last_gap_ts);
     let last_gap_ts = (last_gap_ts_raw > 0).then_some(last_gap_ts_raw as f64);
     let write_errors = telemetry.write_errors.load(Ordering::Relaxed);
     let last_write_error = telemetry.last_error();
@@ -2179,15 +2267,7 @@ fn execute_history_query(
     };
     let bucket_s = q.window.bucket_s(span_s);
 
-    let filter = SqlFilter::build(
-        since,
-        q.model.as_deref(),
-        q.model_missing,
-        q.swarm.as_deref(),
-        q.member.as_deref(),
-        q.member_missing,
-        q.session.as_deref(),
-    );
+    let filter = SqlFilter::for_query(q, since);
     let where_sql = filter.where_sql();
     let params_vec = filter.as_params();
 
@@ -2383,14 +2463,24 @@ struct SeriesBucket {
     uncached_tokens: i64,
     unknown_cache_tokens: i64,
     completion_tokens: i64,
-    attributed_active_wh: f64,
-    attributed_count: i64,
-    cluster_active_wh: f64,
-    cluster_idle_wh: f64,
-    has_cluster_power: bool,
+    attributed_active_wh: Option<f64>,
+    cluster_power: Option<ClusterBucketPower>,
+}
+
+#[derive(Default)]
+struct ClusterBucketPower {
+    active_wh: f64,
+    idle_wh: f64,
     watts_ws: f64,
     measured_s: f64,
+    /// Some minute in the bucket has no trustworthy measured duration.
     watts_unknown: bool,
+}
+
+impl ClusterBucketPower {
+    fn avg_watts(&self) -> Option<f64> {
+        (!self.watts_unknown && self.measured_s > 0.0).then(|| self.watts_ws / self.measured_s)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2438,8 +2528,9 @@ fn query_time_series(
             entry.uncached_tokens += col_i64(row, 4)?;
             entry.unknown_cache_tokens += col_i64(row, 5)?;
             entry.completion_tokens += col_i64(row, 6)?;
-            entry.attributed_active_wh += col_f64(row, 7)?;
-            entry.attributed_count += col_i64(row, 8)?;
+            if col_i64(row, 8)? > 0 {
+                *entry.attributed_active_wh.get_or_insert(0.0) += col_f64(row, 7)?;
+            }
         }
         Ok(())
     })?;
@@ -2469,11 +2560,11 @@ fn query_time_series(
             "power_10s series",
             |r| {
                 if let Some(entry) = buckets.get_mut(&r.get::<_, i64>(0)?) {
-                    entry.cluster_active_wh += r.get::<_, f64>(1)?;
-                    entry.cluster_idle_wh += r.get::<_, f64>(2)?;
-                    entry.has_cluster_power = true;
-                    entry.watts_ws += r.get::<_, f64>(3)?;
-                    entry.measured_s += r.get::<_, f64>(4)?;
+                    let power = entry.cluster_power.get_or_insert_default();
+                    power.active_wh += r.get::<_, f64>(1)?;
+                    power.idle_wh += r.get::<_, f64>(2)?;
+                    power.watts_ws += r.get::<_, f64>(3)?;
+                    power.measured_s += r.get::<_, f64>(4)?;
                 }
                 Ok(())
             },
@@ -2494,15 +2585,15 @@ fn query_time_series(
             let minute_ts: i64 = r.get(0)?;
             let scale = if minute_ts == pmin { frac } else { 1.0 };
             if let Some(entry) = buckets.get_mut(&(minute_ts.div_euclid(bucket_s) * bucket_s)) {
-                entry.cluster_active_wh += r.get::<_, f64>(1)? * scale;
-                entry.cluster_idle_wh += r.get::<_, f64>(2)? * scale;
-                entry.has_cluster_power = true;
+                let power = entry.cluster_power.get_or_insert_default();
+                power.active_wh += r.get::<_, f64>(1)? * scale;
+                power.idle_wh += r.get::<_, f64>(2)? * scale;
                 match r.get::<_, Option<f64>>(4)? {
                     Some(c) => {
-                        entry.watts_ws += r.get::<_, f64>(3)? * scale;
-                        entry.measured_s += (c * scale).clamp(0.0, 60.0);
+                        power.watts_ws += r.get::<_, f64>(3)? * scale;
+                        power.measured_s += (c * scale).clamp(0.0, 60.0);
                     }
-                    None => entry.watts_unknown = true,
+                    None => power.watts_unknown = true,
                 }
             }
             Ok(())
@@ -2513,9 +2604,7 @@ fn query_time_series(
     Ok(buckets
         .into_iter()
         .map(|(ts, b)| {
-            let avg_watts =
-                (!b.watts_unknown && b.measured_s > 0.0).then(|| b.watts_ws / b.measured_s);
-            let has_power = b.has_cluster_power;
+            let power = b.cluster_power.as_ref();
             json!({
                 "ts": ts,
                 "requests": b.requests,
@@ -2524,10 +2613,10 @@ fn query_time_series(
                 "uncached_tokens": b.uncached_tokens,
                 "unknown_cache_tokens": b.unknown_cache_tokens,
                 "completion_tokens": b.completion_tokens,
-                "attributed_active_wh": (b.attributed_count > 0).then_some(b.attributed_active_wh),
-                "cluster_active_wh": has_power.then_some(b.cluster_active_wh),
-                "cluster_idle_wh": has_power.then_some(b.cluster_idle_wh),
-                "avg_watts": avg_watts,
+                "attributed_active_wh": b.attributed_active_wh,
+                "cluster_active_wh": power.map(|p| p.active_wh),
+                "cluster_idle_wh": power.map(|p| p.idle_wh),
+                "avg_watts": power.and_then(ClusterBucketPower::avg_watts),
             })
         })
         .collect())
@@ -2682,7 +2771,7 @@ fn query_by_session(
 }
 
 fn query_filter_options(conn: &Connection, since: Option<f64>) -> Result<Value, String> {
-    let base = SqlFilter::build(since, None, false, None, None, false, None);
+    let base = SqlFilter::since(since);
     let where_sql = base.where_sql();
     let params_vec = base.as_params();
 
@@ -2787,7 +2876,7 @@ mod tests {
         let now = 1_800_000_000.0;
 
         // Power: 2 ticks across studio1 (200W active) and studio2 (20W idle)
-        store.begin_request("r1", vec!["studio1".to_string()], now - 10.0);
+        store.attach_request_nodes("r1", vec!["studio1".to_string()], now - 10.0);
         store.record_power_tick(
             now - 9.0,
             &[
@@ -3048,11 +3137,56 @@ mod tests {
     }
 
     #[test]
+    fn backfill_failure_during_a_commit_stays_pending() {
+        let telemetry = GapTelemetry::default();
+        telemetry.record_backfill_incomplete("first");
+        telemetry.record_dropped_batch(2, 0, "queue full");
+        let in_commit = telemetry.snapshot_unpersisted();
+        telemetry.record_backfill_incomplete("second");
+        telemetry.record_dropped_batch(1, 3, "queue full");
+
+        telemetry.mark_persisted(&in_commit);
+        let left = telemetry.snapshot_unpersisted();
+        assert!(left.backfill_incomplete(), "the second failure was never committed");
+        assert_eq!((left.requests, left.power_deltas), (1, 3));
+
+        telemetry.mark_backfill_recovered(&in_commit);
+        assert!(telemetry.snapshot_unpersisted().backfill_incomplete());
+        telemetry.mark_persisted(&left);
+        assert!(telemetry.snapshot_unpersisted().is_empty());
+    }
+
+    #[test]
+    fn concurrent_shutdowns_join_the_worker_once() {
+        let store = StatsStore::open(None, 0.15).unwrap();
+        std::thread::scope(|s| {
+            let racers: Vec<_> = (0..4).map(|_| s.spawn(|| store.shutdown_checked())).collect();
+            for racer in racers {
+                assert_eq!(racer.join().unwrap(), Ok(()));
+            }
+        });
+        assert!(matches!(
+            *lock_unpoisoned(&store.worker),
+            WorkerState::Stopped(_)
+        ));
+    }
+
+    #[test]
+    fn discard_request_attempt_removes_inflight_entry() {
+        let store = StatsStore::open(None, 0.15).unwrap();
+        let t0 = 1_800_000_000.0;
+        store.attach_request_nodes("r1", vec!["studio1".to_string()], t0);
+        store.discard_request_attempt("r1", t0 + 1.0);
+        assert!(!lock_unpoisoned(&store.live).inflight.contains_key("r1"));
+        store.shutdown();
+    }
+
+    #[test]
     fn concurrent_requests_split_node_power_proportionally() {
         let store = StatsStore::open(None, 0.15).unwrap();
         let t0 = 1_800_000_000.0;
-        store.begin_request("r1", vec!["studio1".to_string()], t0);
-        store.begin_request("r2", vec!["studio1".to_string()], t0);
+        store.attach_request_nodes("r1", vec!["studio1".to_string()], t0);
+        store.attach_request_nodes("r2", vec!["studio1".to_string()], t0);
         store.record_power_tick(
             t0 + 1.0,
             &[NodePowerSample {
@@ -3082,7 +3216,7 @@ mod tests {
             }],
         );
         // Request starts 0.1s before next 1s tick -> must receive 0.1s (0.01 Wh), NOT 1.0s (0.10 Wh)
-        store.begin_request("short", vec!["studio1".to_string()], t0 + 0.9);
+        store.attach_request_nodes("short", vec!["studio1".to_string()], t0 + 0.9);
         store.record_power_tick(
             t0 + 1.0,
             &[NodePowerSample {
@@ -3099,8 +3233,8 @@ mod tests {
 
         // Two concurrent requests share [t0+1.0, t0+1.5], then r2 runs solo on [t0+1.5, t0+2.0]
         // Total energy over 1.0s @ 360W = 0.10 Wh: r1 = 0.025 Wh, r2 = 0.075 Wh (sum == 0.10 Wh, never 0.15 Wh!)
-        store.begin_request("r1", vec!["studio1".to_string()], t0 + 1.0);
-        store.begin_request("r2", vec!["studio1".to_string()], t0 + 1.0);
+        store.attach_request_nodes("r1", vec!["studio1".to_string()], t0 + 1.0);
+        store.attach_request_nodes("r2", vec!["studio1".to_string()], t0 + 1.0);
         let wh1 = store.finish_request_energy("r1", t0 + 1.5).unwrap();
         let wh2 = store.finish_request_energy("r2", t0 + 2.0).unwrap();
         assert!((wh1 - 0.025).abs() < 1e-6, "r1 expected 0.025 Wh, got {wh1}");
@@ -3122,7 +3256,7 @@ mod tests {
             }],
         );
         // Request runs entirely between t0 and t0+1.0 (for 0.4s)
-        store.begin_request("fast", vec!["studio1".to_string()], t0 + 0.2);
+        store.attach_request_nodes("fast", vec!["studio1".to_string()], t0 + 0.2);
         let fast_wh = store.finish_request_energy("fast", t0 + 0.6).unwrap();
         assert!((fast_wh - 0.04).abs() < 1e-6, "expected 0.04 Wh, got {fast_wh}");
 
@@ -3302,7 +3436,7 @@ mod tests {
             }],
         );
         // Request starts at t0 + 0.9 and is STILL running when tick arrives at t0 + 1.0
-        store.begin_request("crossing", vec!["studio1".to_string()], t0 + 0.9);
+        store.attach_request_nodes("crossing", vec!["studio1".to_string()], t0 + 0.9);
         store.record_power_tick(
             t0 + 1.0,
             &[NodePowerSample {
@@ -3478,8 +3612,8 @@ mod tests {
                 active: false,
             }],
         );
-        store.begin_request("r1", vec!["studio1".to_string()], t0);
-        store.begin_request("r2", vec!["studio1".to_string()], t0);
+        store.attach_request_nodes("r1", vec!["studio1".to_string()], t0);
+        store.attach_request_nodes("r2", vec!["studio1".to_string()], t0);
         // 1 Hz tick settles [t0, t0 + 1.0]: r1 = 0.05 Wh, r2 = 0.05 Wh
         store.record_power_tick(
             t0 + 1.0,
@@ -3689,7 +3823,7 @@ mod tests {
         );
 
         // Request finishing at t=6.0 settles using 100W (NOT 999W)
-        store.begin_request("r1", vec!["A".to_string()], m0 + 5.0);
+        store.attach_request_nodes("r1", vec!["A".to_string()], m0 + 5.0);
         let wh = store.finish_request_energy("r1", m0 + 6.0).unwrap();
         assert!((wh - (100.0 / 3600.0)).abs() < 1e-6, "got {wh}");
 
@@ -3733,7 +3867,7 @@ mod tests {
             }],
         );
         // Request active ONLY during [m0 + 60.0, m0 + 61.0] (minute 1)
-        store.begin_request("r-m1", vec!["studio1".to_string()], m0 + 60.0);
+        store.attach_request_nodes("r-m1", vec!["studio1".to_string()], m0 + 60.0);
         // Next tick arrives at m0 + 61.0 spanning [59.0, 61.0] across minute 0 and minute 1
         store.record_power_tick(
             m0 + 61.0,
@@ -3876,8 +4010,8 @@ mod tests {
                 active: false,
             }],
         );
-        store.begin_request("r1", vec!["studio1".to_string()], t0);
-        store.begin_request("r2", vec!["studio1".to_string()], t0);
+        store.attach_request_nodes("r1", vec!["studio1".to_string()], t0);
+        store.attach_request_nodes("r2", vec!["studio1".to_string()], t0);
         // r1 is refused at t0 + 0.5 -> r2 gets 50% of [t0, t0+0.5] (0.025 Wh), r1 resets to 0
         store.discard_request_attempt("r1", t0 + 0.5);
         // r2 runs solo on [t0 + 0.5, t0 + 1.0] (0.05 Wh) -> total 0.075 Wh (NOT 0.10 Wh!)
@@ -3905,7 +4039,7 @@ mod tests {
             }],
         );
         // t=1.5..2.5: routed activity on A while A is ABSENT from samples (only B sampled at t=2, 3)
-        store.begin_request("r-absent", vec!["A".to_string()], m0 + 1.5);
+        store.attach_request_nodes("r-absent", vec!["A".to_string()], m0 + 1.5);
         store.record_power_tick(
             m0 + 2.0,
             &[NodePowerSample {

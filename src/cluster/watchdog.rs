@@ -11,7 +11,9 @@ use serde_json::{json, Value};
 use crate::cluster::internal::{http_json_request};
 #[cfg(test)]
 use crate::cluster::internal::http_json_on_io;
-use crate::cluster::switcher::{box_of, default_clock, write_restart_marker, Clock, StallScope, SwitchController};
+use crate::cluster::switcher::{
+    box_of, default_clock, write_restart_marker, Clock, StallHandled, StallScope, SwitchController,
+};
 use crate::types::{unix_now_s, BackendSpec, RawProgressCounters, SamplerApi, WatchdogConfig};
 use crate::util::lock_unpoisoned;
 
@@ -36,17 +38,42 @@ impl WatchdogHost for DefaultWatchdogHost {}
 #[derive(Debug, Clone)]
 struct SeenProgress {
     progress_sum: u64,
-    last_sampler_fetched_at: Option<f64>,
-    last_sampler_seen_at: Option<f64>,
+    last_sampler: Option<SamplerStamp>,
     stall_since: f64,
     /// What the backend led when this history began. A stall is timed within one scope only.
     scope: Option<StallScope>,
 }
 
+/// The newest sampler sample used, by the sampler's clock and by the watchdog's.
 #[derive(Debug, Clone, Copy)]
-struct SampledProgress {
-    counters: RawProgressCounters,
-    from_http: bool,
+struct SamplerStamp {
+    fetched_at: f64,
+    seen_at: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SampledProgress {
+    Sampler(RawProgressCounters),
+    /// Scraped from `/metrics.json`: fresh by construction, so it carries no sampler time.
+    Http(RawProgressCounters),
+}
+
+impl SampledProgress {
+    fn counters(self) -> RawProgressCounters {
+        match self {
+            Self::Sampler(counters) | Self::Http(counters) => counters,
+        }
+    }
+
+    fn stamp(self, now: f64) -> Option<SamplerStamp> {
+        match self {
+            Self::Sampler(c) => Some(SamplerStamp {
+                fetched_at: c.fetched_at,
+                seen_at: now,
+            }),
+            Self::Http(_) => None,
+        }
+    }
 }
 
 /// Detects frozen token progress counters while requests are in flight (Carbon finding #6).
@@ -193,32 +220,22 @@ impl ProgressWatchdog {
 
     async fn sample_backend(&self, b: &BackendSpec, now: f64) -> Option<SampledProgress> {
         if let Some(c) = self.sampler.as_ref().and_then(|s| s.raw_progress(&b.name)) {
-            let (last_fetched_at, last_seen_at) = lock_unpoisoned(&self.seen)
-                .get(&b.name)
-                .map_or((None, None), |s| (s.last_sampler_fetched_at, s.last_sampler_seen_at));
-            if c.fetched_at > 0.0 && last_fetched_at.is_none_or(|prev| c.fetched_at > prev) {
-                return Some(SampledProgress {
-                    counters: c,
-                    from_http: false,
-                });
+            let last = lock_unpoisoned(&self.seen).get(&b.name).and_then(|s| s.last_sampler);
+            if c.fetched_at > 0.0 && last.is_none_or(|prev| c.fetched_at > prev.fetched_at) {
+                return Some(SampledProgress::Sampler(c));
             }
             // Stale or zero `fetched_at`: measure staleness strictly against the last
             // fresh sampler sample on the watchdog's own clock so HTTP fallback polls
             // every tick once stale (without resetting the stale timer) and never mixes epochs.
             let stale_threshold = (self.config.poll_s.max(1.0)) * 3.0;
-            if last_seen_at.is_some_and(|t| now - t <= stale_threshold) {
+            if last.is_some_and(|prev| now - prev.seen_at <= stale_threshold) {
                 return None;
             }
         }
         if !self.http_fallback {
             return None;
         }
-        self.fetch_metrics_http(b, now)
-            .await
-            .map(|counters| SampledProgress {
-                counters,
-                from_http: true,
-            })
+        self.fetch_metrics_http(b, now).await.map(SampledProgress::Http)
     }
 
     /// What a stall of `b` belongs to right now: the group it leads, or its own role.
@@ -237,15 +254,14 @@ impl ProgressWatchdog {
         now: f64,
         scope: &Option<StallScope>,
     ) -> bool {
-        let c = sample.counters;
+        let c = sample.counters();
         let mut seen = lock_unpoisoned(&self.seen);
         let Some(last) = seen.get_mut(backend_name).filter(|last| last.scope == *scope) else {
             seen.insert(
                 backend_name.to_string(),
                 SeenProgress {
                     progress_sum: c.progress_sum,
-                    last_sampler_fetched_at: (!sample.from_http).then_some(c.fetched_at),
-                    last_sampler_seen_at: (!sample.from_http).then_some(now),
+                    last_sampler: sample.stamp(now),
                     stall_since: now,
                     scope: scope.clone(),
                 },
@@ -253,15 +269,11 @@ impl ProgressWatchdog {
             return false;
         };
 
-        if !sample.from_http {
-            if last
-                .last_sampler_fetched_at
-                .is_some_and(|prev| c.fetched_at <= prev)
-            {
+        if let Some(stamp) = sample.stamp(now) {
+            if last.last_sampler.is_some_and(|prev| stamp.fetched_at <= prev.fetched_at) {
                 return false;
             }
-            last.last_sampler_fetched_at = Some(c.fetched_at);
-            last.last_sampler_seen_at = Some(now);
+            last.last_sampler = Some(stamp);
         }
 
         if c.inflight == 0 || c.progress_sum != last.progress_sum {
@@ -325,7 +337,7 @@ impl ProgressWatchdog {
                 self.forget(&b.name);
                 continue;
             }
-            let counters = sample.counters;
+            let counters = sample.counters();
             if !self.evaluate_stall(&b.name, sample, now, &scope) {
                 continue;
             }
@@ -340,7 +352,6 @@ impl ProgressWatchdog {
             // Do NOT write restart.<box> before the controller hears of the stall: in TP4 mode,
             // SwitchController::order_restart writes it atomically and increments restarts_ordered.
             let leads = !matches!(scope, StallScope::Member { .. });
-            let before = sw.restarts_ordered();
             // The controller runs these under its transition lock, once it has confirmed the
             // box still holds the role the stall was seen in. A box that leads nothing gets
             // its restart order there too: no layout change can slip in ahead of it.
@@ -350,22 +361,21 @@ impl ProgressWatchdog {
                     self.write_restart_marker(b, n);
                 }
             };
-            let owned = sw.member_stalled_async(&b.name, scope, "progress stalled", act).await;
-            if !owned {
+            let handled = sw.member_stalled_async(&b.name, scope, "progress stalled", act).await;
+            let StallHandled::Handled { restarted } = handled else {
                 // The box changed role while this report waited: it has drained and re-formed
                 // since, so nothing here describes the layout that stands.
                 self.forget(&b.name);
                 continue;
-            }
+            };
             stalled.push(b.name.clone());
             if !leads {
                 continue;
             }
             self.leader_stalls.fetch_add(1, Ordering::Relaxed);
             self.host.on_leader_stalled("progress stalled");
-            let ordered_by_sw = sw.restarts_ordered().saturating_sub(before);
-            if ordered_by_sw > 0 {
-                self.restarts.fetch_add(ordered_by_sw, Ordering::Relaxed);
+            if restarted {
+                self.restarts.fetch_add(1, Ordering::Relaxed);
             } else {
                 // In TP1 mode leader_stalled_async returns early without writing restart.<box>.
                 self.write_restart_marker(b, n);
@@ -1020,6 +1030,15 @@ mod tests {
         assert_eq!(wd.stats()["restarts"], 1);
         assert_eq!(sw.layout_mode_n().0, "tp1");
 
+        // A restart ordered for another box while the stall is handled is not this stall's.
+        let other = backend_s1(9);
+        let handled = sw
+            .member_stalled_async("S1", StallScope::Leader, "progress stalled", || {
+                assert!(sw.order_restart(&BackendSpec { box_name: "studio9".to_string(), ..other.clone() }, "other", 1));
+            })
+            .await;
+        assert_eq!(handled, StallHandled::Handled { restarted: false });
+
         // Subsequent duplicate stall when restart.studio1 already exists must NOT increment restarts.
         *now.lock().unwrap() = 4250.0;
         sampler.set(
@@ -1033,6 +1052,6 @@ mod tests {
         );
         assert_eq!(wd.check_once().await, vec!["S1"]);
         assert_eq!(wd.restarts(), 1);
-        assert_eq!(sw.stats()["restarts_ordered"], 1);
+        assert_eq!(sw.stats()["restarts_ordered"], 2);
     }
 }

@@ -39,6 +39,13 @@ pub struct BorrowInfo {
     pub lessee: Option<String>,
 }
 
+impl BorrowInfo {
+    /// The borrower has stopped the box's server, so nothing can be exported from it.
+    pub fn is_stopped(&self) -> bool {
+        self.phase.as_deref() == Some("stopped")
+    }
+}
+
 /// Parsed metadata from `layout_dir/switch.pinned`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SwitchPin {

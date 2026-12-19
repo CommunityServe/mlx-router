@@ -325,13 +325,50 @@ impl Default for HaDimTiming {
     }
 }
 
+/// What Home Assistant last told us about the lights.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HaReading {
+    Unknown,
+    Known {
+        mode: HaMode,
+        /// Monotonic timestamp when we first lost a live subscription while holding `mode`.
+        /// Only cleared once a fresh valid `"day"`/`"night"` event arrives on a new subscription.
+        stale_since_mono: Option<f64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum HaLink {
+    Disconnected { last_error: Option<String> },
+    Subscribed,
+}
+
 struct HaDimState {
-    mode: Option<HaMode>,
-    connected: bool,
-    /// Monotonic timestamp when we first lost a live subscription while holding a known `mode`.
-    /// Only cleared once a fresh valid `"day"`/`"night"` event arrives on a new subscription.
-    stale_since_mono: Option<f64>,
-    last_error: Option<String>,
+    reading: HaReading,
+    link: HaLink,
+}
+
+/// Where the next keepalive ping is due, or by when its pong must arrive. Exactly one deadline
+/// is armed at a time, so a pong timeout can never be pushed back by a later ping.
+#[derive(Clone, Copy)]
+enum Keepalive {
+    Idle { next_ping: Instant },
+    AwaitingPong { deadline: Instant },
+}
+
+impl Keepalive {
+    fn due_at(self) -> Instant {
+        match self {
+            Self::Idle { next_ping } => next_ping,
+            Self::AwaitingPong { deadline } => deadline,
+        }
+    }
+}
+
+/// How the WebSocket reaches Home Assistant.
+enum WsTransport {
+    Plain { allow_insecure_http: bool },
+    Tls(Arc<ClientConfig>),
 }
 
 /// Home Assistant WebSocket night-mode dimmer with optional fallback schedule.
@@ -347,7 +384,7 @@ pub struct HaDimmer {
     fallback: Option<Dimmer>,
     mono_clock: MonoClock,
     timing: HaDimTiming,
-    tls_config: Option<Arc<ClientConfig>>,
+    transport: WsTransport,
     state: Mutex<HaDimState>,
 }
 
@@ -412,13 +449,15 @@ impl HaDimmer {
             .filter(|s| !s.is_empty());
         let template = build_template(&lights_trimmed, sun_trimmed.as_deref())?;
 
-        let tls_config = if ws_url.use_tls {
-            Some(match tls_config_override {
+        let transport = if ws_url.use_tls {
+            WsTransport::Tls(match tls_config_override {
                 Some(c) => c,
                 None => build_tls_config()?,
             })
         } else {
-            None
+            WsTransport::Plain {
+                allow_insecure_http: ws_url.allow_insecure_http,
+            }
         };
 
         Ok(Self {
@@ -433,12 +472,10 @@ impl HaDimmer {
             fallback,
             mono_clock,
             timing,
-            tls_config,
+            transport,
             state: Mutex::new(HaDimState {
-                mode: None,
-                connected: false,
-                stale_since_mono: None,
-                last_error: None,
+                reading: HaReading::Unknown,
+                link: HaLink::Disconnected { last_error: None },
             }),
         })
     }
@@ -472,13 +509,16 @@ impl HaDimmer {
         };
         let changed = {
             let mut st = self.lock();
-            let changed = st.mode != next;
-            st.mode = next;
-            // Clear staleness only when a fresh template event actually arrives.
-            if next.is_some() {
-                st.stale_since_mono = None;
-            }
-            changed
+            let previous = match st.reading {
+                HaReading::Known { mode, .. } => Some(mode),
+                HaReading::Unknown => None,
+            };
+            // A fresh template event clears staleness; an unknown reading has nothing to be stale.
+            st.reading = next.map_or(HaReading::Unknown, |mode| HaReading::Known {
+                mode,
+                stale_since_mono: None,
+            });
+            previous != next
         };
         if changed {
             let (mode, factor) = match next {
@@ -497,32 +537,43 @@ impl HaDimmer {
     }
 
     fn set_error(&self, msg: String) {
-        self.lock().last_error = Some(msg);
+        self.lock().link = HaLink::Disconnected {
+            last_error: Some(msg),
+        };
     }
 
     fn mark_subscribed(&self) {
-        let mut st = self.lock();
-        st.connected = true;
-        st.last_error = None;
         // Note: intentionally do NOT clear `stale_since_mono` here; staleness clears only when
         // a fresh template event arrives, so a silent or broken subscription cannot hold old state.
+        self.lock().link = HaLink::Subscribed;
     }
 
     fn mark_disconnected(&self) {
         let mono_now = (self.mono_clock)();
         let mut st = self.lock();
-        if st.mode.is_some() && st.stale_since_mono.is_none() {
-            st.stale_since_mono = Some(mono_now);
+        if let HaReading::Known {
+            stale_since_mono: stale @ None,
+            ..
+        } = &mut st.reading
+        {
+            *stale = Some(mono_now);
         }
-        st.connected = false;
+        if st.link == HaLink::Subscribed {
+            st.link = HaLink::Disconnected { last_error: None };
+        }
     }
 
     /// The HA mode still trusted at monotonic `mono_now`; `None` means use the fallback.
     fn live_mode(&self, st: &HaDimState, mono_now: f64) -> Option<HaMode> {
-        st.mode.filter(|_| {
-            !st.stale_since_mono
-                .is_some_and(|since| (mono_now - since) > self.stale_s)
-        })
+        match st.reading {
+            HaReading::Known {
+                mode,
+                stale_since_mono,
+            } if !stale_since_mono.is_some_and(|since| (mono_now - since) > self.stale_s) => {
+                Some(mode)
+            }
+            _ => None,
+        }
     }
 
     fn resolve(&self, mode: Option<HaMode>, now: f64) -> (f64, u8) {
@@ -550,8 +601,13 @@ impl HaDimmer {
         let mono_now = (self.mono_clock)();
         let (mode, connected, last_error) = {
             let st = self.lock();
-            let last_error = private.then(|| st.last_error.clone()).flatten();
-            (self.live_mode(&st, mono_now), st.connected, last_error)
+            let (connected, last_error) = match &st.link {
+                HaLink::Subscribed => (true, None),
+                HaLink::Disconnected { last_error } => {
+                    (false, private.then(|| last_error.clone()).flatten())
+                }
+            };
+            (self.live_mode(&st, mono_now), connected, last_error)
         };
         let (factor, _) = self.resolve(mode, now);
         let mut status = json!({
@@ -598,23 +654,39 @@ impl HaDimmer {
                         break;
                     }
                 }
-                SessionOutcome::Disconnected { msg, was_subscribed } => {
-                    if was_subscribed {
-                        backoff = self.timing.initial_backoff;
-                    }
-                    self.set_error(msg.clone());
-                    emit_structured_log(&json!({
-                        "event": "ha_dim_disconnected",
-                        "error": msg,
-                        "retry_s": backoff.as_secs_f64(),
-                    }));
-                    if wait_or_shutdown(backoff, &mut shutdown).await {
+                SessionOutcome::Dropped(msg) => {
+                    backoff = self.timing.initial_backoff;
+                    if self.retry_after(msg, &mut backoff, &mut shutdown).await {
                         break;
                     }
-                    backoff = backoff.saturating_mul(2).min(self.timing.max_backoff);
+                }
+                SessionOutcome::Handshake(msg) => {
+                    if self.retry_after(msg, &mut backoff, &mut shutdown).await {
+                        break;
+                    }
                 }
             }
         }
+    }
+
+    /// Record `msg`, wait out `backoff` (then double it); true if shutdown arrived meanwhile.
+    async fn retry_after(
+        &self,
+        msg: String,
+        backoff: &mut Duration,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> bool {
+        self.set_error(msg.clone());
+        emit_structured_log(&json!({
+            "event": "ha_dim_disconnected",
+            "error": msg,
+            "retry_s": backoff.as_secs_f64(),
+        }));
+        if wait_or_shutdown(*backoff, shutdown).await {
+            return true;
+        }
+        *backoff = backoff.saturating_mul(2).min(self.timing.max_backoff);
+        false
     }
 
     /// Apply an `event` frame's template result; other frames are ignored.
@@ -632,19 +704,28 @@ impl HaDimmer {
         &self,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<Infallible, SessionOutcome> {
+        let ws = self.run_handshake(shutdown).await?;
+        self.run_subscribed(ws, shutdown).await
+    }
+
+    /// Connect, authenticate and subscribe; returns the socket once the subscription is confirmed.
+    async fn run_handshake(
+        &self,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<WsClient, SessionOutcome> {
         let token = self.read_token().map_err(SessionOutcome::AuthError)?;
 
-        let connect_fut = WsClient::connect(&self.ws_url, self.tls_config.clone());
+        let connect_fut = WsClient::connect(&self.ws_url, &self.transport);
         let mut ws = tokio::select! {
             res = tokio::time::timeout(self.timing.connect_timeout, connect_fut) => {
-                res.map_err(|_| dropped("connect timed out", false))?
-                    .map_err(|e| dropped(e, false))?
+                res.map_err(|_| SessionOutcome::Handshake("connect timed out".to_string()))?
+                    .map_err(SessionOutcome::Handshake)?
             }
             res = shutdown.changed() => {
                 if res.is_err() || *shutdown.borrow() {
                     return Err(SessionOutcome::CleanShutdown);
                 }
-                return Err(dropped("shutdown signal", false));
+                return Err(SessionOutcome::Handshake("shutdown signal".to_string()));
             }
         };
 
@@ -652,7 +733,7 @@ impl HaDimmer {
         let hello = self.read_json(&mut ws, shutdown).await?;
         if msg_type(&hello) != Some("auth_required") {
             let msg = format!("unexpected HA greeting: {:?}", msg_type(&hello));
-            return Err(dropped(msg, false));
+            return Err(SessionOutcome::Handshake(msg));
         }
 
         // 2. Authenticate
@@ -681,13 +762,20 @@ impl HaDimmer {
             let msg = self.read_json(&mut ws, shutdown).await?;
             if msg_type(&msg) == Some("result") && msg.get("id").and_then(Value::as_u64) == Some(1) {
                 if msg.get("success").and_then(Value::as_bool) == Some(true) {
-                    break;
+                    return Ok(ws);
                 }
-                return Err(subscription_failed(&msg, false));
+                return Err(SessionOutcome::Handshake(subscription_failed(&msg)));
             }
             self.apply_event(&msg);
         }
+    }
 
+    /// Event + keepalive loop on a subscribed socket (`ws.next_event()` is strictly cancel-safe).
+    async fn run_subscribed(
+        &self,
+        mut ws: WsClient,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Result<Infallible, SessionOutcome> {
         self.mark_subscribed();
         emit_structured_log(&json!({
             "event": "ha_dim_connected",
@@ -696,14 +784,12 @@ impl HaDimmer {
             "sun": self.sun_entity,
         }));
 
-        // 4. Event + keepalive loop (`ws.next_event()` is strictly cancel-safe)
         let write_timeout = self.timing.write_timeout;
-        let mut next_ping = Instant::now() + self.timing.ping_interval;
-        let mut pong_deadline: Option<Instant> = None;
+        let mut keepalive = Keepalive::Idle {
+            next_ping: Instant::now() + self.timing.ping_interval,
+        };
 
         loop {
-            let timer_target = pong_deadline.map_or(next_ping, |dl| dl.min(next_ping));
-
             tokio::select! {
                 res = shutdown.changed() => {
                     if res.is_err() || *shutdown.borrow() {
@@ -711,36 +797,45 @@ impl HaDimmer {
                         return Err(SessionOutcome::CleanShutdown);
                     }
                 }
-                _ = tokio::time::sleep_until(timer_target) => {
-                    let now = Instant::now();
-                    if pong_deadline.is_some_and(|dl| now >= dl) {
-                        return Err(dropped("keepalive pong timed out", true));
-                    }
-                    if now >= next_ping {
-                        write_frame_bounded(&mut ws, 0x9, b"ping", write_timeout, shutdown, true).await?;
-                        pong_deadline = Some(Instant::now() + self.timing.pong_timeout);
-                        next_ping = Instant::now() + self.timing.ping_interval;
+                _ = tokio::time::sleep_until(keepalive.due_at()) => {
+                    match keepalive {
+                        Keepalive::AwaitingPong { .. } => {
+                            return Err(SessionOutcome::Dropped("keepalive pong timed out".to_string()));
+                        }
+                        Keepalive::Idle { .. } => {
+                            write_frame_bounded(&mut ws, 0x9, b"ping", write_timeout, shutdown, SessionOutcome::Dropped).await?;
+                            keepalive = Keepalive::AwaitingPong {
+                                deadline: Instant::now() + self.timing.pong_timeout,
+                            };
+                        }
                     }
                 }
                 ev = ws.next_event() => {
-                    match ev.map_err(|e| dropped(e, true))? {
+                    match ev.map_err(SessionOutcome::Dropped)? {
                         WsEvent::Text(text) => {
-                            let msg: Value = serde_json::from_str(&text)
-                                .map_err(|e| dropped(format!("invalid HA JSON: {e}"), true))?;
+                            let msg: Value = serde_json::from_str(&text).map_err(|e| {
+                                SessionOutcome::Dropped(format!("invalid HA JSON: {e}"))
+                            })?;
                             if msg_type(&msg) == Some("result")
                                 && msg.get("success").and_then(Value::as_bool) == Some(false)
                             {
-                                return Err(subscription_failed(&msg, true));
+                                return Err(SessionOutcome::Dropped(subscription_failed(&msg)));
                             }
                             self.apply_event(&msg);
                         }
                         WsEvent::Ping(payload) => {
-                            write_frame_bounded(&mut ws, 0xA, &payload, write_timeout, shutdown, true).await?;
+                            write_frame_bounded(&mut ws, 0xA, &payload, write_timeout, shutdown, SessionOutcome::Dropped).await?;
                         }
-                        WsEvent::Pong => pong_deadline = None,
+                        WsEvent::Pong => {
+                            if matches!(keepalive, Keepalive::AwaitingPong { .. }) {
+                                keepalive = Keepalive::Idle {
+                                    next_ping: Instant::now() + self.timing.ping_interval,
+                                };
+                            }
+                        }
                         WsEvent::Closed => {
                             close_bounded(&mut ws, write_timeout).await;
-                            return Err(dropped("peer closed websocket", true));
+                            return Err(SessionOutcome::Dropped("peer closed websocket".to_string()));
                         }
                     }
                 }
@@ -756,7 +851,7 @@ impl HaDimmer {
     ) -> Result<(), SessionOutcome> {
         let text = payload.to_string();
         let timeout = self.timing.write_timeout;
-        write_frame_bounded(ws, 0x1, text.as_bytes(), timeout, shutdown, false).await
+        write_frame_bounded(ws, 0x1, text.as_bytes(), timeout, shutdown, SessionOutcome::Handshake).await
     }
 
     /// The next text message of the handshake, answering pings, within `connect_timeout`.
@@ -776,20 +871,21 @@ impl HaDimmer {
                     }
                 }
                 _ = tokio::time::sleep_until(deadline) => {
-                    return Err(dropped("handshake message timed out", false));
+                    return Err(SessionOutcome::Handshake("handshake message timed out".to_string()));
                 }
                 ev = ws.next_event() => {
-                    match ev.map_err(|e| dropped(e, false))? {
+                    match ev.map_err(SessionOutcome::Handshake)? {
                         WsEvent::Text(text) => {
-                            return serde_json::from_str(&text)
-                                .map_err(|e| dropped(format!("invalid HA JSON: {e}"), false));
+                            return serde_json::from_str(&text).map_err(|e| {
+                                SessionOutcome::Handshake(format!("invalid HA JSON: {e}"))
+                            });
                         }
                         WsEvent::Ping(payload) => {
-                            write_frame_bounded(ws, 0xA, &payload, write_timeout, shutdown, false).await?;
+                            write_frame_bounded(ws, 0xA, &payload, write_timeout, shutdown, SessionOutcome::Handshake).await?;
                         }
                         WsEvent::Pong => continue,
                         WsEvent::Closed => {
-                            return Err(dropped("peer closed websocket during handshake", false));
+                            return Err(SessionOutcome::Handshake("peer closed websocket during handshake".to_string()));
                         }
                     }
                 }
@@ -801,22 +897,15 @@ impl HaDimmer {
 enum SessionOutcome {
     CleanShutdown,
     AuthError(String),
-    Disconnected { msg: String, was_subscribed: bool },
+    /// Lost before the subscription was confirmed.
+    Handshake(String),
+    /// Lost after the subscription was confirmed.
+    Dropped(String),
 }
 
-fn dropped(msg: impl Into<String>, was_subscribed: bool) -> SessionOutcome {
-    SessionOutcome::Disconnected {
-        msg: msg.into(),
-        was_subscribed,
-    }
-}
-
-fn subscription_failed(msg: &Value, was_subscribed: bool) -> SessionOutcome {
+fn subscription_failed(msg: &Value) -> String {
     let error = msg.get("error").unwrap_or(&Value::Null);
-    dropped(
-        format!("HA template subscription failed: {error}"),
-        was_subscribed,
-    )
+    format!("HA template subscription failed: {error}")
 }
 
 fn msg_type(msg: &Value) -> Option<&str> {
@@ -844,7 +933,7 @@ async fn write_frame_bounded(
     payload: &[u8],
     timeout: Duration,
     shutdown: &mut watch::Receiver<bool>,
-    was_subscribed: bool,
+    disconnect: fn(String) -> SessionOutcome,
 ) -> Result<(), SessionOutcome> {
     tokio::select! {
         res = shutdown.changed() => {
@@ -854,8 +943,8 @@ async fn write_frame_bounded(
             Ok(())
         }
         res = tokio::time::timeout(timeout, ws.write_frame(opcode, payload)) => {
-            res.map_err(|_| dropped("ws write timed out", was_subscribed))?
-                .map_err(|e| dropped(e, was_subscribed))
+            res.map_err(|_| disconnect("ws write timed out".to_string()))?
+                .map_err(disconnect)
         }
     }
 }
@@ -920,37 +1009,45 @@ struct WsClient {
     stream: WsStream,
     /// Unparsed bytes already read from the transport (preserved across `select!` cancellations).
     read_buf: Vec<u8>,
-    /// Opcode (`0x1` text or `0x2` binary) and payload so far of a fragmented message.
-    fragment: Option<(u8, Vec<u8>)>,
+    /// A fragmented message in progress, if any.
+    fragment: Option<WsFragment>,
+}
+
+enum WsFragment {
+    Text(Vec<u8>),
+    /// Binary messages are never used, so their payload is not buffered.
+    BinaryIgnore,
 }
 
 impl WsClient {
     async fn connect(
         url: &ParsedWsUrl,
-        tls_config: Option<Arc<ClientConfig>>,
+        transport: &WsTransport,
     ) -> Result<Self, String> {
         let tcp = TcpStream::connect(&url.addr)
             .await
             .map_err(|e| format!("tcp connect failed: {e}"))?;
         let _ = tcp.set_nodelay(true);
 
-        let mut stream = if url.use_tls {
-            let cfg = tls_config.ok_or_else(|| "missing TLS configuration".to_string())?;
-            let host_clean = strip_brackets(&url.host).to_string();
-            let server_name = ServerName::try_from(host_clean)
-                .map_err(|_| format!("invalid TLS server name {:?}", url.host))?;
-            let connector = TlsConnector::from(cfg);
-            let tls_stream = connector
-                .connect(server_name, tcp)
-                .await
-                .map_err(|e| format!("tls handshake failed: {e}"))?;
-            WsStream::Tls(Box::new(tls_stream))
-        } else {
-            let peer = tcp
-                .peer_addr()
-                .map_err(|e| format!("peer_addr failed: {e}"))?;
-            validate_cleartext_peer_ip(peer.ip(), url.allow_insecure_http)?;
-            WsStream::Plain(tcp)
+        let mut stream = match transport {
+            WsTransport::Tls(cfg) => {
+                let host_clean = strip_brackets(&url.host).to_string();
+                let server_name = ServerName::try_from(host_clean)
+                    .map_err(|_| format!("invalid TLS server name {:?}", url.host))?;
+                let connector = TlsConnector::from(Arc::clone(cfg));
+                let tls_stream = connector
+                    .connect(server_name, tcp)
+                    .await
+                    .map_err(|e| format!("tls handshake failed: {e}"))?;
+                WsStream::Tls(Box::new(tls_stream))
+            }
+            WsTransport::Plain { allow_insecure_http } => {
+                let peer = tcp
+                    .peer_addr()
+                    .map_err(|e| format!("peer_addr failed: {e}"))?;
+                validate_cleartext_peer_ip(peer.ip(), *allow_insecure_http)?;
+                WsStream::Plain(tcp)
+            }
         };
 
         let nonce = random_bytes_16();
@@ -1128,22 +1225,29 @@ impl WsClient {
                             return Err("unexpected new data frame mid-fragment".to_string());
                         }
                         if !fin {
-                            self.fragment = Some((opcode, payload));
+                            self.fragment = Some(if opcode == 0x1 {
+                                WsFragment::Text(payload)
+                            } else {
+                                WsFragment::BinaryIgnore
+                            });
                         } else if opcode == 0x1 {
                             return text_event(payload);
                         }
                         // Ignore unexpected binary frames.
                     }
                     0x0 => {
-                        let Some((_, so_far)) = self.fragment.as_mut() else {
-                            return Err("unexpected ws continuation frame".to_string());
-                        };
-                        if so_far.len() + payload.len() > MAX_FRAME_BYTES {
-                            return Err("ws fragmented message exceeds max size".to_string());
+                        match self.fragment.as_mut() {
+                            None => return Err("unexpected ws continuation frame".to_string()),
+                            Some(WsFragment::Text(so_far)) => {
+                                if so_far.len() + payload.len() > MAX_FRAME_BYTES {
+                                    return Err("ws fragmented message exceeds max size".to_string());
+                                }
+                                so_far.extend_from_slice(&payload);
+                            }
+                            Some(WsFragment::BinaryIgnore) => {}
                         }
-                        so_far.extend_from_slice(&payload);
                         if fin {
-                            if let Some((0x1, completed)) = self.fragment.take() {
+                            if let Some(WsFragment::Text(completed)) = self.fragment.take() {
                                 return text_event(completed);
                             }
                         }
@@ -1839,5 +1943,108 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+    }
+    fn test_dimmer(token_path: &str, url: &str, mono: Clock, timing: HaDimTiming) -> Arc<HaDimmer> {
+        Arc::new(
+            HaDimmer::with_options(
+                url,
+                token_path.to_string(),
+                "area:office",
+                None,
+                0.25,
+                NIGHT_FLOOR,
+                60.0,
+                false,
+                None,
+                mono,
+                timing,
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn unanswered_ping_times_out_even_when_pong_timeout_exceeds_ping_interval() {
+        let td = TempDir::new().unwrap();
+        let tok_path = td.path().join("ha_token");
+        std::fs::write(&tok_path, "token-keepalive\n").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Never answers pings; counts the keepalive bytes seen before the client hangs up.
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            server_ws_handshake(&mut s).await;
+            server_send_frame(&mut s, true, 0x1, br#"{"type":"auth_required"}"#).await;
+            let _ = server_read_client_frame(&mut s).await;
+            server_send_frame(&mut s, true, 0x1, br#"{"type":"auth_ok"}"#).await;
+            let _ = server_read_client_frame(&mut s).await;
+            server_send_frame(&mut s, true, 0x1, br#"{"id":1,"type":"result","success":true}"#)
+                .await;
+            let mut seen = 0usize;
+            let mut buf = [0u8; 256];
+            loop {
+                match tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await {
+                    Ok(Ok(n)) if n > 0 => seen += n,
+                    Ok(_) => return Some(seen),
+                    Err(_) => return None,
+                }
+            }
+        });
+
+        let (_mono, mono_clk) = FakeClock::new(0.0);
+        let timing = HaDimTiming {
+            connect_timeout: Duration::from_secs(2),
+            write_timeout: Duration::from_secs(2),
+            ping_interval: Duration::from_millis(40),
+            pong_timeout: Duration::from_millis(120),
+            initial_backoff: Duration::from_secs(10),
+            max_backoff: Duration::from_secs(10),
+            auth_fail_backoff: Duration::from_secs(10),
+        };
+        let ha = test_dimmer(&tok_path.to_string_lossy(), &format!("http://{addr}"), mono_clk, timing);
+        let (tx, rx) = watch::channel(false);
+        let task = tokio::spawn(Arc::clone(&ha).run(rx));
+
+        // One 4-byte masked ping frame is 2 + 4 + 4 bytes; a second ping would reset the deadline.
+        let seen = server.await.unwrap();
+        assert_eq!(seen, Some(10), "exactly one ping, then the dead socket is dropped");
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn unknown_reading_drops_staleness_and_subscribe_keeps_it() {
+        let (mono, mono_clk) = FakeClock::new(100.0);
+        let ha = test_dimmer("unused", "http://127.0.0.1:1", mono_clk, HaDimTiming::default());
+
+        ha.set_mode(&json!("night"));
+        ha.mark_disconnected();
+        assert_eq!(
+            ha.lock().reading,
+            HaReading::Known { mode: HaMode::Night, stale_since_mono: Some(100.0) }
+        );
+
+        // Resubscribing alone must not revive a stale reading.
+        ha.mark_subscribed();
+        mono.advance(61.0);
+        assert_eq!(
+            ha.lock().reading,
+            HaReading::Known { mode: HaMode::Night, stale_since_mono: Some(100.0) }
+        );
+        assert_eq!(ha.status(0.0, false)["source"], "fallback");
+
+        // An unknown template result leaves no stale timestamp dangling.
+        ha.set_mode(&json!("unknown"));
+        assert_eq!(ha.lock().reading, HaReading::Unknown);
+        ha.set_mode(&json!("day"));
+        assert_eq!(
+            ha.lock().reading,
+            HaReading::Known { mode: HaMode::Day, stale_since_mono: None }
+        );
     }
 }

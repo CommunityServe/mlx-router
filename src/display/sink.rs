@@ -10,12 +10,23 @@ use serde_json::{json, Value};
 use crate::display::board::Clock;
 use crate::util::{read_secret_file, HttpRawErr, HttpRawReq};
 
+/// Result of the most recent delivery attempt.
+enum DeliveryOutcome {
+    Never,
+    Ok,
+    Err(String),
+}
+
+/// Running total of delivered frames and when the latest one went out.
+struct LastSent {
+    at: f64,
+    count: u64,
+}
+
 struct SinkState {
     last_frame: Option<Vec<u8>>,
-    sent: u64,
-    last_sent_at: Option<f64>,
-    last_ok: Option<bool>,
-    last_error: Option<String>,
+    last_sent: Option<LastSent>,
+    outcome: DeliveryOutcome,
 }
 
 /// Posts raw 24,576-byte RGB888 frames to `<url>/frame?fmt=888` on change via hyper HTTP/1.1.
@@ -68,10 +79,8 @@ impl FrameSink {
             clock,
             state: Mutex::new(SinkState {
                 last_frame: None,
-                sent: 0,
-                last_sent_at: None,
-                last_ok: None,
-                last_error: None,
+                last_sent: None,
+                outcome: DeliveryOutcome::Never,
             }),
         })
     }
@@ -90,13 +99,20 @@ impl FrameSink {
         let st = self.lock();
         let mut status = json!({
             "enabled": enabled,
-            "sent": st.sent,
-            "last_sent_at": st.last_sent_at,
-            "last_ok": st.last_ok,
+            "sent": st.last_sent.as_ref().map_or(0, |s| s.count),
+            "last_sent_at": st.last_sent.as_ref().map(|s| s.at),
+            "last_ok": match st.outcome {
+                DeliveryOutcome::Never => None,
+                DeliveryOutcome::Ok => Some(true),
+                DeliveryOutcome::Err(_) => Some(false),
+            },
         });
         if private {
             status["url"] = json!(self.url);
-            status["last_error"] = json!(st.last_error);
+            status["last_error"] = match &st.outcome {
+                DeliveryOutcome::Err(msg) => json!(msg),
+                _ => Value::Null,
+            };
         }
         status
     }
@@ -106,9 +122,7 @@ impl FrameSink {
     }
 
     fn fail(&self, msg: String) -> bool {
-        let mut st = self.lock();
-        st.last_ok = Some(false);
-        st.last_error = Some(msg);
+        self.lock().outcome = DeliveryOutcome::Err(msg);
         false
     }
 
@@ -168,10 +182,9 @@ impl FrameSink {
         let now = (self.clock)();
         let mut st = self.lock();
         st.last_frame = Some(frame_rgb.to_vec());
-        st.sent += 1;
-        st.last_sent_at = Some(now);
-        st.last_ok = Some(true);
-        st.last_error = None;
+        let count = st.last_sent.as_ref().map_or(0, |s| s.count) + 1;
+        st.last_sent = Some(LastSent { at: now, count });
+        st.outcome = DeliveryOutcome::Ok;
         true
     }
 }

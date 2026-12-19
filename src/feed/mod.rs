@@ -11,7 +11,7 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::types::{unix_now_s, FeedSnapshot};
 use crate::util::{lock_unpoisoned as lock, round_dp};
@@ -114,7 +114,7 @@ impl RequestLog {
 #[derive(Debug, Default)]
 struct RequestFeedState {
     recent: VecDeque<Value>,
-    inflight: HashMap<String, Value>,
+    inflight: HashMap<String, Map<String, Value>>,
     seeded: usize,
 }
 
@@ -154,8 +154,11 @@ impl RequestFeed {
         }
     }
 
-    /// Register an in-flight request row keyed by `rid`.
+    /// Register an in-flight request row keyed by `rid`; rows that are not JSON objects are ignored.
     pub fn begin(&self, rid: impl AsRef<str>, row: Value) {
+        let Value::Object(row) = row else {
+            return;
+        };
         lock(&self.state)
             .inflight
             .insert(rid.as_ref().to_string(), row);
@@ -166,7 +169,7 @@ impl RequestFeed {
         let Value::Object(updates) = fields else {
             return;
         };
-        if let Some(Value::Object(row)) = lock(&self.state).inflight.get_mut(rid.as_ref()) {
+        if let Some(row) = lock(&self.state).inflight.get_mut(rid.as_ref()) {
             row.extend(updates);
         }
     }
@@ -253,10 +256,8 @@ impl RequestFeed {
             .map(|row| {
                 let ts_start = row.get("ts_start").and_then(Value::as_f64).unwrap_or(0.0);
                 let mut cloned = row.clone();
-                if let Value::Object(ref mut map) = cloned {
-                    map.insert("age_s".to_string(), json!(round_dp(now - ts_start, 1)));
-                }
-                (ts_start, cloned)
+                cloned.insert("age_s".to_string(), json!(round_dp(now - ts_start, 1)));
+                (ts_start, Value::Object(cloned))
             })
             .collect();
         live.sort_by(|a, b| a.0.total_cmp(&b.0));
