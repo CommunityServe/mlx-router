@@ -1482,6 +1482,18 @@ pub async fn handle_request(
     handle_request_with_stream(req, client_ip, state, None).await
 }
 
+fn models_sidecar_allowed(
+    router_key: Option<&str>,
+    auth_hdr: Option<&str>,
+    x_api_key: Option<&str>,
+    client_ip: std::net::IpAddr,
+) -> bool {
+    router_key.is_none()
+        || auth_hdr.is_some()
+        || check_api_key(x_api_key, router_key)
+        || is_loopback_ip(client_ip)
+}
+
 async fn handle_request_with_stream(
     req: Request<Incoming>,
     client_ip: IpAddr,
@@ -1583,11 +1595,16 @@ async fn proxy_request(
                 .headers
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok());
-            let has_x_api_key = parts.headers.contains_key("x-api-key");
-            let allowed = state.router.api_key().is_none()
-                || auth_hdr.is_some()
-                || has_x_api_key
-                || client_ip.is_loopback();
+            let x_api_key = parts
+                .headers
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok());
+            let allowed = models_sidecar_allowed(
+                state.router.api_key(),
+                auth_hdr,
+                x_api_key,
+                client_ip,
+            );
             if allowed {
                 if let Some(merged) = sc.merged_models_json(auth_hdr).await {
                     return Ok(json_reply(StatusCode::OK, &merged));
@@ -4882,6 +4899,17 @@ mod tests {
         );
         let _ = tx.send(true);
         let _ = handle.await;
+    }
+
+    #[test]
+    fn remote_models_request_with_bogus_x_api_key_does_not_use_router_key() {
+        let remote_ip: std::net::IpAddr = "10.0.0.9".parse().unwrap();
+        let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        assert!(!models_sidecar_allowed(Some("router-secret"), None, Some("bogus"), remote_ip));
+        assert!(models_sidecar_allowed(Some("router-secret"), None, Some("router-secret"), remote_ip));
+        assert!(models_sidecar_allowed(Some("router-secret"), Some("Bearer caller"), None, remote_ip));
+        assert!(models_sidecar_allowed(Some("router-secret"), None, None, loopback));
+        assert!(models_sidecar_allowed(None, None, None, remote_ip));
     }
 
     #[tokio::test]
