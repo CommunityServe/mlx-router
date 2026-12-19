@@ -121,6 +121,8 @@ pub async fn direct_rows(
     build_direct_report(backend, status, &data)
 }
 
+type FetchRx = watch::Receiver<Option<DirectReport>>;
+
 #[derive(Default)]
 struct DirectCacheState {
     /// Expiry, report map and the call sequence number that produced them.
@@ -130,7 +132,7 @@ struct DirectCacheState {
     next_seq: u64,
     next_fetch_id: u64,
     /// In-flight fetch per backend, as `(fetch id, result channel)`.
-    fetches: HashMap<String, (u64, watch::Receiver<Option<DirectReport>>)>,
+    fetches: HashMap<String, (u64, FetchRx)>,
 }
 
 impl DirectCacheState {
@@ -245,7 +247,7 @@ impl DirectCache {
     /// Return per-backend direct request reports, polling expired caches in parallel without
     /// holding any mutex across `.await`.
     pub async fn snapshot(&self) -> BTreeMap<String, DirectReport> {
-        let (seq, pending): (u64, Vec<(BackendSpec, watch::Receiver<Option<DirectReport>>)>) = {
+        let (seq, pending): (u64, Vec<(BackendSpec, FetchRx)>) = {
             let mut st = lock(&self.state);
             let now = (self.clock)();
             if let Some((expires_at, ref cached)) = st.cache {

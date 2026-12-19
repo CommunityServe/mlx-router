@@ -204,11 +204,72 @@ impl Reading {
     }
 }
 
+/// Whether an agent serves requests itself or follows another node's rates (TP worker).
+#[derive(Debug, Clone)]
+enum AgentRole {
+    Standalone,
+    Worker { follows: Option<String> },
+}
+
+impl AgentRole {
+    fn is_worker(&self) -> bool {
+        matches!(self, Self::Worker { .. })
+    }
+}
+
 #[derive(Debug, Clone)]
 struct AgentReport {
     reading: Reading,
-    worker: bool,
-    follows: Option<String>,
+    role: AgentRole,
+}
+
+/// Layout shown on the display: rotating, or fixed to one of [`LAYOUTS`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutSelection {
+    Auto,
+    Pinned(&'static str),
+}
+
+impl LayoutSelection {
+    /// `"auto"` or the name of a known layout.
+    fn parse(name: &str) -> Option<Self> {
+        if name == "auto" {
+            return Some(Self::Auto);
+        }
+        LAYOUTS.iter().find(|l| **l == name).map(|l| Self::Pinned(l))
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Pinned(name) => name,
+        }
+    }
+}
+
+/// Where a node's displayed reading came from, and when it was last observed.
+#[derive(Debug, Clone, Copy)]
+enum NodeSource {
+    None,
+    Agent { seen_at: f64 },
+    Sampler { seen_at: f64 },
+}
+
+impl NodeSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Agent { .. } => "agent",
+            Self::Sampler { .. } => "sampler",
+        }
+    }
+
+    fn seen_at(self) -> Option<f64> {
+        match self {
+            Self::None => None,
+            Self::Agent { seen_at } | Self::Sampler { seen_at } => Some(seen_at),
+        }
+    }
 }
 
 fn trunc_str(s: &str, max_chars: usize) -> String {
@@ -301,7 +362,7 @@ pub struct Board {
     reports: HashMap<String, AgentReport>,
     sampler_reports: HashMap<String, Reading>,
     hist: HashMap<String, VecDeque<(f64, f64, f64)>>,
-    pub pinned: String,
+    pinned: LayoutSelection,
     pub rotation: Vec<String>,
     pub started: f64,
     pub peaks: Peaks,
@@ -329,9 +390,8 @@ impl Board {
         if names.is_empty() {
             return Err("a board needs at least one node".to_string());
         }
-        if pinned != "auto" && !LAYOUTS.contains(&pinned) {
-            return Err(format!("unknown display layout: {:?}", pinned));
-        }
+        let pinned = LayoutSelection::parse(pinned)
+            .ok_or_else(|| format!("unknown display layout: {:?}", pinned))?;
         let hist = names
             .iter()
             .map(|n| (n.clone(), VecDeque::with_capacity(HIST)))
@@ -349,7 +409,7 @@ impl Board {
             reports: HashMap::new(),
             sampler_reports: HashMap::new(),
             hist,
-            pinned: pinned.to_string(),
+            pinned,
             rotation,
             started,
             peaks,
@@ -399,12 +459,17 @@ impl Board {
                 dec_last_age: rate("dec_last_age"),
                 pre_last_age: rate("pre_last_age"),
             },
-            worker: body.get("worker").and_then(Value::as_bool) == Some(true),
-            follows: body
-                .get("follows")
-                .and_then(Value::as_str)
-                .filter(known)
-                .map(str::to_string),
+            role: if body.get("worker").and_then(Value::as_bool) == Some(true) {
+                AgentRole::Worker {
+                    follows: body
+                        .get("follows")
+                        .and_then(Value::as_str)
+                        .filter(known)
+                        .map(str::to_string),
+                }
+            } else {
+                AgentRole::Standalone
+            },
         };
         self.reports.insert(name.to_string(), report);
         Ok(())
@@ -428,10 +493,10 @@ impl Board {
         let mut sources = HashMap::with_capacity(self.names.len());
         let mut seen_at = HashMap::with_capacity(self.names.len());
         for n in &self.names {
-            let (view, source, seen) = self.view_with_source(n, now);
+            let (view, source) = self.view_with_source(n, now);
             views.push(view);
-            sources.insert(n.clone(), source);
-            seen_at.insert(n.clone(), seen);
+            sources.insert(n.clone(), source.as_str());
+            seen_at.insert(n.clone(), source.seen_at());
         }
         let mut rates_seen_at = seen_at.clone();
         self.mirror_snapshot(&mut views, &seen_at, &mut rates_seen_at);
@@ -470,7 +535,7 @@ impl Board {
         seen_at: &HashMap<String, Option<f64>>,
         rates_seen_at: &mut HashMap<String, Option<f64>>,
     ) {
-        let is_worker = |name: &str| self.reports.get(name).is_some_and(|r| r.worker);
+        let is_worker = |name: &str| self.reports.get(name).is_some_and(|r| r.role.is_worker());
 
         // Snapshot servers before mutating followers; keep each follower's own seen_at intact
         // and record the leader's observation timestamp separately in rates_seen_at.
@@ -490,7 +555,10 @@ impl Board {
             if !is_worker(&v.name) || !v.fresh() {
                 continue;
             }
-            let named = self.reports.get(&v.name).and_then(|r| r.follows.as_deref());
+            let named = match self.reports.get(&v.name).map(|r| &r.role) {
+                Some(AgentRole::Worker { follows }) => follows.as_deref(),
+                _ => None,
+            };
             let lead = match named {
                 Some(target) => snapshot.iter().find(|s| s.name == target),
                 None => busiest,
@@ -547,14 +615,14 @@ impl Board {
         node
     }
 
-    fn view_with_source(&self, name: &str, now: f64) -> (Node, &'static str, Option<f64>) {
+    fn view_with_source(&self, name: &str, now: f64) -> (Node, NodeSource) {
         let sampled = self.sampler_reports.get(name);
-        let from_sampler = |r: &Reading| (self.view(r, now), "sampler", Some(r.seen));
+        let from_sampler = |r: &Reading| (self.view(r, now), NodeSource::Sampler { seen_at: r.seen });
         let Some(agent) = self.reports.get(name).map(|r| &r.reading) else {
             return sampled.map(from_sampler).unwrap_or_else(|| {
                 let mut node = Node::new(name);
                 node.hist = self.hist_vec(name);
-                (node, "none", None)
+                (node, NodeSource::None)
             });
         };
         let agent_view = self.view(agent, now);
@@ -566,7 +634,7 @@ impl Board {
                 }
             }
         }
-        (agent_view, "agent", Some(agent.seen))
+        (agent_view, NodeSource::Agent { seen_at: agent.seen })
     }
 
     pub fn tick(&mut self) -> Vec<Node> {
@@ -591,8 +659,8 @@ impl Board {
     }
 
     pub fn layout(&self, now: Option<f64>) -> String {
-        if self.pinned != "auto" {
-            return self.pinned.clone();
+        if let LayoutSelection::Pinned(name) = self.pinned {
+            return name.to_string();
         }
         let now = now.unwrap_or_else(|| (self.clock)());
         let rotate_s = if self.rotate_s > 0.0 {
@@ -609,11 +677,16 @@ impl Board {
         self.rotation[idx].clone()
     }
 
+    /// The pinned layout name, or `"auto"` while rotating.
+    pub fn pinned(&self) -> &'static str {
+        self.pinned.as_str()
+    }
+
     pub fn pin(&mut self, name: &str) -> bool {
-        if name != "auto" && !LAYOUTS.contains(&name) {
+        let Some(selection) = LayoutSelection::parse(name) else {
             return false;
-        }
-        self.pinned = name.to_string();
+        };
+        self.pinned = selection;
         true
     }
 }

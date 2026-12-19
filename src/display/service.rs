@@ -240,7 +240,7 @@ impl DisplayService {
             return;
         };
         let body = json!({
-            "layout": inner.board.pinned,
+            "layout": inner.board.pinned(),
             "mirror_enabled": inner.mirror_enabled,
             "peaks": inner.board.peaks.dump_peaks(),
         });
@@ -435,7 +435,7 @@ impl DisplayApi for DisplayService {
         let snap = inner.board.nodes_snapshot();
         let (dim_factor, _) = self.dim_factor_and_floor(now);
         let dim_status = self.dimmer.as_ref().and_then(|d| d.status(now, private));
-        let pinned = inner.board.pinned.clone();
+        let pinned = inner.board.pinned();
         let current = inner.board.layout(Some(now));
         let rotate_s = inner.board.rotate_s;
         let mirror_enabled = inner.mirror_enabled;
@@ -520,7 +520,7 @@ impl DisplayApi for DisplayService {
         self.save_state_locked(&mut inner);
         Ok(json!({
             "ok": true,
-            "layout": inner.board.pinned,
+            "layout": inner.board.pinned(),
             "current": inner.board.layout(None),
         }))
     }
