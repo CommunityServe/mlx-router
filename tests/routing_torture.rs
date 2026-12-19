@@ -445,6 +445,9 @@ async fn routing_and_mover_torture_enforces_lease_load_and_no_ping_pong() {
     }
     let saved_e1 = state.lock().unwrap().homes.insert("e1".into(), "S2".into());
     let saved_s4_inf = state.lock().unwrap().real_inflight.insert("S4".into(), 0);
+    // Actually finish e1 on router too so Mover's snapshot truly sees S4 at 0r/0s (non-vacuous M1/M2 check).
+    mover.finish_key_request("e1");
+    router.done("S4");
     mover.consider_key("c5");
     while mover.process_next().await {}
     {
@@ -461,6 +464,8 @@ async fn routing_and_mover_torture_enforces_lease_load_and_no_ping_pong() {
     if let Some(v) = saved_s4_inf {
         state.lock().unwrap().real_inflight.insert("S4".into(), v);
     }
+    router.acquire_inflight("S4");
+    mover.begin_key_request("e1", true);
 
     // Phase 2: 200-step deterministic pseudo-random torture loop (arrivals, completions, rebalance, lease rotation).
     let keys = ["c1", "c2", "c3", "c4", "c5", "d1", "d2", "d3", "d4", "d5", "e1"];
@@ -604,4 +609,60 @@ async fn routing_and_mover_torture_enforces_lease_load_and_no_ping_pong() {
     home_r.done("S3");
     home_r.done("S2");
     home_r.done("S3");
+
+    // Phase 3 (M3 killer): a Mover hold on src (S2 has 2 real + 1 Mover hold = 3) must NOT falsely
+    // trigger a 2r -> 1r rebalance flip onto S4(1r, 0s).
+    let dir3 = TempDir::new().unwrap();
+    fs::write(dir3.path().join("fetch.on"), "").unwrap();
+    let r3 = Arc::new(Router::builder(vec![
+        spec("S2", 11312, "s2"),
+        spec("S3", 11313, "s3"),
+        spec("S4", 11314, "s4"),
+    ]).build());
+    let st3 = Arc::new(Mutex::new(TortureState {
+        leased: HashSet::new(),
+        tp_width: HashMap::from([("S2".into(), 1), ("S3".into(), 1), ("S4".into(), 1)]),
+        admits: HashMap::from([("S2".into(), true), ("S3".into(), true), ("S4".into(), true)]),
+        homes: HashMap::from([
+            ("m1".into(), "S2".into()),
+            ("m2".into(), "S2".into()),
+            ("m3".into(), "S2".into()),
+        ]),
+        real_inflight: HashMap::from([("S2".into(), 2), ("S3".into(), 0), ("S4".into(), 1)]),
+        tokens: HashMap::from([("m1".into(), 50_000), ("m2".into(), 50_000), ("m3".into(), 50_000)]),
+        last_ts: HashMap::new(),
+        moves: Vec::new(),
+        route_moves: Vec::new(),
+        tick: 0,
+    }));
+    let host3 = Arc::new(TortureHost {
+        layout_dir: dir3.path().to_path_buf(),
+        router: Arc::clone(&r3),
+        state: Arc::clone(&st3),
+        sids: Mutex::new(HashMap::from([
+            ("m1".into(), "s1".into()),
+            ("m2".into(), "s2".into()),
+            ("m3".into(), "s3".into()),
+        ])),
+    });
+    let exec3 = Arc::new(RecordingExec {
+        host: Arc::clone(&host3),
+        moves: Mutex::new(Vec::new()),
+    });
+    let mover3 = Arc::new(Mover::new(
+        MoverConfig { enabled: true, interval_s: 0.1, max_concurrent: 2 },
+        Arc::clone(&host3) as Arc<dyn MoverHost>,
+        Arc::clone(&exec3) as Arc<dyn MoveTransferExecutor>,
+    ));
+    // Real inflight: S2=2, S3=1 (busy with something), S4=1.
+    r3.acquire_inflight("S2");
+    r3.acquire_inflight("S2");
+    r3.acquire_inflight("S3");
+    r3.acquire_inflight("S4");
+    // Hold 1 queued Mover slot on S2 (so router reports S2=3 while real S2=2).
+    assert!(mover3.enqueue("m1", "S2", Some("S3"), mlx_router::cluster::mover::MoveKind::Evacuate, false));
+    assert!(
+        !mover3.consider_key("m2"),
+        "Mover hold on S2 (inflight 2 real + 1 hold = 3 vs S4=1) must NOT trigger a 2r -> 1r rebalance flip"
+    );
 }

@@ -2202,11 +2202,6 @@ async fn proxy_request(
                         .rehome_after_refusal(key.as_deref(), &served.name, &drained)
                         .is_some()
                     {
-                        if route_moved {
-                            if let Some(k) = &key {
-                                cluster.note_route_move(k);
-                            }
-                        }
                         holds.route_claim.disarm();
                     }
                 }

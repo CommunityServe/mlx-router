@@ -456,6 +456,8 @@ enum KeyMovePhase {
 struct ActiveMove {
     src: String,
     spec: MoveSpec,
+    /// Destination slot currently held by `ReservedInflightGuard` (follows retargets).
+    held_dst: Option<String>,
     phase: KeyMovePhase,
     /// A request arrived since the transfer was claimed, so its copy may be stale.
     touched: bool,
@@ -489,8 +491,14 @@ fn mover_holds_on(state: &MoverState, name: &str) -> usize {
     state
         .active
         .values()
-        .filter(|mv| mv.src == name || mv.spec.reserved_dst() == Some(name))
+        .filter(|mv| mv.src == name || mv.held_dst.as_deref() == Some(name))
         .count()
+}
+
+fn set_held_dst(state: &mut MoverState, key: &str, dst: Option<&str>) {
+    if let Some(mv) = state.active.get_mut(key) {
+        mv.held_dst = dst.map(ToString::to_string);
+    }
 }
 
 fn best_rebalance_target_check(
@@ -660,9 +668,11 @@ impl Mover {
         if spec.kind() == MoveKind::Evacuate {
             state.evacuations += 1;
         }
+        let held_dst = spec.reserved_dst().map(ToString::to_string);
         let mv = ActiveMove {
             src: src.to_string(),
             spec,
+            held_dst,
             phase: KeyMovePhase::Queued,
             touched: false,
         };
@@ -1449,17 +1459,23 @@ impl Mover {
             mv.spec.reserved_dst().map(ToString::to_string),
         );
 
+        if kind == MoveKind::Rebalance {
+            inflight_guard.retarget(None);
+            set_held_dst(
+                &mut self.state.lock().expect("mover mutex poisoned"),
+                &mv.key,
+                None,
+            );
+        }
         let snapshots = self.host.backends();
         let now = Instant::now();
 
         let claim = {
             let mut state = self.state.lock().expect("mover mutex poisoned");
-            if kind == MoveKind::Rebalance {
-                inflight_guard.retarget(None);
-            }
             let claim = self.claim_locked(&mut state, &mv, &snapshots, now);
             if let Claim::Ready(pair) = &claim {
                 inflight_guard.retarget(Some(pair.1.name.clone()));
+                set_held_dst(&mut state, &mv.key, Some(&pair.1.name));
             }
             claim
         };
@@ -1492,6 +1508,7 @@ impl Mover {
                     return;
                 };
                 inflight_guard.retarget(Some(next_dst.name.clone()));
+                set_held_dst(&mut self.state.lock().expect("mover mutex poisoned"), &mv.key, Some(&next_dst.name));
                 dst_spec = next_dst;
                 continue;
             }
@@ -1556,6 +1573,7 @@ impl Mover {
                         message: &res.message,
                     });
                     inflight_guard.retarget(Some(next_dst.name.clone()));
+                    set_held_dst(&mut self.state.lock().expect("mover mutex poisoned"), &mv.key, Some(&next_dst.name));
                     dst_spec = next_dst;
                     continue;
                 }
