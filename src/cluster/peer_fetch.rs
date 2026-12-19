@@ -463,11 +463,31 @@ tokio::task_local! {
 /// if the future is cancelled or exits uncleanly. An optional `inflight_hold` token keeps
 /// `Backend.inflight > 0` across both inline and detached unpin calls.
 struct OfferPinGuard {
+    /// `None` once a DELETE has completed or been handed to the detached fallback.
+    pin: Option<PinLease>,
+}
+
+struct PinLease {
     src: BackendSpec,
     transfer_id: String,
     bearer_key: Option<String>,
-    disarmed: bool,
-    inflight_hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// Keeps the backend counted as busy until the pin is gone.
+    _inflight_hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl PinLease {
+    async fn release(&self, how: PinRelease) {
+        send_rdma_unpin(&self.src, &self.transfer_id, self.bearer_key.as_deref(), how).await;
+    }
+}
+
+/// What `src` may do with the pinned cache once the offer is deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinRelease {
+    /// `?clean=1`: no DMA can be running, so the memory is reusable at once.
+    Clean,
+    /// `?clean=0`: the destination may still be reading it.
+    Quarantine,
 }
 
 impl OfferPinGuard {
@@ -478,38 +498,33 @@ impl OfferPinGuard {
         inflight_hold: Option<Arc<dyn std::any::Any + Send + Sync>>,
     ) -> Self {
         Self {
-            src,
-            transfer_id,
-            bearer_key,
-            disarmed: false,
-            inflight_hold,
+            pin: Some(PinLease {
+                src,
+                transfer_id,
+                bearer_key,
+                _inflight_hold: inflight_hold,
+            }),
         }
     }
 
-    async fn unpin(&mut self, clean: bool) {
-        if self.disarmed {
+    async fn unpin(&mut self, how: PinRelease) {
+        let Some(pin) = self.pin.as_ref() else {
             return;
-        }
-        send_rdma_unpin(
-            &self.src,
-            &self.transfer_id,
-            self.bearer_key.as_deref(),
-            clean,
-        )
-        .await;
-        // Mark disarmed ONLY after the DELETE attempt completes, so cancellation
-        // mid-unpin still triggers the detached ?clean=0 Drop fallback with inflight_hold.
-        self.disarmed = true;
+        };
+        pin.release(how).await;
+        // Cleared ONLY after the DELETE attempt completes, so cancellation mid-unpin still
+        // triggers the detached ?clean=0 Drop fallback with the inflight hold.
+        self.pin = None;
     }
 
     /// Unpin, then stamp the failure with a total that includes the DELETE.
     async fn fail(
         &mut self,
-        clean: bool,
+        how: PinRelease,
         mut res: Box<PeerFetchResult>,
         t0: Instant,
     ) -> Box<PeerFetchResult> {
-        self.unpin(clean).await;
+        self.unpin(how).await;
         res.total_ms = elapsed_ms(t0);
         res
     }
@@ -517,25 +532,22 @@ impl OfferPinGuard {
 
 impl Drop for OfferPinGuard {
     fn drop(&mut self) {
-        if self.disarmed {
+        let Some(pin) = self.pin.take() else {
             return;
-        }
-        self.disarmed = true;
-        let src = self.src.clone();
-        let transfer_id = self.transfer_id.clone();
-        let bearer_key = self.bearer_key.clone();
-        let inflight_hold = self.inflight_hold.take();
+        };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                let _hold = inflight_hold;
-                send_rdma_unpin(&src, &transfer_id, bearer_key.as_deref(), false).await;
-            });
+            // The method call makes the block own all of `pin`, inflight hold included.
+            handle.spawn(async move { pin.release(PinRelease::Quarantine).await });
         }
     }
 }
 
-fn is_pre_dma_pull_rejection(status: u16) -> bool {
-    matches!(status, 400 | 404 | 409 | 422 | 501 | 503 | 507)
+/// `Clean` only for statuses `dst` returns before any DMA starts.
+fn release_after_pull_status(status: u16) -> PinRelease {
+    match status {
+        400 | 404 | 409 | 422 | 501 | 503 | 507 => PinRelease::Clean,
+        _ => PinRelease::Quarantine,
+    }
 }
 
 fn encode_path_segment(s: &str) -> String {
@@ -554,12 +566,12 @@ async fn send_rdma_unpin(
     src: &BackendSpec,
     transfer_id: &str,
     bearer_key: Option<&str>,
-    clean: bool,
+    how: PinRelease,
 ) {
     let path = format!(
         "/v1/cache/rdma/offer/{}?clean={}",
         encode_path_segment(transfer_id),
-        u8::from(clean)
+        u8::from(how == PinRelease::Clean)
     );
     let _ = post_json_http(src, Method::DELETE, &path, None, bearer_key, UNPIN_TIMEOUT).await;
 }
@@ -725,30 +737,58 @@ fn parse_accept_reply(
     Ok((gid.to_string(), qpn, psn))
 }
 
+/// The source's freshly built sender QP, waiting for a peer.
+struct SenderQp {
+    gid: String,
+    qpn: u32,
+    psn: Option<u32>,
+}
+
+/// What the offer asks the router to do before the pull.
+enum QpMode {
+    /// The link's QP pair is already connected.
+    Persistent,
+    Accept(SenderQp),
+}
+
+impl QpMode {
+    /// `Err` when the offer asks for a handshake without naming its sender QP.
+    fn of(offer: &RdmaOffer) -> Result<Self, &'static str> {
+        if offer.qp_mode.as_deref() != Some("accept") {
+            return Ok(QpMode::Persistent);
+        }
+        let gid = offer.gid.clone().filter(|g| !g.is_empty());
+        let (Some(gid), Some(qpn)) = (gid, offer.qpn) else {
+            return Err("missing src gid/qpn in offer");
+        };
+        Ok(QpMode::Accept(SenderQp {
+            gid,
+            qpn,
+            psn: offer.psn,
+        }))
+    }
+}
+
 /// Router-mediated UC QP INIT -> RTR -> RTS handshake for a freshly offered sender QP.
 async fn handshake_qp_pair(
     ctx: &FetchCtx<'_>,
     src_dev: &str,
     dst_dev: &str,
-    offer: &RdmaOffer,
+    transfer_id: &str,
+    sender: &SenderQp,
     bearer_key: Option<&str>,
 ) -> Step<()> {
     let bad_json = |msg: String| ctx.err("accept", "accept_bad_json", msg);
-    let (Some(offer_gid), Some(offer_qpn)) = (
-        offer.gid.as_deref().filter(|g| !g.is_empty()),
-        offer.qpn,
-    ) else {
-        return Err(bad_json("missing src gid/qpn in offer".to_string()));
-    };
+    let offer_qpn = sender.qpn;
 
-    // Always reset=true: gid/qpn are validated above, so dst builds a fresh .recv QP (no stale
-    // PSN reuse on a QPN collision, no .send/.recv role ambiguity).
+    // Always reset=true: gid/qpn are known, so dst builds a fresh .recv QP (no stale PSN reuse
+    // on a QPN collision, no .send/.recv role ambiguity).
     let dst_body = json!({
         "peer_id": ctx.src.box_name,
         "rdma_dev": dst_dev,
-        "peer_gid": offer_gid,
+        "peer_gid": sender.gid,
         "peer_qpn": offer_qpn,
-        "peer_psn": offer.psn,
+        "peer_psn": sender.psn,
         "reset": true,
     });
     let dst_val = post_accept(ctx, ctx.dst, dst_body, bearer_key, false).await?;
@@ -756,7 +796,7 @@ async fn handshake_qp_pair(
         parse_accept_reply(&dst_val, "ready", "dst:/accept", "dst").map_err(bad_json)?;
 
     let src_body = json!({
-        "transfer_id": offer.transfer_id,
+        "transfer_id": transfer_id,
         "peer_id": ctx.dst.box_name,
         "rdma_dev": src_dev,
         "peer_gid": dst_gid,
@@ -769,7 +809,7 @@ async fn handshake_qp_pair(
     // src quiesced/restarted and created a mismatched QP).
     let src_ready = src_val.get("status").and_then(Value::as_str) == Some("ready");
     let src_qpn_matches = src_val.get("qpn").and_then(Value::as_u64) == Some(u64::from(offer_qpn));
-    let src_psn_matches = offer.psn.is_none_or(|expected| {
+    let src_psn_matches = sender.psn.is_none_or(|expected| {
         src_val
             .get("psn")
             .and_then(Value::as_u64)
@@ -781,7 +821,7 @@ async fn handshake_qp_pair(
             src_val.get("status"),
             src_val.get("qpn"),
             src_val.get("psn"),
-            offer.psn
+            sender.psn
         );
         return Err(ctx.err_fallback("accept", "accept_qp_mismatch", msg));
     }
@@ -805,11 +845,57 @@ async fn reset_and_handshake_qp(
     let val = post_accept(ctx, ctx.src, reset_body, bearer_key, false).await?;
     let (gid, qpn, psn) = parse_accept_reply(&val, "init", "src:/accept(reset)", "reset")
         .map_err(|msg| ctx.err("accept", "accept_bad_json", msg))?;
-    offer.gid = Some(gid);
+    let sender = SenderQp {
+        gid,
+        qpn,
+        psn: Some(psn),
+    };
+    // The pull carries the rebuilt QP back to `dst` inside `offer`.
+    offer.gid = Some(sender.gid.clone());
     offer.qpn = Some(qpn);
-    offer.psn = Some(psn);
+    offer.psn = sender.psn;
     offer.qp_mode = Some("accept".to_string());
-    handshake_qp_pair(ctx, src_dev, dst_dev, offer, bearer_key).await
+    handshake_qp_pair(ctx, src_dev, dst_dev, &offer.transfer_id, &sender, bearer_key).await
+}
+
+/// One `POST dst:/v1/cache/rdma/pull`. On `Err` the pin is already released: clean when nothing
+/// was sent, quarantined when the request left and DMA may be running.
+async fn pull_once(
+    ctx: &FetchCtx<'_>,
+    pin_guard: &mut OfferPinGuard,
+    offer: &RdmaOffer,
+    session_key: &str,
+    dst_dev: &str,
+    bearer_key: Option<&str>,
+) -> Step<(u16, Vec<u8>)> {
+    let rem = match ctx.remaining("pull") {
+        Ok(rem) => rem,
+        Err(res) => return Err(pin_guard.fail(PinRelease::Clean, res, ctx.t0).await),
+    };
+    let pull_body = json!({
+        "transfer_id": offer.transfer_id,
+        "session_key": session_key,
+        "peer_id": ctx.src.box_name,
+        "rdma_dev": dst_dev,
+        "deadline_ms": (rem.as_millis() as u64).max(1),
+        "offer": offer,
+    });
+    let path = "/v1/cache/rdma/pull";
+    match post_json_http(ctx.dst, Method::POST, path, Some(&pull_body), bearer_key, rem).await {
+        Ok(reply) => Ok(reply),
+        Err(e) => {
+            let release = match e {
+                HttpCallErr::UnsupportedScheme(_) => PinRelease::Clean,
+                _ => PinRelease::Quarantine,
+            };
+            let res = map_http_err(ctx, "pull", ctx.dst, e);
+            Err(pin_guard.fail(release, res, ctx.t0).await)
+        }
+    }
+}
+
+fn is_qp_reset_reply(status: u16, body: &[u8]) -> bool {
+    status == 409 && extract_error_reason_and_message(body).0.as_deref() == Some("qp_reset")
 }
 
 fn elapsed_ms(t0: Instant) -> f64 {
@@ -983,77 +1069,54 @@ impl RdmaTransport {
                 offer.server_version
             );
             let res = ctx.err("offer", "mixed_build", msg);
-            return Err(pin_guard.fail(true, res, ctx.t0).await);
+            return Err(pin_guard.fail(PinRelease::Clean, res, ctx.t0).await);
         }
 
         // Fresh server_version gate before Step 2 (Pull).
         let pull_gate = gate_props(ctx, Gate::RdmaPull, auth_headers, api_key, Some(&version));
         if let Err(res) = pull_gate.await {
-            return Err(pin_guard.fail(true, res, ctx.t0).await);
+            return Err(pin_guard.fail(PinRelease::Clean, res, ctx.t0).await);
         }
 
         // Step 1.5 (cold QP only): handshake via /v1/cache/rdma/accept.
-        if offer.qp_mode.as_deref() == Some("accept") {
-            if let Err(res) = handshake_qp_pair(ctx, src_dev, dst_dev, &offer, bearer_key).await {
-                // Unpin before releasing link_guard so a queued waiter on this (src, dst) pair
-                // does not immediately collide with our pinned offer and hit 503 rdma_busy.
-                pin_guard.unpin(true).await;
-                return Err(res);
+        let handshake = match QpMode::of(&offer) {
+            Ok(QpMode::Persistent) => Ok(()),
+            Ok(QpMode::Accept(sender)) => {
+                let id = &offer.transfer_id;
+                handshake_qp_pair(ctx, src_dev, dst_dev, id, &sender, bearer_key).await
             }
+            Err(msg) => Err(ctx.err("accept", "accept_bad_json", msg)),
+        };
+        if let Err(res) = handshake {
+            // Unpin before releasing link_guard so a queued waiter on this (src, dst) pair
+            // does not immediately collide with our pinned offer and hit 503 rdma_busy.
+            pin_guard.unpin(PinRelease::Clean).await;
+            return Err(res);
         }
         drop(link_guard);
 
-        // Step 2: POST dst:/v1/cache/rdma/pull (with single self-heal retry on 409 qp_reset)
-        let mut qp_reset_retried = false;
-        let (status, bytes) = loop {
-            let rem = match ctx.remaining("pull") {
-                Ok(rem) => rem,
-                // Nothing was sent on this attempt, so no DMA ran: clean=1 is safe.
-                Err(res) => return Err(pin_guard.fail(true, res, ctx.t0).await),
-            };
-            let pull_body = json!({
-                "transfer_id": offer.transfer_id,
-                "session_key": session_key,
-                "peer_id": src.box_name,
-                "rdma_dev": dst_dev,
-                "deadline_ms": (rem.as_millis() as u64).max(1),
-                "offer": offer,
-            });
-            let path = "/v1/cache/rdma/pull";
-            let pull_resp =
-                post_json_http(dst, Method::POST, path, Some(&pull_body), bearer_key, rem).await;
-            let (status, bytes) = match pull_resp {
-                Ok(pair) => pair,
-                Err(e) => {
-                    // Unless the request never left, DMA may be running: quarantine on src.
-                    let clean = matches!(e, HttpCallErr::UnsupportedScheme(_));
-                    let res = map_http_err(ctx, "pull", dst, e);
-                    return Err(pin_guard.fail(clean, res, ctx.t0).await);
-                }
-            };
-
-            if status != 409
-                || qp_reset_retried
-                || extract_error_reason_and_message(&bytes).0.as_deref() != Some("qp_reset")
-            {
-                break (status, bytes);
-            }
-            qp_reset_retried = true;
+        // Step 2: pull, with a single self-heal retry on 409 qp_reset.
+        let pin = &mut pin_guard;
+        let (mut status, mut bytes) =
+            pull_once(ctx, pin, &offer, session_key, dst_dev, bearer_key).await?;
+        if is_qp_reset_reply(status, &bytes) {
             let reset_lock = self.qp_lock(&src.box_name, &dst.box_name);
-            let Ok(_reset_guard) =
-                tokio::time::timeout_at(ctx.deadline, reset_lock.lock()).await
+            let Ok(reset_guard) = tokio::time::timeout_at(ctx.deadline, reset_lock.lock()).await
             else {
                 let msg = "fetch deadline exceeded waiting for QP lock";
                 let res = ctx.err("accept", "accept_timeout", msg);
-                return Err(pin_guard.fail(true, res, ctx.t0).await);
+                return Err(pin.fail(PinRelease::Clean, res, ctx.t0).await);
             };
             if let Err(res) =
                 reset_and_handshake_qp(ctx, src_dev, dst_dev, &mut offer, bearer_key).await
             {
-                pin_guard.unpin(true).await;
+                pin.unpin(PinRelease::Clean).await;
                 return Err(res);
             }
-        };
+            drop(reset_guard);
+            (status, bytes) =
+                pull_once(ctx, pin, &offer, session_key, dst_dev, bearer_key).await?;
+        }
 
         if status == 200 {
             let pulled: RdmaPullResult = match serde_json::from_slice(&bytes) {
@@ -1061,18 +1124,17 @@ impl RdmaTransport {
                 Err(e) => {
                     // Malformed/truncated 200 JSON may mean DMA already ran on dst: quarantine on src!
                     let res = ctx.err("pull", "pull_bad_json", e.to_string());
-                    return Err(pin_guard.fail(false, res, ctx.t0).await);
+                    return Err(pin_guard.fail(PinRelease::Quarantine, res, ctx.t0).await);
                 }
             };
-            pin_guard.unpin(true).await;
+            pin_guard.unpin(PinRelease::Clean).await;
             ctx.bytes = pulled.bytes;
             ctx.relay_ms = pulled.rdma_ms;
             ctx.attach_ms = pulled.attach_ms;
             return Ok(ctx.ok());
         }
 
-        // Send clean=1 ONLY on known pre-DMA rejection status codes; send clean=0 on 500/502/504/other 5xx.
-        pin_guard.unpin(is_pre_dma_pull_rejection(status)).await;
+        pin_guard.unpin(release_after_pull_status(status)).await;
         let (reason, msg) = extract_error_reason_and_message(&bytes);
         let reason = reason.as_deref();
         let outcome = format!("pull_{status}");
@@ -1369,9 +1431,13 @@ impl RelayTransport {
         let status = resp.status().as_u16();
         let body = read_body_limited(resp.into_body(), 65536, ctx.deadline)
             .await
-            .map_err(|kind| match kind {
-                "timeout" => import_err("import_timeout", "import body timeout".to_string()),
-                _ => import_err("import_error", "import body read error".to_string()),
+            .map_err(|err| match err {
+                ReadBodyErr::Timeout => {
+                    import_err("import_timeout", "import body timeout".to_string())
+                }
+                ReadBodyErr::Io => {
+                    import_err("import_error", "import body read error".to_string())
+                }
             })?;
         ctx.attach_ms = Some(elapsed_ms(t_import));
 
@@ -1382,16 +1448,21 @@ impl RelayTransport {
     }
 }
 
+enum ReadBodyErr {
+    Timeout,
+    Io,
+}
+
 async fn read_body_limited(
     body: hyper::body::Incoming,
     limit: usize,
     deadline: tokio::time::Instant,
-) -> Result<Vec<u8>, &'static str> {
+) -> Result<Vec<u8>, ReadBodyErr> {
     let mut body = body;
     let mut out = Vec::new();
     while out.len() < limit {
         if tokio::time::Instant::now() >= deadline {
-            return Err("timeout");
+            return Err(ReadBodyErr::Timeout);
         }
         match tokio::time::timeout_at(deadline, body.frame()).await {
             Ok(Some(Ok(frame))) => {
@@ -1400,9 +1471,9 @@ async fn read_body_limited(
                     out.extend_from_slice(&data[..take]);
                 }
             }
-            Ok(Some(Err(_))) => return Err("io"),
+            Ok(Some(Err(_))) => return Err(ReadBodyErr::Io),
             Ok(None) => break,
-            Err(_) => return Err("timeout"),
+            Err(_) => return Err(ReadBodyErr::Timeout),
         }
     }
     Ok(out)
@@ -1675,7 +1746,7 @@ impl Drop for InflightGuard {
 pub enum FetchOutcome {
     Leader(PeerFetchResult),
     WaitedImported(PeerFetchResult),
-    WaitedFailed { stage: String, result: PeerFetchResult },
+    WaitedFailed { result: PeerFetchResult },
     WaitedTimeout,
 }
 
@@ -1739,25 +1810,38 @@ struct InFlightEntry {
 struct LeaderFlightCleanup {
     key: String,
     in_flight: Arc<Mutex<HashMap<String, InFlightEntry>>>,
-    tx: watch::Sender<Option<PeerFetchResult>>,
-    finished: bool,
+    /// `None` once a result has been published.
+    tx: Option<watch::Sender<Option<PeerFetchResult>>>,
     _inflight_guard: Arc<InflightGuard>,
+}
+
+impl LeaderFlightCleanup {
+    /// Publish to waiters, then drop the entry and the inflight hold.
+    fn finish(mut self, res: PeerFetchResult) {
+        if let Some(tx) = self.tx.take() {
+            // `send` would discard the value with no receivers yet, and a follower that found
+            // the entry just before its removal would then report a timeout.
+            tx.send_replace(Some(res));
+            self.remove_entry(&tx);
+        }
+    }
+
+    fn remove_entry(&self, tx: &watch::Sender<Option<PeerFetchResult>>) {
+        let mut guard = lock_unpoisoned(&self.in_flight);
+        if guard.get(&self.key).is_some_and(|e| e.tx.same_channel(tx)) {
+            guard.remove(&self.key);
+        }
+    }
 }
 
 impl Drop for LeaderFlightCleanup {
     fn drop(&mut self) {
-        {
-            let mut guard = lock_unpoisoned(&self.in_flight);
-            if let Some(existing) = guard.get(&self.key) {
-                if existing.tx.same_channel(&self.tx) {
-                    guard.remove(&self.key);
-                }
-            }
-        }
-        if !self.finished {
-            let res = failure("cancelled", "export", "cancelled", "leader fetch cancelled");
-            let _ = self.tx.send(Some(res));
-        }
+        let Some(tx) = self.tx.take() else {
+            return;
+        };
+        self.remove_entry(&tx);
+        let res = failure("cancelled", "export", "cancelled", "leader fetch cancelled");
+        tx.send_replace(Some(res));
     }
 }
 
@@ -1857,16 +1941,12 @@ impl PeerFetchCoordinator {
                                 total_ms: res.total_ms,
                                 ..failure("coordinator", "skipped", "skipped:different_dst", msg)
                             };
-                            return FetchOutcome::WaitedFailed {
-                                stage: "skipped".to_string(),
-                                result: mismatch,
-                            };
+                            return FetchOutcome::WaitedFailed { result: mismatch };
                         }
                         if res.ok {
                             FetchOutcome::WaitedImported(res)
                         } else {
-                            let stage = res.stage.clone().unwrap_or_else(|| "export".to_string());
-                            FetchOutcome::WaitedFailed { stage, result: res }
+                            FetchOutcome::WaitedFailed { result: res }
                         }
                     }
                     Ok(Err(_)) | Err(_) => FetchOutcome::WaitedTimeout,
@@ -1881,11 +1961,10 @@ impl PeerFetchCoordinator {
             InflightGuard::acquire(self.inflight_tracker.as_ref(), &[&src.name])
         });
 
-        let mut cleanup = LeaderFlightCleanup {
+        let cleanup = LeaderFlightCleanup {
             key: key.to_string(),
             in_flight: Arc::clone(&self.in_flight),
-            tx: tx.clone(),
-            finished: false,
+            tx: Some(tx),
             _inflight_guard: Arc::clone(&inflight_guard),
         };
 
@@ -1955,10 +2034,7 @@ impl PeerFetchCoordinator {
 
         self.emit_log(key, src, dst, &res);
 
-        // Publish result to waiters, then drop cleanup (which removes key & releases inflight).
-        cleanup.finished = true;
-        let _ = tx.send(Some(res.clone()));
-        drop(cleanup);
+        cleanup.finish(res.clone());
 
         FetchOutcome::Leader(res)
     }
@@ -2032,6 +2108,21 @@ fn stage_ms(res: &PeerFetchResult) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_follower_subscribing_after_publish_still_reads_the_result() {
+        let (tx, rx) = watch::channel(None);
+        drop(rx);
+        let cleanup = LeaderFlightCleanup {
+            key: "k".to_string(),
+            in_flight: Arc::default(),
+            tx: Some(tx.clone()),
+            _inflight_guard: Arc::new(InflightGuard::acquire(None, &[])),
+        };
+        cleanup.finish(failure("rdma", "pull", "pull_500", "boom"));
+        let seen = tx.subscribe().borrow().clone();
+        assert_eq!(seen.map(|r| r.outcome).as_deref(), Some("pull_500"));
+    }
     use std::convert::Infallible;
     use std::sync::atomic::AtomicBool;
     use http::HeaderValue;
