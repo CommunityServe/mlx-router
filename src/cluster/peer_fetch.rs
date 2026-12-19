@@ -1095,7 +1095,7 @@ impl RdmaTransport {
         }
         drop(link_guard);
 
-        // Step 2: pull, with a single self-heal retry on 409 qp_reset.
+        // A `qp_reset` refusal earns one rebuilt QP and a second pull.
         let pin = &mut pin_guard;
         let (mut status, mut bytes) =
             pull_once(ctx, pin, &offer, session_key, dst_dev, bearer_key).await?;
