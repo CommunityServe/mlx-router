@@ -12,20 +12,20 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
-use http_body_util::{combinators::BoxBody, BodyExt, Empty, Full};
+use http_body_util::{combinators::BoxBody, BodyExt, Empty, Full, Limited};
 use hyper::body::{Body, Frame, Incoming, SizeHint};
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, Notify};
 
 use crate::router::{is_memory_refusal, Router};
 use crate::types::BackendSpec;
+use crate::util::round_dp;
 
+use crate::feed::tail::extract_usage;
 pub const USAGE_TAIL_BYTES: usize = 8192;
 pub const USAGE_BODY_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_BUFFERED_400_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SSE_SCAN_LINE_BYTES: usize = 65536;
-pub const REQUEST_ID_HEADER: &str = "X-DS41-Request-Id";
-pub const GROUP_HEADER: &str = "X-DS41-Group";
 pub const PIN_GROUP_HEADER: &str = "X-DS41-Pin-Group";
 pub const SESSION_KEY_HEADER: &str = "X-Session-Key";
 pub const SESSION_ID_HEADER: &str = "X-Session-Id";
@@ -108,17 +108,13 @@ pub fn empty_body() -> ProxyBody {
 /// For streaming responses, also incrementally captures Anthropic `message_start` (`message.usage`)
 /// and `message_delta` (`usage`) counts so long streams whose `message_start` rolls off the 8 KB
 /// tail still report accurate `input_tokens`, `cache_read_input_tokens`, and `output_tokens`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct UsageTail {
     pub is_stream: bool,
     data: Option<Vec<u8>>,
     sse_line_buf: Vec<u8>,
     sse_line_overflow: bool,
-    stream_input_tokens: Option<u64>,
-    stream_cached_tokens: Option<u64>,
-    stream_cache_creation_tokens: Option<u64>,
-    stream_output_tokens: Option<u64>,
-    stream_usage_is_anthropic: bool,
+    stream_usage: StreamUsage,
     stream_model: Option<String>,
     stream_refused: bool,
     first_token_seen: bool,
@@ -126,62 +122,128 @@ pub struct UsageTail {
     stream_delta_chunks: u64,
 }
 
-fn non_empty_str(obj: &Map<String, Value>, key: &str) -> bool {
-    obj.get(key)
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty())
+/// Token counts seen so far in an SSE stream.
+#[derive(Debug, Clone, Copy, Default)]
+struct StreamUsage {
+    input: Option<u64>,
+    cached: Option<u64>,
+    cache_creation: Option<u64>,
+    output: Option<u64>,
+    anthropic: bool,
+}
+
+fn details_cached(usage: &Map<String, Value>) -> Option<&Value> {
+    ["prompt_tokens_details", "input_tokens_details"]
+        .iter()
+        .find_map(|k| usage.get(*k)?.get("cached_tokens"))
+}
+
+fn first_count(usage: &Map<String, Value>, keys: &[&str]) -> Option<u64> {
+    keys.iter().find_map(|k| usage.get(*k))?.as_u64()
+}
+
+impl StreamUsage {
+    fn absorb(&mut self, event: &Map<String, Value>) {
+        let set = |slot: &mut Option<u64>, seen: Option<u64>| *slot = seen.or(*slot);
+        let message_usage = event.get("message").and_then(|m| m.get("usage"));
+        if let Some(u) = message_usage.and_then(Value::as_object) {
+            self.anthropic = true;
+            set(&mut self.input, first_count(u, &["input_tokens"]));
+            set(
+                &mut self.cached,
+                first_count(u, &["cache_read_input_tokens"]),
+            );
+            set(
+                &mut self.cache_creation,
+                first_count(u, &["cache_creation_input_tokens"]),
+            );
+            set(&mut self.output, first_count(u, &["output_tokens"]));
+        }
+        let usage = event
+            .get("usage")
+            .or_else(|| event.get("response").and_then(|r| r.get("usage")));
+        let Some(u) = usage.and_then(Value::as_object) else {
+            return;
+        };
+        if u.contains_key("cache_read_input_tokens")
+            || u.contains_key("cache_creation_input_tokens")
+        {
+            self.anthropic = true;
+        } else if u.contains_key("prompt_tokens")
+            || u.contains_key("prompt_tokens_details")
+            || u.contains_key("input_tokens_details")
+        {
+            self.anthropic = false;
+        }
+        set(
+            &mut self.input,
+            first_count(u, &["input_tokens", "prompt_tokens"]),
+        );
+        let cached = u
+            .get("cache_read_input_tokens")
+            .or_else(|| details_cached(u));
+        set(&mut self.cached, cached.and_then(Value::as_u64));
+        set(
+            &mut self.cache_creation,
+            first_count(u, &["cache_creation_input_tokens"]),
+        );
+        set(
+            &mut self.output,
+            first_count(u, &["output_tokens", "completion_tokens"]),
+        );
+    }
+}
+
+/// The payload of an SSE `data:` line, unless it is empty or `[DONE]`.
+fn sse_payload(line: &[u8]) -> Option<&str> {
+    let rest = line.strip_suffix(b"\r").unwrap_or(line);
+    let payload = std::str::from_utf8(rest.strip_prefix(b"data:")?)
+        .ok()?
+        .trim();
+    (!payload.is_empty() && payload != "[DONE]").then_some(payload)
+}
+
+fn clean_model<'a>(names: impl IntoIterator<Item = Option<&'a Value>>) -> Option<String> {
+    let name = names.into_iter().flatten().find_map(Value::as_str)?.trim();
+    (!name.is_empty()).then(|| name.chars().take(128).collect())
+}
+
+fn any_non_empty(obj: Option<&Value>, keys: &[&str]) -> bool {
+    keys.iter().any(|k| {
+        obj.and_then(|o| o.get(*k))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty())
+    })
 }
 
 fn sse_has_token_delta(obj: &Map<String, Value>) -> bool {
-    if let Some(ev_type) = obj.get("type").and_then(Value::as_str) {
-        if ev_type == "content_block_delta" {
-            if let Some(delta) = obj.get("delta").and_then(Value::as_object) {
-                if non_empty_str(delta, "text")
-                    || non_empty_str(delta, "thinking")
-                    || non_empty_str(delta, "partial_json")
-                {
-                    return true;
-                }
-            }
-        } else if matches!(
-            ev_type,
-            "response.output_text.delta"
-                | "response.reasoning_text.delta"
-                | "response.reasoning_summary_text.delta"
-                | "response.function_call_arguments.delta"
-        ) && non_empty_str(obj, "delta")
-        {
-            return true;
+    let typed = match obj.get("type").and_then(Value::as_str).unwrap_or("") {
+        "content_block_delta" => {
+            any_non_empty(obj.get("delta"), &["text", "thinking", "partial_json"])
         }
-    }
-    if let Some(choices) = obj.get("choices").and_then(Value::as_array) {
-        for choice in choices {
-            let Some(c) = choice.as_object() else {
-                continue;
-            };
-            if non_empty_str(c, "text") {
-                return true;
-            }
-            if let Some(delta) = c.get("delta").and_then(Value::as_object) {
-                if non_empty_str(delta, "content")
-                    || non_empty_str(delta, "reasoning_content")
-                    || non_empty_str(delta, "reasoning")
-                {
-                    return true;
-                }
-                if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
-                    for tc in tool_calls {
-                        if let Some(func) = tc.get("function").and_then(Value::as_object) {
-                            if non_empty_str(func, "name") || non_empty_str(func, "arguments") {
-                                return true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
+        "response.output_text.delta"
+        | "response.reasoning_text.delta"
+        | "response.reasoning_summary_text.delta"
+        | "response.function_call_arguments.delta" => obj
+            .get("delta")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty()),
+        _ => false,
+    };
+    let choice_has_token = |choice: &Value| {
+        let delta = choice.get("delta");
+        let calls = delta
+            .and_then(|d| d.get("tool_calls"))
+            .and_then(Value::as_array);
+        any_non_empty(Some(choice), &["text"])
+            || any_non_empty(delta, &["content", "reasoning_content", "reasoning"])
+            || calls
+                .into_iter()
+                .flatten()
+                .any(|call| any_non_empty(call.get("function"), &["name", "arguments"]))
+    };
+    let choices = obj.get("choices").and_then(Value::as_array);
+    typed || choices.into_iter().flatten().any(choice_has_token)
 }
 
 impl UsageTail {
@@ -189,18 +251,7 @@ impl UsageTail {
         Self {
             is_stream,
             data: Some(Vec::new()),
-            sse_line_buf: Vec::new(),
-            sse_line_overflow: false,
-            stream_input_tokens: None,
-            stream_cached_tokens: None,
-            stream_cache_creation_tokens: None,
-            stream_output_tokens: None,
-            stream_usage_is_anthropic: false,
-            stream_model: None,
-            stream_refused: false,
-            first_token_seen: false,
-            first_token_lost: false,
-            stream_delta_chunks: 0,
+            ..Self::default()
         }
     }
 
@@ -212,7 +263,8 @@ impl UsageTail {
     /// `usage.output_tokens`/`completion_tokens` when reported mid-stream,
     /// otherwise falls back to the number of token-carrying SSE delta chunks.
     pub fn live_generated_tokens(&self) -> u64 {
-        self.stream_output_tokens
+        self.stream_usage
+            .output
             .filter(|&v| v > 0)
             .unwrap_or(self.stream_delta_chunks)
     }
@@ -220,26 +272,19 @@ impl UsageTail {
     /// Best-effort live total prompt tokens when reported early in the stream
     /// (e.g., Anthropic `message_start` usage).
     pub fn live_prompt_tokens(&self) -> Option<u64> {
-        if self.stream_usage_is_anthropic {
-            if self.stream_input_tokens.is_none()
-                && self.stream_cached_tokens.is_none()
-                && self.stream_cache_creation_tokens.is_none()
-            {
-                return None;
-            }
-            return Some(
-                self.stream_input_tokens
-                    .unwrap_or(0)
-                    .saturating_add(self.stream_cached_tokens.unwrap_or(0))
-                    .saturating_add(self.stream_cache_creation_tokens.unwrap_or(0)),
-            );
+        let u = &self.stream_usage;
+        if !u.anthropic {
+            return u.input;
         }
-        self.stream_input_tokens
+        [u.input, u.cached, u.cache_creation]
+            .into_iter()
+            .flatten()
+            .reduce(u64::saturating_add)
     }
 
     /// Best-effort live cached prompt tokens when reported early in the stream.
     pub fn live_cached_tokens(&self) -> Option<u64> {
-        self.stream_cached_tokens
+        self.stream_usage.cached
     }
 
     pub fn flush_sse_line(&mut self) {
@@ -253,17 +298,10 @@ impl UsageTail {
     }
 
     fn inspect_sse_line(&mut self, line: &[u8]) {
+        let Some(payload) = sse_payload(line) else {
+            return;
+        };
         let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
-        let Some(rest) = trimmed.strip_prefix(b"data:") else {
-            return;
-        };
-        let Ok(payload) = std::str::from_utf8(rest) else {
-            return;
-        };
-        let payload = payload.trim();
-        if payload.is_empty() || payload == "[DONE]" {
-            return;
-        }
         if !self.stream_refused && is_memory_refusal(trimmed, true) {
             self.stream_refused = true;
         }
@@ -271,11 +309,15 @@ impl UsageTail {
         let need_token = !self.first_token_seen && !self.first_token_lost;
         let need_model = self.stream_model.is_none() && payload.contains("\"model\"");
         let has_usage = payload.contains("\"usage\"");
-        let may_have_delta = payload.contains("\"delta\"")
-            || payload.contains("\"content\"")
-            || payload.contains("\"text\"")
-            || payload.contains("\"reasoning")
-            || payload.contains("\"tool_calls\"");
+        let may_have_delta = [
+            "\"delta\"",
+            "\"content\"",
+            "\"text\"",
+            "\"reasoning",
+            "\"tool_calls\"",
+        ]
+        .iter()
+        .any(|marker| payload.contains(marker));
         if !need_token && !need_model && !has_usage && !may_have_delta {
             return;
         }
@@ -283,26 +325,11 @@ impl UsageTail {
             return;
         };
         if need_model {
-            let mdl = obj
-                .get("model")
-                .and_then(Value::as_str)
-                .or_else(|| {
-                    obj.get("message")
-                        .and_then(Value::as_object)
-                        .and_then(|m| m.get("model"))
-                        .and_then(Value::as_str)
-                })
-                .or_else(|| {
-                    obj.get("response")
-                        .and_then(Value::as_object)
-                        .and_then(|r| r.get("model"))
-                        .and_then(Value::as_str)
-                })
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if let Some(m) = mdl {
-                self.stream_model = Some(m.chars().take(128).collect());
-            }
+            self.stream_model = clean_model([
+                obj.get("model"),
+                obj.get("message").and_then(|m| m.get("model")),
+                obj.get("response").and_then(|r| r.get("model")),
+            ]);
         }
         if (need_token || may_have_delta) && sse_has_token_delta(&obj) {
             self.stream_delta_chunks = self.stream_delta_chunks.saturating_add(1);
@@ -310,77 +337,8 @@ impl UsageTail {
                 self.first_token_seen = true;
             }
         }
-        if !has_usage {
-            return;
-        }
-        if let Some(u) = obj
-            .get("message")
-            .and_then(|m| m.as_object())
-            .and_then(|m| m.get("usage"))
-            .and_then(|u| u.as_object())
-        {
-            self.stream_usage_is_anthropic = true;
-            if let Some(v) = u.get("input_tokens").and_then(|v| v.as_u64()) {
-                self.stream_input_tokens = Some(v);
-            }
-            if let Some(v) = u.get("cache_read_input_tokens").and_then(|v| v.as_u64()) {
-                self.stream_cached_tokens = Some(v);
-            }
-            if let Some(v) = u.get("cache_creation_input_tokens").and_then(|v| v.as_u64()) {
-                self.stream_cache_creation_tokens = Some(v);
-            }
-            if let Some(v) = u.get("output_tokens").and_then(|v| v.as_u64()) {
-                self.stream_output_tokens = Some(v);
-            }
-        }
-        if let Some(u) = obj
-            .get("usage")
-            .or_else(|| obj.get("response").and_then(|r| r.get("usage")))
-            .and_then(|u| u.as_object())
-        {
-            if u.contains_key("cache_read_input_tokens")
-                || u.contains_key("cache_creation_input_tokens")
-            {
-                self.stream_usage_is_anthropic = true;
-            } else if u.contains_key("prompt_tokens")
-                || u.contains_key("prompt_tokens_details")
-                || u.contains_key("input_tokens_details")
-            {
-                self.stream_usage_is_anthropic = false;
-            }
-            if let Some(v) = u
-                .get("input_tokens")
-                .or_else(|| u.get("prompt_tokens"))
-                .and_then(|v| v.as_u64())
-            {
-                self.stream_input_tokens = Some(v);
-            }
-            if let Some(v) = u
-                .get("cache_read_input_tokens")
-                .or_else(|| {
-                    u.get("prompt_tokens_details")
-                        .and_then(|d| d.as_object())
-                        .and_then(|d| d.get("cached_tokens"))
-                })
-                .or_else(|| {
-                    u.get("input_tokens_details")
-                        .and_then(|d| d.as_object())
-                        .and_then(|d| d.get("cached_tokens"))
-                })
-                .and_then(|v| v.as_u64())
-            {
-                self.stream_cached_tokens = Some(v);
-            }
-            if let Some(v) = u.get("cache_creation_input_tokens").and_then(|v| v.as_u64()) {
-                self.stream_cache_creation_tokens = Some(v);
-            }
-            if let Some(v) = u
-                .get("output_tokens")
-                .or_else(|| u.get("completion_tokens"))
-                .and_then(|v| v.as_u64())
-            {
-                self.stream_output_tokens = Some(v);
-            }
+        if has_usage {
+            self.stream_usage.absorb(&obj);
         }
     }
 
@@ -388,13 +346,7 @@ impl UsageTail {
         if self.is_stream {
             for &b in chunk {
                 if b == b'\n' {
-                    if !self.sse_line_overflow && !self.sse_line_buf.is_empty() {
-                        let line = std::mem::take(&mut self.sse_line_buf);
-                        self.inspect_sse_line(&line);
-                    } else {
-                        self.sse_line_buf.clear();
-                    }
-                    self.sse_line_overflow = false;
+                    self.flush_sse_line();
                 } else if !self.sse_line_overflow {
                     if self.sse_line_buf.len() < MAX_SSE_SCAN_LINE_BYTES {
                         self.sse_line_buf.push(b);
@@ -431,37 +383,12 @@ impl UsageTail {
         }
 
         // Also inspect any trailing unterminated SSE line.
-        let mut input = self.stream_input_tokens;
-        let mut cached = self.stream_cached_tokens;
-        let mut cache_creation = self.stream_cache_creation_tokens;
-        let mut output = self.stream_output_tokens;
-        let mut is_anthropic = self.stream_usage_is_anthropic;
-        if !self.sse_line_overflow && !self.sse_line_buf.is_empty() {
-            let mut probe = Self {
-                is_stream: true,
-                data: None,
-                sse_line_buf: Vec::new(),
-                sse_line_overflow: false,
-                stream_input_tokens: input,
-                stream_cached_tokens: cached,
-                stream_cache_creation_tokens: cache_creation,
-                stream_output_tokens: output,
-                stream_usage_is_anthropic: is_anthropic,
-                stream_model: self.stream_model.clone(),
-                stream_refused: self.stream_refused,
-                first_token_seen: self.first_token_seen,
-                first_token_lost: self.first_token_lost,
-                stream_delta_chunks: self.stream_delta_chunks,
-            };
-            probe.inspect_sse_line(&self.sse_line_buf);
-            input = probe.stream_input_tokens;
-            cached = probe.stream_cached_tokens;
-            cache_creation = probe.stream_cache_creation_tokens;
-            output = probe.stream_output_tokens;
-            is_anthropic = probe.stream_usage_is_anthropic;
+        let mut seen = self.stream_usage;
+        let trailing = sse_payload(&self.sse_line_buf).filter(|_| !self.sse_line_overflow);
+        if let Some(Ok(Value::Object(obj))) = trailing.map(serde_json::from_str::<Value>) {
+            seen.absorb(&obj);
         }
-
-        if input.is_none() && cached.is_none() && cache_creation.is_none() && output.is_none() {
+        if [seen.input, seen.cached, seen.cache_creation, seen.output] == [None; 4] {
             return base;
         }
 
@@ -470,69 +397,42 @@ impl UsageTail {
             _ => Map::new(),
         };
         if !merged.contains_key("prompt_tokens") && !merged.contains_key("input_tokens") {
-            if let Some(v) = input {
-                merged.insert("input_tokens".to_string(), Value::from(v));
+            if let Some(v) = seen.input {
+                merged.insert("input_tokens".into(), v.into());
             }
         }
-        let has_cached = merged
-            .get("prompt_tokens_details")
-            .and_then(|d| d.as_object())
-            .and_then(|d| d.get("cached_tokens"))
-            .is_some()
-            || merged
-                .get("input_tokens_details")
-                .and_then(|d| d.as_object())
-                .and_then(|d| d.get("cached_tokens"))
-            .is_some()
-            || merged.contains_key("cache_read_input_tokens");
-        if !has_cached {
-            if let Some(v) = cached {
-                if is_anthropic {
-                    merged.insert("cache_read_input_tokens".to_string(), Value::from(v));
+        if details_cached(&merged).is_none() && !merged.contains_key("cache_read_input_tokens") {
+            if let Some(v) = seen.cached {
+                if seen.anthropic {
+                    merged.insert("cache_read_input_tokens".into(), v.into());
                 } else {
-                    merged.insert(
-                        "input_tokens_details".to_string(),
-                        serde_json::json!({ "cached_tokens": v }),
-                    );
+                    let details = serde_json::json!({ "cached_tokens": v });
+                    merged.insert("input_tokens_details".into(), details);
                 }
             }
         }
-        if is_anthropic && !merged.contains_key("cache_creation_input_tokens") {
-            if let Some(v) = cache_creation {
-                merged.insert("cache_creation_input_tokens".to_string(), Value::from(v));
+        if seen.anthropic && !merged.contains_key("cache_creation_input_tokens") {
+            if let Some(v) = seen.cache_creation {
+                merged.insert("cache_creation_input_tokens".into(), v.into());
             }
         }
         if !merged.contains_key("completion_tokens") && !merged.contains_key("output_tokens") {
-            if let Some(v) = output {
-                merged.insert("output_tokens".to_string(), Value::from(v));
+            if let Some(v) = seen.output {
+                merged.insert("output_tokens".into(), v.into());
             }
         }
-        if merged.is_empty() {
-            None
-        } else {
-            Some(Value::Object(merged))
-        }
+        (!merged.is_empty()).then_some(Value::Object(merged))
     }
 
     pub fn response_model(&self) -> Option<String> {
-        if let Some(ref m) = self.stream_model {
+        if let Some(m) = &self.stream_model {
             return Some(m.clone());
         }
-        if !self.is_stream {
-            if let Some(buf) = self.data.as_deref() {
-                if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(buf) {
-                    if let Some(m) = obj
-                        .get("model")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        return Some(m.chars().take(128).collect());
-                    }
-                }
-            }
+        if self.is_stream {
+            return None;
         }
-        None
+        let body = serde_json::from_slice::<Value>(self.data.as_deref()?).ok()?;
+        clean_model([body.get("model")])
     }
 
     pub fn has_refusal(&self) -> bool {
@@ -554,73 +454,18 @@ impl UsageTail {
     }
 }
 
-fn extract_stream_usage(data: &[u8]) -> Option<Value> {
-    let text = String::from_utf8_lossy(data);
-    let payloads: Vec<&str> = text
-        .lines()
-        .filter_map(|l| l.strip_prefix("data:").map(str::trim))
-        .collect();
-    for payload in payloads.into_iter().rev() {
-        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(payload) else {
-            continue;
-        };
-        if let Some(usage @ Value::Object(_)) = obj.get("usage") {
-            return Some(usage.clone());
-        }
-    }
-    None
-}
-
-/// Extract the `usage` object from a buffered JSON body or SSE tail.
-pub fn extract_usage(data: &[u8], is_stream: Option<bool>) -> Option<Value> {
-    if data.is_empty() {
-        return None;
-    }
-    if is_stream == Some(true) {
-        return extract_stream_usage(data);
-    }
-    match serde_json::from_slice::<Value>(data) {
-        Ok(Value::Object(obj)) => obj
-            .get("usage")
-            .filter(|v| v.is_object())
-            .cloned(),
-        Ok(_) => None,
-        Err(_) => {
-            if is_stream.is_none() {
-                extract_stream_usage(data)
-            } else {
-                None
-            }
-        }
-    }
-}
-
 /// Extract `(prompt_tokens, cached_tokens, completion_tokens)` from an optional `usage` object
 /// (supports both OpenAI `prompt_tokens`/`completion_tokens` and Anthropic `input_tokens`/`output_tokens`).
 pub fn extract_usage_counts(usage: Option<&Value>) -> (Option<u64>, Option<u64>, Option<u64>) {
     let Some(Value::Object(u)) = usage else {
         return (None, None, None);
     };
-    let prompt_tokens = u
-        .get("prompt_tokens")
-        .or_else(|| u.get("input_tokens"))
-        .and_then(|v| v.as_u64());
-    let cached_tokens = u
-        .get("prompt_tokens_details")
-        .and_then(|d| d.as_object())
-        .and_then(|d| d.get("cached_tokens"))
-        .or_else(|| {
-            u.get("input_tokens_details")
-                .and_then(|d| d.as_object())
-                .and_then(|d| d.get("cached_tokens"))
-        })
-        .or_else(|| u.get("cache_read_input_tokens"))
-        .and_then(|v| v.as_u64());
-    let completion_tokens = u
-        .get("completion_tokens")
-        .or_else(|| u.get("output_tokens"))
-        .and_then(|v| v.as_u64());
-    (prompt_tokens, cached_tokens, completion_tokens)
+    let cached = details_cached(u).or_else(|| u.get("cache_read_input_tokens"));
+    (
+        first_count(u, &["prompt_tokens", "input_tokens"]),
+        cached.and_then(Value::as_u64),
+        first_count(u, &["completion_tokens", "output_tokens"]),
+    )
 }
 
 /// Extract normalized `(total_prompt_tokens, cached_tokens, completion_tokens)` for analytics.
@@ -640,31 +485,18 @@ pub fn extract_normalized_usage_counts(
         && (u.contains_key("cache_read_input_tokens")
             || u.contains_key("cache_creation_input_tokens")
             || path == "/v1/messages");
-    if is_anthropic_shape {
-        let input = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-        let cache_read = u
-            .get("cache_read_input_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let cache_create = u
-            .get("cache_creation_input_tokens")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        let has_any_prompt = u.get("input_tokens").and_then(|v| v.as_u64()).is_some()
-            || u.get("cache_read_input_tokens")
-                .and_then(|v| v.as_u64())
-                .is_some()
-            || u.get("cache_creation_input_tokens")
-                .and_then(|v| v.as_u64())
-                .is_some();
-        let total_pt = if has_any_prompt {
-            Some(input.saturating_add(cache_read).saturating_add(cache_create))
-        } else {
-            raw_pt
-        };
-        return (total_pt, ct, ctok);
+    if !is_anthropic_shape {
+        return (raw_pt, ct, ctok);
     }
-    (raw_pt, ct, ctok)
+    let total = [
+        "input_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ]
+    .iter()
+    .filter_map(|k| u.get(*k)?.as_u64())
+    .reduce(u64::saturating_add);
+    (total.or(raw_pt), ct, ctok)
 }
 
 /// Non-blocking socket peek to detect client disconnect / EOF / RST while held.
@@ -681,67 +513,64 @@ pub fn peek_client_gone(stream: &tokio::net::TcpStream) -> bool {
 
 /// Result of reading a buffered `400` response from an upstream backend.
 pub enum Buffered400 {
-    Complete {
-        headers: HeaderMap,
-        body: Bytes,
-    },
+    Complete { headers: HeaderMap, body: Bytes },
     Truncated,
+}
+
+pub(super) fn content_length(headers: &HeaderMap) -> Option<u64> {
+    let value = headers.get(http::header::CONTENT_LENGTH)?;
+    value.to_str().ok()?.trim().parse().ok()
 }
 
 /// Read a full `400` response body from upstream with `read_timeout` and `MAX_BUFFERED_400_BYTES` cap.
 /// Returns `Buffered400::Truncated` if reading fails, exceeds the size cap, or fewer bytes arrive than `Content-Length`.
 pub async fn read_buffered_400(
     headers: HeaderMap,
-    mut body: Incoming,
+    body: Incoming,
     read_timeout: Duration,
 ) -> Buffered400 {
-    let expected_len = headers
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok());
-
+    let expected_len = content_length(&headers);
     if expected_len.is_some_and(|cl| cl > MAX_BUFFERED_400_BYTES as u64) {
         return Buffered400::Truncated;
     }
-
-    let mut collected = Vec::new();
-    let deadline = crate::util::safe_tokio_deadline(read_timeout);
-
-    loop {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Buffered400::Truncated;
-        }
-        let rem = deadline - now;
-        match tokio::time::timeout(rem, body.frame()).await {
-            Ok(Some(Ok(frame))) => {
-                if let Some(data) = frame.data_ref() {
-                    if collected.len().saturating_add(data.len()) > MAX_BUFFERED_400_BYTES {
-                        return Buffered400::Truncated;
-                    }
-                    collected.extend_from_slice(data);
-                }
-            }
-            Ok(Some(Err(_))) => return Buffered400::Truncated,
-            Ok(None) => break,
-            Err(_) => return Buffered400::Truncated,
-        }
+    if read_timeout.is_zero() {
+        return Buffered400::Truncated;
     }
-
-    if let Some(cl) = expected_len {
-        if (collected.len() as u64) < cl {
-            return Buffered400::Truncated;
-        }
+    let collect = Limited::new(body, MAX_BUFFERED_400_BYTES).collect();
+    let Ok(Ok(collected)) =
+        tokio::time::timeout_at(crate::util::safe_tokio_deadline(read_timeout), collect).await
+    else {
+        return Buffered400::Truncated;
+    };
+    let body = collected.to_bytes();
+    if expected_len.is_some_and(|cl| (body.len() as u64) < cl) {
+        return Buffered400::Truncated;
     }
-
-    Buffered400::Complete {
-        headers,
-        body: Bytes::from(collected),
-    }
+    Buffered400::Complete { headers, body }
 }
 
-/// Build an HTTP response from upstream buffered headers + body, stripping HOP headers
-/// (including dynamic RFC 9110 `Connection:` tokens and upstream `X-DS41-Group`) and adding `X-DS41-Group`.
+/// Upstream response headers minus hop-by-hop ones (including dynamic RFC 9110 `Connection:`
+/// tokens and upstream `X-DS41-Group`), stamped with the serving `X-DS41-Group`.
+fn relayed_response(
+    status: StatusCode,
+    upstream_headers: &HeaderMap,
+    backend_name: &str,
+) -> http::response::Builder {
+    let conn_hops = connection_hop_headers(upstream_headers);
+    let mut builder = http::Response::builder().status(status);
+    for (k, v) in upstream_headers {
+        let name = k.as_str();
+        if !is_hop_header(name) && !conn_hops.contains(name) && name != "x-ds41-group" {
+            builder = builder.header(k, v);
+        }
+    }
+    if let Ok(hv) = HeaderValue::from_str(backend_name) {
+        builder = builder.header(HeaderName::from_static("x-ds41-group"), hv);
+    }
+    builder
+}
+
+/// Build an HTTP response from upstream buffered headers + body.
 pub fn build_buffered_response(
     status: StatusCode,
     upstream_headers: &HeaderMap,
@@ -749,18 +578,8 @@ pub fn build_buffered_response(
     body: Bytes,
     close_conn: bool,
 ) -> http::Response<ProxyBody> {
-    let conn_hops = connection_hop_headers(upstream_headers);
-    let mut builder = http::Response::builder().status(status);
-    for (k, v) in upstream_headers {
-        let lower = k.as_str().to_ascii_lowercase();
-        if !is_hop_header(&lower) && !conn_hops.contains(&lower) && lower != "x-ds41-group" {
-            builder = builder.header(k, v);
-        }
-    }
-    if let Ok(hv) = HeaderValue::from_str(backend_name) {
-        builder = builder.header(HeaderName::from_static("x-ds41-group"), hv);
-    }
-    builder = builder.header(http::header::CONTENT_LENGTH, body.len().to_string());
+    let mut builder = relayed_response(status, upstream_headers, backend_name)
+        .header(http::header::CONTENT_LENGTH, body.len());
     if close_conn {
         builder = builder.header(http::header::CONNECTION, "close");
     }
@@ -770,8 +589,7 @@ pub fn build_buffered_response(
 }
 
 /// Callback invoked once the streaming relay finishes (clean EOF, upstream cut, or client_gone).
-pub type RelayFinalizeFn =
-    Box<dyn FnOnce(RelayOutcome) + Send + 'static>;
+pub type RelayFinalizeFn = Box<dyn FnOnce(RelayOutcome) + Send + 'static>;
 
 /// Live streaming progress snapshot emitted on phase transitions and throttled ticks.
 #[derive(Debug, Clone)]
@@ -860,38 +678,9 @@ impl Drop for RelayBody {
     }
 }
 
-/// Start streaming `upstream_body` to the client via a `RelayBody`.
+/// Start streaming `upstream_body` to the client via a `RelayBody`, with optional live progress.
 /// The returned `ProxyBody` yields `Err(RelayCutError)` if upstream fails or truncates before
 /// `expected_len`, and invokes `on_finish` before releasing upstream resources.
-#[allow(clippy::too_many_arguments)]
-pub fn start_streaming_relay(
-    router: Arc<Router>,
-    backend: BackendSpec,
-    upstream_headers: &HeaderMap,
-    upstream_body: Incoming,
-    upstream_conn: Option<tokio::task::JoinHandle<()>>,
-    read_timeout: Duration,
-    t0: f64,
-    status: StatusCode,
-    is_head: bool,
-    on_finish: RelayFinalizeFn,
-) -> http::Response<ProxyBody> {
-    start_streaming_relay_with_progress(
-        router,
-        backend,
-        upstream_headers,
-        upstream_body,
-        upstream_conn,
-        read_timeout,
-        t0,
-        status,
-        is_head,
-        None,
-        on_finish,
-    )
-}
-
-/// Start streaming `upstream_body` with optional live progress updates.
 #[allow(clippy::too_many_arguments)]
 pub fn start_streaming_relay_with_progress(
     router: Arc<Router>,
@@ -906,10 +695,7 @@ pub fn start_streaming_relay_with_progress(
     mut on_progress: Option<RelayProgressFn>,
     on_finish: RelayFinalizeFn,
 ) -> http::Response<ProxyBody> {
-    let expected_len = upstream_headers
-        .get(http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok());
+    let expected_len = content_length(upstream_headers);
 
     let is_stream = upstream_headers
         .get(http::header::CONTENT_TYPE)
@@ -917,21 +703,11 @@ pub fn start_streaming_relay_with_progress(
         .map(|ct| ct.to_ascii_lowercase().contains("text/event-stream"))
         .unwrap_or(false);
 
-    let conn_hops = connection_hop_headers(upstream_headers);
-    let mut builder = http::Response::builder().status(status);
-    for (k, v) in upstream_headers {
-        let lower = k.as_str().to_ascii_lowercase();
-        if !is_hop_header(&lower) && !conn_hops.contains(&lower) && lower != "x-ds41-group" {
-            builder = builder.header(k, v);
-        }
-    }
+    let mut builder = relayed_response(status, upstream_headers, &backend.name);
     if is_head {
         if let Some(cl) = upstream_headers.get(http::header::CONTENT_LENGTH) {
             builder = builder.header(http::header::CONTENT_LENGTH, cl);
         }
-    }
-    if let Ok(hv) = HeaderValue::from_str(&backend.name) {
-        builder = builder.header(HeaderName::from_static("x-ds41-group"), hv);
     }
 
     if is_head
@@ -994,112 +770,75 @@ pub fn start_streaming_relay_with_progress(
 
             match next_frame {
                 Ok(Some(Ok(frame))) => {
-                    if let Some(data) = frame.data_ref() {
-                        if !data.is_empty() {
-                            bytes_from_upstream += data.len() as u64;
-                            let now = router.now();
-                            if ttfb_ms.is_none() {
-                                ttfb_ms = Some((now - t0) * 1000.0);
-                            }
-                            tail.feed(data);
-                            if is_stream && ttft_ms.is_none() && tail.has_first_token() {
-                                ttft_ms = Some((now - t0) * 1000.0);
-                            }
-                            if let Some(ref mut cb) = on_progress {
-                                let phase = if ttft_ms.is_some() {
-                                    "generating"
-                                } else {
-                                    "prefilling"
-                                };
-                                let should_emit = phase != last_progress_phase
-                                    || (now - last_progress_at) >= 0.25;
-                                if should_emit {
-                                    let gen_toks = tail.live_generated_tokens();
-                                    let decode_tps = if let Some(ttft) = ttft_ms {
-                                        let dec_s = (now - t0) - (ttft / 1000.0);
-                                        if gen_toks >= 2 && dec_s >= 0.1 {
-                                            Some(((gen_toks as f64 / dec_s) * 10.0).round() / 10.0)
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    };
-                                    cb(RelayProgress {
-                                        phase,
-                                        ttft_ms,
-                                        generated_tokens: gen_toks,
-                                        decode_tps,
-                                        bytes_out: bytes_from_upstream,
-                                        prompt_tokens: tail.live_prompt_tokens(),
-                                        cached_tokens: tail.live_cached_tokens(),
-                                        model: tail.response_model(),
-                                    });
-                                    last_progress_at = now;
-                                    last_progress_phase = phase;
-                                }
-                            }
-                            enum SendOutcome {
-                                Sent,
-                                Cancelled,
-                                TimedOut,
-                            }
-                            let send_res = tokio::select! {
-                                biased;
-                                _ = cancel_notify_c.notified() => SendOutcome::Cancelled,
-                                res = tokio::time::timeout(read_timeout, tx.send(Ok(Frame::data(data.clone())))) => {
-                                    match res {
-                                        Ok(Ok(())) => SendOutcome::Sent,
-                                        Ok(Err(_)) => SendOutcome::Cancelled,
-                                        Err(_) => SendOutcome::TimedOut,
-                                    }
-                                }
-                            };
-                            match send_res {
-                                SendOutcome::Sent => {}
-                                SendOutcome::Cancelled => {
-                                    client_gone = true;
-                                    break;
-                                }
-                                SendOutcome::TimedOut => {
-                                    // Stalled slow-reader client: mark cut_flag so RelayBody never emits
-                                    // a false clean EOF if the client resumes later, and release guards now.
-                                    cut_flag_c.store(true, Ordering::Release);
-                                    client_gone = true;
-                                    break;
-                                }
-                            }
+                    // Upstream trailers are ignored in the HTTP/1.1 chunked relay.
+                    let Some(data) = frame.data_ref().filter(|d| !d.is_empty()) else {
+                        continue;
+                    };
+                    bytes_from_upstream += data.len() as u64;
+                    let now = router.now();
+                    if ttfb_ms.is_none() {
+                        ttfb_ms = Some((now - t0) * 1000.0);
+                    }
+                    tail.feed(data);
+                    if is_stream && ttft_ms.is_none() && tail.has_first_token() {
+                        ttft_ms = Some((now - t0) * 1000.0);
+                    }
+                    if let Some(cb) = on_progress.as_mut() {
+                        let phase = if ttft_ms.is_some() {
+                            "generating"
+                        } else {
+                            "prefilling"
+                        };
+                        if phase != last_progress_phase || (now - last_progress_at) >= 0.25 {
+                            let gen_toks = tail.live_generated_tokens();
+                            let decode_tps = ttft_ms
+                                .map(|ttft| (now - t0) - (ttft / 1000.0))
+                                .filter(|&dec_s| gen_toks >= 2 && dec_s >= 0.1)
+                                .map(|dec_s| round_dp(gen_toks as f64 / dec_s, 1));
+                            cb(RelayProgress {
+                                phase,
+                                ttft_ms,
+                                generated_tokens: gen_toks,
+                                decode_tps,
+                                bytes_out: bytes_from_upstream,
+                                prompt_tokens: tail.live_prompt_tokens(),
+                                cached_tokens: tail.live_cached_tokens(),
+                                model: tail.response_model(),
+                            });
+                            last_progress_at = now;
+                            last_progress_phase = phase;
                         }
-                    } else if frame.is_trailers() {
-                        // Ignore upstream trailers in HTTP/1.1 chunked relay.
+                    }
+                    let send = tx.send(Ok(Frame::data(data.clone())));
+                    // `Ok(false)`: the client is gone. `Err`: it stalled past `read_timeout`.
+                    let sent = tokio::select! {
+                        biased;
+                        _ = cancel_notify_c.notified() => Ok(false),
+                        res = tokio::time::timeout(read_timeout, send) => res.map(|r| r.is_ok()),
+                    };
+                    match sent {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            client_gone = true;
+                            break;
+                        }
+                        Err(_) => {
+                            // Stalled slow-reader client: mark cut_flag so RelayBody never emits
+                            // a false clean EOF if the client resumes later, and release guards now.
+                            cut_flag_c.store(true, Ordering::Release);
+                            client_gone = true;
+                            break;
+                        }
                     }
                 }
                 Ok(Some(Err(_))) | Err(_) => {
                     was_cut = true;
-                    router.cut(&backend.name);
-                    cut_flag_c.store(true, Ordering::Release);
-                    let cut_send_wait = read_timeout.min(Duration::from_secs(2));
-                    tokio::select! {
-                        biased;
-                        _ = cancel_notify_c.notified() => {}
-                        _ = tokio::time::timeout(cut_send_wait, tx.send(Err(RelayCutError))) => {}
-                    }
                     break;
                 }
                 Ok(None) => {
-                    if let Some(cl) = expected_len {
-                        if bytes_from_upstream < cl {
-                            was_cut = true;
-                            router.cut(&backend.name);
-                            cut_flag_c.store(true, Ordering::Release);
-                            let cut_send_wait = read_timeout.min(Duration::from_secs(2));
-                            tokio::select! {
-                                biased;
-                                _ = cancel_notify_c.notified() => {}
-                                _ = tokio::time::timeout(cut_send_wait, tx.send(Err(RelayCutError))) => {}
-                            }
-                            break;
-                        }
+                    if expected_len.is_some_and(|cl| bytes_from_upstream < cl) {
+                        was_cut = true;
+                        break;
                     }
                     if is_stream && ttft_ms.is_none() {
                         tail.flush_sse_line();
@@ -1115,6 +854,16 @@ pub fn start_streaming_relay_with_progress(
             }
         }
 
+        if was_cut {
+            router.cut(&backend.name);
+            cut_flag_c.store(true, Ordering::Release);
+            let cut_send_wait = read_timeout.min(Duration::from_secs(2));
+            tokio::select! {
+                biased;
+                _ = cancel_notify_c.notified() => {}
+                _ = tokio::time::timeout(cut_send_wait, tx.send(Err(RelayCutError))) => {}
+            }
+        }
         drop(upstream_body);
         if client_gone || was_cut {
             if let Some(h) = upstream_conn {
@@ -1151,84 +900,6 @@ pub fn start_streaming_relay_with_progress(
     };
     let boxed: ProxyBody = BodyExt::boxed(relay_body);
     builder.body(boxed).expect("valid streaming response")
-}
-
-/// Build a structured request log entry matching `mlx_router/proxy.py:626-656`.
-#[allow(clippy::too_many_arguments)]
-pub fn build_log_entry(
-    rid: &str,
-    method: &str,
-    client_ip: &str,
-    ua: &str,
-    ts_start: f64,
-    ts_end: f64,
-    ttfb_ms: Option<f64>,
-    ttft_ms: Option<f64>,
-    dur_ms: f64,
-    total_ms: f64,
-    status: Option<u16>,
-    is_error: bool,
-    cut: bool,
-    client_gone: bool,
-    bytes_in: u64,
-    bytes_out: u64,
-    path: &str,
-    key_hash: Option<&str>,
-    group: Option<&str>,
-    moved_from: Option<&str>,
-    inflight: &std::collections::BTreeMap<String, u64>,
-    refused: bool,
-    reason: Option<&str>,
-    usage: Option<&Value>,
-    mode: &str,
-    n: u64,
-    held_ms: u64,
-    fetch_note: &str,
-    fetch_ms: Option<f64>,
-) -> Value {
-    let (pt, ct, ctok) = extract_usage_counts(usage);
-    let mut map = Map::new();
-    map.insert("id".into(), Value::from(rid));
-    map.insert("method".into(), Value::from(method));
-    map.insert("client".into(), Value::from(client_ip));
-    map.insert("ua".into(), Value::from(ua));
-    map.insert("ts_start".into(), Value::from(ts_start));
-    map.insert("ts_end".into(), Value::from(ts_end));
-    map.insert("ttfb_ms".into(), ttfb_ms.map(Value::from).unwrap_or(Value::Null));
-    map.insert("ttft_ms".into(), ttft_ms.map(Value::from).unwrap_or(Value::Null));
-    map.insert("dur_ms".into(), Value::from(dur_ms));
-    map.insert("total_ms".into(), Value::from(total_ms));
-    map.insert("status".into(), status.map(Value::from).unwrap_or(Value::Null));
-    map.insert("error".into(), Value::from(is_error));
-    map.insert("cut".into(), Value::from(cut));
-    map.insert("client_gone".into(), Value::from(client_gone));
-    map.insert("bytes_in".into(), Value::from(bytes_in));
-    map.insert("bytes_out".into(), Value::from(bytes_out));
-    map.insert("path".into(), Value::from(path));
-    map.insert("key".into(), key_hash.map(Value::from).unwrap_or(Value::Null));
-    map.insert("group".into(), group.map(Value::from).unwrap_or(Value::Null));
-    map.insert("moved_from".into(), moved_from.map(Value::from).unwrap_or(Value::Null));
-    map.insert("inflight".into(), serde_json::to_value(inflight).unwrap_or(Value::Null));
-    map.insert("fetch".into(), Value::from(fetch_note));
-    map.insert("fetch_ms".into(), fetch_ms.map(Value::from).unwrap_or(Value::Null));
-    map.insert("mode".into(), Value::from(mode));
-    map.insert("N".into(), Value::from(n));
-    map.insert("held_ms".into(), Value::from(held_ms));
-    if refused {
-        map.insert("refused".into(), Value::from(true));
-    }
-    if let Some(r) = reason {
-        map.insert("reason".into(), Value::from(r));
-    }
-    if usage.is_some() {
-        map.insert("prompt_tokens".into(), pt.map(Value::from).unwrap_or(Value::Null));
-        map.insert("cached_tokens".into(), ct.map(Value::from).unwrap_or(Value::Null));
-        map.insert(
-            "completion_tokens".into(),
-            ctok.map(Value::from).unwrap_or(Value::Null),
-        );
-    }
-    Value::Object(map)
 }
 
 /// Optional request identity metadata extracted from headers and JSON body for stats attribution.
@@ -1296,7 +967,17 @@ fn is_valid_repo_name(s: &str) -> bool {
     }
     if matches!(
         t.to_ascii_lowercase().as_str(),
-        "users" | "home" | "tmp" | "var" | "opt" | "private" | "etc" | "usr" | "bin" | "git" | "root"
+        "users"
+            | "home"
+            | "tmp"
+            | "var"
+            | "opt"
+            | "private"
+            | "etc"
+            | "usr"
+            | "bin"
+            | "git"
+            | "root"
     ) {
         return false;
     }
@@ -1310,7 +991,12 @@ fn is_valid_repo_name(s: &str) -> bool {
 fn repo_from_path(raw: &str) -> Option<String> {
     let cleaned = raw
         .trim()
-        .trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | ',' | ';' | ':' | '.'))
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | ',' | ';' | ':' | '.'
+            )
+        })
         .trim_end_matches('/');
     if !cleaned.starts_with('/') {
         return None;
@@ -1367,23 +1053,24 @@ const CWD_LABELS: &[&str] = &[
 ];
 
 fn find_cwd_label_end(lower: &str) -> Option<usize> {
-    let mut best: Option<(usize, usize)> = None;
-    for &label in CWD_LABELS {
-        if let Some(pos) = lower.find(label) {
-            let end = pos + label.len();
-            if best.is_none_or(|(bp, _)| pos < bp) {
-                best = Some((pos, end));
-            }
-        }
-    }
-    best.map(|(_, end)| end)
+    CWD_LABELS
+        .iter()
+        .filter_map(|label| lower.find(label).map(|pos| (pos, pos + label.len())))
+        .min_by_key(|&(pos, _)| pos)
+        .map(|(_, end)| end)
 }
 
 fn scan_path_token(s: &str) -> Option<&str> {
     let start = s.find('/')?;
     let rest = &s[start..];
     let end = rest
-        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | ']' | '>' | '<' | ',' | ';' | '#'))
+        .find(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '`' | ')' | ']' | '>' | '<' | ',' | ';' | '#'
+                )
+        })
         .unwrap_or(rest.len());
     if end > 1 {
         Some(&rest[..end])
@@ -1393,15 +1080,15 @@ fn scan_path_token(s: &str) -> Option<&str> {
 }
 
 fn slice_to_max_bytes(text: &str, max_bytes: usize) -> &str {
-    if text.len() > max_bytes {
-        let mut end = max_bytes;
-        while end > 0 && !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        &text[..end]
-    } else {
-        text
+    let mut end = text.len().min(max_bytes);
+    while !text.is_char_boundary(end) {
+        end -= 1;
     }
+    &text[..end]
+}
+
+fn repo_in_line(line: &str) -> Option<String> {
+    scan_path_token(line).and_then(repo_from_path)
 }
 
 fn extract_explicit_repo_from_text(text: &str) -> Option<String> {
@@ -1412,32 +1099,21 @@ fn extract_explicit_repo_from_text(text: &str) -> Option<String> {
         let Some(label_end) = find_cwd_label_end(&lower) else {
             continue;
         };
-        if let Some(tok) = scan_path_token(&line[label_end..]) {
-            if let Some(repo) = repo_from_path(tok) {
-                return Some(repo);
-            }
+        if let Some(repo) = repo_in_line(&line[label_end..]) {
+            return Some(repo);
         }
         // Handle multi-line headers such as:
         // Active Workspaces:
         // - /Users/samuelreed/git/oss/mlx-router
         for _ in 0..3 {
-            let Some(&next) = lines.peek() else {
+            let Some(next) = lines.peek().map(|l| l.trim()) else {
                 break;
             };
-            let trimmed = next.trim();
-            if trimmed.is_empty() {
-                lines.next();
-                continue;
-            }
-            if trimmed.starts_with('-') || trimmed.starts_with('*') || trimmed.starts_with('/') {
-                let candidate = lines.next().unwrap_or("");
-                if let Some(tok) = scan_path_token(candidate) {
-                    if let Some(repo) = repo_from_path(tok) {
-                        return Some(repo);
-                    }
-                }
-            } else {
+            if !(next.is_empty() || next.starts_with(['-', '*', '/'])) {
                 break;
+            }
+            if let Some(repo) = lines.next().and_then(repo_in_line) {
+                return Some(repo);
             }
         }
     }
@@ -1446,20 +1122,12 @@ fn extract_explicit_repo_from_text(text: &str) -> Option<String> {
 
 fn extract_git_path_repo_from_text(text: &str) -> Option<String> {
     let slice = slice_to_max_bytes(text, MAX_REPO_SCAN_BYTES);
-    let mut offset = 0;
-    while let Some(pos) = slice[offset..].find("/git/") {
-        let abs = offset + pos;
-        let line_start = slice[..abs].rfind('\n').map(|i| i + 1).unwrap_or(0);
-        if let Some(tok) = scan_path_token(&slice[line_start..]) {
-            if tok.contains("/git/") {
-                if let Some(repo) = repo_from_path(tok) {
-                    return Some(repo);
-                }
-            }
-        }
-        offset = abs + 5;
-    }
-    None
+    slice.match_indices("/git/").find_map(|(pos, _)| {
+        let line_start = slice[..pos].rfind('\n').map_or(0, |i| i + 1);
+        scan_path_token(&slice[line_start..])
+            .filter(|tok| tok.contains("/git/"))
+            .and_then(repo_from_path)
+    })
 }
 
 #[cfg(test)]
@@ -1467,68 +1135,50 @@ fn extract_repo_from_text(text: &str) -> Option<String> {
     extract_explicit_repo_from_text(text).or_else(|| extract_git_path_repo_from_text(text))
 }
 
+/// The plain text of a message `content`: the string itself, or an array's text blocks
+/// (tool and image blocks skipped).
+fn content_texts(val: &Value) -> impl Iterator<Item = &str> {
+    let blocks = val.as_array().into_iter().flatten().filter_map(|item| {
+        let kind = item.get("type").and_then(Value::as_str);
+        match kind {
+            Some("tool_result" | "tool_use" | "image" | "image_url") => None,
+            _ => item.as_str().or_else(|| item.get("text")?.as_str()),
+        }
+    });
+    val.as_str().into_iter().chain(blocks)
+}
+
 fn find_repo_in_value(
     val: &Value,
     extractor: fn(&str) -> Option<String>,
     budget: &mut usize,
 ) -> Option<String> {
-    if *budget == 0 {
-        return None;
-    }
-    match val {
-        Value::String(s) => {
-            let slice = slice_to_max_bytes(s, *budget);
-            *budget = budget.saturating_sub(slice.len());
-            extractor(slice)
+    for text in content_texts(val) {
+        if *budget == 0 {
+            break;
         }
-        Value::Array(arr) => {
-            for item in arr {
-                if *budget == 0 {
-                    break;
-                }
-                if let Some(obj) = item.as_object() {
-                    let btype = obj.get("type").and_then(Value::as_str).unwrap_or("");
-                    if matches!(btype, "tool_result" | "tool_use" | "image" | "image_url") {
-                        continue;
-                    }
-                    if let Some(t) = obj.get("text").and_then(Value::as_str) {
-                        let slice = slice_to_max_bytes(t, *budget);
-                        *budget = budget.saturating_sub(slice.len());
-                        if let Some(repo) = extractor(slice) {
-                            return Some(repo);
-                        }
-                    }
-                } else if let Value::String(s) = item {
-                    let slice = slice_to_max_bytes(s, *budget);
-                    *budget = budget.saturating_sub(slice.len());
-                    if let Some(repo) = extractor(slice) {
-                        return Some(repo);
-                    }
-                }
-            }
-            None
+        let slice = slice_to_max_bytes(text, *budget);
+        *budget -= slice.len();
+        if let Some(repo) = extractor(slice) {
+            return Some(repo);
         }
-        _ => None,
     }
+    None
 }
 
 fn strip_xml_metadata_blocks(raw: &str) -> String {
-    let mut out = raw.to_string();
     // Unwrap <USER_REQUEST>...</USER_REQUEST> when present so the inner user request wins
-    if let Some(start) = out.find("<USER_REQUEST>") {
-        let inner_start = start + "<USER_REQUEST>".len();
-        if let Some(rel_end) = out[inner_start..].find("</USER_REQUEST>") {
-            return out[inner_start..inner_start + rel_end].to_string();
+    if let Some((_, rest)) = raw.split_once("<USER_REQUEST>") {
+        if let Some((inner, _)) = rest.split_once("</USER_REQUEST>") {
+            return inner.to_string();
         }
     }
+    let mut out = raw.to_string();
+    let mut lower = raw.to_ascii_lowercase();
     for &tag in SKIP_XML_BLOCKS {
         let open_pat = format!("<{tag}");
         let close_pat = format!("</{tag}>");
-        loop {
-            let lower = out.to_ascii_lowercase();
-            let Some(s) = lower.find(&open_pat) else {
-                break;
-            };
+        while let Some(s) = lower.find(&open_pat) {
             // Ensure tag boundary (space, '>', or '/')
             let after = s + open_pat.len();
             if let Some(next_ch) = lower[after..].chars().next() {
@@ -1539,10 +1189,11 @@ fn strip_xml_metadata_blocks(raw: &str) -> String {
             if let Some(rel_e) = lower[after..].find(&close_pat) {
                 let end = after + rel_e + close_pat.len();
                 out.replace_range(s..end, " ");
+                lower.replace_range(s..end, " ");
             } else {
                 // Unclosed metadata block: drop from tag start to end
                 out.truncate(s);
-                break;
+                lower.truncate(s);
             }
         }
     }
@@ -1596,158 +1247,86 @@ fn clean_title_snippet(raw: &str, max_chars: usize) -> Option<String> {
     Some(format!("{}…", snippet.trim_end()))
 }
 
-fn collect_content_text(val: &Value, buf: &mut String, max_bytes: usize) {
-    if buf.len() >= max_bytes {
-        return;
-    }
-    match val {
-        Value::String(s) => {
-            if !buf.is_empty() {
-                buf.push('\n');
-            }
-            let take = max_bytes.saturating_sub(buf.len());
-            if s.len() <= take {
-                buf.push_str(s);
-            } else {
-                let mut end = take;
-                while end > 0 && !s.is_char_boundary(end) {
-                    end -= 1;
-                }
-                buf.push_str(&s[..end]);
-            }
+fn collect_content_text(val: &Value, max_bytes: usize) -> String {
+    let mut buf = String::new();
+    for text in content_texts(val) {
+        if buf.len() >= max_bytes {
+            break;
         }
-        Value::Array(arr) => {
-            for item in arr {
-                if buf.len() >= max_bytes {
-                    break;
-                }
-                if let Some(obj) = item.as_object() {
-                    let btype = obj.get("type").and_then(Value::as_str).unwrap_or("");
-                    if matches!(btype, "tool_result" | "tool_use" | "image" | "image_url") {
-                        continue;
-                    }
-                    if let Some(t) = obj.get("text").and_then(Value::as_str) {
-                        collect_content_text(&Value::String(t.to_string()), buf, max_bytes);
-                    }
-                } else if let Value::String(s) = item {
-                    collect_content_text(&Value::String(s.clone()), buf, max_bytes);
-                }
-            }
+        if !buf.is_empty() {
+            buf.push('\n');
         }
-        _ => {}
+        buf.push_str(slice_to_max_bytes(
+            text,
+            max_bytes.saturating_sub(buf.len()),
+        ));
     }
+    buf
+}
+
+fn role_of(message: &Value) -> &str {
+    message.get("role").and_then(Value::as_str).unwrap_or("")
 }
 
 fn find_repo_in_context(
     obj: &Map<String, Value>,
-    msgs: Option<&Vec<Value>>,
+    msgs: &[Value],
     extractor: fn(&str) -> Option<String>,
 ) -> Option<String> {
     let mut budget = MAX_REPO_SCAN_BYTES;
-    if let Some(sys) = obj.get("system") {
-        if let Some(repo) = find_repo_in_value(sys, extractor, &mut budget) {
-            return Some(repo);
-        }
-    }
-    if let Some(arr) = msgs {
-        for m in arr {
-            let Some(mobj) = m.as_object() else {
-                continue;
-            };
-            let role = mobj.get("role").and_then(Value::as_str).unwrap_or("");
-            if matches!(role, "system" | "developer") {
-                if let Some(c) = mobj.get("content") {
-                    if let Some(repo) = find_repo_in_value(c, extractor, &mut budget) {
-                        return Some(repo);
-                    }
-                }
-            }
-        }
-        let mut user_checked = 0usize;
-        for m in arr {
-            if user_checked >= 4 {
-                break;
-            }
-            let Some(mobj) = m.as_object() else {
-                continue;
-            };
-            if mobj.get("role").and_then(Value::as_str) != Some("user") {
-                continue;
-            }
-            user_checked += 1;
-            if let Some(c) = mobj.get("content") {
-                if let Some(repo) = find_repo_in_value(c, extractor, &mut budget) {
-                    return Some(repo);
-                }
-            }
-        }
-    }
-    None
+    let system = msgs
+        .iter()
+        .filter(|m| matches!(role_of(m), "system" | "developer"));
+    let early_user = msgs.iter().filter(|m| role_of(m) == "user").take(4);
+    let contents = system.chain(early_user).filter_map(|m| m.get("content"));
+    obj.get("system")
+        .into_iter()
+        .chain(contents)
+        .find_map(|c| find_repo_in_value(c, extractor, &mut budget))
 }
 
 fn extract_conv_context(obj: &Map<String, Value>) -> (Option<String>, Option<String>, Option<u32>) {
     let msgs = obj
         .get("messages")
         .or_else(|| obj.get("input"))
-        .and_then(Value::as_array);
-    let turns = msgs.and_then(|a| if a.is_empty() { None } else { Some(a.len() as u32) });
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let turns = (!msgs.is_empty()).then_some(msgs.len() as u32);
 
     // Pass 1: explicit workspace/cwd headers across system, developer, and early user turns
     // before falling back to any /git/ path (which can match global skills like aim-configs).
     let repo = find_repo_in_context(obj, msgs, extract_explicit_repo_from_text)
         .or_else(|| find_repo_in_context(obj, msgs, extract_git_path_repo_from_text));
 
-    let mut conv_title: Option<String> = None;
-    if let Some(arr) = msgs {
-        for m in arr {
-            let Some(mobj) = m.as_object() else {
-                continue;
-            };
-            let role = mobj.get("role").and_then(Value::as_str).unwrap_or("");
-            if role != "user" {
-                continue;
-            }
-            let Some(content) = mobj.get("content") else {
-                continue;
-            };
-            let mut utext = String::new();
-            collect_content_text(content, &mut utext, 8192);
-            conv_title = clean_title_snippet(&utext, 84);
-            if conv_title.is_some() {
-                break;
-            }
-        }
-    }
+    let conv_title = msgs
+        .iter()
+        .filter(|m| role_of(m) == "user")
+        .filter_map(|m| m.get("content"))
+        .find_map(|c| clean_title_snippet(&collect_content_text(c, 8192), 84));
 
     (repo, conv_title, turns)
 }
 
 fn clean_meta_str(raw: Option<&str>, max_chars: usize) -> Option<String> {
-    let s = raw?.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let cleaned: String = s
+    let cleaned: String = raw?
+        .trim()
         .chars()
         .filter(|c| !c.is_control())
         .take(max_chars)
         .collect();
-    if cleaned.is_empty() {
-        None
-    } else {
-        Some(cleaned)
-    }
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 fn header_str<'a>(headers: &'a HeaderMap, names: &[&str]) -> Option<&'a str> {
-    for &name in names {
-        if let Some(v) = headers.get(name).and_then(|h| h.to_str().ok()) {
-            if !v.trim().is_empty() {
-                return Some(v);
-            }
-        }
-    }
-    None
+    names
+        .iter()
+        .filter_map(|&name| headers.get(name)?.to_str().ok())
+        .find(|v| !v.trim().is_empty())
+}
+
+/// The first of `keys` present in `obj`, if it is a string.
+fn first_str<'a>(obj: Option<&'a Map<String, Value>>, keys: &[&str]) -> Option<&'a str> {
+    keys.iter().find_map(|k| obj?.get(*k))?.as_str()
 }
 
 /// Extract `(model, swarm, member, session_id)` from request headers and decoded JSON body.
@@ -1757,64 +1336,26 @@ pub fn extract_request_meta(
     key_hash: Option<&str>,
 ) -> RequestMeta {
     let obj = decoded_req.and_then(Value::as_object);
-    let meta_obj = obj
+    let meta = obj
         .and_then(|o| o.get("metadata"))
         .and_then(Value::as_object);
 
-    let model = clean_meta_str(
-        obj.and_then(|o| o.get("model")).and_then(Value::as_str),
-        128,
-    );
-    let swarm = clean_meta_str(
-        header_str(headers, &[SWARM_ROOM_HEADER, "x-swarm"]).or_else(|| {
-            meta_obj.and_then(|m| {
-                m.get("swarm")
-                    .or_else(|| m.get("swarm_room"))
-                    .and_then(Value::as_str)
-            })
-        }),
-        128,
-    );
-    let member = clean_meta_str(
-        header_str(headers, &[SWARM_MEMBER_HEADER, "x-swarm-agent"]).or_else(|| {
-            meta_obj.and_then(|m| {
-                m.get("swarm_member")
-                    .or_else(|| m.get("member"))
-                    .and_then(Value::as_str)
-            })
-        }),
-        64,
-    );
-    let session_id = clean_meta_str(
-        header_str(headers, &[SESSION_ID_HEADER, SESSION_KEY_HEADER])
-            .or_else(|| {
-                meta_obj.and_then(|m| {
-                    m.get("session_id")
-                        .or_else(|| m.get("user_id"))
-                        .and_then(Value::as_str)
-                })
-            })
-            .or_else(|| {
-                obj.and_then(|o| {
-                    o.get("prompt_cache_key")
-                        .or_else(|| o.get("user"))
-                        .and_then(Value::as_str)
-                })
-            })
-            .or(key_hash),
-        128,
-    );
-
-    let (repo, conv_title, turns) = match obj {
-        Some(o) => extract_conv_context(o),
-        None => (None, None, None),
-    };
+    let model = clean_meta_str(first_str(obj, &["model"]), 128);
+    let swarm = header_str(headers, &[SWARM_ROOM_HEADER, "x-swarm"])
+        .or_else(|| first_str(meta, &["swarm", "swarm_room"]));
+    let member = header_str(headers, &[SWARM_MEMBER_HEADER, "x-swarm-agent"])
+        .or_else(|| first_str(meta, &["swarm_member", "member"]));
+    let session_id = header_str(headers, &[SESSION_ID_HEADER, SESSION_KEY_HEADER])
+        .or_else(|| first_str(meta, &["session_id", "user_id"]))
+        .or_else(|| first_str(obj, &["prompt_cache_key", "user"]))
+        .or(key_hash);
+    let (repo, conv_title, turns) = obj.map(extract_conv_context).unwrap_or_default();
 
     RequestMeta {
         model,
-        swarm,
-        member,
-        session_id,
+        swarm: clean_meta_str(swarm, 128),
+        member: clean_meta_str(member, 64),
+        session_id: clean_meta_str(session_id, 128),
         repo,
         conv_title,
         turns,
@@ -1826,29 +1367,24 @@ pub fn attach_request_meta(entry: &mut Value, meta: &RequestMeta, active_wh: Opt
     let Some(obj) = entry.as_object_mut() else {
         return;
     };
-    if let Some(ref m) = meta.model {
-        obj.insert("model".into(), Value::from(m.as_str()));
-    }
-    if let Some(ref sw) = meta.swarm {
-        obj.insert("swarm".into(), Value::from(sw.as_str()));
-    }
-    if let Some(ref mb) = meta.member {
-        obj.insert("member".into(), Value::from(mb.as_str()));
-    }
-    if let Some(ref sid) = meta.session_id {
-        obj.insert("session_id".into(), Value::from(sid.as_str()));
-    }
-    if let Some(ref r) = meta.repo {
-        obj.insert("repo".into(), Value::from(r.as_str()));
-    }
-    if let Some(ref t) = meta.conv_title {
-        obj.insert("conv_title".into(), Value::from(t.as_str()));
+    let fields = [
+        ("model", &meta.model),
+        ("swarm", &meta.swarm),
+        ("member", &meta.member),
+        ("session_id", &meta.session_id),
+        ("repo", &meta.repo),
+        ("conv_title", &meta.conv_title),
+    ];
+    for (name, value) in fields {
+        if let Some(value) = value {
+            obj.insert(name.into(), value.as_str().into());
+        }
     }
     if let Some(turns) = meta.turns {
-        obj.insert("turns".into(), Value::from(turns));
+        obj.insert("turns".into(), turns.into());
     }
     if let Some(wh) = active_wh {
-        obj.insert("active_wh".into(), Value::from(wh));
+        obj.insert("active_wh".into(), wh.into());
     }
 }
 
@@ -2004,5 +1540,63 @@ mod tests {
             extract_repo_from_text("Read/Write Working directory: /Users/samuelreed/git/oss/mlx-router").as_deref(),
             Some("mlx-router")
         );
+    }
+
+    #[test]
+    fn usage_tail_buffers_caps_and_detects_refusals() {
+        let mut tail = UsageTail::new(false);
+        let body = serde_json::json!({
+            "group": "A",
+            "usage": {"prompt_tokens": 23, "completion_tokens": 9, "prompt_tokens_details": {"cached_tokens": 11}}
+        })
+        .to_string();
+        tail.feed(&body.as_bytes()[..15]);
+        tail.feed(&body.as_bytes()[15..]);
+        assert_eq!(
+            tail.usage(),
+            Some(serde_json::json!({"prompt_tokens": 23, "completion_tokens": 9, "prompt_tokens_details": {"cached_tokens": 11}}))
+        );
+        assert!(!tail.has_refusal());
+
+        let mut absent = UsageTail::new(false);
+        absent.feed(b"{\"group\":\"A\",\"ok\":true}");
+        assert_eq!(absent.usage(), None);
+        assert!(!absent.has_refusal());
+
+        let mut oversized = UsageTail::new(false);
+        oversized.feed(&vec![b'x'; USAGE_BODY_MAX_BYTES + 1]);
+        assert!(oversized.data.is_none());
+        assert_eq!(oversized.usage(), None);
+        assert!(!oversized.has_refusal());
+
+        let mut stream_tail = UsageTail::new(true);
+        let filler = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{}\"}}}}]}}\n\n", "a".repeat(200));
+        for _ in 0..(USAGE_TAIL_BYTES / filler.len() + 10) {
+            stream_tail.feed(filler.as_bytes());
+        }
+        stream_tail.feed(b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":31,\"completion_tokens\":7,\"prompt_tokens_details\":{\"cached_tokens\":12}}}\n\n");
+        stream_tail.feed(b"data: [DONE]\n\n");
+        assert!(stream_tail.data.as_ref().unwrap().len() <= USAGE_TAIL_BYTES);
+        assert_eq!(
+            stream_tail.usage(),
+            Some(serde_json::json!({"prompt_tokens": 31, "completion_tokens": 7, "prompt_tokens_details": {"cached_tokens": 12}}))
+        );
+        assert!(!stream_tail.has_refusal());
+
+        let mut t1 = UsageTail::new(false);
+        t1.feed(serde_json::json!({"error": {"reason": "memory_refused", "message": "oom"}}).to_string().as_bytes());
+        assert!(t1.has_refusal());
+
+        let mut t2 = UsageTail::new(false);
+        t2.feed(serde_json::json!({"error": "model does not fit in GPU memory"}).to_string().as_bytes());
+        assert!(t2.has_refusal());
+
+        let mut t3 = UsageTail::new(true);
+        t3.feed(b"data: {\"error\":{\"reason\":\"no_memory\"}}\n\n");
+        assert!(t3.has_refusal());
+
+        let mut t4 = UsageTail::new(false);
+        t4.feed(serde_json::json!({"choices": [{"message": {"content": "does not fit in GPU memory"}}]}).to_string().as_bytes());
+        assert!(!t4.has_refusal());
     }
 }

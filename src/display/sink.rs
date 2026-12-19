@@ -4,13 +4,11 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http::{Method, Request};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper_util::rt::TokioIo;
+use http::Method;
 use serde_json::{json, Value};
-use tokio::net::TcpStream;
 
-use crate::display::board::{expand_user, Clock};
+use crate::display::board::Clock;
+use crate::util::{read_secret_file, HttpRawErr, HttpRawReq};
 
 struct SinkState {
     last_frame: Option<Vec<u8>>,
@@ -79,140 +77,96 @@ impl FrameSink {
     }
 
     fn read_key(&self) -> Result<Option<String>, std::io::Error> {
-        let Some(ref kf) = self.key_file else {
-            return Ok(None);
-        };
-        if kf.is_empty() {
-            return Ok(None);
-        }
-        let path = expand_user(kf);
-        let raw = std::fs::read_to_string(path)?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(trimmed.to_string()))
-        }
+        let path = self.key_file.as_deref().filter(|kf| !kf.is_empty());
+        Ok(read_secret_file(path)?.filter(|key| !key.is_empty()))
     }
 
     /// Clear last sent frame cache so the next push sends unconditionally.
     pub fn reset(&self) {
-        let mut st = self.state.lock().expect("sink mutex poisoned");
-        st.last_frame = None;
+        self.lock().last_frame = None;
     }
 
     pub fn status(&self, private: bool, enabled: bool) -> Value {
-        let st = self.state.lock().expect("sink mutex poisoned");
+        let st = self.lock();
+        let mut status = json!({
+            "enabled": enabled,
+            "sent": st.sent,
+            "last_sent_at": st.last_sent_at,
+            "last_ok": st.last_ok,
+        });
         if private {
-            json!({
-                "enabled": enabled,
-                "sent": st.sent,
-                "last_sent_at": st.last_sent_at,
-                "last_ok": st.last_ok,
-                "url": self.url,
-                "last_error": st.last_error,
-            })
-        } else {
-            json!({
-                "enabled": enabled,
-                "sent": st.sent,
-                "last_sent_at": st.last_sent_at,
-                "last_ok": st.last_ok,
-            })
+            status["url"] = json!(self.url);
+            status["last_error"] = json!(st.last_error);
         }
+        status
     }
 
-    fn set_error(&self, msg: String) {
-        let mut st = self.state.lock().expect("sink mutex poisoned");
+    fn lock(&self) -> std::sync::MutexGuard<'_, SinkState> {
+        self.state.lock().expect("sink mutex poisoned")
+    }
+
+    fn fail(&self, msg: String) -> bool {
+        let mut st = self.lock();
         st.last_ok = Some(false);
         st.last_error = Some(msg);
+        false
     }
 
     /// POST `frame_rgb` only if it differs from the last successfully sent frame.
     pub async fn push(&self, frame_rgb: &[u8]) -> bool {
-        {
-            let st = self.state.lock().expect("sink mutex poisoned");
-            if st.last_frame.as_deref() == Some(frame_rgb) {
-                return false;
-            }
+        if self.lock().last_frame.as_deref() == Some(frame_rgb) {
+            return false;
         }
 
         let key = match self.read_key() {
             Ok(k) => k,
-            Err(err) => {
-                // Never include key paths or contents in errors/logs.
-                self.set_error(format!("key file unreadable: {:?}", err.kind()));
-                return false;
-            }
+            // Never include key paths or contents in errors/logs.
+            Err(err) => return self.fail(format!("key file unreadable: {:?}", err.kind())),
         };
 
         if self.scheme != "http" {
-            self.set_error(format!("unsupported scheme: {}", self.scheme));
-            return false;
+            return self.fail(format!("unsupported scheme: {}", self.scheme));
         }
 
-        let body_bytes = Bytes::copy_from_slice(frame_rgb);
-        let mut builder = Request::builder()
-            .method(Method::POST)
-            .uri(&self.request_target)
-            .header(http::header::HOST, &self.host_header)
-            .header(http::header::CONTENT_TYPE, "application/octet-stream")
-            .header(http::header::CONTENT_LENGTH, body_bytes.len().to_string());
+        let mut headers = vec![("Content-Type", "application/octet-stream")];
         if let Some(ref k) = key {
-            builder = builder.header("X-Api-Key", k.as_str());
+            headers.push(("X-Api-Key", k.as_str()));
         }
-        let req = match builder.body(Full::new(body_bytes)) {
-            Ok(r) => r,
-            Err(e) => {
-                self.set_error(format!("request build error: {}", e));
-                return false;
-            }
+        let request = HttpRawReq {
+            method: Method::POST,
+            path: &self.request_target,
+            host_hdr: &self.host_header,
+            headers: &headers,
+            body: Bytes::copy_from_slice(frame_rgb),
+            max_body_bytes: 65536,
+            timeout: self.timeout,
+            connect_timeout: None,
+            nodelay: false,
+            tls: None,
         };
-
-        let send_fut = async {
-            let stream = TcpStream::connect(&self.addr).await?;
-            let (mut sender, conn) =
-                hyper::client::conn::http1::handshake(TokioIo::new(stream))
-                    .await
-                    .map_err(std::io::Error::other)?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            let resp = sender
-                .send_request(req)
-                .await
-                .map_err(std::io::Error::other)?;
-            let status = resp.status();
-            let _ = Limited::new(resp.into_body(), 65536).collect().await;
-            Ok::<http::StatusCode, std::io::Error>(status)
-        };
-
-        let status = match tokio::time::timeout(self.timeout, send_fut).await {
-            Ok(Ok(st)) => st,
-            Ok(Err(e)) => {
-                self.set_error(e.to_string());
-                return false;
+        // A 3xx is never followed: any non-2xx status is recorded as an error.
+        let status = match crate::util::http_raw_request_with(
+            &self.addr,
+            &request,
+            |_| false,
+        )
+        .await
+        {
+            Ok(response) => response.status,
+            Err(HttpRawErr::Timeout | HttpRawErr::ConnectTimeout) => {
+                return self.fail("request timed out".to_string())
             }
-            Err(_) => {
-                self.set_error("request timed out".to_string());
-                return false;
-            }
+            Err(e) => return self.fail(e.to_string()),
         };
-
-        // Never follow 3xx redirects: inspect status directly and record error on non-2xx.
-        if !status.is_success() {
-            let code = status.as_u16();
-            let msg = if (300..400).contains(&code) {
-                format!("HTTP {} (redirect blocked)", code)
-            } else {
-                format!("HTTP {}", code)
-            };
-            self.set_error(msg);
-            return false;
+        if (300..400).contains(&status) {
+            return self.fail(format!("HTTP {status} (redirect blocked)"));
+        }
+        if !(200..300).contains(&status) {
+            return self.fail(format!("HTTP {status}"));
         }
 
         let now = (self.clock)();
-        let mut st = self.state.lock().expect("sink mutex poisoned");
+        let mut st = self.lock();
         st.last_frame = Some(frame_rgb.to_vec());
         st.sent += 1;
         st.last_sent_at = Some(now);
@@ -226,9 +180,11 @@ impl FrameSink {
 mod tests {
     use super::*;
     use crate::display::board::system_clock;
-    use http::{Response, StatusCode};
+    use http::{Request, Response, StatusCode};
+    use http_body_util::{BodyExt, Full};
     use hyper::body::Incoming;
     use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
     use std::sync::Arc;
     use tempfile::TempDir;
     use tokio::net::TcpListener;
@@ -387,6 +343,31 @@ mod tests {
         assert_eq!(st["last_ok"], false);
         assert!(st["last_error"].as_str().is_some());
         assert_eq!(recs.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn push_accepts_2xx_with_oversized_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let hdr = b"HTTP/1.1 200 OK\r\nContent-Length: 70000\r\nConnection: close\r\n\r\n";
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, hdr).await;
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, &vec![b'x'; 70000]).await;
+        });
+        let sink = super::FrameSink::new(
+            &format!("http://{addr}/frame"),
+            None,
+            Duration::from_secs(5),
+            system_clock(),
+        )
+        .unwrap();
+        let frame = vec![9u8; 128 * 64 * 3];
+        assert!(sink.push(&frame).await);
+        assert_eq!(sink.status(true, true)["last_ok"], true);
+        let _ = srv.await;
     }
 
     #[allow(non_snake_case)]

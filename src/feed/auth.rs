@@ -11,44 +11,27 @@ use subtle::ConstantTimeEq;
 /// stripping optional brackets, zone identifiers, and ports.
 pub fn is_loopback_ip(addr: &str) -> bool {
     let mut s = addr.trim();
-    if s.is_empty() {
-        return false;
-    }
-    if let Some(rest) = s.strip_prefix('[') {
-        if let Some(end) = rest.find(']') {
-            s = &rest[..end];
-        }
+    if let Some((inside, _)) = s.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
+        s = inside;
     }
     if let Some((before_zone, _)) = s.split_once('%') {
         s = before_zone;
     }
-    let ip: IpAddr = if let Ok(ip) = s.parse::<IpAddr>() {
-        ip
-    } else if let Ok(sa) = s.parse::<SocketAddr>() {
-        sa.ip()
-    } else {
-        return false;
-    };
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-    }
+    s.parse::<IpAddr>()
+        .ok()
+        .or_else(|| s.parse::<SocketAddr>().ok().map(|sa| sa.ip()))
+        .is_some_and(crate::util::is_loopback_ip)
 }
 
 /// Constant-time API key check using `subtle::ConstantTimeEq` over SHA-256 digests
 /// so mismatched lengths do not early-exit; returns `false` when either value is `None` or empty.
 pub fn check_api_key(offered: Option<&str>, expected: Option<&str>) -> bool {
-    let (Some(o), Some(e)) = (offered, expected) else {
-        return false;
-    };
-    if o.is_empty() || e.is_empty() {
-        return false;
+    match (offered, expected) {
+        (Some(o), Some(e)) if !o.is_empty() && !e.is_empty() => {
+            bool::from(Sha256::digest(o.as_bytes()).ct_eq(&Sha256::digest(e.as_bytes())))
+        }
+        _ => false,
     }
-    let ho = Sha256::digest(o.as_bytes());
-    let he = Sha256::digest(e.as_bytes());
-    bool::from(ho.ct_eq(&he))
 }
 
 /// Admit loopback callers, or remote callers presenting `api_key` via `Authorization: Bearer` or `x-api-key`.
@@ -60,21 +43,13 @@ pub fn feed_allowed(client_addr: &str, headers: &HeaderMap, api_key: Option<&str
     let Some(expected) = api_key.filter(|k| !k.is_empty()) else {
         return false;
     };
-    let bearer = headers
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| {
-            let prefix = s.get(..7)?;
-            if prefix.eq_ignore_ascii_case("bearer ") {
-                Some(s[7..].trim())
-            } else {
-                None
-            }
-        });
-    let x_api_key = headers
-        .get("x-api-key")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim);
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let bearer = header("authorization").and_then(|s| {
+        s.get(..7)?
+            .eq_ignore_ascii_case("bearer ")
+            .then(|| s[7..].trim())
+    });
+    let x_api_key = header("x-api-key").map(str::trim);
     check_api_key(bearer, Some(expected)) || check_api_key(x_api_key, Some(expected))
 }
 

@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
-use http::{HeaderMap, Request};
+use http::{HeaderMap, Method, Request};
 use http_body::Frame;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 
@@ -22,6 +22,10 @@ use crate::cluster::rdma_topology::RdmaTopologyStore;
 use crate::types::{
     BackendSpec, CacheTransport, InternalApi, PeerFetchConfig, PeerFetchResult, RdmaLinkConfig,
     RdmaOffer, RdmaPullResult, TransportMode,
+};
+use crate::util::{
+    http_raw_request, lock_unpoisoned, text_is_memory_refusal, HttpRawErr, HttpRawReq,
+    MEMORY_REFUSAL_REASONS,
 };
 
 /// TCP connect timeout per peer-fetch leg (matches `ds41-router.py` `CONNECT_S`).
@@ -42,7 +46,6 @@ pub const FETCH_WAIT_GRACE_S: f64 = 10.0;
 /// Independent timeout for Step 3 RDMA offer unpin (`DELETE /v1/cache/rdma/offer/{id}`).
 pub const UNPIN_TIMEOUT: Duration = Duration::from_secs(3);
 
-const MEMORY_REFUSAL_REASONS: &[&str] = &["memory_refused", "no_memory", "import_no_room"];
 
 /// Follower wait cap (`max(FETCH_WAIT_MAX_S, fetch_timeout + FETCH_WAIT_GRACE_S)`).
 pub fn fetch_wait_cap(fetch_timeout_s: f64) -> Duration {
@@ -120,11 +123,6 @@ fn raw_version_label(val: Option<&Value>) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-fn text_is_memory_refusal(text: &str) -> bool {
-    text.contains("does not fit in GPU memory")
-        || (text.contains("requires ~") && text.contains("GPU memory but only"))
-}
-
 fn extract_error_reason_and_message(raw: &[u8]) -> (Option<String>, String) {
     if raw.is_empty() {
         return (None, String::new());
@@ -136,30 +134,13 @@ fn extract_error_reason_and_message(raw: &[u8]) -> (Option<String>, String) {
                     return (None, s.to_string());
                 }
                 if let Some(eobj) = err.as_object() {
-                    let reason = eobj
-                        .get("reason")
-                        .and_then(|v| {
-                            if v.is_null() {
-                                None
-                            } else if let Some(s) = v.as_str() {
-                                Some(s.to_string())
-                            } else {
-                                Some(v.to_string())
-                            }
-                        })
-                        .filter(|s| !s.is_empty());
-                    let detail = eobj
-                        .get("message")
-                        .and_then(|v| {
-                            if v.is_null() {
-                                None
-                            } else if let Some(s) = v.as_str() {
-                                Some(s.to_string())
-                            } else {
-                                Some(v.to_string())
-                            }
-                        })
-                        .filter(|s| !s.is_empty());
+                    let text_of = |field: &str| {
+                        eobj.get(field)
+                            .filter(|v| !v.is_null())
+                            .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
+                            .filter(|s| !s.is_empty())
+                    };
+                    let (reason, detail) = (text_of("reason"), text_of("message"));
                     let combined = match (&reason, &detail) {
                         (Some(r), Some(d)) => format!("{r}: {d}"),
                         (Some(r), None) => r.clone(),
@@ -201,44 +182,11 @@ fn is_memory_refusal_response(status: u16, reason: Option<&str>, message: &str, 
 }
 
 fn is_duplicate_409(status: u16, reason: Option<&str>, message: &str) -> bool {
-    if status != 409 {
-        return false;
-    }
-    if let Some(r) = reason {
-        if matches!(r, "duplicate" | "stale_or_duplicate" | "stale_duplicate") {
-            return true;
-        }
-    }
-    let lower = message.to_ascii_lowercase();
-    lower.contains("stale or duplicate") || lower.contains("duplicate")
-}
-
-#[derive(Debug, Clone)]
-enum PropsCheckError {
-    Connect {
-        src_reason: Option<String>,
-        dst_reason: Option<String>,
-    },
-    UnsupportedScheme(String),
-    Timeout,
-    Unsupported,
-    AuthError { msg: String },
-    MixedBuild { msg: String },
-}
-
-struct PropsGateOk {
-    server_version: String,
-    src_enabled: bool,
-    src_http: bool,
-    src_rdma: bool,
-    dst_enabled: bool,
-    dst_http: bool,
-    dst_rdma: bool,
-}
-
-fn connect_error_reason(err: Option<&str>) -> Option<String> {
-    err.filter(|e| e.starts_with("connect: "))
-        .map(str::to_string)
+    status == 409
+        && (matches!(
+            reason,
+            Some("duplicate" | "stale_or_duplicate" | "stale_duplicate")
+        ) || message.to_ascii_lowercase().contains("duplicate"))
 }
 
 fn extract_props_auth_header(
@@ -251,151 +199,256 @@ fn extract_props_auth_header(
     {
         return Some(("Authorization", format!("Bearer {k}")));
     }
-    for (hdr_name, canonical) in [
-        ("authorization", "Authorization"),
-        ("x-api-key", "X-Api-Key"),
-    ] {
-        let val = auth_headers
-            .get(hdr_name)
-            .and_then(|h| h.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(v) = val {
-            return Some((canonical, v.to_string()));
-        }
-    }
-    None
+    [("authorization", "Authorization"), ("x-api-key", "X-Api-Key")]
+        .into_iter()
+        .find_map(|(hdr_name, canonical)| {
+            let val = auth_headers.get(hdr_name)?.to_str().ok()?.trim();
+            (!val.is_empty()).then(|| (canonical, val.to_string()))
+        })
 }
 
-async fn probe_props(
-    backend: &BackendSpec,
-    auth_header: Option<(&'static str, &str)>,
-    timeout: Duration,
-) -> (u16, Option<Value>, Option<String>) {
-    match send_json_http_raw(backend, "GET", "/props", None, auth_header, timeout).await {
-        Ok((status, bytes)) => {
-            let val = serde_json::from_slice::<Value>(&bytes).ok();
-            (status, val, None)
-        }
-        Err(HttpCallErr::UnsupportedScheme(e)) => {
-            (0, None, Some(format!("unsupported scheme: {e}")))
-        }
-        Err(HttpCallErr::Connect(e)) => (0, None, Some(format!("connect: {e}"))),
-        Err(HttpCallErr::Timeout) => (0, None, Some("timeout".to_string())),
-        Err(HttpCallErr::Io(e)) => (0, None, Some(e)),
+/// A terminal failure with no timings or bytes.
+fn failure(
+    transport: &str,
+    stage: &str,
+    outcome: impl Into<String>,
+    message: impl Into<String>,
+) -> PeerFetchResult {
+    PeerFetchResult {
+        ok: false,
+        transport: transport.to_string(),
+        stage: Some(stage.to_string()),
+        outcome: outcome.into(),
+        message: message.into(),
+        bytes: 0,
+        offer_ms: None,
+        transfer_ms: None,
+        attach_ms: None,
+        total_ms: 0.0,
+        terminal: true,
+        memory_refused: false,
+        duplicate: false,
     }
 }
 
-async fn check_fresh_props(
-    src: &BackendSpec,
-    dst: &BackendSpec,
+/// One step of a transfer; `Err` is the finished (boxed) result of the whole attempt.
+type Step<T> = Result<T, Box<PeerFetchResult>>;
+
+/// Endpoints, timings and byte count shared by every result of one transfer attempt.
+#[derive(Clone, Copy)]
+struct FetchCtx<'a> {
+    transport: &'static str,
+    src: &'a BackendSpec,
+    dst: &'a BackendSpec,
+    hook: Option<&'a BackendFailureHook>,
+    deadline: tokio::time::Instant,
+    t0: Instant,
+    offer_ms: Option<f64>,
+    relay_ms: Option<f64>,
+    attach_ms: Option<f64>,
+    bytes: u64,
+}
+
+impl<'a> FetchCtx<'a> {
+    fn new(
+        transport: &'static str,
+        src: &'a BackendSpec,
+        dst: &'a BackendSpec,
+        hook: Option<&'a BackendFailureHook>,
+        deadline: tokio::time::Instant,
+    ) -> Self {
+        Self {
+            transport,
+            src,
+            dst,
+            hook,
+            deadline,
+            t0: Instant::now(),
+            offer_ms: None,
+            relay_ms: None,
+            attach_ms: None,
+            bytes: 0,
+        }
+    }
+
+    /// A terminal failure: no other transport may retry.
+    fn err(
+        &self,
+        stage: &str,
+        outcome: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Box<PeerFetchResult> {
+        Box::new(PeerFetchResult {
+            bytes: self.bytes,
+            offer_ms: self.offer_ms,
+            transfer_ms: self.relay_ms,
+            attach_ms: self.attach_ms,
+            total_ms: elapsed_ms(self.t0),
+            ..failure(self.transport, stage, outcome, message)
+        })
+    }
+
+    /// A non-terminal failure: `Auto` mode may fall back to relay.
+    fn err_fallback(
+        &self,
+        stage: &str,
+        outcome: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Box<PeerFetchResult> {
+        let mut res = self.err(stage, outcome, message);
+        res.terminal = false;
+        res
+    }
+
+    fn ok(&self) -> PeerFetchResult {
+        PeerFetchResult {
+            ok: true,
+            stage: None,
+            terminal: false,
+            ..*self.err("", "imported", "")
+        }
+    }
+
+    /// Until the first leg answers, `offer_ms` is the time spent so far.
+    fn timed(mut self) -> Self {
+        self.offer_ms = self.offer_ms.or_else(|| Some(elapsed_ms(self.t0)));
+        self
+    }
+
+    /// Time left before the deadline, or a `<stage>_timeout` failure.
+    fn remaining(&self, stage: &str) -> Step<Duration> {
+        let now = tokio::time::Instant::now();
+        if now >= self.deadline {
+            let outcome = format!("{stage}_timeout");
+            return Err(self.timed().err(stage, outcome, "fetch deadline exceeded"));
+        }
+        Ok(self.deadline.saturating_duration_since(now))
+    }
+
+    fn mark_failed(&self, backend: &BackendSpec, reason: &str) {
+        if let Some(cb) = self.hook {
+            cb(&backend.name, reason);
+        }
+    }
+}
+
+/// Which fresh `/props` gate is running; picks the labels its rejections carry.
+#[derive(Clone, Copy)]
+enum Gate {
+    RdmaOffer,
+    RdmaPull,
+    RelayExport,
+    RelayImport,
+}
+
+/// Poll both `/props` and require one shared `server_version` (equal to `expected` when set).
+async fn gate_props(
+    ctx: &FetchCtx<'_>,
+    gate: Gate,
     auth_headers: &HeaderMap,
     backend_api_key: Option<&str>,
-    deadline: tokio::time::Instant,
     expected: Option<&str>,
-) -> Result<PropsGateOk, PropsCheckError> {
-    if src.scheme != "http" {
-        return Err(PropsCheckError::UnsupportedScheme(format!(
-            "unsupported scheme: {}",
-            src.scheme
-        )));
+) -> Step<(PropsCapabilities, PropsCapabilities)> {
+    let (stage, leg, dst_leg) = match gate {
+        Gate::RdmaOffer => ("export", "offer", "pull"),
+        Gate::RdmaPull => ("import", "pull", "pull"),
+        Gate::RelayExport => ("export", "export", "import"),
+        Gate::RelayImport => ("import", "import", "import"),
+    };
+    let (src, dst) = (ctx.src, ctx.dst);
+    if let Some(bad) = [src, dst].into_iter().find(|b| b.scheme != "http") {
+        let msg = format!("unsupported scheme: {}", bad.scheme);
+        return Err(ctx.timed().err(leg, format!("{leg}_error"), msg));
     }
-    if dst.scheme != "http" {
-        return Err(PropsCheckError::UnsupportedScheme(format!(
-            "unsupported scheme: {}",
-            dst.scheme
-        )));
-    }
-    let now = tokio::time::Instant::now();
-    if now >= deadline {
-        return Err(PropsCheckError::Timeout);
-    }
-    let remaining = deadline.saturating_duration_since(now);
-    let probe_timeout = BUILD_PROBE_TIMEOUT.min(remaining);
+    let probe_timeout = BUILD_PROBE_TIMEOUT.min(ctx.remaining(stage)?);
     let auth_owned = extract_props_auth_header(auth_headers, backend_api_key);
-    let auth_ref = auth_owned.as_ref().map(|(k, v)| (*k, v.as_str()));
-
+    let auth = auth_owned.as_ref().map(|(k, v)| (*k, v.as_str()));
     let (src_res, dst_res) = tokio::join!(
-        probe_props(src, auth_ref, probe_timeout),
-        probe_props(dst, auth_ref, probe_timeout),
+        send_json_http_raw(src, Method::GET, "/props", None, auth, probe_timeout),
+        send_json_http_raw(dst, Method::GET, "/props", None, auth, probe_timeout),
     );
 
-    let (src_status, src_val, src_err) = src_res;
-    let (dst_status, dst_val, dst_err) = dst_res;
-
-    let src_conn = connect_error_reason(src_err.as_deref());
-    let dst_conn = connect_error_reason(dst_err.as_deref());
-    if src_conn.is_some() || dst_conn.is_some() {
-        return Err(PropsCheckError::Connect {
-            src_reason: src_conn,
-            dst_reason: dst_conn,
-        });
+    let refused = |backend: &BackendSpec, res: &Result<_, HttpCallErr>| match res {
+        Err(HttpCallErr::Connect(e)) => {
+            ctx.mark_failed(backend, &format!("connect: {e}"));
+            true
+        }
+        _ => false,
+    };
+    let (src_dead, dst_dead) = (refused(src, &src_res), refused(dst, &dst_res));
+    if src_dead || dst_dead {
+        let leg = if src_dead { "export" } else { dst_leg };
+        return Err(ctx.timed().err(leg, format!("{leg}_connect_error"), ""));
     }
-    let after = tokio::time::Instant::now();
-    if (src_err.as_deref() == Some("timeout") || dst_err.as_deref() == Some("timeout"))
-        && (after >= deadline || probe_timeout < BUILD_PROBE_TIMEOUT)
+    let timed_out = [&src_res, &dst_res]
+        .iter()
+        .any(|r| matches!(r, Err(HttpCallErr::Timeout)));
+    if timed_out
+        && (tokio::time::Instant::now() >= ctx.deadline || probe_timeout < BUILD_PROBE_TIMEOUT)
     {
-        return Err(PropsCheckError::Timeout);
+        let outcome = format!("{stage}_timeout");
+        return Err(ctx.timed().err(stage, outcome, "fetch deadline exceeded"));
     }
 
-    if matches!(src_status, 404 | 501) || matches!(dst_status, 404 | 501) {
-        return Err(PropsCheckError::Unsupported);
-    }
-    if matches!(src_status, 401 | 403) || matches!(dst_status, 401 | 403) {
-        return Err(PropsCheckError::AuthError {
-            msg: format!(
-                "/props auth rejected ({}: {}, {}: {})",
-                src.name, src_status, dst.name, dst_status
-            ),
+    let reply = |res: Result<(u16, Vec<u8>), HttpCallErr>| {
+        res.map_or((0, None), |(status, bytes)| {
+            (status, serde_json::from_slice::<Value>(&bytes).ok())
+        })
+    };
+    let (src_status, src_val) = reply(src_res);
+    let (dst_status, dst_val) = reply(dst_res);
+    let either = |codes: [u16; 2]| codes.contains(&src_status) || codes.contains(&dst_status);
+
+    if either([404, 501]) {
+        let msg = "props endpoint unsupported";
+        return Err(match gate {
+            Gate::RdmaOffer => ctx.err_fallback("offer", "rdma_unsupported", msg),
+            Gate::RdmaPull => ctx.err(stage, "mixed_build", msg),
+            Gate::RelayExport => {
+                let msg = format!("mixed build: {} unknown, {} unknown", src.name, dst.name);
+                ctx.err(stage, "mixed_build", msg)
+            }
+            Gate::RelayImport => ctx.err(stage, "mixed_build", "props poll failed before import"),
         });
     }
+    if either([401, 403]) {
+        let msg = format!(
+            "/props auth rejected ({}: {}, {}: {})",
+            src.name, src_status, dst.name, dst_status
+        );
+        return Err(ctx.err(stage, "auth_error", msg));
+    }
 
-    let src_parsed = (src_status == 200)
-        .then(|| src_val.as_ref().and_then(parse_props_report))
-        .flatten();
-    let dst_parsed = (dst_status == 200)
-        .then(|| dst_val.as_ref().and_then(parse_props_report))
-        .flatten();
-
-    let src_label = src_parsed
-        .as_ref()
-        .map(|c| c.server_version.clone())
-        .unwrap_or_else(|| raw_version_label(src_val.as_ref()));
-    let dst_label = dst_parsed
-        .as_ref()
-        .map(|c| c.server_version.clone())
-        .unwrap_or_else(|| raw_version_label(dst_val.as_ref()));
-    let msg = format!(
-        "mixed build: {} {}, {} {}",
-        src.name, src_label, dst.name, dst_label
-    );
-
-    let (Some(src_caps), Some(dst_caps)) = (src_parsed, dst_parsed) else {
-        return Err(PropsCheckError::MixedBuild {
-            msg: format!("{msg} (failed or invalid /props poll)"),
-        });
+    let parse = |status: u16, val: Option<Value>| {
+        let caps = (status == 200)
+            .then(|| val.as_ref().and_then(parse_props_report))
+            .flatten();
+        let label = caps
+            .as_ref()
+            .map(|c| c.server_version.clone())
+            .unwrap_or_else(|| raw_version_label(val.as_ref()));
+        (caps, label)
+    };
+    let (src_caps, src_label) = parse(src_status, src_val);
+    let (dst_caps, dst_label) = parse(dst_status, dst_val);
+    let mixed = |suffix: &str| {
+        let msg = format!(
+            "mixed build: {} {src_label}, {} {dst_label}{suffix}",
+            src.name, dst.name
+        );
+        Err(ctx.err(stage, "mixed_build", msg))
     };
 
+    let (Some(src_caps), Some(dst_caps)) = (src_caps, dst_caps) else {
+        return mixed(" (failed or invalid /props poll)");
+    };
     if src_caps.server_version != dst_caps.server_version {
-        return Err(PropsCheckError::MixedBuild { msg });
+        return mixed("");
     }
-    if let Some(exp) = expected {
-        if src_caps.server_version != exp {
-            return Err(PropsCheckError::MixedBuild {
-                msg: format!("{msg} (both were {exp} at export)"),
-            });
-        }
+    if let Some(exp) = expected.filter(|exp| src_caps.server_version != *exp) {
+        return mixed(&format!(" (both were {exp} at export)"));
     }
-
-    Ok(PropsGateOk {
-        server_version: src_caps.server_version,
-        src_enabled: src_caps.enabled,
-        src_http: src_caps.http,
-        src_rdma: src_caps.rdma,
-        dst_enabled: dst_caps.enabled,
-        dst_http: dst_caps.http,
-        dst_rdma: dst_caps.rdma,
-    })
+    Ok((src_caps, dst_caps))
 }
 
 tokio::task_local! {
@@ -437,7 +490,7 @@ impl OfferPinGuard {
         if self.disarmed {
             return;
         }
-        let _ = send_rdma_unpin(
+        send_rdma_unpin(
             &self.src,
             &self.transfer_id,
             self.bearer_key.as_deref(),
@@ -449,12 +502,16 @@ impl OfferPinGuard {
         self.disarmed = true;
     }
 
-    async fn unpin_clean(&mut self) {
-        self.unpin(true).await;
-    }
-
-    async fn unpin_unclean(&mut self) {
-        self.unpin(false).await;
+    /// Unpin, then stamp the failure with a total that includes the DELETE.
+    async fn fail(
+        &mut self,
+        clean: bool,
+        mut res: Box<PeerFetchResult>,
+        t0: Instant,
+    ) -> Box<PeerFetchResult> {
+        self.unpin(clean).await;
+        res.total_ms = elapsed_ms(t0);
+        res
     }
 }
 
@@ -471,7 +528,7 @@ impl Drop for OfferPinGuard {
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let _hold = inflight_hold;
-                let _ = send_rdma_unpin(&src, &transfer_id, bearer_key.as_deref(), false).await;
+                send_rdma_unpin(&src, &transfer_id, bearer_key.as_deref(), false).await;
             });
         }
     }
@@ -498,14 +555,13 @@ async fn send_rdma_unpin(
     transfer_id: &str,
     bearer_key: Option<&str>,
     clean: bool,
-) -> Result<(), ()> {
-    let clean_flag = if clean { "1" } else { "0" };
+) {
     let path = format!(
-        "/v1/cache/rdma/offer/{}?clean={clean_flag}",
-        encode_path_segment(transfer_id)
+        "/v1/cache/rdma/offer/{}?clean={}",
+        encode_path_segment(transfer_id),
+        u8::from(clean)
     );
-    let _ = post_json_http(src, "DELETE", &path, None, bearer_key, UNPIN_TIMEOUT).await;
-    Ok(())
+    let _ = post_json_http(src, Method::DELETE, &path, None, bearer_key, UNPIN_TIMEOUT).await;
 }
 
 #[derive(Debug)]
@@ -518,7 +574,7 @@ enum HttpCallErr {
 
 async fn post_json_http(
     backend: &BackendSpec,
-    method: &str,
+    method: Method,
     path: &str,
     body: Option<&Value>,
     bearer_key: Option<&str>,
@@ -531,7 +587,7 @@ async fn post_json_http(
 
 async fn send_json_http_raw(
     backend: &BackendSpec,
-    method: &str,
+    method: Method,
     path: &str,
     body: Option<&Value>,
     auth_header: Option<(&'static str, &str)>,
@@ -541,92 +597,219 @@ async fn send_json_http_raw(
         return Err(HttpCallErr::UnsupportedScheme(backend.scheme.clone()));
     }
     let addr = backend.addr();
-    let payload_bytes = match body {
+    let payload = match body {
         Some(v) => serde_json::to_vec(v).map_err(|e| HttpCallErr::Io(e.to_string()))?,
         None => Vec::new(),
     };
-
-    let fut = async {
-        let connect_dur = timeout.min(CONNECT_TIMEOUT);
-        let stream = match tokio::time::timeout(connect_dur, TcpStream::connect(&addr)).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => return Err(HttpCallErr::Connect(e.to_string())),
-            Err(_) => return Err(HttpCallErr::Connect("timed out".to_string())),
-        };
-        let (mut sender, conn) = http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|e| HttpCallErr::Io(e.to_string()))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(path)
-            .header("Host", &addr)
-            .header("Connection", "close");
-        if body.is_some() {
-            builder = builder
-                .header("Content-Type", "application/json")
-                .header("Content-Length", payload_bytes.len());
-        }
-        if let Some((hdr_name, hdr_val)) = auth_header {
-            builder = builder.header(hdr_name, hdr_val);
-        }
-        let req = builder
-            .body(Full::new(Bytes::from(payload_bytes)))
-            .map_err(|e| HttpCallErr::Io(e.to_string()))?;
-        let resp = sender
-            .send_request(req)
-            .await
-            .map_err(|e| HttpCallErr::Io(e.to_string()))?;
-        let status = resp.status().as_u16();
-        let bytes = Limited::new(resp.into_body(), 4 * 1024 * 1024)
-            .collect()
-            .await
-            .map_err(|e| HttpCallErr::Io(e.to_string()))?
-            .to_bytes()
-            .to_vec();
-        Ok((status, bytes))
+    let mut headers: Vec<(&str, &str)> = auth_header.into_iter().collect();
+    if body.is_some() {
+        headers.push(("Content-Type", "application/json"));
+    }
+    let req = HttpRawReq {
+        method,
+        path,
+        host_hdr: &addr,
+        headers: &headers,
+        body: payload.into(),
+        max_body_bytes: 4 * 1024 * 1024,
+        timeout,
+        connect_timeout: Some(CONNECT_TIMEOUT),
+        nodelay: false,
+        tls: None,
     };
-
-    match tokio::time::timeout(timeout, fut).await {
-        Ok(res) => res,
-        Err(_) => Err(HttpCallErr::Timeout),
+    match http_raw_request(&addr, &req).await {
+        Ok(resp) => Ok((resp.status, resp.body.to_vec())),
+        Err(HttpRawErr::Connect(e)) => Err(HttpCallErr::Connect(e)),
+        Err(HttpRawErr::ConnectTimeout) => Err(HttpCallErr::Connect("timed out".to_string())),
+        Err(HttpRawErr::Timeout) => Err(HttpCallErr::Timeout),
+        Err(
+            HttpRawErr::Tls(e)
+            | HttpRawErr::Handshake(e)
+            | HttpRawErr::Build(e)
+            | HttpRawErr::Send(e)
+            | HttpRawErr::Body(e),
+        ) => Err(HttpCallErr::Io(e)),
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn make_result(
-    ok: bool,
-    transport: &str,
-    stage: Option<&str>,
-    outcome: &str,
-    message: String,
-    bytes: u64,
-    offer_ms: Option<f64>,
-    transfer_ms: Option<f64>,
-    attach_ms: Option<f64>,
-    total_ms: f64,
-    terminal: bool,
-    memory_refused: bool,
-    duplicate: bool,
-) -> PeerFetchResult {
-    PeerFetchResult {
-        ok,
-        transport: transport.to_string(),
-        stage: stage.map(ToString::to_string),
-        outcome: outcome.to_string(),
-        message,
-        bytes,
-        offer_ms,
-        transfer_ms,
-        attach_ms,
-        total_ms,
-        terminal,
-        memory_refused,
-        duplicate,
+/// Result for a control-plane call that produced no status. `pull` reports a refused connect
+/// as `pull_error`.
+fn map_http_err(
+    ctx: &FetchCtx<'_>,
+    stage: &str,
+    backend: &BackendSpec,
+    err: HttpCallErr,
+) -> Box<PeerFetchResult> {
+    let pull = stage == "pull";
+    let (kind, message) = match err {
+        HttpCallErr::Connect(e) => {
+            ctx.mark_failed(backend, &format!("connect: {e}"));
+            if pull {
+                ("error", "pull connect error".to_string())
+            } else {
+                ("connect_error", String::new())
+            }
+        }
+        HttpCallErr::Timeout => ("timeout", format!("{stage} deadline exceeded")),
+        HttpCallErr::UnsupportedScheme(s) => ("error", format!("unsupported scheme: {s}")),
+        HttpCallErr::Io(_) if pull => ("error", "pull transport error".to_string()),
+        HttpCallErr::Io(e) => ("error", e),
+    };
+    ctx.err(stage, format!("{stage}_{kind}"), message)
+}
+
+fn rdma_active_error(
+    ctx: &FetchCtx<'_>,
+    stage: &str,
+    reason: Option<&str>,
+    msg: &str,
+) -> Option<Box<PeerFetchResult>> {
+    let active = reason
+        .filter(|r| matches!(*r, "rdma_tp4_active" | "rdma_distributed_active"))?;
+    Some(ctx.err(stage, active, msg))
+}
+
+/// `POST /v1/cache/rdma/accept` on `backend`, returning the parsed 200 body.
+async fn post_accept(
+    ctx: &FetchCtx<'_>,
+    backend: &BackendSpec,
+    body: Value,
+    bearer_key: Option<&str>,
+    qp_reset_falls_back: bool,
+) -> Step<Value> {
+    let rem = ctx.remaining("accept")?;
+    let path = "/v1/cache/rdma/accept";
+    let (status, bytes) =
+        post_json_http(backend, Method::POST, path, Some(&body), bearer_key, rem)
+            .await
+            .map_err(|e| map_http_err(ctx, "accept", backend, e))?;
+    if status != 200 {
+        let (reason, msg) = extract_error_reason_and_message(&bytes);
+        let reason = reason.as_deref();
+        let fallback = matches!(status, 404 | 501 | 503)
+            || (qp_reset_falls_back && status == 409 && reason == Some("qp_reset"));
+        return Err(rdma_active_error(ctx, "accept", reason, &msg).unwrap_or_else(|| {
+            let mut res = ctx.err("accept", format!("accept_{status}"), msg);
+            res.terminal = !fallback;
+            res
+        }));
     }
+    serde_json::from_slice(&bytes)
+        .map_err(|e| ctx.err("accept", "accept_bad_json", e.to_string()))
+}
+
+/// `(gid, qpn, psn)` from an `/accept` reply whose `status` must be `want`.
+fn parse_accept_reply(
+    val: &Value,
+    want: &str,
+    endpoint: &str,
+    label: &str,
+) -> Result<(String, u32, u32), String> {
+    let status = val.get("status");
+    if status.and_then(Value::as_str) != Some(want) {
+        return Err(format!("{endpoint} returned non-{want} status {status:?}"));
+    }
+    let as_u32 = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
+    let (Some(gid), Some(qpn)) = (
+        val.get("gid")
+            .and_then(Value::as_str)
+            .filter(|g| !g.is_empty()),
+        val.get("qpn").and_then(as_u32),
+    ) else {
+        return Err(format!("missing or invalid {label} gid/qpn"));
+    };
+    let psn = match val.get("psn") {
+        None | Some(Value::Null) => 7,
+        Some(v) => as_u32(v).ok_or_else(|| format!("invalid {label} psn"))?,
+    };
+    Ok((gid.to_string(), qpn, psn))
+}
+
+/// Router-mediated UC QP INIT -> RTR -> RTS handshake for a freshly offered sender QP.
+async fn handshake_qp_pair(
+    ctx: &FetchCtx<'_>,
+    src_dev: &str,
+    dst_dev: &str,
+    offer: &RdmaOffer,
+    bearer_key: Option<&str>,
+) -> Step<()> {
+    let bad_json = |msg: String| ctx.err("accept", "accept_bad_json", msg);
+    let (Some(offer_gid), Some(offer_qpn)) = (
+        offer.gid.as_deref().filter(|g| !g.is_empty()),
+        offer.qpn,
+    ) else {
+        return Err(bad_json("missing src gid/qpn in offer".to_string()));
+    };
+
+    // Always reset=true: gid/qpn are validated above, so dst builds a fresh .recv QP (no stale
+    // PSN reuse on a QPN collision, no .send/.recv role ambiguity).
+    let dst_body = json!({
+        "peer_id": ctx.src.box_name,
+        "rdma_dev": dst_dev,
+        "peer_gid": offer_gid,
+        "peer_qpn": offer_qpn,
+        "peer_psn": offer.psn,
+        "reset": true,
+    });
+    let dst_val = post_accept(ctx, ctx.dst, dst_body, bearer_key, false).await?;
+    let (dst_gid, dst_qpn, dst_psn) =
+        parse_accept_reply(&dst_val, "ready", "dst:/accept", "dst").map_err(bad_json)?;
+
+    let src_body = json!({
+        "transfer_id": offer.transfer_id,
+        "peer_id": ctx.dst.box_name,
+        "rdma_dev": src_dev,
+        "peer_gid": dst_gid,
+        "peer_qpn": dst_qpn,
+        "peer_psn": dst_psn,
+    });
+    let src_val = post_accept(ctx, ctx.src, src_body, bearer_key, true).await?;
+
+    // Verify src transitioned the exact offered sender QP to ready (never silently proceed if
+    // src quiesced/restarted and created a mismatched QP).
+    let src_ready = src_val.get("status").and_then(Value::as_str) == Some("ready");
+    let src_qpn_matches = src_val.get("qpn").and_then(Value::as_u64) == Some(u64::from(offer_qpn));
+    let src_psn_matches = offer.psn.is_none_or(|expected| {
+        src_val
+            .get("psn")
+            .and_then(Value::as_u64)
+            .is_some_and(|p| (p as u32 & 0x00ff_ffff) == (expected & 0x00ff_ffff))
+    });
+    if !src_ready || !src_qpn_matches || !src_psn_matches {
+        let msg = format!(
+            "src:/accept returned status={:?} qpn={:?} psn={:?}, expected ready qpn={offer_qpn} psn={:?}",
+            src_val.get("status"),
+            src_val.get("qpn"),
+            src_val.get("psn"),
+            offer.psn
+        );
+        return Err(ctx.err_fallback("accept", "accept_qp_mismatch", msg));
+    }
+    Ok(())
+}
+
+/// Caller must hold `qp_lock(src.box_name, dst.box_name)` across this call and any cleanup
+/// unpin on failure so a queued waiter on the same link does not hit `rdma_busy`.
+async fn reset_and_handshake_qp(
+    ctx: &FetchCtx<'_>,
+    src_dev: &str,
+    dst_dev: &str,
+    offer: &mut RdmaOffer,
+    bearer_key: Option<&str>,
+) -> Step<()> {
+    let reset_body = json!({
+        "peer_id": ctx.dst.box_name,
+        "rdma_dev": src_dev,
+        "reset": true,
+    });
+    let val = post_accept(ctx, ctx.src, reset_body, bearer_key, false).await?;
+    let (gid, qpn, psn) = parse_accept_reply(&val, "init", "src:/accept(reset)", "reset")
+        .map_err(|msg| ctx.err("accept", "accept_bad_json", msg))?;
+    offer.gid = Some(gid);
+    offer.qpn = Some(qpn);
+    offer.psn = Some(psn);
+    offer.qp_mode = Some("accept".to_string());
+    handshake_qp_pair(ctx, src_dev, dst_dev, offer, bearer_key).await
 }
 
 fn elapsed_ms(t0: Instant) -> f64 {
@@ -644,7 +827,6 @@ type QpLockMap = std::sync::Mutex<HashMap<(String, String), Arc<tokio::sync::Mut
 /// Direct TB5 RDMA transport implementing `docs/plan-v2.md` §3.3.
 pub struct RdmaTransport {
     rdma_topology: Arc<RdmaTopologyStore>,
-    _internal: Option<Arc<dyn InternalApi>>,
     api_key: Option<String>,
     cache_transfer_key: Option<String>,
     offer_grace_ms: u64,
@@ -667,12 +849,11 @@ impl RdmaTransport {
 
     pub fn with_topology(
         rdma_topology: Arc<RdmaTopologyStore>,
-        internal: Option<Arc<dyn InternalApi>>,
+        _internal: Option<Arc<dyn InternalApi>>,
         offer_grace_ms: u64,
     ) -> Self {
         Self {
             rdma_topology,
-            _internal: internal,
             api_key: None,
             cache_transfer_key: None,
             offer_grace_ms,
@@ -700,607 +881,228 @@ impl RdmaTransport {
         self
     }
 
-    fn transfer_bearer_key(&self) -> Option<String> {
-        self.cache_transfer_key.clone()
-    }
-
     fn qp_lock(&self, src_box: &str, dst_box: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self.qp_locks.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = lock_unpoisoned(&self.qp_locks);
         Arc::clone(
             map.entry((src_box.to_string(), dst_box.to_string()))
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
     }
 
-    fn mark_failed(&self, backend_name: &str, reason: &str) {
-        if let Some(ref cb) = self.on_backend_failed {
-            cb(backend_name, reason);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn handshake_qp_pair(
+    /// Offer (src) -> accept handshake if the QP is cold -> pull (dst) -> unpin (src).
+    async fn run(
         &self,
-        src: &BackendSpec,
-        dst: &BackendSpec,
-        src_dev: &str,
-        dst_dev: &str,
-        offer: &RdmaOffer,
-        bearer_key: Option<&str>,
-        deadline: tokio::time::Instant,
-        t0: Instant,
-        offer_ms: f64,
-    ) -> Result<(), Box<PeerFetchResult>> {
-        let (Some(offer_gid), Some(offer_qpn)) = (
-            offer.gid.as_deref().filter(|g| !g.is_empty()),
-            offer.qpn,
-        ) else {
-            return Err(Box::new(make_result(
-                false,
-                "rdma",
-                Some("accept"),
-                "accept_bad_json",
-                "missing src gid/qpn in offer".to_string(),
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            )));
+        ctx: &mut FetchCtx<'_>,
+        session_key: &str,
+        auth_headers: &HeaderMap,
+    ) -> Step<PeerFetchResult> {
+        let (src, dst) = (ctx.src, ctx.dst);
+        let links = self.rdma_topology.links();
+        let Some((src_dev, _, dst_dev, _)) =
+            RdmaLinkConfig::match_all_for_pair(&links, &src.box_name, &dst.box_name)
+                .into_iter()
+                .next()
+        else {
+            let msg = format!("no rdma_links entry for {} -> {}", src.box_name, dst.box_name);
+            return Err(ctx.err_fallback("offer", "rdma_no_link", msg));
         };
+        let bearer_key = self.cache_transfer_key.as_deref();
+        let api_key = self.api_key.as_deref();
 
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err(Box::new(make_result(
-                false,
-                "rdma",
-                Some("accept"),
-                "accept_timeout",
-                "fetch deadline exceeded".to_string(),
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            )));
+        // Fresh server_version + cache_transfer gate before Step 1 (Offer).
+        let (src_caps, dst_caps) =
+            gate_props(ctx, Gate::RdmaOffer, auth_headers, api_key, None).await?;
+        if !src_caps.enabled || !dst_caps.enabled {
+            let msg = "cache_transfer.enabled=false on endpoint";
+            return Err(ctx.err("offer", "cache_transfer_disabled", msg));
         }
-        let rem = deadline.saturating_duration_since(now);
-        // Always pass reset=true on dst:/accept: offer_gid/offer_qpn are validated non-null above,
-        // so dst always creates a fresh .recv QP (avoiding stale-PSN reuse on QPN collision and
-        // bidirectional .send/.recv role ambiguity).
-        let dst_body = json!({
-            "peer_id": src.box_name,
-            "rdma_dev": dst_dev,
-            "peer_gid": offer_gid,
-            "peer_qpn": offer_qpn,
-            "peer_psn": offer.psn,
-            "reset": true,
-        });
-        let (dst_status, dst_bytes) = post_json_http(
-            dst,
-            "POST",
-            "/v1/cache/rdma/accept",
-            Some(&dst_body),
-            bearer_key,
-            rem,
-        )
-        .await
-        .map_err(|e| Box::new(self.accept_http_err(&dst.name, e, t0, offer_ms)))?;
+        if !src_caps.rdma || !dst_caps.rdma {
+            let msg = "cache_transfer.rdma=false on endpoint";
+            return Err(ctx.err_fallback("offer", "rdma_unsupported", msg));
+        }
+        let version = src_caps.server_version;
 
-        if dst_status != 200 {
-            let (reason, msg) = extract_error_reason_and_message(&dst_bytes);
-            if matches!(
-                reason.as_deref(),
-                Some("rdma_tp4_active" | "rdma_distributed_active")
-            ) {
-                return Err(Box::new(make_result(
-                    false,
-                    "rdma",
-                    Some("accept"),
-                    reason.as_deref().unwrap_or("rdma_tp4_active"),
-                    msg,
-                    0,
-                    Some(offer_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                )));
-            }
-            let fallback = matches!(dst_status, 404 | 501 | 503);
-            return Err(Box::new(make_result(
-                false,
-                "rdma",
-                Some("accept"),
-                &format!("accept_{dst_status}"),
-                msg,
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                !fallback,
-                false,
-                false,
-            )));
-        }
-        let dst_val: Value = serde_json::from_slice(&dst_bytes).map_err(|e| {
-            Box::new(make_result(
-                false,
-                "rdma",
-                Some("accept"),
-                "accept_bad_json",
-                e.to_string(),
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            ))
-        })?;
-        let dst_ready = dst_val.get("status").and_then(Value::as_str) == Some("ready");
-        if !dst_ready {
-            return Err(Box::new(make_result(
-                false,
-                "rdma",
-                Some("accept"),
-                "accept_bad_json",
-                format!("dst:/accept returned non-ready status {:?}", dst_val.get("status")),
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            )));
-        }
-        let (Some(dst_gid), Some(dst_qpn)) = (
-            dst_val.get("gid").and_then(Value::as_str).filter(|g| !g.is_empty()),
-            dst_val.get("qpn").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()),
-        ) else {
-            return Err(Box::new(make_result(
-                false,
-                "rdma",
-                Some("accept"),
-                "accept_bad_json",
-                "missing or invalid dst gid/qpn".to_string(),
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            )));
-        };
-        let dst_psn: u32 = match dst_val.get("psn") {
-            None | Some(Value::Null) => 7,
-            Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
-                Some(p) => p,
-                None => {
-                    return Err(Box::new(make_result(
-                        false,
-                        "rdma",
-                        Some("accept"),
-                        "accept_bad_json",
-                        "invalid dst psn".to_string(),
-                        0,
-                        Some(offer_ms),
-                        None,
-                        None,
-                        elapsed_ms(t0),
-                        true,
-                        false,
-                        false,
-                    )));
-                }
-            },
-        };
-
-        let now2 = tokio::time::Instant::now();
-        if now2 >= deadline {
-            return Err(Box::new(make_result(
-                false,
-                "rdma",
-                Some("accept"),
-                "accept_timeout",
-                "fetch deadline exceeded".to_string(),
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            )));
-        }
-        let rem2 = deadline.saturating_duration_since(now2);
-        let src_body = json!({
-            "transfer_id": offer.transfer_id,
+        ctx.remaining("offer")?;
+        // Serialize cold (offer + accept) per directed (src_box, dst_box) pair so two concurrent
+        // cold transfers cannot interleave INIT QP handshakes. Released right after accept (or
+        // immediately on warm persistent offers) before Step 2 pull.
+        let link_lock = self.qp_lock(&src.box_name, &dst.box_name);
+        let link_guard = tokio::time::timeout_at(ctx.deadline, link_lock.lock())
+            .await
+            .map_err(|_| {
+                let msg = "fetch deadline exceeded waiting for QP lock";
+                ctx.timed().err("offer", "offer_timeout", msg)
+            })?;
+        let rem = ctx.remaining("offer")?;
+        let offer_body = json!({
+            "session_key": session_key,
             "peer_id": dst.box_name,
             "rdma_dev": src_dev,
-            "peer_gid": dst_gid,
-            "peer_qpn": dst_qpn,
-            "peer_psn": dst_psn,
+            "expires_ms": (rem.as_millis() as u64).max(1).saturating_add(self.offer_grace_ms),
         });
-        let (src_status, src_bytes) = post_json_http(
-            src,
-            "POST",
-            "/v1/cache/rdma/accept",
-            Some(&src_body),
-            bearer_key,
-            rem2,
-        )
-        .await
-        .map_err(|e| Box::new(self.accept_http_err(&src.name, e, t0, offer_ms)))?;
+        let path = "/v1/cache/rdma/offer";
+        let offer_resp =
+            post_json_http(src, Method::POST, path, Some(&offer_body), bearer_key, rem).await;
+        ctx.offer_ms = Some(elapsed_ms(ctx.t0));
+        let (status, bytes) = offer_resp.map_err(|e| map_http_err(ctx, "offer", src, e))?;
 
-        if src_status != 200 {
-            let (reason, msg) = extract_error_reason_and_message(&src_bytes);
-            if matches!(
-                reason.as_deref(),
-                Some("rdma_tp4_active" | "rdma_distributed_active")
-            ) {
-                return Err(Box::new(make_result(
-                    false,
-                    "rdma",
-                    Some("accept"),
-                    reason.as_deref().unwrap_or("rdma_tp4_active"),
-                    msg,
-                    0,
-                    Some(offer_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                )));
-            }
-            let fallback = matches!(src_status, 404 | 501 | 503)
-                || (src_status == 409 && reason.as_deref() == Some("qp_reset"));
-            return Err(Box::new(make_result(
-                false,
-                "rdma",
-                Some("accept"),
-                &format!("accept_{src_status}"),
-                msg,
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                !fallback,
-                false,
-                false,
-            )));
+        if status == 204 {
+            return Err(ctx.err("offer", "cache_miss", "session not cached on source"));
         }
-        // Verify src transitioned the exact offered sender QP to ready (never silently proceed if
-        // src quiesced/restarted and created a mismatched QP).
-        let src_val: Value = serde_json::from_slice(&src_bytes).map_err(|e| {
-            Box::new(make_result(
-                false,
-                "rdma",
-                Some("accept"),
-                "accept_bad_json",
-                e.to_string(),
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            ))
-        })?;
-        let src_ready = src_val.get("status").and_then(Value::as_str) == Some("ready");
-        let src_qpn_matches = src_val.get("qpn").and_then(Value::as_u64) == Some(u64::from(offer_qpn));
-        let src_psn_matches = match offer.psn {
-            None => true,
-            Some(expected_psn) => src_val
-                .get("psn")
-                .and_then(Value::as_u64)
-                .map(|p| (p as u32 & 0x00ff_ffff) == (expected_psn & 0x00ff_ffff))
-                .unwrap_or(false),
-        };
-        if !src_ready || !src_qpn_matches || !src_psn_matches {
-            return Err(Box::new(make_result(
-                false,
-                "rdma",
-                Some("accept"),
-                "accept_qp_mismatch",
-                format!(
-                    "src:/accept returned status={:?} qpn={:?} psn={:?}, expected ready qpn={offer_qpn} psn={:?}",
-                    src_val.get("status"),
-                    src_val.get("qpn"),
-                    src_val.get("psn"),
-                    offer.psn
-                ),
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                false,
-                false,
-                false,
-            )));
-        }
-        Ok(())
-    }
-
-    /// Caller must hold `self.qp_lock(&src.box_name, &dst.box_name)` across this call and any
-    /// cleanup `unpin_clean()` on failure so a queued waiter on the same link does not hit `rdma_busy`.
-    #[allow(clippy::too_many_arguments)]
-    async fn reset_and_handshake_qp(
-        &self,
-        src: &BackendSpec,
-        dst: &BackendSpec,
-        src_dev: &str,
-        dst_dev: &str,
-        offer: &mut RdmaOffer,
-        bearer_key: Option<&str>,
-        deadline: tokio::time::Instant,
-        t0: Instant,
-        offer_ms: f64,
-    ) -> Result<(), Box<PeerFetchResult>> {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return Err(Box::new(make_result(
-                false,
-                "rdma",
-                Some("accept"),
-                "accept_timeout",
-                "fetch deadline exceeded".to_string(),
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            )));
-        }
-        let rem = deadline.saturating_duration_since(now);
-        let reset_body = json!({
-            "peer_id": dst.box_name,
-            "rdma_dev": src_dev,
-            "reset": true,
-        });
-        let (st, bytes) = post_json_http(
-            src,
-            "POST",
-            "/v1/cache/rdma/accept",
-            Some(&reset_body),
-            bearer_key,
-            rem,
-        )
-        .await
-        .map_err(|e| Box::new(self.accept_http_err(&src.name, e, t0, offer_ms)))?;
-        if st != 200 {
+        if status != 200 {
             let (reason, msg) = extract_error_reason_and_message(&bytes);
-            if matches!(
-                reason.as_deref(),
-                Some("rdma_tp4_active" | "rdma_distributed_active")
-            ) {
-                return Err(Box::new(make_result(
-                    false,
-                    "rdma",
-                    Some("accept"),
-                    reason.as_deref().unwrap_or("rdma_tp4_active"),
-                    msg,
-                    0,
-                    Some(offer_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                )));
+            let reason = reason.as_deref();
+            if status == 404 {
+                return Err(if reason == Some("cache_miss") {
+                    ctx.err("offer", "cache_miss", msg)
+                } else {
+                    // Route-level 404 without cache_miss -> unmodified mlx-serve.
+                    ctx.err_fallback("offer", "offer_404", msg)
+                });
             }
-            let fallback = matches!(st, 404 | 501 | 503);
-            return Err(Box::new(make_result(
-                false,
-                "rdma",
-                Some("accept"),
-                &format!("accept_{st}"),
-                msg,
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                !fallback,
-                false,
-                false,
-            )));
+            return Err(rdma_active_error(ctx, "offer", reason, &msg).unwrap_or_else(|| {
+                let mut res = ctx.err("offer", format!("offer_{status}"), msg);
+                res.terminal = !matches!(status, 501 | 503);
+                res
+            }));
         }
-        let val: Value = serde_json::from_slice(&bytes).map_err(|e| {
-            Box::new(make_result(
-                false,
-                "rdma",
-                Some("accept"),
-                "accept_bad_json",
-                e.to_string(),
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            ))
-        })?;
-        let reset_init = val.get("status").and_then(Value::as_str) == Some("init");
-        if !reset_init {
-            return Err(Box::new(make_result(
-                false,
-                "rdma",
-                Some("accept"),
-                "accept_bad_json",
-                format!("src:/accept(reset) returned non-init status {:?}", val.get("status")),
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            )));
+        let mut offer: RdmaOffer = serde_json::from_slice(&bytes)
+            .map_err(|e| ctx.err("offer", "offer_bad_json", e.to_string()))?;
+
+        // Hold OfferPinGuard immediately once Step 1 succeeds, retaining any coordinator inflight token.
+        let mut pin_guard = OfferPinGuard::new(
+            src.clone(),
+            offer.transfer_id.clone(),
+            self.cache_transfer_key.clone(),
+            INFLIGHT_HOLD.try_with(Arc::clone).ok(),
+        );
+
+        if offer.server_version != version {
+            let msg = format!(
+                "offer server_version {} != expected {version}",
+                offer.server_version
+            );
+            let res = ctx.err("offer", "mixed_build", msg);
+            return Err(pin_guard.fail(true, res, ctx.t0).await);
         }
-        let (Some(new_gid), Some(new_qpn)) = (
-            val.get("gid").and_then(Value::as_str).filter(|g| !g.is_empty()),
-            val.get("qpn").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()),
-        ) else {
-            return Err(Box::new(make_result(
-                false,
-                "rdma",
-                Some("accept"),
-                "accept_bad_json",
-                "missing or invalid reset gid/qpn".to_string(),
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            )));
-        };
-        let new_psn: u32 = match val.get("psn") {
-            None | Some(Value::Null) => 7,
-            Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {
-                Some(p) => p,
-                None => {
-                    return Err(Box::new(make_result(
-                        false,
-                        "rdma",
-                        Some("accept"),
-                        "accept_bad_json",
-                        "invalid reset psn".to_string(),
-                        0,
-                        Some(offer_ms),
-                        None,
-                        None,
-                        elapsed_ms(t0),
-                        true,
-                        false,
-                        false,
-                    )));
+
+        // Fresh server_version gate before Step 2 (Pull).
+        let pull_gate = gate_props(ctx, Gate::RdmaPull, auth_headers, api_key, Some(&version));
+        if let Err(res) = pull_gate.await {
+            return Err(pin_guard.fail(true, res, ctx.t0).await);
+        }
+
+        // Step 1.5 (cold QP only): handshake via /v1/cache/rdma/accept.
+        if offer.qp_mode.as_deref() == Some("accept") {
+            if let Err(res) = handshake_qp_pair(ctx, src_dev, dst_dev, &offer, bearer_key).await {
+                // Unpin before releasing link_guard so a queued waiter on this (src, dst) pair
+                // does not immediately collide with our pinned offer and hit 503 rdma_busy.
+                pin_guard.unpin(true).await;
+                return Err(res);
+            }
+        }
+        drop(link_guard);
+
+        // Step 2: POST dst:/v1/cache/rdma/pull (with single self-heal retry on 409 qp_reset)
+        let mut qp_reset_retried = false;
+        let (status, bytes) = loop {
+            let rem = match ctx.remaining("pull") {
+                Ok(rem) => rem,
+                // Nothing was sent on this attempt, so no DMA ran: clean=1 is safe.
+                Err(res) => return Err(pin_guard.fail(true, res, ctx.t0).await),
+            };
+            let pull_body = json!({
+                "transfer_id": offer.transfer_id,
+                "session_key": session_key,
+                "peer_id": src.box_name,
+                "rdma_dev": dst_dev,
+                "deadline_ms": (rem.as_millis() as u64).max(1),
+                "offer": offer,
+            });
+            let path = "/v1/cache/rdma/pull";
+            let pull_resp =
+                post_json_http(dst, Method::POST, path, Some(&pull_body), bearer_key, rem).await;
+            let (status, bytes) = match pull_resp {
+                Ok(pair) => pair,
+                Err(e) => {
+                    // Unless the request never left, DMA may be running: quarantine on src.
+                    let clean = matches!(e, HttpCallErr::UnsupportedScheme(_));
+                    let res = map_http_err(ctx, "pull", dst, e);
+                    return Err(pin_guard.fail(clean, res, ctx.t0).await);
                 }
-            },
-        };
-        offer.gid = Some(new_gid.to_string());
-        offer.qpn = Some(new_qpn);
-        offer.psn = Some(new_psn);
-        offer.qp_mode = Some("accept".to_string());
+            };
 
-        self.handshake_qp_pair(
-            src,
-            dst,
-            src_dev,
-            dst_dev,
-            offer,
-            bearer_key,
-            deadline,
-            t0,
-            offer_ms,
-        )
-        .await
-    }
-
-    fn accept_http_err(
-        &self,
-        backend_name: &str,
-        err: HttpCallErr,
-        t0: Instant,
-        offer_ms: f64,
-    ) -> PeerFetchResult {
-        match err {
-            HttpCallErr::Connect(e) => {
-                self.mark_failed(backend_name, &format!("connect: {e}"));
-                make_result(
-                    false,
-                    "rdma",
-                    Some("accept"),
-                    "accept_connect_error",
-                    String::new(),
-                    0,
-                    Some(offer_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                )
+            if status != 409
+                || qp_reset_retried
+                || extract_error_reason_and_message(&bytes).0.as_deref() != Some("qp_reset")
+            {
+                break (status, bytes);
             }
-            HttpCallErr::Timeout => make_result(
-                false,
-                "rdma",
-                Some("accept"),
-                "accept_timeout",
-                "accept deadline exceeded".to_string(),
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            ),
-            HttpCallErr::UnsupportedScheme(s) => make_result(
-                false,
-                "rdma",
-                Some("accept"),
-                "accept_error",
-                format!("unsupported scheme: {s}"),
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            ),
-            HttpCallErr::Io(e) => make_result(
-                false,
-                "rdma",
-                Some("accept"),
-                "accept_error",
-                e,
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            ),
+            qp_reset_retried = true;
+            let reset_lock = self.qp_lock(&src.box_name, &dst.box_name);
+            let Ok(_reset_guard) =
+                tokio::time::timeout_at(ctx.deadline, reset_lock.lock()).await
+            else {
+                let msg = "fetch deadline exceeded waiting for QP lock";
+                let res = ctx.err("accept", "accept_timeout", msg);
+                return Err(pin_guard.fail(true, res, ctx.t0).await);
+            };
+            if let Err(res) =
+                reset_and_handshake_qp(ctx, src_dev, dst_dev, &mut offer, bearer_key).await
+            {
+                pin_guard.unpin(true).await;
+                return Err(res);
+            }
+        };
+
+        if status == 200 {
+            let pulled: RdmaPullResult = match serde_json::from_slice(&bytes) {
+                Ok(r) => r,
+                Err(e) => {
+                    // Malformed/truncated 200 JSON may mean DMA already ran on dst: quarantine on src!
+                    let res = ctx.err("pull", "pull_bad_json", e.to_string());
+                    return Err(pin_guard.fail(false, res, ctx.t0).await);
+                }
+            };
+            pin_guard.unpin(true).await;
+            ctx.bytes = pulled.bytes;
+            ctx.relay_ms = pulled.rdma_ms;
+            ctx.attach_ms = pulled.attach_ms;
+            return Ok(ctx.ok());
         }
+
+        // Send clean=1 ONLY on known pre-DMA rejection status codes; send clean=0 on 500/502/504/other 5xx.
+        pin_guard.unpin(is_pre_dma_pull_rejection(status)).await;
+        let (reason, msg) = extract_error_reason_and_message(&bytes);
+        let reason = reason.as_deref();
+        let outcome = format!("pull_{status}");
+
+        if is_memory_refusal_response(status, reason, &msg, &bytes) {
+            let outcome = match reason {
+                Some("import_no_room") => "import_no_room".to_string(),
+                _ => outcome,
+            };
+            let mut res = ctx.err("pull", outcome, msg);
+            res.memory_refused = true;
+            return Err(res);
+        }
+        if status == 409 && matches!(reason, Some("mixed_build" | "version_mismatch")) {
+            return Err(ctx.err("pull", "mixed_build", msg));
+        }
+        if is_duplicate_409(status, reason, &msg) {
+            let mut res = ctx.err("pull", "pull_409", msg);
+            res.duplicate = true;
+            return Err(res);
+        }
+        if let Some(res) = rdma_active_error(ctx, "pull", reason, &msg) {
+            return Err(res);
+        }
+        if status == 409 && reason == Some("qp_reset") {
+            return Err(ctx.err_fallback("pull", "qp_reset", msg));
+        }
+        let mut res = ctx.err("pull", outcome, msg);
+        res.terminal = !matches!(status, 404 | 501 | 503) || reason == Some("cache_miss");
+        Err(res)
     }
 }
 
@@ -1318,946 +1120,11 @@ impl CacheTransport for RdmaTransport {
         auth_headers: &HeaderMap,
         deadline: tokio::time::Instant,
     ) -> PeerFetchResult {
-        let t0 = Instant::now();
-
-        let links = self.rdma_topology.links();
-        let Some((src_dev, _src_ip, dst_dev, _dst_ip)) =
-            RdmaLinkConfig::match_all_for_pair(&links, &src.box_name, &dst.box_name)
-                .into_iter()
-                .next()
-                .map(|(sd, si, dd, di)| {
-                    (
-                        sd.to_string(),
-                        si.to_string(),
-                        dd.to_string(),
-                        di.to_string(),
-                    )
-                })
-        else {
-            return make_result(
-                false,
-                "rdma",
-                Some("offer"),
-                "rdma_no_link",
-                format!("no rdma_links entry for {} -> {}", src.box_name, dst.box_name),
-                0,
-                None,
-                None,
-                None,
-                elapsed_ms(t0),
-                false,
-                false,
-                false,
-            );
-        };
-
-        let bearer_key = self.transfer_bearer_key();
-
-        // Fresh server_version + cache_transfer gate before Step 1 (Offer).
-        let gate = match check_fresh_props(
-            src,
-            dst,
-            auth_headers,
-            self.api_key.as_deref(),
-            deadline,
-            None,
-        )
-        .await
-        {
-            Ok(g) => g,
-            Err(PropsCheckError::UnsupportedScheme(msg)) => {
-                return make_result(
-                    false,
-                    "rdma",
-                    Some("offer"),
-                    "offer_error",
-                    msg,
-                    0,
-                    Some(elapsed_ms(t0)),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(PropsCheckError::Connect {
-                src_reason,
-                dst_reason,
-            }) => {
-                if let Some(ref reason) = src_reason {
-                    self.mark_failed(&src.name, reason);
-                }
-                if let Some(ref reason) = dst_reason {
-                    self.mark_failed(&dst.name, reason);
-                }
-                let (stage, outcome) = if src_reason.is_some() {
-                    ("export", "export_connect_error")
-                } else {
-                    ("pull", "pull_connect_error")
-                };
-                return make_result(
-                    false,
-                    "rdma",
-                    Some(stage),
-                    outcome,
-                    String::new(),
-                    0,
-                    Some(elapsed_ms(t0)),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(PropsCheckError::Timeout) => {
-                return make_result(
-                    false,
-                    "rdma",
-                    Some("export"),
-                    "export_timeout",
-                    "fetch deadline exceeded".to_string(),
-                    0,
-                    Some(elapsed_ms(t0)),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(PropsCheckError::Unsupported) => {
-                return make_result(
-                    false,
-                    "rdma",
-                    Some("offer"),
-                    "rdma_unsupported",
-                    "props endpoint unsupported".to_string(),
-                    0,
-                    None,
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    false,
-                    false,
-                    false,
-                );
-            }
-            Err(PropsCheckError::AuthError { msg }) => {
-                return make_result(
-                    false,
-                    "rdma",
-                    Some("export"),
-                    "auth_error",
-                    msg,
-                    0,
-                    None,
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(PropsCheckError::MixedBuild { msg }) => {
-                return make_result(
-                    false,
-                    "rdma",
-                    Some("export"),
-                    "mixed_build",
-                    msg,
-                    0,
-                    None,
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-        };
-
-        if !gate.src_enabled || !gate.dst_enabled {
-            return make_result(
-                false,
-                "rdma",
-                Some("offer"),
-                "cache_transfer_disabled",
-                "cache_transfer.enabled=false on endpoint".to_string(),
-                0,
-                None,
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            );
-        }
-
-        if !gate.src_rdma || !gate.dst_rdma {
-            return make_result(
-                false,
-                "rdma",
-                Some("offer"),
-                "rdma_unsupported",
-                "cache_transfer.rdma=false on endpoint".to_string(),
-                0,
-                None,
-                None,
-                None,
-                elapsed_ms(t0),
-                false,
-                false,
-                false,
-            );
-        }
-
-        // Step 1: POST src:/v1/cache/rdma/offer
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return make_result(
-                false,
-                "rdma",
-                Some("offer"),
-                "offer_timeout",
-                "fetch deadline exceeded".to_string(),
-                0,
-                Some(elapsed_ms(t0)),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            );
-        }
-        // Serialize cold (offer + accept) per directed (src_box, dst_box) pair so two concurrent
-        // cold transfers cannot interleave INIT QP handshakes. Released right after accept (or
-        // immediately on warm persistent offers) before Step 2 pull.
-        let link_lock = self.qp_lock(&src.box_name, &dst.box_name);
-        let link_guard = match tokio::time::timeout_at(deadline, link_lock.lock()).await {
-            Ok(g) => g,
-            Err(_) => {
-                return make_result(
-                    false,
-                    "rdma",
-                    Some("offer"),
-                    "offer_timeout",
-                    "fetch deadline exceeded waiting for QP lock".to_string(),
-                    0,
-                    Some(elapsed_ms(t0)),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-        };
-
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return make_result(
-                false,
-                "rdma",
-                Some("offer"),
-                "offer_timeout",
-                "fetch deadline exceeded".to_string(),
-                0,
-                Some(elapsed_ms(t0)),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            );
-        }
-        let rem = deadline.saturating_duration_since(now);
-        let pull_deadline_ms = (rem.as_millis() as u64).max(1);
-        let expires_ms = pull_deadline_ms.saturating_add(self.offer_grace_ms);
-        let offer_body = json!({
-            "session_key": session_key,
-            "peer_id": dst.box_name,
-            "rdma_dev": src_dev,
-            "expires_ms": expires_ms,
-        });
-
-        let offer_resp = post_json_http(
-            src,
-            "POST",
-            "/v1/cache/rdma/offer",
-            Some(&offer_body),
-            bearer_key.as_deref(),
-            rem,
-        )
-        .await;
-        let offer_ms = elapsed_ms(t0);
-
-        let (offer_status, offer_bytes) = match offer_resp {
-            Ok(pair) => pair,
-            Err(HttpCallErr::Connect(e)) => {
-                self.mark_failed(&src.name, &format!("connect: {e}"));
-                return make_result(
-                    false,
-                    "rdma",
-                    Some("offer"),
-                    "offer_connect_error",
-                    String::new(),
-                    0,
-                    Some(offer_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(HttpCallErr::Timeout) => {
-                return make_result(
-                    false,
-                    "rdma",
-                    Some("offer"),
-                    "offer_timeout",
-                    "offer deadline exceeded".to_string(),
-                    0,
-                    Some(offer_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(HttpCallErr::UnsupportedScheme(s)) => {
-                return make_result(
-                    false,
-                    "rdma",
-                    Some("offer"),
-                    "offer_error",
-                    format!("unsupported scheme: {s}"),
-                    0,
-                    Some(offer_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(HttpCallErr::Io(e)) => {
-                return make_result(
-                    false,
-                    "rdma",
-                    Some("offer"),
-                    "offer_error",
-                    e,
-                    0,
-                    Some(offer_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-        };
-
-        if offer_status == 204 {
-            return make_result(
-                false,
-                "rdma",
-                Some("offer"),
-                "cache_miss",
-                "session not cached on source".to_string(),
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            );
-        }
-
-        if offer_status != 200 {
-            let (reason, msg) = extract_error_reason_and_message(&offer_bytes);
-            if offer_status == 404 {
-                if reason.as_deref() == Some("cache_miss") {
-                    return make_result(
-                        false,
-                        "rdma",
-                        Some("offer"),
-                        "cache_miss",
-                        msg,
-                        0,
-                        Some(offer_ms),
-                        None,
-                        None,
-                        elapsed_ms(t0),
-                        true,
-                        false,
-                        false,
-                    );
-                }
-                // Route-level 404 without cache_miss -> unmodified mlx-serve -> fallback-eligible!
-                return make_result(
-                    false,
-                    "rdma",
-                    Some("offer"),
-                    "offer_404",
-                    msg,
-                    0,
-                    Some(offer_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    false,
-                    false,
-                    false,
-                );
-            }
-            if matches!(
-                reason.as_deref(),
-                Some("rdma_tp4_active" | "rdma_distributed_active")
-            ) {
-                return make_result(
-                    false,
-                    "rdma",
-                    Some("offer"),
-                    reason.as_deref().unwrap_or("rdma_tp4_active"),
-                    msg,
-                    0,
-                    Some(offer_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            let fallback_eligible = matches!(offer_status, 501 | 503);
-            return make_result(
-                false,
-                "rdma",
-                Some("offer"),
-                &format!("offer_{offer_status}"),
-                msg,
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                !fallback_eligible,
-                false,
-                false,
-            );
-        }
-
-        let mut offer: RdmaOffer = match serde_json::from_slice(&offer_bytes) {
-            Ok(o) => o,
-            Err(e) => {
-                return make_result(
-                    false,
-                    "rdma",
-                    Some("offer"),
-                    "offer_bad_json",
-                    e.to_string(),
-                    0,
-                    Some(offer_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-        };
-
-        // Hold OfferPinGuard immediately once Step 1 succeeds, retaining any coordinator inflight token.
-        let inflight_hold = INFLIGHT_HOLD.try_with(Arc::clone).ok();
-        let mut pin_guard = OfferPinGuard::new(
-            src.clone(),
-            offer.transfer_id.clone(),
-            bearer_key.clone(),
-            inflight_hold,
-        );
-
-        if offer.server_version != gate.server_version {
-            pin_guard.unpin_clean().await;
-            return make_result(
-                false,
-                "rdma",
-                Some("offer"),
-                "mixed_build",
-                format!(
-                    "offer server_version {} != expected {}",
-                    offer.server_version, gate.server_version
-                ),
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            );
-        }
-
-        // Fresh server_version gate before Step 2 (Pull).
-        if let Err(err) = check_fresh_props(
-            src,
-            dst,
-            auth_headers,
-            self.api_key.as_deref(),
-            deadline,
-            Some(&gate.server_version),
-        )
-        .await
-        {
-            pin_guard.unpin_clean().await;
-            let (stage, outcome, msg) = match err {
-                PropsCheckError::UnsupportedScheme(msg) => ("pull", "pull_error", msg),
-                PropsCheckError::Connect {
-                    src_reason,
-                    dst_reason,
-                } => {
-                    if let Some(ref reason) = src_reason {
-                        self.mark_failed(&src.name, reason);
-                    }
-                    if let Some(ref reason) = dst_reason {
-                        self.mark_failed(&dst.name, reason);
-                    }
-                    if src_reason.is_some() {
-                        ("export", "export_connect_error", String::new())
-                    } else {
-                        ("pull", "pull_connect_error", String::new())
-                    }
-                }
-                PropsCheckError::Timeout => (
-                    "import",
-                    "import_timeout",
-                    "fetch deadline exceeded".to_string(),
-                ),
-                PropsCheckError::AuthError { msg } => ("import", "auth_error", msg),
-                PropsCheckError::MixedBuild { msg } => ("import", "mixed_build", msg),
-                PropsCheckError::Unsupported => {
-                    ("import", "mixed_build", "props endpoint unsupported".to_string())
-                }
-            };
-            return make_result(
-                false,
-                "rdma",
-                Some(stage),
-                outcome,
-                msg,
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            );
-        }
-
-        // Step 1.5 (cold QP only): router-mediated UC QP INIT -> RTR -> RTS handshake via /v1/cache/rdma/accept.
-        if offer.qp_mode.as_deref() == Some("accept") {
-            if let Err(err_res) = self
-                .handshake_qp_pair(
-                    src,
-                    dst,
-                    &src_dev,
-                    &dst_dev,
-                    &offer,
-                    bearer_key.as_deref(),
-                    deadline,
-                    t0,
-                    offer_ms,
-                )
-                .await
-            {
-                // Unpin before releasing link_guard so a queued waiter on this (src, dst) pair
-                // does not immediately collide with our pinned offer and hit 503 rdma_busy.
-                pin_guard.unpin_clean().await;
-                drop(link_guard);
-                return *err_res;
-            }
-        }
-        drop(link_guard);
-
-        // Step 2: POST dst:/v1/cache/rdma/pull (with single self-heal retry on 409 qp_reset)
-        let mut qp_reset_retried = false;
-        let (pull_status, pull_bytes) = loop {
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                // Deadline elapsed before sending dst:/pull: no DMA ran on this attempt, clean=1 is safe.
-                pin_guard.unpin_clean().await;
-                return make_result(
-                    false,
-                    "rdma",
-                    Some("pull"),
-                    "pull_timeout",
-                    "fetch deadline exceeded".to_string(),
-                    0,
-                    Some(offer_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            let pull_rem = deadline.saturating_duration_since(now);
-            let pull_rem_ms = (pull_rem.as_millis() as u64).max(1);
-            let pull_body = json!({
-                "transfer_id": offer.transfer_id,
-                "session_key": session_key,
-                "peer_id": src.box_name,
-                "rdma_dev": dst_dev,
-                "deadline_ms": pull_rem_ms,
-                "offer": offer,
-            });
-
-            let pull_resp = post_json_http(
-                dst,
-                "POST",
-                "/v1/cache/rdma/pull",
-                Some(&pull_body),
-                bearer_key.as_deref(),
-                pull_rem,
-            )
-            .await;
-
-            let (st, bytes) = match pull_resp {
-                Ok(pair) => pair,
-                Err(HttpCallErr::Timeout) => {
-                    // Unclean timeout: await ?clean=0 inline while holding inflight.
-                    pin_guard.unpin_unclean().await;
-                    return make_result(
-                        false,
-                        "rdma",
-                        Some("pull"),
-                        "pull_timeout",
-                        "pull deadline exceeded".to_string(),
-                        0,
-                        Some(offer_ms),
-                        None,
-                        None,
-                        elapsed_ms(t0),
-                        true,
-                        false,
-                        false,
-                    );
-                }
-                Err(HttpCallErr::Connect(e)) => {
-                    self.mark_failed(&dst.name, &format!("connect: {e}"));
-                    pin_guard.unpin_unclean().await;
-                    return make_result(
-                        false,
-                        "rdma",
-                        Some("pull"),
-                        "pull_error",
-                        "pull connect error".to_string(),
-                        0,
-                        Some(offer_ms),
-                        None,
-                        None,
-                        elapsed_ms(t0),
-                        true,
-                        false,
-                        false,
-                    );
-                }
-                Err(HttpCallErr::UnsupportedScheme(s)) => {
-                    pin_guard.unpin_clean().await;
-                    return make_result(
-                        false,
-                        "rdma",
-                        Some("pull"),
-                        "pull_error",
-                        format!("unsupported scheme: {s}"),
-                        0,
-                        Some(offer_ms),
-                        None,
-                        None,
-                        elapsed_ms(t0),
-                        true,
-                        false,
-                        false,
-                    );
-                }
-                Err(HttpCallErr::Io(_)) => {
-                    // Unclean transport failure: await ?clean=0 inline while holding inflight.
-                    pin_guard.unpin_unclean().await;
-                    return make_result(
-                        false,
-                        "rdma",
-                        Some("pull"),
-                        "pull_error",
-                        "pull transport error".to_string(),
-                        0,
-                        Some(offer_ms),
-                        None,
-                        None,
-                        elapsed_ms(t0),
-                        true,
-                        false,
-                        false,
-                    );
-                }
-            };
-
-            if st == 409 && !qp_reset_retried {
-                let (r, _) = extract_error_reason_and_message(&bytes);
-                if r.as_deref() == Some("qp_reset") {
-                    qp_reset_retried = true;
-                    let reset_lock = self.qp_lock(&src.box_name, &dst.box_name);
-                    let reset_guard = match tokio::time::timeout_at(deadline, reset_lock.lock()).await {
-                        Ok(g) => g,
-                        Err(_) => {
-                            pin_guard.unpin_clean().await;
-                            return make_result(
-                                false,
-                                "rdma",
-                                Some("accept"),
-                                "accept_timeout",
-                                "fetch deadline exceeded waiting for QP lock".to_string(),
-                                0,
-                                Some(offer_ms),
-                                None,
-                                None,
-                                elapsed_ms(t0),
-                                true,
-                                false,
-                                false,
-                            );
-                        }
-                    };
-                    if let Err(err_res) = self
-                        .reset_and_handshake_qp(
-                            src,
-                            dst,
-                            &src_dev,
-                            &dst_dev,
-                            &mut offer,
-                            bearer_key.as_deref(),
-                            deadline,
-                            t0,
-                            offer_ms,
-                        )
-                        .await
-                    {
-                        pin_guard.unpin_clean().await;
-                        drop(reset_guard);
-                        return *err_res;
-                    }
-                    drop(reset_guard);
-                    continue;
-                }
-            }
-
-            break (st, bytes);
-        };
-
-        if pull_status == 200 {
-            let pull_res: RdmaPullResult = match serde_json::from_slice(&pull_bytes) {
-                Ok(r) => r,
-                Err(e) => {
-                    // Malformed/truncated 200 JSON may mean DMA already ran on dst: quarantine on src!
-                    pin_guard.unpin_unclean().await;
-                    return make_result(
-                        false,
-                        "rdma",
-                        Some("pull"),
-                        "pull_bad_json",
-                        e.to_string(),
-                        0,
-                        Some(offer_ms),
-                        None,
-                        None,
-                        elapsed_ms(t0),
-                        true,
-                        false,
-                        false,
-                    );
-                }
-            };
-            pin_guard.unpin_clean().await;
-            return make_result(
-                true,
-                "rdma",
-                None,
-                "imported",
-                String::new(),
-                pull_res.bytes,
-                Some(offer_ms),
-                pull_res.rdma_ms,
-                pull_res.attach_ms,
-                elapsed_ms(t0),
-                false,
-                false,
-                false,
-            );
-        }
-
-        // Send clean=1 ONLY on known pre-DMA rejection status codes; send clean=0 on 500/502/504/other 5xx.
-        if is_pre_dma_pull_rejection(pull_status) {
-            pin_guard.unpin_clean().await;
-        } else {
-            pin_guard.unpin_unclean().await;
-        }
-        let (reason, msg) = extract_error_reason_and_message(&pull_bytes);
-
-        if is_memory_refusal_response(pull_status, reason.as_deref(), &msg, &pull_bytes) {
-            let outcome = if reason.as_deref() == Some("import_no_room") {
-                "import_no_room".to_string()
-            } else {
-                format!("pull_{pull_status}")
-            };
-            return make_result(
-                false,
-                "rdma",
-                Some("pull"),
-                &outcome,
-                msg,
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                true,
-                false,
-            );
-        }
-
-        if pull_status == 409 && matches!(reason.as_deref(), Some("mixed_build" | "version_mismatch")) {
-            return make_result(
-                false,
-                "rdma",
-                Some("pull"),
-                "mixed_build",
-                msg,
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            );
-        }
-
-        if is_duplicate_409(pull_status, reason.as_deref(), &msg) {
-            return make_result(
-                false,
-                "rdma",
-                Some("pull"),
-                "pull_409",
-                msg,
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                true,
-            );
-        }
-
-        if matches!(
-            reason.as_deref(),
-            Some("rdma_tp4_active" | "rdma_distributed_active")
-        ) {
-            return make_result(
-                false,
-                "rdma",
-                Some("pull"),
-                reason.as_deref().unwrap_or("rdma_tp4_active"),
-                msg,
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            );
-        }
-
-        if pull_status == 409 && reason.as_deref() == Some("qp_reset") {
-            return make_result(
-                false,
-                "rdma",
-                Some("pull"),
-                "qp_reset",
-                msg,
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                false,
-                false,
-                false,
-            );
-        }
-
-        if matches!(pull_status, 404 | 501 | 503) && reason.as_deref() != Some("cache_miss") {
-            return make_result(
-                false,
-                "rdma",
-                Some("pull"),
-                &format!("pull_{pull_status}"),
-                msg,
-                0,
-                Some(offer_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                false,
-                false,
-                false,
-            );
-        }
-
-        make_result(
-            false,
-            "rdma",
-            Some("pull"),
-            &format!("pull_{pull_status}"),
-            msg,
-            0,
-            Some(offer_ms),
-            None,
-            None,
-            elapsed_ms(t0),
-            true,
-            false,
-            false,
-        )
+        let hook = self.on_backend_failed.as_ref();
+        let mut ctx = FetchCtx::new("rdma", src, dst, hook, deadline);
+        self.run(&mut ctx, session_key, auth_headers)
+            .await
+            .unwrap_or_else(|res| *res)
     }
 }
 
@@ -2280,7 +1147,6 @@ impl http_body::Body for ChannelBody {
 /// Relay HTTP KV-cache transfer porting `ds41-router.py` `run_peer_fetch` with 2 MB buffers
 /// and concurrent early-status detection via `tokio::select!`.
 pub struct RelayTransport {
-    _internal: Option<Arc<dyn InternalApi>>,
     api_key: Option<String>,
     cache_transfer_key: Option<String>,
     min_bytes_per_s: u64,
@@ -2288,9 +1154,8 @@ pub struct RelayTransport {
 }
 
 impl RelayTransport {
-    pub fn new(internal: Option<Arc<dyn InternalApi>>, min_bytes_per_s: u64) -> Self {
+    pub fn new(_internal: Option<Arc<dyn InternalApi>>, min_bytes_per_s: u64) -> Self {
         Self {
-            _internal: internal,
             api_key: None,
             cache_transfer_key: None,
             min_bytes_per_s,
@@ -2317,10 +1182,203 @@ impl RelayTransport {
         self
     }
 
-    fn mark_failed(&self, backend_name: &str, reason: &str) {
-        if let Some(ref cb) = self.on_backend_failed {
-            cb(backend_name, reason);
+    /// A data-plane `POST`, authorized with the cache-transfer key only.
+    fn post(&self, addr: &str, uri: &str) -> http::request::Builder {
+        let builder = Request::post(uri)
+            .header("Host", addr)
+            .header("Connection", "close");
+        match self.cache_transfer_key {
+            Some(ref key) => builder.header("Authorization", format!("Bearer {key}")),
+            None => builder,
         }
+    }
+
+    /// Export from `src` and stream the body into `dst`'s import, chunk by chunk.
+    async fn run(
+        &self,
+        ctx: &mut FetchCtx<'_>,
+        session_key: &str,
+        auth_headers: &HeaderMap,
+    ) -> Step<PeerFetchResult> {
+        let (src, dst) = (ctx.src, ctx.dst);
+        let api_key = self.api_key.as_deref();
+
+        // 1. Fresh server_version + cache_transfer.http check before export.
+        let (src_caps, dst_caps) =
+            gate_props(ctx, Gate::RelayExport, auth_headers, api_key, None).await?;
+        if !(src_caps.enabled && dst_caps.enabled && src_caps.http && dst_caps.http) {
+            let msg = "cache_transfer.http=false on endpoint";
+            return Err(ctx.err("export", "cache_transfer_disabled", msg));
+        }
+        let expected_version = src_caps.server_version;
+
+        // 2. Open export on src: POST /v1/cache/export.
+        let mut src_sender = connect_http1(ctx, src, "export").await?;
+        let rem = ctx.remaining("export")?;
+        let export_payload = json!({
+            "session_key": session_key,
+            "deadline_ms": (rem.as_millis() as u64).max(1),
+        });
+        let export_body = Bytes::from(serde_json::to_vec(&export_payload).unwrap_or_default());
+        let export_err = |msg: String| ctx.timed().err("export", "export_error", msg);
+        let export_req = self
+            .post(&src.addr(), "/v1/cache/export")
+            .header("Content-Type", "application/json")
+            .header("Content-Length", export_body.len())
+            .body(Full::new(export_body))
+            .map_err(|e| export_err(e.to_string()))?;
+        let src_resp = tokio::time::timeout(rem, src_sender.send_request(export_req))
+            .await
+            .map_err(|_| {
+                let msg = "export response timeout";
+                ctx.timed().err("export", "export_timeout", msg)
+            })?
+            .map_err(|e| export_err(e.to_string()))?;
+
+        ctx.offer_ms = Some(elapsed_ms(ctx.t0));
+        let export_status = src_resp.status().as_u16();
+        let header = |name: &str| src_resp.headers().get(name).and_then(|v| v.to_str().ok());
+        let import_peak = positive_decimal_header(header("x-cache-import-peak"));
+        let content_len = header("content-length").and_then(|s| s.trim().parse::<u64>().ok());
+
+        if export_status != 200 {
+            let body = read_body_limited(src_resp.into_body(), 65536, ctx.deadline)
+                .await
+                .unwrap_or_default();
+            let (_, msg) = extract_error_reason_and_message(&body);
+            return Err(ctx.err("export", format!("export_{export_status}"), msg));
+        }
+        let Some(export_len) = content_len.filter(|&n| n > 0) else {
+            let msg = "missing or zero Content-Length";
+            return Err(ctx.err("export", "export_bad_length", msg));
+        };
+
+        // Scale transfer deadline by payload size (clamped to prevent Instant overflow on malformed Content-Length).
+        if self.min_bytes_per_s > 0 {
+            let extra_s = (export_len as f64 / self.min_bytes_per_s as f64).min(86400.0);
+            let extra = Duration::from_secs_f64(extra_s);
+            ctx.deadline = ctx.deadline.checked_add(extra).unwrap_or(ctx.deadline);
+        }
+
+        // 3. Fresh server_version check before import.
+        let expected = Some(expected_version.as_str());
+        gate_props(ctx, Gate::RelayImport, auth_headers, api_key, expected).await?;
+
+        // 4. Open import on dst: POST /v1/cache/import.
+        let t_relay = Instant::now();
+        let mut dst_sender = connect_http1(ctx, dst, "import").await?;
+        let import_deadline_ms = (ctx.remaining("import")?.as_millis() as u64).max(1);
+        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+        let mut imp_builder = self
+            .post(&dst.addr(), "/v1/cache/import")
+            .header("Content-Type", "application/octet-stream")
+            .header("Content-Length", export_len.to_string())
+            .header("X-Cache-Deadline-Ms", import_deadline_ms.to_string())
+            .header("X-Session-Key", session_key);
+        if let Some(ref peak) = import_peak {
+            imp_builder = imp_builder.header("X-Cache-Import-Peak", peak);
+        }
+        let imp_req = imp_builder
+            .body(ChannelBody { rx })
+            .map_err(|e| ctx.err("import", "import_error", e.to_string()))?;
+
+        let resp_fut = dst_sender.send_request(imp_req);
+        tokio::pin!(resp_fut);
+
+        // 5. Stream src -> dst in 2 MB chunks while concurrently checking early dst response!
+        // `ctx.bytes` counts what `dst` has been handed.
+        let mut src_body = src_resp.into_body();
+        let mut buf = BytesMut::with_capacity(RELAY_BUF_BYTES.min(export_len as usize));
+
+        loop {
+            tokio::select! {
+                biased;
+                early = &mut resp_fut => {
+                    ctx.relay_ms = Some(elapsed_ms(t_relay));
+                    let complete = ctx.bytes >= export_len;
+                    return Ok(finish_early_resp(ctx, early, complete).await);
+                }
+                _ = tokio::time::sleep_until(ctx.deadline) => {
+                    ctx.relay_ms = Some(elapsed_ms(t_relay));
+                    return Err(ctx.err("relay", "relay_timeout", "relay deadline exceeded"));
+                }
+                frame_opt = src_body.frame() => {
+                    match frame_opt {
+                        Some(Ok(frame)) => {
+                            let mut slice = frame.data_ref().map_or(&[][..], |d| d.as_ref());
+                            while !slice.is_empty() {
+                                let space = RELAY_BUF_BYTES.saturating_sub(buf.len());
+                                let take = space.min(slice.len());
+                                buf.put_slice(&slice[..take]);
+                                slice = &slice[take..];
+
+                                if buf.len() >= RELAY_BUF_BYTES {
+                                    let chunk = buf.split().freeze();
+                                    send_chunk_or_early(ctx, &tx, &mut resp_fut, chunk, t_relay)
+                                        .await?;
+                                }
+                            }
+                        }
+                        Some(Err(e)) => {
+                            let outcome = if is_short_body_error(&e) {
+                                "relay_short"
+                            } else {
+                                "relay_error"
+                            };
+                            ctx.relay_ms = Some(elapsed_ms(t_relay));
+                            return Err(ctx.err("relay", outcome, e.to_string()));
+                        }
+                        None => {
+                            // EOF on src. Flush remaining buffer if any.
+                            if !buf.is_empty() {
+                                let chunk = buf.split().freeze();
+                                send_chunk_or_early(ctx, &tx, &mut resp_fut, chunk, t_relay)
+                                    .await?;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        ctx.relay_ms = Some(elapsed_ms(t_relay));
+        if ctx.bytes < export_len {
+            let msg = format!("short export body: relayed {} < {export_len}", ctx.bytes);
+            return Err(ctx.err("relay", "relay_short", msg));
+        }
+
+        // Close sender so dst knows body is complete, then await final import status.
+        drop(tx);
+        let t_import = Instant::now();
+        let import_err = |outcome: &str, msg: String| {
+            let mut late = *ctx;
+            late.attach_ms = Some(elapsed_ms(t_import));
+            late.err("import", outcome, msg)
+        };
+        let now = tokio::time::Instant::now();
+        if now >= ctx.deadline {
+            let msg = "import deadline exceeded".to_string();
+            return Err(import_err("import_timeout", msg));
+        }
+        let rem = ctx.deadline.saturating_duration_since(now);
+        let resp = tokio::time::timeout(rem, &mut resp_fut)
+            .await
+            .map_err(|_| import_err("import_timeout", "import response timeout".to_string()))?
+            .map_err(|e| import_err("import_error", e.to_string()))?;
+        let status = resp.status().as_u16();
+        let body = read_body_limited(resp.into_body(), 65536, ctx.deadline)
+            .await
+            .map_err(|kind| match kind {
+                "timeout" => import_err("import_timeout", "import body timeout".to_string()),
+                _ => import_err("import_error", "import body read error".to_string()),
+            })?;
+        ctx.attach_ms = Some(elapsed_ms(t_import));
+
+        if status != 200 {
+            return Ok(import_error_result(ctx, status, &body));
+        }
+        Ok(ctx.ok())
     }
 }
 
@@ -2332,12 +1390,10 @@ async fn read_body_limited(
     let mut body = body;
     let mut out = Vec::new();
     while out.len() < limit {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
+        if tokio::time::Instant::now() >= deadline {
             return Err("timeout");
         }
-        let rem = deadline.saturating_duration_since(now);
-        match tokio::time::timeout(rem, body.frame()).await {
+        match tokio::time::timeout_at(deadline, body.frame()).await {
             Ok(Some(Ok(frame))) => {
                 if let Some(data) = frame.data_ref() {
                     let take = (limit - out.len()).min(data.len());
@@ -2352,33 +1408,73 @@ async fn read_body_limited(
     Ok(out)
 }
 
-fn import_error_result(
-    status: u16,
-    body_bytes: &[u8],
-    relayed: u64,
-    export_ms: f64,
-    relay_ms: f64,
-    import_ms: Option<f64>,
-    t0: Instant,
+fn import_error_result(ctx: &FetchCtx<'_>, status: u16, body: &[u8]) -> PeerFetchResult {
+    let (reason, msg) = extract_error_reason_and_message(body);
+    let memory_refused = is_memory_refusal_response(status, reason.as_deref(), &msg, body);
+    let duplicate = is_duplicate_409(status, reason.as_deref(), &msg);
+    PeerFetchResult {
+        memory_refused,
+        duplicate,
+        ..*ctx.err("import", format!("import_{status}"), msg)
+    }
+}
+
+/// Classify a `dst` import reply that ended the stream: a 200 counts only if `complete`.
+async fn finish_early_resp(
+    ctx: &FetchCtx<'_>,
+    early: Result<hyper::Response<hyper::body::Incoming>, hyper::Error>,
+    complete: bool,
 ) -> PeerFetchResult {
-    let (reason, msg) = extract_error_reason_and_message(body_bytes);
-    let mem = is_memory_refusal_response(status, reason.as_deref(), &msg, body_bytes);
-    let dup = is_duplicate_409(status, reason.as_deref(), &msg);
-    make_result(
-        false,
-        "relay",
-        Some("import"),
-        &format!("import_{status}"),
-        msg,
-        relayed,
-        Some(export_ms),
-        Some(relay_ms),
-        import_ms,
-        elapsed_ms(t0),
-        true,
-        mem,
-        dup,
-    )
+    let resp = match early {
+        Ok(resp) => resp,
+        Err(e) => return *ctx.err("import", "import_error", e.to_string()),
+    };
+    let status = resp.status().as_u16();
+    let body = read_body_limited(resp.into_body(), 65536, ctx.deadline)
+        .await
+        .unwrap_or_default();
+    if status == 200 && complete {
+        return PeerFetchResult {
+            attach_ms: Some(0.0),
+            ..ctx.ok()
+        };
+    }
+    import_error_result(ctx, status, &body)
+}
+
+/// Open one relay leg's HTTP/1 connection, failing as `<stage>_*`.
+async fn connect_http1<B>(
+    ctx: &FetchCtx<'_>,
+    backend: &BackendSpec,
+    stage: &str,
+) -> Step<http1::SendRequest<B>>
+where
+    B: http_body::Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let timeout = CONNECT_TIMEOUT.min(ctx.remaining(stage)?);
+    let stream = match tokio::time::timeout(timeout, TcpStream::connect(backend.addr())).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
+            ctx.mark_failed(backend, &format!("connect: {e}"));
+            let outcome = format!("{stage}_connect_error");
+            return Err(ctx.timed().err(stage, outcome, ""));
+        }
+        Err(_) => {
+            ctx.mark_failed(backend, "connect: timed out");
+            let msg = format!("{stage} connect timeout");
+            return Err(ctx.timed().err(stage, format!("{stage}_timeout"), msg));
+        }
+    };
+    let (sender, conn) = http1::handshake(TokioIo::new(stream)).await.map_err(|e| {
+        let outcome = format!("{stage}_error");
+        ctx.timed().err(stage, outcome, e.to_string())
+    })?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    Ok(sender)
 }
 
 #[async_trait]
@@ -2393,1123 +1489,61 @@ impl CacheTransport for RelayTransport {
         dst: &BackendSpec,
         session_key: &str,
         auth_headers: &HeaderMap,
-        mut deadline: tokio::time::Instant,
+        deadline: tokio::time::Instant,
     ) -> PeerFetchResult {
-        let t0 = Instant::now();
-
-        if src.scheme != "http" || dst.scheme != "http" {
-            let bad = if src.scheme != "http" { &src.scheme } else { &dst.scheme };
-            return make_result(
-                false,
-                "relay",
-                Some("export"),
-                "export_error",
-                format!("unsupported scheme: {bad}"),
-                0,
-                Some(elapsed_ms(t0)),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            );
-        }
-
-        // 1. Fresh server_version + cache_transfer.http check before export.
-        let gate = match check_fresh_props(
-            src,
-            dst,
-            auth_headers,
-            self.api_key.as_deref(),
-            deadline,
-            None,
-        )
-        .await
-        {
-            Ok(g) => g,
-            Err(PropsCheckError::UnsupportedScheme(msg)) => {
-                return make_result(
-                    false,
-                    "relay",
-                    Some("export"),
-                    "export_error",
-                    msg,
-                    0,
-                    Some(elapsed_ms(t0)),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(PropsCheckError::Connect {
-                src_reason,
-                dst_reason,
-            }) => {
-                if let Some(ref reason) = src_reason {
-                    self.mark_failed(&src.name, reason);
-                }
-                if let Some(ref reason) = dst_reason {
-                    self.mark_failed(&dst.name, reason);
-                }
-                let (stage, outcome) = if src_reason.is_some() {
-                    ("export", "export_connect_error")
-                } else {
-                    ("import", "import_connect_error")
-                };
-                return make_result(
-                    false,
-                    "relay",
-                    Some(stage),
-                    outcome,
-                    String::new(),
-                    0,
-                    Some(elapsed_ms(t0)),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(PropsCheckError::Timeout) => {
-                return make_result(
-                    false,
-                    "relay",
-                    Some("export"),
-                    "export_timeout",
-                    "fetch deadline exceeded".to_string(),
-                    0,
-                    Some(elapsed_ms(t0)),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(PropsCheckError::AuthError { msg }) => {
-                return make_result(
-                    false,
-                    "relay",
-                    Some("export"),
-                    "auth_error",
-                    msg,
-                    0,
-                    None,
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(PropsCheckError::MixedBuild { msg }) => {
-                return make_result(
-                    false,
-                    "relay",
-                    Some("export"),
-                    "mixed_build",
-                    msg,
-                    0,
-                    None,
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(PropsCheckError::Unsupported) => {
-                let msg = format!("mixed build: {} unknown, {} unknown", src.name, dst.name);
-                return make_result(
-                    false,
-                    "relay",
-                    Some("export"),
-                    "mixed_build",
-                    msg,
-                    0,
-                    None,
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-        };
-
-        if !gate.src_enabled || !gate.dst_enabled || !gate.src_http || !gate.dst_http {
-            return make_result(
-                false,
-                "relay",
-                Some("export"),
-                "cache_transfer_disabled",
-                "cache_transfer.http=false on endpoint".to_string(),
-                0,
-                None,
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            );
-        }
-        let expected_version = gate.server_version;
-
-        // 2. Open export on src: POST /v1/cache/export.
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return make_result(
-                false,
-                "relay",
-                Some("export"),
-                "export_timeout",
-                "fetch deadline exceeded".to_string(),
-                0,
-                Some(elapsed_ms(t0)),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            );
-        }
-        let src_addr = src.addr();
-        let conn_timeout = CONNECT_TIMEOUT.min(deadline.saturating_duration_since(now));
-        let src_stream = match tokio::time::timeout(conn_timeout, TcpStream::connect(&src_addr)).await
-        {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => {
-                self.mark_failed(&src.name, &format!("connect: {e}"));
-                return make_result(
-                    false,
-                    "relay",
-                    Some("export"),
-                    "export_connect_error",
-                    String::new(),
-                    0,
-                    Some(elapsed_ms(t0)),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(_) => {
-                self.mark_failed(&src.name, "connect: timed out");
-                return make_result(
-                    false,
-                    "relay",
-                    Some("export"),
-                    "export_timeout",
-                    "export connect timeout".to_string(),
-                    0,
-                    Some(elapsed_ms(t0)),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-        };
-
-        let (mut src_sender, src_conn) = match http1::handshake(TokioIo::new(src_stream)).await {
-            Ok(pair) => pair,
-            Err(e) => {
-                return make_result(
-                    false,
-                    "relay",
-                    Some("export"),
-                    "export_error",
-                    e.to_string(),
-                    0,
-                    Some(elapsed_ms(t0)),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-        };
-        tokio::spawn(async move {
-            let _ = src_conn.await;
-        });
-
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return make_result(
-                false,
-                "relay",
-                Some("export"),
-                "export_timeout",
-                "fetch deadline exceeded".to_string(),
-                0,
-                Some(elapsed_ms(t0)),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            );
-        }
-        let rem = deadline.saturating_duration_since(now);
-        let export_deadline_ms = (rem.as_millis() as u64).max(1);
-        let export_payload = json!({
-            "session_key": session_key,
-            "deadline_ms": export_deadline_ms,
-        });
-        let export_body = Bytes::from(serde_json::to_vec(&export_payload).unwrap_or_default());
-        let mut req_builder = Request::builder()
-            .method("POST")
-            .uri("/v1/cache/export")
-            .header("Host", &src_addr)
-            .header("Content-Type", "application/json")
-            .header("Content-Length", export_body.len())
-            .header("Connection", "close");
-        if let Some(ref key) = self.cache_transfer_key {
-            req_builder = req_builder.header("Authorization", format!("Bearer {key}"));
-        }
-        let export_req = match req_builder.body(Full::new(export_body)) {
-            Ok(r) => r,
-            Err(e) => {
-                return make_result(
-                    false,
-                    "relay",
-                    Some("export"),
-                    "export_error",
-                    e.to_string(),
-                    0,
-                    Some(elapsed_ms(t0)),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-        };
-
-        let src_resp = match tokio::time::timeout(rem, src_sender.send_request(export_req)).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                return make_result(
-                    false,
-                    "relay",
-                    Some("export"),
-                    "export_error",
-                    e.to_string(),
-                    0,
-                    Some(elapsed_ms(t0)),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(_) => {
-                return make_result(
-                    false,
-                    "relay",
-                    Some("export"),
-                    "export_timeout",
-                    "export response timeout".to_string(),
-                    0,
-                    Some(elapsed_ms(t0)),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-        };
-
-        let export_ms = elapsed_ms(t0);
-        let export_status = src_resp.status().as_u16();
-        let import_peak = positive_decimal_header(
-            src_resp
-                .headers()
-                .get("x-cache-import-peak")
-                .and_then(|v| v.to_str().ok()),
-        );
-        let _cache_tokens = positive_decimal_header(
-            src_resp
-                .headers()
-                .get("x-cache-tokens")
-                .and_then(|v| v.to_str().ok()),
-        );
-        let content_len = src_resp
-            .headers()
-            .get(http::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u64>().ok());
-
-        if export_status != 200 {
-            let body = read_body_limited(src_resp.into_body(), 65536, deadline)
-                .await
-                .unwrap_or_default();
-            let (_, msg) = extract_error_reason_and_message(&body);
-            return make_result(
-                false,
-                "relay",
-                Some("export"),
-                &format!("export_{export_status}"),
-                msg,
-                0,
-                Some(export_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            );
-        }
-
-        let Some(export_len) = content_len.filter(|&n| n > 0) else {
-            return make_result(
-                false,
-                "relay",
-                Some("export"),
-                "export_bad_length",
-                "missing or zero Content-Length".to_string(),
-                0,
-                Some(export_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            );
-        };
-
-        // Scale transfer deadline by payload size (clamped to prevent Instant overflow on malformed Content-Length).
-        if self.min_bytes_per_s > 0 {
-            let extra_s = (export_len as f64 / self.min_bytes_per_s as f64).min(86400.0);
-            if extra_s.is_finite() && extra_s > 0.0 {
-                if let Some(next_deadline) = deadline.checked_add(Duration::from_secs_f64(extra_s)) {
-                    deadline = next_deadline;
-                }
-            }
-        }
-
-        // 3. Fresh server_version check before import.
-        match check_fresh_props(
-            src,
-            dst,
-            auth_headers,
-            self.api_key.as_deref(),
-            deadline,
-            Some(expected_version.as_str()),
-        )
-        .await
-        {
-            Ok(_) => {}
-            Err(PropsCheckError::UnsupportedScheme(msg)) => {
-                return make_result(
-                    false,
-                    "relay",
-                    Some("import"),
-                    "import_error",
-                    msg,
-                    0,
-                    Some(export_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(PropsCheckError::Connect {
-                src_reason,
-                dst_reason,
-            }) => {
-                if let Some(ref reason) = src_reason {
-                    self.mark_failed(&src.name, reason);
-                }
-                if let Some(ref reason) = dst_reason {
-                    self.mark_failed(&dst.name, reason);
-                }
-                let (stage, outcome) = if src_reason.is_some() {
-                    ("export", "export_connect_error")
-                } else {
-                    ("import", "import_connect_error")
-                };
-                return make_result(
-                    false,
-                    "relay",
-                    Some(stage),
-                    outcome,
-                    String::new(),
-                    0,
-                    Some(export_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(PropsCheckError::Timeout) => {
-                return make_result(
-                    false,
-                    "relay",
-                    Some("import"),
-                    "import_timeout",
-                    "fetch deadline exceeded".to_string(),
-                    0,
-                    Some(export_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(PropsCheckError::AuthError { msg }) => {
-                return make_result(
-                    false,
-                    "relay",
-                    Some("import"),
-                    "auth_error",
-                    msg,
-                    0,
-                    Some(export_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(PropsCheckError::MixedBuild { msg }) => {
-                return make_result(
-                    false,
-                    "relay",
-                    Some("import"),
-                    "mixed_build",
-                    msg,
-                    0,
-                    Some(export_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(PropsCheckError::Unsupported) => {
-                return make_result(
-                    false,
-                    "relay",
-                    Some("import"),
-                    "mixed_build",
-                    "props poll failed before import".to_string(),
-                    0,
-                    Some(export_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-        }
-
-        // 4. Open import on dst: POST /v1/cache/import.
-        let t_relay = Instant::now();
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return make_result(
-                false,
-                "relay",
-                Some("import"),
-                "import_timeout",
-                "fetch deadline exceeded".to_string(),
-                0,
-                Some(export_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            );
-        }
-        let dst_addr = dst.addr();
-        let dst_conn_timeout = CONNECT_TIMEOUT.min(deadline.saturating_duration_since(now));
-        let dst_stream =
-            match tokio::time::timeout(dst_conn_timeout, TcpStream::connect(&dst_addr)).await {
-                Ok(Ok(s)) => s,
-                Ok(Err(e)) => {
-                    self.mark_failed(&dst.name, &format!("connect: {e}"));
-                    return make_result(
-                        false,
-                        "relay",
-                        Some("import"),
-                        "import_connect_error",
-                        String::new(),
-                        0,
-                        Some(export_ms),
-                        None,
-                        None,
-                        elapsed_ms(t0),
-                        true,
-                        false,
-                        false,
-                    );
-                }
-                Err(_) => {
-                    self.mark_failed(&dst.name, "connect: timed out");
-                    return make_result(
-                        false,
-                        "relay",
-                        Some("import"),
-                        "import_timeout",
-                        "import connect timeout".to_string(),
-                        0,
-                        Some(export_ms),
-                        None,
-                        None,
-                        elapsed_ms(t0),
-                        true,
-                        false,
-                        false,
-                    );
-                }
-            };
-
-        let (mut dst_sender, dst_conn) = match http1::handshake(TokioIo::new(dst_stream)).await {
-            Ok(pair) => pair,
-            Err(e) => {
-                return make_result(
-                    false,
-                    "relay",
-                    Some("import"),
-                    "import_error",
-                    e.to_string(),
-                    0,
-                    Some(export_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-        };
-        tokio::spawn(async move {
-            let _ = dst_conn.await;
-        });
-
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return make_result(
-                false,
-                "relay",
-                Some("import"),
-                "import_timeout",
-                "fetch deadline exceeded".to_string(),
-                0,
-                Some(export_ms),
-                None,
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            );
-        }
-        let import_deadline_ms = (deadline.saturating_duration_since(now).as_millis() as u64).max(1);
-        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
-
-        let mut imp_builder = Request::builder()
-            .method("POST")
-            .uri("/v1/cache/import")
-            .header("Host", &dst_addr)
-            .header("Content-Type", "application/octet-stream")
-            .header("Content-Length", export_len.to_string())
-            .header("X-Cache-Deadline-Ms", import_deadline_ms.to_string())
-            .header("X-Session-Key", session_key)
-            .header("Connection", "close");
-        if let Some(ref peak) = import_peak {
-            imp_builder = imp_builder.header("X-Cache-Import-Peak", peak);
-        }
-        if let Some(ref key) = self.cache_transfer_key {
-            imp_builder = imp_builder.header("Authorization", format!("Bearer {key}"));
-        }
-        let imp_req = match imp_builder.body(ChannelBody { rx }) {
-            Ok(r) => r,
-            Err(e) => {
-                return make_result(
-                    false,
-                    "relay",
-                    Some("import"),
-                    "import_error",
-                    e.to_string(),
-                    0,
-                    Some(export_ms),
-                    None,
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-        };
-
-        let resp_fut = dst_sender.send_request(imp_req);
-        tokio::pin!(resp_fut);
-
-        // 5. Stream src -> dst in 2 MB chunks while concurrently checking early dst response!
-        let mut src_body = src_resp.into_body();
-        let mut buf = BytesMut::with_capacity(RELAY_BUF_BYTES.min(export_len as usize));
-        let mut relayed: u64 = 0;
-
-        loop {
-            let sleep = tokio::time::sleep_until(deadline);
-            tokio::pin!(sleep);
-
-            tokio::select! {
-                biased;
-                early = &mut resp_fut => {
-                    let relay_ms = elapsed_ms(t_relay);
-                    match early {
-                        Ok(resp) => {
-                            let status = resp.status().as_u16();
-                            let body = read_body_limited(resp.into_body(), 65536, deadline)
-                                .await
-                                .unwrap_or_default();
-                            if status == 200 && relayed >= export_len {
-                                return make_result(
-                                    true,
-                                    "relay",
-                                    None,
-                                    "imported",
-                                    String::new(),
-                                    relayed,
-                                    Some(export_ms),
-                                    Some(relay_ms),
-                                    Some(0.0),
-                                    elapsed_ms(t0),
-                                    false,
-                                    false,
-                                    false,
-                                );
-                            }
-                            return import_error_result(status, &body, relayed, export_ms, relay_ms, None, t0);
-                        }
-                        Err(e) => {
-                            return make_result(
-                                false,
-                                "relay",
-                                Some("import"),
-                                "import_error",
-                                e.to_string(),
-                                relayed,
-                                Some(export_ms),
-                                Some(relay_ms),
-                                None,
-                                elapsed_ms(t0),
-                                true,
-                                false,
-                                false,
-                            );
-                        }
-                    }
-                }
-                _ = &mut sleep => {
-                    return make_result(
-                        false,
-                        "relay",
-                        Some("relay"),
-                        "relay_timeout",
-                        "relay deadline exceeded".to_string(),
-                        relayed,
-                        Some(export_ms),
-                        Some(elapsed_ms(t_relay)),
-                        None,
-                        elapsed_ms(t0),
-                        true,
-                        false,
-                        false,
-                    );
-                }
-                frame_opt = src_body.frame() => {
-                    match frame_opt {
-                        Some(Ok(frame)) => {
-                            if let Some(data) = frame.data_ref() {
-                                if !data.is_empty() {
-                                    let mut slice = data.as_ref();
-                                    while !slice.is_empty() {
-                                        let space = RELAY_BUF_BYTES.saturating_sub(buf.len());
-                                        let take = space.min(slice.len());
-                                        buf.put_slice(&slice[..take]);
-                                        slice = &slice[take..];
-
-                                        if buf.len() >= RELAY_BUF_BYTES {
-                                            let chunk = buf.split().freeze();
-                                            let chunk_len = chunk.len() as u64;
-                                            if let Some(err_res) = send_chunk_or_early(
-                                                &tx,
-                                                &mut resp_fut,
-                                                chunk,
-                                                deadline,
-                                                relayed,
-                                                export_ms,
-                                                t_relay,
-                                                t0,
-                                            )
-                                            .await
-                                            {
-                                                return err_res;
-                                            }
-                                            relayed += chunk_len;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        Some(Err(e)) => {
-                            let outcome = if is_short_body_error(&e) {
-                                "relay_short"
-                            } else {
-                                "relay_error"
-                            };
-                            return make_result(
-                                false,
-                                "relay",
-                                Some("relay"),
-                                outcome,
-                                e.to_string(),
-                                relayed,
-                                Some(export_ms),
-                                Some(elapsed_ms(t_relay)),
-                                None,
-                                elapsed_ms(t0),
-                                true,
-                                false,
-                                false,
-                            );
-                        }
-                        None => {
-                            // EOF on src. Flush remaining buffer if any.
-                            if !buf.is_empty() {
-                                let chunk = buf.split().freeze();
-                                let chunk_len = chunk.len() as u64;
-                                if let Some(err_res) = send_chunk_or_early(
-                                    &tx,
-                                    &mut resp_fut,
-                                    chunk,
-                                    deadline,
-                                    relayed,
-                                    export_ms,
-                                    t_relay,
-                                    t0,
-                                )
-                                .await
-                                {
-                                    return err_res;
-                                }
-                                relayed += chunk_len;
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-
-        let relay_ms = elapsed_ms(t_relay);
-        if relayed < export_len {
-            return make_result(
-                false,
-                "relay",
-                Some("relay"),
-                "relay_short",
-                format!("short export body: relayed {relayed} < {export_len}"),
-                relayed,
-                Some(export_ms),
-                Some(relay_ms),
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            );
-        }
-
-        // Close sender so dst knows body is complete, then await final import status.
-        drop(tx);
-        let t_import = Instant::now();
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            return make_result(
-                false,
-                "relay",
-                Some("import"),
-                "import_timeout",
-                "import deadline exceeded".to_string(),
-                relayed,
-                Some(export_ms),
-                Some(relay_ms),
-                Some(elapsed_ms(t_import)),
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            );
-        }
-        let rem = deadline.saturating_duration_since(now);
-        let resp = match tokio::time::timeout(rem, &mut resp_fut).await {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                return make_result(
-                    false,
-                    "relay",
-                    Some("import"),
-                    "import_error",
-                    e.to_string(),
-                    relayed,
-                    Some(export_ms),
-                    Some(relay_ms),
-                    Some(elapsed_ms(t_import)),
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(_) => {
-                return make_result(
-                    false,
-                    "relay",
-                    Some("import"),
-                    "import_timeout",
-                    "import response timeout".to_string(),
-                    relayed,
-                    Some(export_ms),
-                    Some(relay_ms),
-                    Some(elapsed_ms(t_import)),
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-        };
-
-        let status = resp.status().as_u16();
-        let body = match read_body_limited(resp.into_body(), 65536, deadline).await {
-            Ok(b) => b,
-            Err("timeout") => {
-                return make_result(
-                    false,
-                    "relay",
-                    Some("import"),
-                    "import_timeout",
-                    "import body timeout".to_string(),
-                    relayed,
-                    Some(export_ms),
-                    Some(relay_ms),
-                    Some(elapsed_ms(t_import)),
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-            Err(_) => {
-                return make_result(
-                    false,
-                    "relay",
-                    Some("import"),
-                    "import_error",
-                    "import body read error".to_string(),
-                    relayed,
-                    Some(export_ms),
-                    Some(relay_ms),
-                    Some(elapsed_ms(t_import)),
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                );
-            }
-        };
-        let import_ms = elapsed_ms(t_import);
-
-        if status != 200 {
-            return import_error_result(
-                status,
-                &body,
-                relayed,
-                export_ms,
-                relay_ms,
-                Some(import_ms),
-                t0,
-            );
-        }
-
-        make_result(
-            true,
-            "relay",
-            None,
-            "imported",
-            String::new(),
-            relayed,
-            Some(export_ms),
-            Some(relay_ms),
-            Some(import_ms),
-            elapsed_ms(t0),
-            false,
-            false,
-            false,
-        )
+        let hook = self.on_backend_failed.as_ref();
+        let mut ctx = FetchCtx::new("relay", src, dst, hook, deadline);
+        self.run(&mut ctx, session_key, auth_headers)
+            .await
+            .unwrap_or_else(|res| *res)
     }
 }
 
 fn is_short_body_error(err: &hyper::Error) -> bool {
-    if err.is_incomplete_message() {
-        return true;
-    }
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(err);
-    while let Some(src) = cur {
-        if let Some(io_err) = src.downcast_ref::<std::io::Error>() {
-            if io_err.kind() == std::io::ErrorKind::UnexpectedEof {
-                return true;
-            }
-        }
-        cur = src.source();
-    }
-    false
+    err.is_incomplete_message()
+        || std::iter::successors(std::error::Error::source(err), |e| e.source()).any(|e| {
+            e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::UnexpectedEof)
+        })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Hand `chunk` to the import stream, unless `dst` answers or the deadline passes first.
 async fn send_chunk_or_early<F>(
+    ctx: &mut FetchCtx<'_>,
     tx: &mpsc::Sender<Result<Frame<Bytes>, std::io::Error>>,
     resp_fut: &mut Pin<&mut F>,
     chunk: Bytes,
-    deadline: tokio::time::Instant,
-    relayed: u64,
-    export_ms: f64,
     t_relay: Instant,
-    t0: Instant,
-) -> Option<PeerFetchResult>
+) -> Step<()>
 where
     F: std::future::Future<Output = Result<hyper::Response<hyper::body::Incoming>, hyper::Error>>,
 {
-    let send_fut = tx.send(Ok(Frame::data(chunk)));
-    let sleep = tokio::time::sleep_until(deadline);
-    tokio::pin!(send_fut, sleep);
-
+    let len = chunk.len() as u64;
     tokio::select! {
         biased;
         early = &mut *resp_fut => {
-            let relay_ms = elapsed_ms(t_relay);
-            match early {
-                Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    let body = read_body_limited(resp.into_body(), 65536, deadline)
-                        .await
-                        .unwrap_or_default();
-                    Some(import_error_result(status, &body, relayed, export_ms, relay_ms, None, t0))
-                }
-                Err(e) => Some(make_result(
-                    false,
-                    "relay",
-                    Some("import"),
-                    "import_error",
-                    e.to_string(),
-                    relayed,
-                    Some(export_ms),
-                    Some(relay_ms),
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                )),
-            }
+            ctx.relay_ms = Some(elapsed_ms(t_relay));
+            Err(Box::new(finish_early_resp(ctx, early, false).await))
         }
-        _ = &mut sleep => {
-            Some(make_result(
-                false,
-                "relay",
-                Some("import"),
-                "import_timeout",
-                "import send deadline exceeded".to_string(),
-                relayed,
-                Some(export_ms),
-                Some(elapsed_ms(t_relay)),
-                None,
-                elapsed_ms(t0),
-                true,
-                false,
-                false,
-            ))
+        _ = tokio::time::sleep_until(ctx.deadline) => {
+            ctx.relay_ms = Some(elapsed_ms(t_relay));
+            Err(ctx.err("import", "import_timeout", "import send deadline exceeded"))
         }
-        send_res = &mut send_fut => {
-            if send_res.is_err() {
-                let relay_ms = elapsed_ms(t_relay);
-                // Channel closed because dst connection terminated; check if early response arrived.
-                let rem = deadline.saturating_duration_since(tokio::time::Instant::now()).min(Duration::from_millis(500));
-                if let Ok(Ok(resp)) = tokio::time::timeout(rem, &mut *resp_fut).await {
-                    let status = resp.status().as_u16();
-                    let body = read_body_limited(resp.into_body(), 65536, deadline)
-                        .await
-                        .unwrap_or_default();
-                    return Some(import_error_result(status, &body, relayed, export_ms, relay_ms, None, t0));
-                }
-                return Some(make_result(
-                    false,
-                    "relay",
-                    Some("import"),
-                    "import_error",
-                    "import stream closed".to_string(),
-                    relayed,
-                    Some(export_ms),
-                    Some(relay_ms),
-                    None,
-                    elapsed_ms(t0),
-                    true,
-                    false,
-                    false,
-                ));
+        send_res = tx.send(Ok(Frame::data(chunk))) => {
+            if send_res.is_ok() {
+                ctx.bytes += len;
+                return Ok(());
             }
-            None
+            ctx.relay_ms = Some(elapsed_ms(t_relay));
+            // Channel closed because dst connection terminated; check if early response arrived.
+            let rem = ctx
+                .deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(Duration::from_millis(500));
+            if let Ok(Ok(resp)) = tokio::time::timeout(rem, &mut *resp_fut).await {
+                return Err(Box::new(finish_early_resp(ctx, Ok(resp), false).await));
+            }
+            Err(ctx.err("import", "import_error", "import stream closed"))
         }
     }
 }
@@ -3663,26 +1697,15 @@ impl FetchOutcome {
     }
 }
 
-#[derive(Clone)]
-struct LastTransferStats {
-    src: String,
-    dst: String,
-    transport: String,
-    bytes: u64,
-    gb_per_s: Option<f64>,
-    stage_ms: Value,
-    outcome: String,
-}
-
 #[derive(Default)]
 struct PeerFetchTelemetry {
     bytes_with_duration: u64,
     secs_total: f64,
-    last: Option<LastTransferStats>,
+    last: Option<Value>,
 }
 
 fn compute_transfer_rates(bytes: u64, secs: f64) -> (Option<f64>, Option<f64>) {
-    if bytes == 0 || secs <= 0.0 {
+    if bytes == 0 || !secs.is_finite() || secs <= 0.0 {
         return (None, None);
     }
     let bps = bytes as f64 / secs;
@@ -3724,7 +1747,7 @@ struct LeaderFlightCleanup {
 impl Drop for LeaderFlightCleanup {
     fn drop(&mut self) {
         {
-            let mut guard = self.in_flight.lock().expect("in_flight mutex poisoned");
+            let mut guard = lock_unpoisoned(&self.in_flight);
             if let Some(existing) = guard.get(&self.key) {
                 if existing.tx.same_channel(&self.tx) {
                     guard.remove(&self.key);
@@ -3732,21 +1755,8 @@ impl Drop for LeaderFlightCleanup {
             }
         }
         if !self.finished {
-            let _ = self.tx.send(Some(make_result(
-                false,
-                "cancelled",
-                Some("export"),
-                "cancelled",
-                "leader fetch cancelled".to_string(),
-                0,
-                None,
-                None,
-                None,
-                0.0,
-                true,
-                false,
-                false,
-            )));
+            let res = failure("cancelled", "export", "cancelled", "leader fetch cancelled");
+            let _ = self.tx.send(Some(res));
         }
     }
 }
@@ -3801,17 +1811,15 @@ impl PeerFetchCoordinator {
         enum FlightRole {
             Leader(watch::Sender<Option<PeerFetchResult>>),
             Follower {
-                same_dst: bool,
                 leader_dst: String,
                 rx: watch::Receiver<Option<PeerFetchResult>>,
             },
         }
 
         let role = {
-            let mut guard = self.in_flight.lock().expect("in_flight mutex poisoned");
+            let mut guard = lock_unpoisoned(&self.in_flight);
             if let Some(entry) = guard.get(key) {
                 FlightRole::Follower {
-                    same_dst: entry.dst_name == dst.name,
                     leader_dst: entry.dst_name.clone(),
                     rx: entry.tx.subscribe(),
                 }
@@ -3830,7 +1838,6 @@ impl PeerFetchCoordinator {
 
         let tx = match role {
             FlightRole::Follower {
-                same_dst,
                 leader_dst,
                 mut rx,
             } => {
@@ -3843,25 +1850,13 @@ impl PeerFetchCoordinator {
                 return match wait_res {
                     Ok(Ok(val_ref)) => {
                         let res = val_ref.as_ref().expect("wait_for guarantees Some").clone();
-                        if !same_dst {
-                            let mismatch = make_result(
-                                false,
-                                "coordinator",
-                                Some("skipped"),
-                                "skipped:different_dst",
-                                format!(
-                                    "in-flight transfer targeted {leader_dst}, not {}",
-                                    dst.name
-                                ),
-                                0,
-                                None,
-                                None,
-                                None,
-                                res.total_ms,
-                                true,
-                                false,
-                                false,
-                            );
+                        if leader_dst != dst.name {
+                            let msg =
+                                format!("in-flight transfer targeted {leader_dst}, not {}", dst.name);
+                            let mismatch = PeerFetchResult {
+                                total_ms: res.total_ms,
+                                ..failure("coordinator", "skipped", "skipped:different_dst", msg)
+                            };
                             return FetchOutcome::WaitedFailed {
                                 stage: "skipped".to_string(),
                                 result: mismatch,
@@ -3931,11 +1926,7 @@ impl PeerFetchCoordinator {
         } else {
             self.counters.failed.fetch_add(1, Ordering::Relaxed);
             let stage = res.stage.as_deref().unwrap_or("export");
-            let mut stages = self
-                .counters
-                .failed_by_stage
-                .lock()
-                .expect("failed_by_stage mutex poisoned");
+            let mut stages = lock_unpoisoned(&self.counters.failed_by_stage);
             *stages.entry(stage.to_string()).or_insert(0) += 1;
         }
 
@@ -3945,31 +1936,21 @@ impl PeerFetchCoordinator {
             wall_secs.max(1e-6)
         };
         let (_, last_gb_per_s) = compute_transfer_rates(res.bytes, transfer_secs);
-        let stage_ms = json!({
-            "offer": res.offer_ms,
-            "transfer": res.transfer_ms,
-            "attach": res.attach_ms,
-            "total": res.total_ms,
-        });
         {
-            let mut tel = self
-                .counters
-                .telemetry
-                .lock()
-                .expect("telemetry mutex poisoned");
+            let mut tel = lock_unpoisoned(&self.counters.telemetry);
             if res.ok && res.bytes > 0 {
                 tel.bytes_with_duration = tel.bytes_with_duration.saturating_add(res.bytes);
                 tel.secs_total += transfer_secs;
             }
-            tel.last = Some(LastTransferStats {
-                src: src.name.clone(),
-                dst: dst.name.clone(),
-                transport: res.transport.clone(),
-                bytes: res.bytes,
-                gb_per_s: last_gb_per_s,
-                stage_ms,
-                outcome: res.outcome.clone(),
-            });
+            tel.last = Some(json!({
+                "src": src.name,
+                "dst": dst.name,
+                "transport": res.transport,
+                "bytes": res.bytes,
+                "gb_per_s": last_gb_per_s,
+                "stage_ms": stage_ms(&res),
+                "outcome": res.outcome,
+            }));
         }
 
         self.emit_log(key, src, dst, &res);
@@ -3986,18 +1967,9 @@ impl PeerFetchCoordinator {
         let Some(ref log_fn) = self.log_fn else {
             return;
         };
-        let gb_per_s = if res.bytes > 0 && res.total_ms > 0.0 {
-            let secs = res.total_ms / 1000.0;
-            Some(((res.bytes as f64 / (1024.0 * 1024.0 * 1024.0)) / secs * 1000.0).round() / 1000.0)
-        } else {
-            None
-        };
-        let stage_ms = json!({
-            "offer": res.offer_ms,
-            "transfer": res.transfer_ms,
-            "attach": res.attach_ms,
-            "total": res.total_ms,
-        });
+        let gb_per_s = compute_transfer_rates(res.bytes, res.total_ms / 1000.0)
+            .1
+            .map(|g| (g * 1000.0).round() / 1000.0);
         let mut entry = json!({
             "ts": crate::types::unix_now_s(),
             "event": "peer_fetch",
@@ -4006,7 +1978,7 @@ impl PeerFetchCoordinator {
             "dst": dst.name,
             "transport": res.transport,
             "bytes": res.bytes,
-            "stage_ms": stage_ms,
+            "stage_ms": stage_ms(res),
             "gb_per_s": gb_per_s,
             "outcome": res.outcome,
         });
@@ -4018,62 +1990,43 @@ impl PeerFetchCoordinator {
     }
 
     pub fn active_count(&self) -> usize {
-        self.in_flight
-            .lock()
-            .expect("in_flight mutex poisoned")
-            .len()
+        lock_unpoisoned(&self.in_flight).len()
     }
 
     /// Snapshot for `/stats.json["cluster"]["peer_fetch"]`.
     pub fn stats(&self) -> Value {
-        let stage_map = {
-            let stages = self
-                .counters
-                .failed_by_stage
-                .lock()
-                .expect("failed_by_stage mutex poisoned");
-            let mut map = Map::new();
-            for (k, v) in stages.iter() {
-                map.insert(k.clone(), json!(*v));
-            }
-            map
-        };
-        let (bytes_per_s, gb_per_s, last_val) = {
-            let tel = self
-                .counters
-                .telemetry
-                .lock()
-                .expect("telemetry mutex poisoned");
+        let count = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let c = &self.counters;
+        let failed_by_stage = json!(*lock_unpoisoned(&c.failed_by_stage));
+        let (bytes_per_s, gb_per_s, last) = {
+            let tel = lock_unpoisoned(&c.telemetry);
             let (bps, gbps) = compute_transfer_rates(tel.bytes_with_duration, tel.secs_total);
-            let last_val = match tel.last {
-                Some(ref last) => json!({
-                    "src": last.src,
-                    "dst": last.dst,
-                    "transport": last.transport,
-                    "bytes": last.bytes,
-                    "gb_per_s": last.gb_per_s,
-                    "stage_ms": last.stage_ms,
-                    "outcome": last.outcome,
-                }),
-                None => Value::Null,
-            };
-            (bps, gbps, last_val)
+            (bps, gbps, tel.last.clone())
         };
         json!({
-            "total": self.counters.total.load(Ordering::Relaxed),
-            "imported": self.counters.imported.load(Ordering::Relaxed),
-            "rdma": self.counters.rdma.load(Ordering::Relaxed),
-            "relay": self.counters.relay.load(Ordering::Relaxed),
-            "fallback": self.counters.fallback.load(Ordering::Relaxed),
-            "failed": self.counters.failed.load(Ordering::Relaxed),
-            "bytes_total": self.counters.bytes_total.load(Ordering::Relaxed),
+            "total": count(&c.total),
+            "imported": count(&c.imported),
+            "rdma": count(&c.rdma),
+            "relay": count(&c.relay),
+            "fallback": count(&c.fallback),
+            "failed": count(&c.failed),
+            "bytes_total": count(&c.bytes_total),
             "bytes_per_s": bytes_per_s,
             "gb_per_s": gb_per_s,
             "active": self.active_count(),
-            "failed_by_stage": Value::Object(stage_map),
-            "last": last_val,
+            "failed_by_stage": failed_by_stage,
+            "last": last,
         })
     }
+}
+
+fn stage_ms(res: &PeerFetchResult) -> Value {
+    json!({
+        "offer": res.offer_ms,
+        "transfer": res.transfer_ms,
+        "attach": res.attach_ms,
+        "total": res.total_ms,
+    })
 }
 
 #[cfg(test)]

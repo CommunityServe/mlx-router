@@ -33,7 +33,6 @@ use crate::cluster::watchdog::{ProgressWatchdog, WatchdogHost};
 use crate::config::{resolve_api_key, resolve_backend_api_key, resolve_cache_transfer_key};
 use crate::display::service::DisplayService;
 use crate::feed::direct::{DirectCache, DIRECT_DEADLINE_S, DIRECT_TIMEOUT_S};
-use crate::feed::tail::prompt_tail;
 use crate::feed::{RequestFeed, RequestLog};
 use crate::proxy::{serve_listener, FeedApi, ProxyState};
 use crate::router::sticky::StickyStore;
@@ -42,15 +41,15 @@ use crate::sampler::BackendSampler;
 use crate::sidecar::SidecarPool;
 use crate::stats::StatsStore;
 use crate::types::{
-    unix_now_s, AppConfig, BackendSpec, ClusterApi, DisplayApi, NoopCluster, PeerFetchResult,
-    PromptCredit, SamplerApi, TransportMode,
+    unix_now_s, AppConfig, BackendSpec, ClusterApi, ClusterConfig, DisplayApi, NoopCluster,
+    PeerFetchResult, PromptCredit, SamplerApi, TransportMode,
 };
 use crate::util::{emit_structured_log, expand_tilde, parse_listen};
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Production `FeedApi` wrapping `RequestFeed`, optional `0600` `RequestLog` (seeded at boot),
-/// `DirectCache`, and `O(tail)` `prompt_tail`.
+/// and `DirectCache`.
 pub struct WiredFeed {
     feed: Arc<RequestFeed>,
     log: Option<Arc<RequestLog>>,
@@ -90,20 +89,8 @@ impl WiredFeed {
 
 #[async_trait]
 impl FeedApi for WiredFeed {
-    fn begin(&self, rid: &str, row: Value) {
-        self.feed.begin(rid, row);
-    }
-
-    fn update(&self, rid: &str, patch: Value) {
-        self.feed.update(rid, patch);
-    }
-
-    fn finish(&self, rid: &str, entry: Value) {
-        self.feed.finish(rid, entry);
-    }
-
-    fn end(&self, rid: &str) {
-        self.feed.end(rid);
+    fn rows(&self) -> &RequestFeed {
+        &self.feed
     }
 
     fn write_log(&self, entry: &Value) {
@@ -112,29 +99,29 @@ impl FeedApi for WiredFeed {
         }
     }
 
-    fn request_log_stats(&self) -> Option<Value> {
-        self.log.as_ref().map(|l| l.stats())
-    }
-
-    async fn requests_report(&self, limit: usize) -> Value {
-        let now = (unix_now_s() * 1000.0).round() / 1000.0;
-        let snap = self.feed.snapshot(limit);
-        let direct = match self.direct {
+    async fn direct_report(&self) -> Value {
+        match self.direct {
             Some(ref dc) => serde_json::to_value(dc.snapshot().await).unwrap_or_else(|_| json!({})),
             None => json!({}),
-        };
-        json!({
-            "now": now,
-            "inflight": snap.inflight,
-            "recent": snap.recent,
-            "seeded": snap.seeded,
-            "direct": direct,
-        })
+        }
     }
+}
 
-    fn extract_prompt_tail(&self, req: Option<&Value>, limit: usize) -> Option<String> {
-        req.and_then(|r| prompt_tail(r, limit))
-    }
+/// Drained by a layout marker, or borrowed by the sidecar pool.
+fn borrowed_or_drained(
+    layout_dir: &Path,
+    sidecar: Option<&Arc<SidecarPool>>,
+    backend_name: &str,
+) -> bool {
+    is_drained(layout_dir, backend_name)
+        || sidecar.is_some_and(|s| s.is_sidecar_owned(backend_name))
+}
+
+/// Peer fetch is per box under grouped switching or with the switcher off; otherwise TP1 only.
+fn peer_fetch_open(cfg: &ClusterConfig, switcher: &SwitchController, layout_dir: &Path) -> bool {
+    cfg.peer_fetch.enabled
+        && fetch_on(layout_dir)
+        && (!cfg.switcher.enabled || switcher.grouped() || switcher.layout_mode_n().0 == "tp1")
 }
 
 /// Take `src`'s slot, then judge the transfer. A layout transition reserves a box and then
@@ -171,15 +158,17 @@ struct ClusterSwitchHost {
 }
 
 impl ClusterSwitchHost {
-    async fn preimport_scoped(&self, leader: &BackendSpec, sources: Option<&[String]>, budget_s: f64) -> Value {
+    async fn preimport_scoped(
+        &self,
+        leader: &BackendSpec,
+        sources: Option<&[String]>,
+        budget_s: f64,
+    ) -> Value {
         let Some(mover) = self.mover.get().and_then(Weak::upgrade) else {
             return json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0});
         };
-        let budget = crate::util::safe_duration_secs(
-            budget_s,
-            0.1,
-            crate::util::MAX_SAFE_DURATION_SECS,
-        );
+        let budget =
+            crate::util::safe_duration_secs(budget_s, 0.1, crate::util::MAX_SAFE_DURATION_SECS);
         let rep = mover.preimport_from(&leader.name, sources, budget).await;
         serde_json::to_value(rep)
             .unwrap_or_else(|_| json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0}))
@@ -209,24 +198,17 @@ impl SwitchHost for ClusterSwitchHost {
     }
 
     fn is_borrowed_or_drained(&self, backend_name: &str) -> bool {
-        is_drained(&self.layout_dir, backend_name)
-            || self
-                .sidecar
-                .as_ref()
-                .is_some_and(|s| s.is_sidecar_owned(backend_name))
+        borrowed_or_drained(&self.layout_dir, self.sidecar.as_ref(), backend_name)
     }
 
     fn is_backend_down(&self, backend_name: &str) -> bool {
-        let rep = self.router.report(&NoopCluster);
-        rep.get("groups")
-            .and_then(|g| g.get(backend_name))
-            .and_then(|b| b.get("down"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false)
+        self.router.is_down(backend_name)
     }
 
     fn mark_backend_down(&self, backend_name: &str) {
-        let _ = self.router.mark_down(backend_name, "switcher: no release report");
+        let _ = self
+            .router
+            .mark_down(backend_name, "switcher: no release report");
     }
 
     fn invalidate_prompt_credits(&self, backend_names: &[String]) {
@@ -243,7 +225,12 @@ impl SwitchHost for ClusterSwitchHost {
         self.preimport_scoped(leader, None, budget_s).await
     }
 
-    async fn preimport_from(&self, leader: &BackendSpec, sources: &[String], budget_s: f64) -> Value {
+    async fn preimport_from(
+        &self,
+        leader: &BackendSpec,
+        sources: &[String],
+        budget_s: f64,
+    ) -> Value {
         self.preimport_scoped(leader, Some(sources), budget_s).await
     }
 
@@ -255,12 +242,31 @@ impl SwitchHost for ClusterSwitchHost {
 struct ClusterMoverHost {
     router: Arc<Router>,
     layout_dir: PathBuf,
-    peer_fetch_enabled: bool,
-    switcher_enabled: bool,
+    cfg: ClusterConfig,
     switcher: Arc<SwitchController>,
-    backend_api_key: Option<String>,
-    fallback_api_key: Option<String>,
+    api_key: Option<String>,
     sidecar: Option<Arc<SidecarPool>>,
+}
+
+impl ClusterMoverHost {
+    /// `(home, has_sid, candidate)` for every sticky key seen within `max_age_s`.
+    fn recent_sessions(&self, max_age_s: f64) -> Vec<(String, bool, IdleCandidate)> {
+        let table = self.router.sticky_table_snapshot();
+        let (_, meta) = self.router.key_meta_snapshot();
+        let now = unix_now_s();
+        table
+            .into_iter()
+            .filter_map(|(key, home)| {
+                let m = meta.get(&key).filter(|m| now - m.last <= max_age_s)?;
+                let candidate = IdleCandidate {
+                    key,
+                    tokens: m.tokens,
+                    last: m.last,
+                };
+                Some((home, m.sid.is_some(), candidate))
+            })
+            .collect()
+    }
 }
 
 impl MoverHost for ClusterMoverHost {
@@ -269,17 +275,15 @@ impl MoverHost for ClusterMoverHost {
     }
 
     fn fetch_enabled(&self) -> bool {
-        let per_box = !self.switcher_enabled || self.switcher.grouped();
-        let mode_tp1 = per_box || self.switcher.layout_mode_n().0 == "tp1";
-        self.peer_fetch_enabled && fetch_on(&self.layout_dir) && mode_tp1
+        peer_fetch_open(&self.cfg, &self.switcher, &self.layout_dir)
     }
 
     fn transfer_open(&self, backend_name: &str) -> bool {
-        !self.switcher_enabled || self.switcher.transfer_open(backend_name)
+        !self.cfg.switcher.enabled || self.switcher.transfer_open(backend_name)
     }
 
     fn preimport_open(&self, backend_name: &str) -> bool {
-        !self.switcher_enabled || self.switcher.preimport_open(backend_name)
+        !self.cfg.switcher.enabled || self.switcher.preimport_open(backend_name)
     }
 
     fn backends(&self) -> Vec<BackendMoverSnapshot> {
@@ -305,13 +309,10 @@ impl MoverHost for ClusterMoverHost {
                     .and_then(|o| o.get("down"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let drained = is_drained(&self.layout_dir, &spec.name)
-                    || self
-                        .sidecar
-                        .as_ref()
-                        .is_some_and(|s| s.is_sidecar_owned(&spec.name));
-                let admits = !self.switcher_enabled || self.switcher.admits(&spec.name);
-                let tp_width = if self.switcher_enabled {
+                let drained =
+                    borrowed_or_drained(&self.layout_dir, self.sidecar.as_ref(), &spec.name);
+                let admits = !self.cfg.switcher.enabled || self.switcher.admits(&spec.name);
+                let tp_width = if self.cfg.switcher.enabled {
                     self.switcher.serving_width(&spec.name)
                 } else {
                     1
@@ -355,18 +356,10 @@ impl MoverHost for ClusterMoverHost {
     }
 
     fn active_session_keys(&self, backend_name: &str, max_age_s: f64) -> Vec<String> {
-        let table = self.router.sticky_table_snapshot();
-        let (_, meta) = self.router.key_meta_snapshot();
-        let now = unix_now_s();
-        table
+        self.recent_sessions(max_age_s)
             .into_iter()
-            .filter(|(k, home)| {
-                home == backend_name
-                    && meta
-                        .get(k)
-                        .is_some_and(|m| m.sid.is_some() && now - m.last <= max_age_s)
-            })
-            .map(|(k, _)| k)
+            .filter(|(home, has_sid, _)| *has_sid && home == backend_name)
+            .map(|(_, _, c)| c.key)
             .collect()
     }
 
@@ -376,25 +369,12 @@ impl MoverHost for ClusterMoverHost {
         max_age_s: f64,
         exclude: &HashSet<String>,
     ) -> Vec<IdleCandidate> {
-        let table = self.router.sticky_table_snapshot();
-        let (_, meta) = self.router.key_meta_snapshot();
-        let now = unix_now_s();
-        table
+        self.recent_sessions(max_age_s)
             .into_iter()
-            .filter_map(|(k, home)| {
-                if home != backend_name || exclude.contains(&k) {
-                    return None;
-                }
-                let m = meta.get(&k)?;
-                if m.sid.is_none() || now - m.last > max_age_s {
-                    return None;
-                }
-                Some(IdleCandidate {
-                    key: k,
-                    tokens: m.tokens,
-                    last: m.last,
-                })
+            .filter(|(home, has_sid, c)| {
+                *has_sid && home == backend_name && !exclude.contains(&c.key)
             })
+            .map(|(_, _, c)| c)
             .collect()
     }
 
@@ -403,30 +383,16 @@ impl MoverHost for ClusterMoverHost {
         leader_name: &str,
         max_age_s: f64,
     ) -> (Vec<(String, IdleCandidate)>, usize) {
-        let table = self.router.sticky_table_snapshot();
-        let (_, meta) = self.router.key_meta_snapshot();
-        let now = unix_now_s();
         let mut tagged = Vec::new();
         let mut untagged = 0usize;
-        for (k, home) in table {
+        for (home, has_sid, candidate) in self.recent_sessions(max_age_s) {
             if home == leader_name {
                 continue;
             }
-            if let Some(m) = meta.get(&k) {
-                if now - m.last <= max_age_s {
-                    if m.sid.is_some() {
-                        tagged.push((
-                            home,
-                            IdleCandidate {
-                                key: k,
-                                tokens: m.tokens,
-                                last: m.last,
-                            },
-                        ));
-                    } else {
-                        untagged += 1;
-                    }
-                }
+            if has_sid {
+                tagged.push((home, candidate));
+            } else {
+                untagged += 1;
             }
         }
         (tagged, untagged)
@@ -468,13 +434,13 @@ impl MoverHost for ClusterMoverHost {
     }
 
     fn auth_headers(&self) -> HeaderMap {
-        let mut hdrs = HeaderMap::new();
-        if let Some(ref key) = self.backend_api_key.as_ref().or(self.fallback_api_key.as_ref()) {
-            if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {key}")) {
-                hdrs.insert(http::header::AUTHORIZATION, hv);
-            }
-        }
-        hdrs
+        let bearer = |key| HeaderValue::from_str(&format!("Bearer {key}")).ok();
+        self.api_key
+            .as_ref()
+            .and_then(bearer)
+            .map(|hv| (http::header::AUTHORIZATION, hv))
+            .into_iter()
+            .collect()
     }
 
     fn log_event(&self, entry: Value) {
@@ -526,16 +492,8 @@ pub struct WiredCluster {
     router: Arc<Router>,
     layout_dir: PathBuf,
     group_names: Vec<String>,
-    transport_mode: TransportMode,
+    cfg: ClusterConfig,
     rdma_topology: Arc<RdmaTopologyStore>,
-    peer_fetch_enabled: bool,
-    peer_fetch_timeout_s: f64,
-    mover_enabled: bool,
-    switcher_enabled: bool,
-    watchdog_enabled: bool,
-    watchdog_poll_s: f64,
-    watchdog_stall_s: f64,
-    watchdog_prefill_stall_s: f64,
     window_prober: WindowProber,
     peer_fetch: Arc<PeerFetchCoordinator>,
     mover: Arc<Mover>,
@@ -652,11 +610,9 @@ impl WiredCluster {
         let mover_host = Arc::new(ClusterMoverHost {
             router: Arc::clone(&router),
             layout_dir: layout_dir.clone(),
-            peer_fetch_enabled: cluster_cfg.peer_fetch.enabled,
-            switcher_enabled: cluster_cfg.switcher.enabled,
+            cfg: cluster_cfg.clone(),
             switcher: Arc::clone(&switcher),
-            backend_api_key,
-            fallback_api_key: api_key.clone(),
+            api_key: backend_api_key.or_else(|| api_key.clone()),
             sidecar,
         });
         let move_executor: Arc<dyn MoveTransferExecutor> =
@@ -675,10 +631,7 @@ impl WiredCluster {
             members,
             cluster_cfg.watchdog.clone(),
             sampler,
-            cluster_cfg
-                .switcher
-                .enabled
-                .then(|| Arc::clone(&switcher)),
+            cluster_cfg.switcher.enabled.then(|| Arc::clone(&switcher)),
             Arc::clone(&watchdog_host) as Arc<dyn WatchdogHost>,
             api_key,
         ));
@@ -687,16 +640,8 @@ impl WiredCluster {
             router,
             layout_dir,
             group_names,
-            transport_mode: cluster_cfg.peer_fetch.transport,
+            cfg: cluster_cfg.clone(),
             rdma_topology,
-            peer_fetch_enabled: cluster_cfg.peer_fetch.enabled,
-            peer_fetch_timeout_s: cluster_cfg.peer_fetch.timeout_s,
-            mover_enabled: cluster_cfg.mover.enabled,
-            switcher_enabled: cluster_cfg.switcher.enabled,
-            watchdog_enabled: cluster_cfg.watchdog.enabled,
-            watchdog_poll_s: cluster_cfg.watchdog.poll_s,
-            watchdog_stall_s: cluster_cfg.watchdog.stall_s,
-            watchdog_prefill_stall_s: cluster_cfg.watchdog.prefill_stall_s,
             window_prober,
             peer_fetch,
             mover,
@@ -713,7 +658,7 @@ impl WiredCluster {
 
     /// Run one bounded startup poll + layout adoption before accepting HTTP traffic.
     pub async fn prime_switcher(&self) {
-        if self.switcher_enabled {
+        if self.cfg.switcher.enabled {
             self.switcher.prime_adopt(Duration::from_secs(2)).await;
         }
     }
@@ -721,21 +666,21 @@ impl WiredCluster {
     /// Spawn enabled background cluster tasks (`SwitchController`, `Mover`, `ProgressWatchdog`).
     pub fn start_loops(&self, shutdown: watch::Receiver<bool>) -> Vec<JoinHandle<()>> {
         let mut handles = Vec::new();
-        if self.switcher_enabled {
+        if self.cfg.switcher.enabled {
             let sw = Arc::clone(&self.switcher);
             let rx = shutdown.clone();
             handles.push(tokio::spawn(async move {
                 sw.run_until(rx).await;
             }));
         }
-        if self.mover_enabled {
+        if self.cfg.mover.enabled {
             let mv = Arc::clone(&self.mover);
             let rx = shutdown.clone();
             handles.push(tokio::spawn(async move {
                 mv.run(rx).await;
             }));
         }
-        if self.watchdog_enabled {
+        if self.cfg.watchdog.enabled {
             let wd = Arc::clone(&self.watchdog);
             handles.push(tokio::spawn(async move {
                 wd.run_until(shutdown).await;
@@ -748,13 +693,13 @@ impl WiredCluster {
     pub fn stats(&self) -> Value {
         let mut sw_stats = self.switcher.stats();
         if let Some(obj) = sw_stats.as_object_mut() {
-            obj.insert("enabled".to_string(), json!(self.switcher_enabled));
-            if !self.switcher_enabled {
+            obj.insert("enabled".to_string(), json!(self.cfg.switcher.enabled));
+            if !self.cfg.switcher.enabled {
                 obj.insert("available_modes".to_string(), json!([]));
             }
         }
 
-        let (mode, n) = if self.switcher_enabled {
+        let (mode, n) = if self.cfg.switcher.enabled {
             self.switcher.layout_mode_n()
         } else {
             ("tp1".to_string(), 0)
@@ -764,7 +709,7 @@ impl WiredCluster {
             .cloned()
             .unwrap_or_else(|| json!("idle"));
         let leader = sw_stats.get("leader").cloned().unwrap_or(Value::Null);
-        let up_blocker = if self.switcher_enabled {
+        let up_blocker = if self.cfg.switcher.enabled {
             sw_stats.get("up_blocker").cloned().unwrap_or(Value::Null)
         } else {
             json!("off")
@@ -775,15 +720,15 @@ impl WiredCluster {
             obj.insert("enabled".to_string(), json!(self.fetch_enabled()));
             obj.insert(
                 "transport".to_string(),
-                json!(transport_mode_str(self.transport_mode)),
+                json!(transport_mode_str(self.cfg.peer_fetch.transport)),
             );
         }
 
         let watchdog_stats = json!({
-            "enabled": self.watchdog_enabled,
-            "poll_s": self.watchdog_poll_s,
-            "stall_s": self.watchdog_stall_s,
-            "prefill_stall_s": self.watchdog_prefill_stall_s,
+            "enabled": self.cfg.watchdog.enabled,
+            "poll_s": self.cfg.watchdog.poll_s,
+            "stall_s": self.cfg.watchdog.stall_s,
+            "prefill_stall_s": self.cfg.watchdog.prefill_stall_s,
             "stalls": self.watchdog.stalls(),
             "leader_stalls": self.watchdog.leader_stalls(),
             "restarts": self.watchdog.restarts(),
@@ -800,7 +745,7 @@ impl WiredCluster {
         out.insert("up_blocker".into(), up_blocker);
         out.insert(
             "transport".into(),
-            json!(transport_mode_str(self.transport_mode)),
+            json!(transport_mode_str(self.cfg.peer_fetch.transport)),
         );
         let topo = self.rdma_topology.snapshot();
         out.insert("rdma_links".into(), json!(topo.links.len()));
@@ -824,13 +769,13 @@ impl WiredCluster {
 #[async_trait]
 impl ClusterApi for WiredCluster {
     fn scan_drains(&self) {
-        if self.mover_enabled {
+        if self.cfg.mover.enabled {
             self.mover.scan_drains();
         }
     }
 
     async fn evacuate_backend(&self, backend_name: &str, budget: Duration) -> usize {
-        if self.mover_enabled {
+        if self.cfg.mover.enabled {
             self.mover.evacuate_backend(backend_name, budget).await
         } else {
             0
@@ -838,7 +783,7 @@ impl ClusterApi for WiredCluster {
     }
 
     fn layout_mode_n(&self) -> (String, u64) {
-        if self.switcher_enabled {
+        if self.cfg.switcher.enabled {
             self.switcher.layout_mode_n()
         } else {
             ("tp1".to_string(), 0)
@@ -847,13 +792,12 @@ impl ClusterApi for WiredCluster {
 
     fn is_drained(&self, backend_name: &str) -> bool {
         is_drained(&self.layout_dir, backend_name)
-            || (self.switcher_enabled
-                && (!self.switcher.admits(backend_name)
-                    || self.switcher.is_follower(backend_name)))
+            || (self.cfg.switcher.enabled
+                && (!self.switcher.admits(backend_name) || self.switcher.is_follower(backend_name)))
     }
 
     fn leader_name(&self) -> Option<String> {
-        if self.switcher_enabled {
+        if self.cfg.switcher.enabled {
             Some(self.switcher.leader_name().to_string())
         } else {
             None
@@ -861,20 +805,22 @@ impl ClusterApi for WiredCluster {
     }
 
     fn candidate_leader(&self, home: Option<&str>) -> Option<String> {
-        self.switcher_enabled
+        self.cfg
+            .switcher
+            .enabled
             .then(|| self.switcher.candidate_leader(home))
     }
 
     fn admits(&self, backend_name: &str) -> bool {
-        !self.switcher_enabled || self.switcher.admits(backend_name)
+        !self.cfg.switcher.enabled || self.switcher.admits(backend_name)
     }
 
     fn is_home_reserved(&self, backend_name: &str) -> bool {
-        self.switcher_enabled && self.switcher.is_reserved(backend_name)
+        self.cfg.switcher.enabled && self.switcher.is_reserved(backend_name)
     }
 
     fn serving_width(&self, backend_name: &str) -> u32 {
-        if self.switcher_enabled {
+        if self.cfg.switcher.enabled {
             self.switcher.serving_width(backend_name)
         } else {
             1
@@ -888,7 +834,7 @@ impl ClusterApi for WiredCluster {
         uncached_tokens: usize,
         tp1_only: Option<&str>,
     ) -> Vec<String> {
-        if !self.switcher_enabled {
+        if !self.cfg.switcher.enabled {
             return Vec::new();
         }
         self.switcher
@@ -896,7 +842,7 @@ impl ClusterApi for WiredCluster {
     }
 
     fn switcher_active(&self) -> bool {
-        self.switcher_enabled
+        self.cfg.switcher.enabled
     }
 
     fn layout_stats(&self) -> Value {
@@ -915,8 +861,15 @@ impl ClusterApi for WiredCluster {
         cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
         max_wait: Duration,
     ) -> Result<u64, String> {
-        self.wait_admission_for(None, prompt_tokens, uncached_tokens, tp1_only, cancel_rx, max_wait)
-            .await
+        self.wait_admission_for(
+            None,
+            prompt_tokens,
+            uncached_tokens,
+            tp1_only,
+            cancel_rx,
+            max_wait,
+        )
+        .await
     }
 
     async fn wait_admission_for(
@@ -928,12 +881,12 @@ impl ClusterApi for WiredCluster {
         cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
         max_wait: Duration,
     ) -> Result<u64, String> {
-        if !self.switcher_enabled {
+        if !self.cfg.switcher.enabled {
             return Ok(0);
         }
-        let wait_fut = self
-            .switcher
-            .wait_admission_for_uncached(home, uncached_tokens, tp1_only, cancel_rx);
+        let wait_fut =
+            self.switcher
+                .wait_admission_for_uncached(home, uncached_tokens, tp1_only, cancel_rx);
         match tokio::time::timeout(max_wait, wait_fut).await {
             Ok(res) => res,
             Err(_) => Err("hold_timeout".to_string()),
@@ -941,36 +894,33 @@ impl ClusterApi for WiredCluster {
     }
 
     fn should_hold_recovery(&self) -> bool {
-        self.switcher_enabled && self.switcher.recovery_possible()
+        self.cfg.switcher.enabled && self.switcher.recovery_possible()
     }
 
     async fn wait_recovery(
         &self,
         cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Result<u64, String> {
-        if !self.switcher_enabled {
+        if !self.cfg.switcher.enabled {
             return Err("no_recovery".to_string());
         }
         self.switcher.wait_recovery(cancel_rx).await
     }
 
     fn begin_key_request(&self, key: &str, exportable: bool) {
-        if self.mover_enabled {
+        if self.cfg.mover.enabled {
             self.mover.begin_key_request(key, exportable);
         }
     }
 
     fn finish_key_request(&self, key: &str) {
-        if self.mover_enabled {
+        if self.cfg.mover.enabled {
             self.mover.finish_key_request(key);
         }
     }
 
     fn fetch_enabled(&self) -> bool {
-        let per_box = self.switcher_enabled && self.switcher.grouped();
-        self.peer_fetch_enabled
-            && fetch_on(&self.layout_dir)
-            && (per_box || self.layout_mode_n().0 == "tp1")
+        peer_fetch_open(&self.cfg, &self.switcher, &self.layout_dir)
     }
 
     async fn peer_fetch(
@@ -984,9 +934,9 @@ impl ClusterApi for WiredCluster {
         if !self.fetch_enabled() {
             return None;
         }
-        let closed = |name: &str| self.switcher_enabled && !self.switcher.transfer_open(name);
+        let closed = |name: &str| self.cfg.switcher.enabled && !self.switcher.transfer_open(name);
         let judge = || {
-            if self.switcher_enabled && self.switcher.is_follower(&src.name) {
+            if self.cfg.switcher.enabled && self.switcher.is_follower(&src.name) {
                 Some(("follower", "src is a formed TP follower"))
             } else if closed(&src.name) && closed(&dst.name) {
                 Some(("closed", "both src and dst not transfer_open"))
@@ -1000,7 +950,7 @@ impl ClusterApi for WiredCluster {
                 None
             }
         };
-        let grouped = self.switcher_enabled && self.switcher.grouped();
+        let grouped = self.cfg.switcher.enabled && self.switcher.grouped();
         let (_source_slot, skip_reason) = if grouped {
             source_slot_then(&self.router, &src.name, judge)
         } else {
@@ -1040,7 +990,7 @@ impl ClusterApi for WiredCluster {
                 offer_ms: None,
                 transfer_ms: None,
                 attach_ms: None,
-                total_ms: self.peer_fetch_timeout_s * 1000.0,
+                total_ms: self.cfg.peer_fetch.timeout_s * 1000.0,
                 terminal: true,
                 memory_refused: false,
                 duplicate: false,
@@ -1053,13 +1003,13 @@ impl ClusterApi for WiredCluster {
     }
 
     fn leader_stalled(&self, reason: &str) {
-        if self.switcher_enabled {
+        if self.cfg.switcher.enabled {
             self.switcher.leader_stalled(reason);
         }
     }
 
     fn set_cluster_mode(&self, mode: &str) -> Result<Value, (u16, String)> {
-        if !self.switcher_enabled {
+        if !self.cfg.switcher.enabled {
             return Err((404, "cluster switcher not enabled".to_string()));
         }
         self.switcher
@@ -1068,7 +1018,7 @@ impl ClusterApi for WiredCluster {
     }
 
     fn serving_nodes(&self, backend_name: &str) -> Vec<String> {
-        let members = if self.switcher_enabled {
+        let members = if self.cfg.switcher.enabled {
             self.switcher.serving_members(backend_name)
         } else {
             vec![backend_name.to_string()]
@@ -1303,28 +1253,20 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
     }
     if let Some(st) = stats_store {
         let st_ref = Arc::clone(&st);
-        match tokio::task::spawn_blocking(move || st.shutdown_checked()).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                let (gap_reqs, gap_pwr, write_errs) = st_ref.gap_snapshot();
-                emit_structured_log(&json!({
-                    "event": "stats_db_shutdown_error",
-                    "error": err,
-                    "unpersisted_gap_requests": gap_reqs,
-                    "unpersisted_gap_power_deltas": gap_pwr,
-                    "write_errors": write_errs,
-                }));
-            }
-            Err(err) => {
-                let (gap_reqs, gap_pwr, write_errs) = st_ref.gap_snapshot();
-                emit_structured_log(&json!({
-                    "event": "stats_db_shutdown_error",
-                    "error": format!("join error: {err}"),
-                    "unpersisted_gap_requests": gap_reqs,
-                    "unpersisted_gap_power_deltas": gap_pwr,
-                    "write_errors": write_errs,
-                }));
-            }
+        let failure = match tokio::task::spawn_blocking(move || st.shutdown_checked()).await {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(json!(err)),
+            Err(err) => Some(json!(format!("join error: {err}"))),
+        };
+        if let Some(error) = failure {
+            let (gap_reqs, gap_pwr, write_errs) = st_ref.gap_snapshot();
+            emit_structured_log(&json!({
+                "event": "stats_db_shutdown_error",
+                "error": error,
+                "unpersisted_gap_requests": gap_reqs,
+                "unpersisted_gap_power_deltas": gap_pwr,
+                "write_errors": write_errs,
+            }));
         }
     }
     if let Some(store) = sticky_store {

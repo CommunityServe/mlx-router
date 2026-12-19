@@ -1,9 +1,8 @@
 //! Atomic persistence for the router sticky conversation table and key metadata.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -30,8 +29,6 @@ fn read_bounded_file(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// Statistics exposed under `/stats.json["sticky"]`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StickyStats {
@@ -49,54 +46,6 @@ struct StickyStoreInner {
     last_saved: Option<Vec<(String, String)>>,
     meta_saved_generation: u64,
     stop_requested: bool,
-}
-
-fn write_json_atomic<T: Serialize>(path: &Path, data: &T) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("sticky.json");
-    let tmp_name = format!("{file_name}.tmp.{pid}.{seq}");
-    let tmp_path = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
-        _ => PathBuf::from(tmp_name),
-    };
-
-    let serialized = serde_json::to_vec(data)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp_path)?;
-        f.write_all(&serialized)?;
-        f.flush()?;
-        f.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    Ok(())
 }
 
 /// Periodically persists and restores a `Router`'s sticky table and `.meta` file atomically.
@@ -144,67 +93,50 @@ impl StickyStore {
         let valid_names = self.router.backend_names();
         let limit = self.router.sticky_size();
 
-        let loaded_entries = (|| -> Result<IndexMap<String, String>, ()> {
-            let raw = read_bounded_file(&self.path, MAX_STICKY_FILE_BYTES).map_err(|_| ())?;
-            let val: Value = serde_json::from_slice(&raw).map_err(|_| ())?;
-            let obj = val.as_object().ok_or(())?;
-            let mut entries = Vec::with_capacity(obj.len());
-            for (k, v) in obj {
-                let s = v.as_str().ok_or(())?;
-                if valid_names.contains(s) {
-                    entries.push((k.clone(), s.to_string()));
-                }
-            }
-            let mut table = IndexMap::new();
-            if limit > 0 {
-                let start = entries.len().saturating_sub(limit);
-                for (k, v) in entries.into_iter().skip(start) {
-                    table.insert(k, v);
-                }
-            }
-            Ok(table)
-        })();
-
-        let table = match loaded_entries {
-            Ok(t) => t,
-            Err(()) => {
-                self.router.replace_sticky_table(IndexMap::new());
-                let mut guard = self.inner.lock().expect("sticky store mutex poisoned");
-                guard.loaded = 0;
-                guard.last_saved = Some(Vec::new());
-                return;
-            }
+        let loaded_entries = read_bounded_file(&self.path, MAX_STICKY_FILE_BYTES)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<IndexMap<String, String>>(&raw).ok());
+        let Some(entries) = loaded_entries else {
+            self.router.replace_sticky_table(IndexMap::new());
+            let mut guard = self.inner.lock().expect("sticky store mutex poisoned");
+            guard.loaded = 0;
+            guard.last_saved = Some(Vec::new());
+            return;
+        };
+        let valid: Vec<(String, String)> = entries
+            .into_iter()
+            .filter(|(_, v)| valid_names.contains(v.as_str()))
+            .collect();
+        let start = valid.len().saturating_sub(limit);
+        let table: IndexMap<String, String> = if limit > 0 {
+            valid.into_iter().skip(start).collect()
+        } else {
+            IndexMap::new()
         };
 
         self.router.replace_sticky_table(table.clone());
 
-        if let Ok(meta_raw) = read_bounded_file(&self.meta_path(), MAX_STICKY_FILE_BYTES) {
-            if let Ok(Value::Object(meta_obj)) = serde_json::from_slice::<Value>(&meta_raw) {
-                let mut parsed_meta: IndexMap<String, KeyMeta> = IndexMap::new();
-                for (k, v) in meta_obj {
-                    if !table.contains_key(&k) {
-                        continue;
-                    }
-                    let Some(obj) = v.as_object() else {
-                        continue;
-                    };
-                    let Some(last) = obj.get("last").and_then(|x| x.as_f64()) else {
-                        continue;
-                    };
+        if let Some(Ok(meta_obj)) = read_bounded_file(&self.meta_path(), MAX_STICKY_FILE_BYTES)
+            .ok()
+            .map(|raw| serde_json::from_slice::<IndexMap<String, Value>>(&raw))
+        {
+            let parsed_meta: IndexMap<String, KeyMeta> = meta_obj
+                .into_iter()
+                .filter(|(k, _)| table.contains_key(k))
+                .filter_map(|(k, v)| {
+                    let obj = v.as_object()?;
+                    let last = obj.get("last")?.as_f64()?;
                     let tokens = match obj.get("tokens") {
                         None | Some(Value::Null) => None,
-                        Some(x) => match x.as_u64() {
-                            Some(n) => Some(n),
-                            None => continue,
-                        },
+                        Some(x) => Some(x.as_u64()?),
                     };
                     let group = obj
                         .get("group")
-                        .and_then(|x| x.as_str())
+                        .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    let sid = obj.get("sid").and_then(|x| x.as_str()).map(String::from);
-                    parsed_meta.insert(
+                    let sid = obj.get("sid").and_then(Value::as_str).map(str::to_string);
+                    Some((
                         k,
                         KeyMeta {
                             last,
@@ -212,12 +144,14 @@ impl StickyStore {
                             group,
                             sid,
                         },
-                    );
-                }
-                self.router.replace_key_meta(parsed_meta);
-                let mut guard = self.inner.lock().expect("sticky store mutex poisoned");
-                guard.meta_saved_generation = 0;
-            }
+                    ))
+                })
+                .collect();
+            self.router.replace_key_meta(parsed_meta);
+            self.inner
+                .lock()
+                .expect("sticky store mutex poisoned")
+                .meta_saved_generation = 0;
         }
 
         let snap: Vec<(String, String)> = table.into_iter().collect();
@@ -226,57 +160,54 @@ impl StickyStore {
         guard.last_saved = Some(snap);
     }
 
-    /// Snapshot current LRU sticky table as ordered `(key, backend_name)` pairs.
-    pub fn snapshot(&self) -> Vec<(String, String)> {
-        self.router.sticky_table_snapshot()
+    /// Write `data` to `path` unless `unchanged` says nothing moved; record the outcome.
+    fn persist_json<T: Serialize>(
+        &self,
+        path: &Path,
+        data: &T,
+        force: bool,
+        unchanged: impl FnOnce(&StickyStoreInner) -> bool,
+        on_ok: impl FnOnce(&mut StickyStoreInner),
+    ) {
+        if !force && unchanged(&self.inner.lock().expect("sticky store mutex poisoned")) {
+            return;
+        }
+        let res = crate::util::atomic_write_json(path, data, Some(0o600));
+        let mut guard = self.inner.lock().expect("sticky store mutex poisoned");
+        match res {
+            Ok(()) => on_ok(&mut guard),
+            Err(_) => guard.errors += 1,
+        }
     }
 
     /// Atomically persist the sticky table if changed (or if `force` is true).
     pub fn save(&self, force: bool) {
-        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let data = self.snapshot();
-        {
-            let guard = self.inner.lock().expect("sticky store mutex poisoned");
-            if !force && guard.last_saved.as_ref() == Some(&data) {
-                return;
-            }
-        }
-
-        let map: IndexMap<String, String> = data.iter().cloned().collect();
-        match write_json_atomic(&self.path, &map) {
-            Ok(()) => {
-                let mut guard = self.inner.lock().expect("sticky store mutex poisoned");
-                guard.last_saved = Some(data);
-                guard.saves += 1;
-            }
-            Err(_) => {
-                let mut guard = self.inner.lock().expect("sticky store mutex poisoned");
-                guard.errors += 1;
-            }
-        }
+        let _io = crate::util::lock_unpoisoned(&self.io_lock);
+        let data = self.router.sticky_table_snapshot();
+        let map: IndexMap<&str, &str> = data.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        self.persist_json(
+            &self.path,
+            &map,
+            force,
+            |g| g.last_saved.as_ref() == Some(&data),
+            |g| {
+                g.last_saved = Some(data.clone());
+                g.saves += 1;
+            },
+        );
     }
 
     /// Atomically persist `.meta` if `key_meta_generation` changed (or if `force` is true).
     pub fn save_meta(&self, force: bool) {
-        let _io = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _io = crate::util::lock_unpoisoned(&self.io_lock);
         let (generation, data) = self.router.key_meta_snapshot();
-        {
-            let guard = self.inner.lock().expect("sticky store mutex poisoned");
-            if !force && generation == guard.meta_saved_generation {
-                return;
-            }
-        }
-
-        match write_json_atomic(&self.meta_path(), &data) {
-            Ok(()) => {
-                let mut guard = self.inner.lock().expect("sticky store mutex poisoned");
-                guard.meta_saved_generation = generation;
-            }
-            Err(_) => {
-                let mut guard = self.inner.lock().expect("sticky store mutex poisoned");
-                guard.errors += 1;
-            }
-        }
+        self.persist_json(
+            &self.meta_path(),
+            &data,
+            force,
+            |g| generation == g.meta_saved_generation,
+            |g| g.meta_saved_generation = generation,
+        );
     }
 
     /// Start the periodic background persistence thread.
@@ -347,6 +278,7 @@ impl StickyStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use crate::router::test_support::make_spec;
 
     #[test]
@@ -386,12 +318,38 @@ mod tests {
         store2.load();
 
         assert_eq!(store2.stats().loaded, 2);
-        let snap = store2.snapshot();
+        let snap = r2.sticky_table_snapshot();
         assert_eq!(snap.len(), 2);
         assert_eq!(snap[0], ("k1".to_string(), b1.name.clone()));
         assert_eq!(snap[1], ("k2".to_string(), b2.name.clone()));
 
         let (_, meta_snap) = r2.key_meta_snapshot();
         assert_eq!(meta_snap.get("k1").and_then(|m| m.tokens), Some(15));
+
+        // Legacy `.meta` entries with `group: null` retain their `last` and `tokens`.
+        let meta_path = tmp.path().join("sub").join("sticky.json.meta");
+        fs::write(
+            &meta_path,
+            serde_json::json!({"k1": {"last": 42.0, "tokens": 99, "group": null, "sid": 123}})
+                .to_string(),
+        )
+        .unwrap();
+        store2.load();
+        let (_, meta_snap2) = r2.key_meta_snapshot();
+        let m1 = meta_snap2.get("k1").expect("k1 meta must not be dropped");
+        assert_eq!(m1.last, 42.0);
+        assert_eq!(m1.tokens, Some(99));
+        assert_eq!(m1.group, "");
+        assert_eq!(m1.sid, None);
+
+        // Corrupt non-null, non-u64 `tokens` drops the entry.
+        fs::write(
+            &meta_path,
+            serde_json::json!({"k1": {"last": 42.0, "tokens": "bad"}}).to_string(),
+        )
+        .unwrap();
+        store2.load();
+        let (_, meta_snap3) = r2.key_meta_snapshot();
+        assert!(!meta_snap3.contains_key("k1"));
     }
 }

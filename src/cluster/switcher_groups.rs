@@ -2,6 +2,7 @@
 //! holds, independent adoption and the demand policy. Active only when `switcher.groups` is set.
 
 use super::*;
+use crate::cluster::admission::{cancelled, clamp_duration_s, client_gone};
 use crate::cluster::layout::{group_device_matrix, read_width_floor_mib, read_width_max_prompt_tokens};
 use tokio::sync::oneshot;
 
@@ -66,10 +67,26 @@ struct HeldMembers<'a> {
     restore: Vec<(String, Reservation)>,
 }
 
-impl HeldMembers<'_> {
+impl<'a> HeldMembers<'a> {
+    fn new(ctl: &'a SwitchController, group: &str, n: u64, restore: Vec<(String, Reservation)>) -> Self {
+        Self { ctl, group: group.to_string(), n, restore }
+    }
+
     fn commit(&mut self) {
         self.restore.clear();
     }
+}
+
+/// The members' current reservations that pass `keep`, for a hold to put back.
+fn saved_reservations(
+    inner: &SwitchInner,
+    members: &[String],
+    keep: impl Fn(&Reservation) -> bool,
+) -> Vec<(String, Reservation)> {
+    members
+        .iter()
+        .filter_map(|m| inner.reserved.get(m).filter(|r| keep(r)).map(|r| (m.clone(), r.clone())))
+        .collect()
 }
 
 /// Progress of a manual-mode formation drain on a busy target group.
@@ -90,7 +107,7 @@ struct ReleaseOpts<'a> {
 impl Drop for HeldMembers<'_> {
     fn drop(&mut self) {
         let should_wake = {
-            let mut inner = self.ctl.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.ctl.lock();
             let mut removed = 0usize;
             inner.reserved.retain(|_, r| {
                 let drop_it = r.group == self.group && r.n == self.n;
@@ -104,7 +121,6 @@ impl Drop for HeldMembers<'_> {
                 inner.reserved.insert(member, prev);
             }
             inner.phase_state = "idle".to_string();
-            inner.phase_since = None;
             restored == 0 || restored < removed
         };
         if should_wake {
@@ -123,7 +139,7 @@ struct WaiterCount<'a> {
 impl<'a> WaiterCount<'a> {
     fn new(inner: &'a Mutex<SwitchInner>, prompt_home: Option<Option<String>>) -> Self {
         {
-            let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock_unpoisoned(inner);
             match &prompt_home {
                 Some(home) => guard.prompt_homes.push(home.clone()),
                 None => guard.member_waiters = guard.member_waiters.saturating_add(1),
@@ -135,7 +151,7 @@ impl<'a> WaiterCount<'a> {
 
 impl Drop for WaiterCount<'_> {
     fn drop(&mut self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = lock_unpoisoned(self.inner);
         let Some(home) = &self.prompt_home else {
             guard.member_waiters = guard.member_waiters.saturating_sub(1);
             return;
@@ -146,20 +162,6 @@ impl Drop for WaiterCount<'_> {
     }
 }
 
-async fn cancelled(rx: &mut Option<oneshot::Receiver<()>>) {
-    match rx.as_mut() {
-        Some(rx) => {
-            let _ = rx.await;
-        }
-        None => std::future::pending::<()>().await,
-    }
-}
-
-fn client_gone(rx: &mut Option<oneshot::Receiver<()>>) -> bool {
-    rx.as_mut()
-        .is_some_and(|rx| !matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)))
-}
-
 /// Widest group the live concurrency table allows:
 /// 0-1 concurrent generations prefer TP4, 2-4 fall back to 2xTP2, 5+ fall back to 4xTP1.
 fn widest_for(concurrent: u64) -> u32 {
@@ -168,10 +170,6 @@ fn widest_for(concurrent: u64) -> u32 {
         2..=4 => 2,
         _ => 0,
     }
-}
-
-fn round_ms(seconds: f64) -> u64 {
-    (seconds.max(0.0) * 1000.0) as u64
 }
 
 impl SwitchController {
@@ -241,7 +239,7 @@ impl SwitchController {
         let Some(n) = payload.and_then(|p| p.get("n")).and_then(Value::as_u64) else {
             return;
         };
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock();
         let sent = inner.sent_n.entry(backend_name.to_string()).or_insert(0);
         *sent = (*sent).max(n);
     }
@@ -257,28 +255,23 @@ impl SwitchController {
 
     /// A group leader opens only on its committed attempt; any other box only as verified TP1.
     pub(super) fn member_open(&self, inner: &SwitchInner, b: &BackendSpec) -> bool {
-        let Some(rep) = inner.reports.get(&b.name) else {
-            return false;
-        };
-        let misses = inner.misses.get(&b.name).copied().unwrap_or(0);
-        if misses >= self.tuning.miss_limit || rep.quarantined || !rep.admitting {
-            return false;
-        }
-        match self.formed_group_of(inner, &b.name) {
-            Some((g, n)) => g.leader() == b.name && Self::reports_group(rep, g, n, &b.name),
-            None => {
-                rep.mode == "tp1"
-                    && OK_STATES.contains(&rep.state.as_str())
-                    && rep.high_water >= inner.sent_n.get(&b.name).copied().unwrap_or(0)
+        inner.admitting_report(&b.name, self.tuning.miss_limit).is_some_and(|rep| {
+            match self.formed_group_of(inner, &b.name) {
+                Some((g, n)) => g.leader() == b.name && Self::reports_group(rep, g, n, &b.name),
+                None => {
+                    rep.mode == "tp1"
+                        && OK_STATES.contains(&rep.state.as_str())
+                        && rep.high_water >= inner.sent_n.get(&b.name).copied().unwrap_or(0)
+                }
             }
-        }
+        })
     }
 
     /// Why `g` is not a complete group at attempt `n`, judged on its own members only.
     pub(super) fn group_fault(&self, inner: &SwitchInner, g: &SwitchGroup, n: u64) -> Option<String> {
         for name in &g.members {
             let box_name = self.box_name(name);
-            let misses = inner.misses.get(name).copied().unwrap_or(0);
+            let misses = inner.misses_of(name);
             let Some(rep) = inner.reports.get(name).filter(|_| misses < self.tuning.miss_limit) else {
                 return Some(format!("mixed: {box_name} missing"));
             };
@@ -354,12 +347,12 @@ impl SwitchController {
 
     /// Committed groups as `(name, attempt)`, in name order.
     pub fn formed_groups(&self) -> Vec<(String, u64)> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.lock();
         inner.formed.iter().map(|(name, n)| (name.clone(), *n)).collect()
     }
 
     fn formed_snapshot(&self) -> Vec<(SwitchGroup, u64)> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.lock();
         self.groups
             .iter()
             .filter_map(|g| inner.formed.get(&g.name).map(|n| (g.clone(), *n)))
@@ -371,7 +364,7 @@ impl SwitchController {
         let Some(home) = home.filter(|_| self.grouped()) else {
             return self.leader_name.clone();
         };
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.lock();
         if let Some((g, _)) = self.formed_group_of(&inner, home) {
             return g.leader().to_string();
         }
@@ -551,7 +544,7 @@ impl SwitchController {
     /// cannot serve and the router could send it to another group's leader.
     fn prompt_must_wait(&self, home: Option<&str>) -> bool {
         let (any_formed, home_grouped) = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let inner = self.lock();
             (
                 !inner.formed.is_empty(),
                 home.is_some_and(|h| self.formed_group_of(&inner, h).is_some()),
@@ -564,7 +557,7 @@ impl SwitchController {
     /// when a request has no home that can serve it.
     fn prompt_scope(&self) -> PromptScope {
         let (waiting, grouped): (Vec<Option<String>>, Vec<bool>) = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let inner = self.lock();
             inner
                 .prompt_homes
                 .iter()
@@ -594,7 +587,7 @@ impl SwitchController {
     /// request itself waits on earns the long drain budget.
     pub(super) fn member_wait_budget(&self, home: Option<&str>, prompt: bool) -> Option<f64> {
         let (home_held, waits_on_drain, any_reserved, adopting) = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let inner = self.lock();
             let draining = |name: &String| inner.reserved.get(name).is_some_and(|r| r.draining_since.is_some());
             let home_res = home.and_then(|h| inner.reserved.get(h));
             let home_held = home_res.is_some_and(|r| r.draining_since.is_none() || r.for_form);
@@ -635,7 +628,7 @@ impl SwitchController {
 
     async fn fall_group(&self, g: &SwitchGroup, n: u64, reason: &str) -> bool {
         {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock();
             if inner.formed.get(&g.name) != Some(&n) {
                 return false;
             }
@@ -647,7 +640,7 @@ impl SwitchController {
             self.refresh_summary(&mut inner);
         }
         self.host.invalidate_prompt_credits(&g.members);
-        self.fail_group(g, reason);
+        self.count_group_failure(g, reason, true);
         self.host.log_event(json!({
             "ts": unix_now_s(),
             "event": "switch_failed",
@@ -662,18 +655,13 @@ impl SwitchController {
         true
     }
 
-    /// Count a failure and back off every group that shares a member with `g`.
-    fn fail_group(&self, g: &SwitchGroup, reason: &str) {
-        self.count_group_failure(g, reason, true);
-    }
-
     /// Count one failure against every group that shares a member with `g`, and pin off the
     /// ones that reach the limit. Groups on other boxes keep switching.
     fn count_group_failure(&self, g: &SwitchGroup, reason: &str, back_off: bool) {
         let now = (self.clock)();
         let retry_at = now + self.config.backoff_s;
         let tripped: Vec<String> = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock();
             inner.failed_count = inner.failed_count.saturating_add(1);
             let mut tripped = Vec::new();
             for other in self.groups.iter().filter(|other| other.overlaps(g)) {
@@ -699,15 +687,15 @@ impl SwitchController {
     }
 
     /// Pin `group` off until an operator removes `switch.pinned.<group>`.
-    fn pin_group(&self, group: &str, reason: &str) {
+    pub(super) fn pin_group(&self, group: &str, reason: &str) {
         let why = format!(
             "{} failures in {} s: {reason}",
             self.tuning.pin_fails, self.tuning.pin_window_s as u64
         );
         let pin = json!({"since": unix_now_s(), "group": group, "reason": why});
-        let written = write_atomic_with_mode(&self.group_pin_path(group), &pin.to_string(), 0o600);
+        let written = self.write_private(&format!("switch.pinned.{group}"), &pin.to_string());
         if written.is_err() {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock();
             inner.unwritten_group_pins.insert(group.to_string());
         }
         self.host.log_event(json!({
@@ -726,7 +714,7 @@ impl SwitchController {
 
     /// Forget the failures of a group whose pin file an operator removed.
     fn sync_group_pins(&self) {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut inner = self.lock();
         let cleared: Vec<String> = inner
             .group_failures
             .iter()
@@ -746,7 +734,7 @@ impl SwitchController {
         if !self.grouped() {
             return true;
         }
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.lock();
         self.member_ready_allowing(&inner, backend_name, |_| false)
     }
 
@@ -756,7 +744,7 @@ impl SwitchController {
         if !self.grouped() {
             return true;
         }
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.lock();
         self.member_ready_allowing(&inner, backend_name, |r| {
             r.for_form && r.draining_since.is_none()
         })
@@ -797,7 +785,7 @@ impl SwitchController {
     }
 
     fn tenure_of(&self, backend_name: &str) -> u64 {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.lock();
         inner.tenure.get(backend_name).copied().unwrap_or(0)
     }
 
@@ -815,7 +803,7 @@ impl SwitchController {
         let Some(g) = self.group(group).filter(|g| g.leader() == backend_name) else {
             return false;
         };
-        let owned = self.inner.lock().unwrap_or_else(|e| e.into_inner()).formed.get(group) == Some(&n);
+        let owned = self.lock().formed.get(group) == Some(&n);
         if !owned {
             return false;
         }
@@ -832,7 +820,7 @@ impl SwitchController {
         if !self.grouped() {
             return (backend_name == self.leader_name).then_some(StallScope::Leader);
         }
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.lock();
         let led = self
             .formed_group_of(&inner, backend_name)
             .filter(|(g, _)| g.leader() == backend_name)
@@ -849,7 +837,7 @@ impl SwitchController {
         let unpolled = g
             .members
             .iter()
-            .find(|m| !inner.last_poll_ok.get(*m).copied().unwrap_or(false));
+            .find(|m| !inner.polled(m));
         match unpolled {
             Some(name) => Some(format!("mixed: {} unpolled", self.box_name(name))),
             None => self.group_fault(inner, g, n),
@@ -867,7 +855,7 @@ impl SwitchController {
         if g.members.iter().any(|m| inner.resolved.contains(m)) {
             return Adoption::Never;
         }
-        let polled = |m: &String| inner.last_poll_ok.get(m).copied().unwrap_or(false);
+        let polled = |m: &String| inner.polled(m);
         if g.members.iter().all(polled) {
             let n = inner.reports.get(g.leader()).map_or(0, |r| r.n);
             return match self.group_fault(inner, g, n) {
@@ -882,8 +870,8 @@ impl SwitchController {
                 .is_some_and(|r| r.mode != "tp1" && r.group.as_deref() == Some(g.name.as_str()))
         };
         let gone = |m: &String| {
-            inner.misses.get(m).copied().unwrap_or(0) >= self.tuning.miss_limit
-                || (!any_formed && inner.supported.get(m).copied().flatten() == Some(false))
+            inner.misses_of(m) >= self.tuning.miss_limit
+                || (!any_formed && inner.support(m) == Some(false))
         };
         let still_possible = g.members.iter().all(|m| if polled(m) { claims(m) } else { !gone(m) });
         if still_possible {
@@ -898,7 +886,7 @@ impl SwitchController {
     /// still waiting on another member, so an unreachable box delays nobody else.
     pub(super) fn adopt_groups(&self) {
         let (adopted, changed) = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock();
             if inner.adopted {
                 return;
             }
@@ -954,7 +942,7 @@ impl SwitchController {
         self.adopt_groups();
         for (g, n) in self.formed_snapshot() {
             let fault = {
-                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let inner = self.lock();
                 self.group_fault(&inner, &g, n)
             };
             if let Some(reason) = fault {
@@ -966,21 +954,10 @@ impl SwitchController {
         self.policy_groups().await;
     }
 
-    fn parked(&self, backend_name: &str, borrows: &HashSet<String>) -> bool {
-        self.host.is_borrowed_or_drained(backend_name)
-            || self.path(&format!("drain.{backend_name}")).exists()
-            || borrows.contains(backend_name)
-    }
-
     fn member_healthy(&self, inner: &SwitchInner, backend_name: &str) -> bool {
-        inner.supported.get(backend_name).copied().flatten() == Some(true)
-            && inner.misses.get(backend_name).copied().unwrap_or(0) < self.tuning.miss_limit
+        inner.support(backend_name) == Some(true)
+            && inner.misses_of(backend_name) < self.tuning.miss_limit
             && inner.reports.get(backend_name).is_some_and(|r| !r.quarantined)
-    }
-
-    /// Groups the demand table wants now: the widest healthy, disjoint groups live concurrency allows.
-    fn demand_target(&self, borrows: &HashSet<String>) -> Vec<String> {
-        self.demand_plan_with_epoch(borrows).0
     }
 
     fn live_concurrency_locked(inner: &SwitchInner, active_generations: u64) -> u64 {
@@ -996,7 +973,7 @@ impl SwitchController {
         let now = (self.clock)();
         let mut unfit: Vec<Unfit> = Vec::new();
         let (mut eligible, plan_epoch): (Vec<&SwitchGroup>, u64) = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock();
             if inner.demand_step_down.is_some_and(|(_, until)| now >= until) {
                 inner.demand_step_down = None;
             }
@@ -1049,7 +1026,7 @@ impl SwitchController {
         let now = (self.clock)();
         for (g, reason, extra) in unfit {
             let backing_off = {
-                let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let inner = self.lock();
                 now < inner.group_backoff.get(&g.name).copied().unwrap_or(0.0)
             };
             if !backing_off {
@@ -1102,34 +1079,28 @@ impl SwitchController {
         };
         let facts = self.group_facts(wider, borrows);
         let now = (self.clock)();
-        let (sibling_groups, backed_off_subgroups, plain_members) = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let must_idle = {
+            let inner = self.lock();
             if self.non_member_blocker_with(&inner, wider, &facts).is_some() {
                 return false;
             }
-            let mut sibling_groups: Vec<Vec<String>> = Vec::new();
-            let mut backed_off_subgroups: Vec<Vec<String>> = Vec::new();
+            let mut must_idle: Vec<Vec<String>> = Vec::new();
             let mut seen_groups: HashSet<String> = HashSet::new();
             let mut plain_members: Vec<String> = Vec::new();
             for m in &wider.members {
                 if let Some((og, _)) = self.formed_group_of(&inner, m) {
-                    let poll_ok = inner.supported.get(m).copied().flatten() == Some(true)
-                        && inner.last_poll_ok.get(m).copied().unwrap_or(false)
+                    let poll_ok = inner.support(m) == Some(true)
+                        && inner.polled(m)
                         && !self.unresolved(&inner, m);
                     if !poll_ok {
                         return false;
                     }
                     if seen_groups.insert(og.name.clone()) {
-                        if og.name != g.name {
-                            sibling_groups.push(og.members.clone());
-                        }
-                        let retry_at = inner
-                            .release_retry_at
-                            .get(&og.name)
-                            .copied()
-                            .unwrap_or(0.0);
-                        if now < retry_at {
-                            backed_off_subgroups.push(og.members.clone());
+                        let retry_at = inner.release_retry_at.get(&og.name).copied().unwrap_or(0.0);
+                        // A backed-off subgroup must already be idle, and auto mode never drains a
+                        // sibling group or plain box to step up.
+                        if now < retry_at || (!manual && og.name != g.name) {
+                            must_idle.push(og.members.clone());
                         }
                     }
                     continue;
@@ -1142,43 +1113,29 @@ impl SwitchController {
                 }
                 plain_members.push(m.clone());
             }
-            (sibling_groups, backed_off_subgroups, plain_members)
+            if !manual && !plain_members.is_empty() {
+                must_idle.push(plain_members);
+            }
+            must_idle
         };
-        for members in &backed_off_subgroups {
-            if self.host.inflight_of(members) > 0 {
-                return false;
-            }
-        }
-        if manual {
-            return true;
-        }
-        // Auto mode never drains a sibling group or plain box to step up: every other member of
-        // `wider` must already be idle before dissolving `g`.
-        for members in &sibling_groups {
-            if self.host.inflight_of(members) > 0 {
-                return false;
-            }
-        }
-        plain_members.is_empty() || self.host.inflight_of(&plain_members) == 0
+        must_idle.iter().all(|members| self.host.inflight_of(members) == 0)
     }
 
     fn log_policy_state(&self, target: &[String], due: bool, borrows: &HashSet<String>) {
         let active_generations = self.host.active_generations();
         let active_sessions = self.host.active_sessions();
-        let mut inflight = serde_json::Map::new();
-        for b in &self.backends {
-            inflight.insert(
-                b.name.clone(),
-                json!(self.host.inflight_of(std::slice::from_ref(&b.name))),
-            );
-        }
+        let inflight: serde_json::Map<String, Value> = self
+            .backends
+            .iter()
+            .map(|b| (b.name.clone(), json!(self.host.inflight_of(std::slice::from_ref(&b.name)))))
+            .collect();
         let facts: Vec<GroupFacts> = self
             .groups
             .iter()
             .map(|g| self.group_facts(g, borrows))
             .collect();
         let event = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock();
             let formed: Vec<String> = inner.formed.keys().cloned().collect();
             let mut blockers = BTreeMap::new();
             for (g, gf) in self.groups.iter().zip(&facts) {
@@ -1230,7 +1187,7 @@ impl SwitchController {
             .unwrap_or(0);
         let now = (self.clock)();
         let (due, counter_ok, release_reason, manual_active) = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock();
             if inner.applied_manual_epoch != plan_epoch {
                 inner.applied_manual_epoch = plan_epoch;
                 inner.desired = target.clone();
@@ -1271,7 +1228,7 @@ impl SwitchController {
             .iter()
             .any(|(g, _, reason)| *reason == "demand" && target_width < g.size())
         {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock();
             if inner.manual_width.is_none() {
                 let until = now + self.config.down_drain_s + self.config.hold_s;
                 inner.demand_step_down = Some(match inner.demand_step_down {
@@ -1337,13 +1294,7 @@ impl SwitchController {
             return;
         }
         for name in &target {
-            if self
-                .inner
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .manual_epoch
-                != plan_epoch
-            {
+            if self.lock().manual_epoch != plan_epoch {
                 return;
             }
             let Some(g) = self.group(name) else {
@@ -1382,7 +1333,7 @@ impl SwitchController {
         }
         drop(handoff_holds);
         {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock();
             if inner.demand_step_down.is_some() {
                 let settled = inner.formed.len() == target.len()
                     && target.iter().all(|name| inner.formed.contains_key(name));
@@ -1424,8 +1375,8 @@ impl SwitchController {
             if overlapping.is_empty() || self.host.inflight_of(&wider.members) > 0 {
                 continue;
             }
-            let (plain, mut group_holds, mut plain_hold, ended_drains) = {
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let (mut group_holds, mut plain_hold, ended_drains) = {
+                let mut inner = self.lock();
                 if inner.manual_epoch != plan_epoch {
                     return;
                 }
@@ -1447,13 +1398,9 @@ impl SwitchController {
                     continue;
                 }
                 let mut ended_drains: Vec<(&'static str, String, &'static str, f64)> = Vec::new();
-                let mut group_holds: Vec<(String, HeldMembers<'a>)> = Vec::new();
+                let mut group_holds: Vec<HeldMembers<'a>> = Vec::new();
                 for (og, on, oreason) in &overlapping {
-                    let restore: Vec<(String, Reservation)> = og
-                        .members
-                        .iter()
-                        .filter_map(|m| inner.reserved.get(m).cloned().map(|r| (m.clone(), r)))
-                        .collect();
+                    let restore = saved_reservations(&inner, &og.members, |_| true);
                     if let Some(since) = inner
                         .reserved
                         .get(og.leader())
@@ -1463,24 +1410,14 @@ impl SwitchController {
                         ended_drains.push(("down_drain", og.name.clone(), *oreason, since));
                     }
                     Self::insert_reservation(&mut inner, &og.name, &og.members, *on, None, false);
-                    group_holds.push((
-                        og.name.clone(),
-                        HeldMembers {
-                            ctl: self,
-                            group: og.name.clone(),
-                            n: *on,
-                            restore,
-                        },
-                    ));
+                    group_holds.push(HeldMembers::new(self, &og.name, *on, restore));
                 }
-                let plain_hold = if !plain.is_empty() {
-                    let restore: Vec<(String, Reservation)> = plain
+                let mut plain_hold = None;
+                if !plain.is_empty() {
+                    let restore = saved_reservations(&inner, &plain, |_| true);
+                    if let Some(since) = restore
                         .iter()
-                        .filter_map(|m| inner.reserved.get(m).cloned().map(|r| (m.clone(), r)))
-                        .collect();
-                    if let Some(since) = plain
-                        .iter()
-                        .filter_map(|m| inner.reserved.get(m))
+                        .map(|(_, r)| r)
                         .find(|r| r.for_form && r.group == wider.name)
                         .and_then(|r| r.draining_since)
                     {
@@ -1497,16 +1434,9 @@ impl SwitchController {
                             },
                         );
                     }
-                    Some(HeldMembers {
-                        ctl: self,
-                        group: wider.name.clone(),
-                        n: PREHOLD_PLAIN_N,
-                        restore,
-                    })
-                } else {
-                    None
-                };
-                (plain, group_holds, plain_hold, ended_drains)
+                    plain_hold = Some(HeldMembers::new(self, &wider.name, PREHOLD_PLAIN_N, restore));
+                }
+                (group_holds, plain_hold, ended_drains)
             };
             // Race-free re-check: if any request entered while we took the lock, dropping the holds
             // automatically restores any prior draining reservations via `HeldMembers::restore`.
@@ -1515,12 +1445,7 @@ impl SwitchController {
                 drop(group_holds);
                 continue;
             }
-            for (_, h) in &mut group_holds {
-                h.commit();
-            }
-            if let Some(ref mut ph) = plain_hold {
-                ph.commit();
-            }
+            group_holds.iter_mut().chain(plain_hold.iter_mut()).for_each(HeldMembers::commit);
             for (ev, grp, rsn, since) in ended_drains {
                 self.log_drain(
                     ev,
@@ -1531,13 +1456,8 @@ impl SwitchController {
                     Some(round_ms(now_hold - since)),
                 );
             }
-            if let Some(ph) = plain_hold {
-                handoff_holds.push(ph);
-            }
-            let _ = plain;
-            for (gn, h) in group_holds {
-                pre_held_releases.insert(gn, h);
-            }
+            handoff_holds.extend(plain_hold);
+            pre_held_releases.extend(group_holds.into_iter().map(|h| (h.group.clone(), h)));
         }
     }
 
@@ -1549,9 +1469,8 @@ impl SwitchController {
     /// A hold that starts now. A formation that follows a release of the same members in one
     /// tick works to the release's budget, so the two legs share one request hold.
     fn hold_budget(&self) -> HoldBudget {
-        const MAX_HOLD_BUDGET_S: f64 = 86_400.0 * 365.0;
-        let hold = if self.config.hold_max_s.is_finite() && self.config.hold_max_s > 0.0 {
-            Duration::from_secs_f64(self.config.hold_max_s.min(MAX_HOLD_BUDGET_S))
+        let hold = if self.config.hold_max_s.is_finite() {
+            clamp_duration_s(self.config.hold_max_s)
         } else {
             Duration::ZERO
         };
@@ -1595,15 +1514,11 @@ impl SwitchController {
         let Some(b) = self.spec(backend_name) else {
             return false;
         };
-        let blocked = inner
-            .reserved
-            .get(backend_name)
-            .is_some_and(|r| !allow_reserved(r))
-            || self.formed_group_of(inner, backend_name).is_some()
-            || self.unresolved(inner, backend_name);
-        inner.supported.get(backend_name).copied().flatten() == Some(true)
-            && inner.last_poll_ok.get(backend_name).copied().unwrap_or(false)
-            && !blocked
+        inner.support(backend_name) == Some(true)
+            && inner.polled(backend_name)
+            && inner.reserved.get(backend_name).is_none_or(allow_reserved)
+            && self.formed_group_of(inner, backend_name).is_none()
+            && !self.unresolved(inner, backend_name)
             && self.member_open(inner, b)
     }
 
@@ -1673,7 +1588,7 @@ impl SwitchController {
         handoffs: &[(String, u64)],
     ) -> Option<&'static str> {
         let facts = self.group_facts(g, &read_all_borrows(&self.layout_dir));
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.lock();
         self.blocker_with_handoff(&inner, g, &facts, handoffs)
     }
 
@@ -1709,8 +1624,8 @@ impl SwitchController {
         handoffs: &[(String, u64)],
     ) -> Result<Option<HeldMembers<'_>>, &'static str> {
         let saved = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if expected_epoch.is_some_and(|e| inner.manual_epoch != e) {
+            let mut inner = self.lock();
+            if inner.superseded(expected_epoch) {
                 return Err("superseded:manual");
             }
             if g.members.iter().any(|m| {
@@ -1721,27 +1636,11 @@ impl SwitchController {
             }) {
                 return Ok(None);
             }
-            let saved: Vec<(String, Reservation)> = g
-                .members
-                .iter()
-                .filter_map(|m| {
-                    inner
-                        .reserved
-                        .get(m)
-                        .filter(|r| Self::is_handoff_owned(r, handoffs))
-                        .cloned()
-                        .map(|r| (m.clone(), r))
-                })
-                .collect();
+            let saved = saved_reservations(&inner, &g.members, |r| Self::is_handoff_owned(r, handoffs));
             Self::insert_reservation(&mut inner, &g.name, &g.members, n, None, false);
             saved
         };
-        let held = HeldMembers {
-            ctl: self,
-            group: g.name.clone(),
-            n,
-            restore: saved,
-        };
+        let held = HeldMembers::new(self, &g.name, n, saved);
         Ok((self.host.inflight_of(&g.members) == 0).then_some(held))
     }
 
@@ -1756,7 +1655,7 @@ impl SwitchController {
         let now = (self.clock)();
         let facts = self.group_facts(g, borrows);
         let (existing_since, can_drain, plain_members, sibling_draining_active) = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let inner = self.lock();
             if inner.manual_epoch != expected_epoch || inner.formed.contains_key(&g.name) {
                 return FormDrainState::NotNeeded;
             }
@@ -1820,7 +1719,7 @@ impl SwitchController {
             if self.host.inflight_of(&plain_members) == 0 && plain_members.len() == g.members.len()
             {
                 {
-                    let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut inner = self.lock();
                     if inner.manual_epoch != expected_epoch {
                         return FormDrainState::NotNeeded;
                     }
@@ -1848,19 +1747,14 @@ impl SwitchController {
                     Some("manual"),
                     Some(round_ms(now - since)),
                 );
-                return FormDrainState::Ready(HeldMembers {
-                    ctl: self,
-                    group: g.name.clone(),
-                    n: 0,
-                    restore: Vec::new(),
-                });
+                return FormDrainState::Ready(HeldMembers::new(self, &g.name, 0, Vec::new()));
             }
             if now - since >= self.config.down_drain_s && !sibling_draining_active {
                 self.end_drain(&g.name, "timeout", Some("manual"), self.config.calm_s);
                 return FormDrainState::Draining;
             }
             {
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                let mut inner = self.lock();
                 if inner.manual_epoch == expected_epoch {
                     reserve_plain(&mut inner, Some(since));
                 }
@@ -1872,7 +1766,7 @@ impl SwitchController {
             return FormDrainState::NotNeeded;
         }
         {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock();
             if inner.manual_epoch != expected_epoch {
                 return FormDrainState::NotNeeded;
             }
@@ -1927,8 +1821,8 @@ impl SwitchController {
     ) -> Result<HeldMembers<'_>, &'static str> {
         let now = (self.clock)();
         let draining_since = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if expected_epoch.is_some_and(|e| inner.manual_epoch != e) {
+            let inner = self.lock();
+            if inner.superseded(expected_epoch) {
                 return Err("superseded:manual");
             }
             inner
@@ -1942,8 +1836,8 @@ impl SwitchController {
         };
         if self.host.inflight_of(wait_idle) == 0 {
             {
-                let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if expected_epoch.is_some_and(|e| inner.manual_epoch != e) {
+                let mut inner = self.lock();
+                if inner.superseded(expected_epoch) {
                     return Err("superseded:manual");
                 }
                 for r in inner.reserved.values_mut().filter(|r| r.group == g.name) {
@@ -1951,12 +1845,7 @@ impl SwitchController {
                 }
             }
             self.log_drain("down_drain", &g.name, "end", Some("idle"), Some(reason), Some(round_ms(now - since)));
-            return Ok(HeldMembers {
-                ctl: self,
-                group: g.name.clone(),
-                n,
-                restore: Vec::new(),
-            });
+            return Ok(HeldMembers::new(self, &g.name, n, Vec::new()));
         }
         if now - since < self.config.down_drain_s {
             return Err("draining");
@@ -1981,8 +1870,8 @@ impl SwitchController {
             }
         }
         {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if expected_epoch.is_some_and(|e| inner.manual_epoch != e) {
+            let mut inner = self.lock();
+            if inner.superseded(expected_epoch) {
                 return Err("superseded:manual");
             }
             let taken = g.members.iter().any(|m| inner.reserved.contains_key(m));
@@ -2000,7 +1889,7 @@ impl SwitchController {
     fn end_drain(&self, group: &str, outcome: &str, reason: Option<&str>, retry_after: f64) {
         let now = (self.clock)();
         let found = {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock();
             let found = inner
                 .reserved
                 .values()
@@ -2040,7 +1929,7 @@ impl SwitchController {
         wanted_form_drains: &HashSet<String>,
     ) {
         let draining: Vec<(String, bool)> = {
-            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let inner = self.lock();
             let mut seen: HashMap<String, bool> = HashMap::new();
             for r in inner.reserved.values().filter(|r| r.draining_since.is_some()) {
                 seen.insert(r.group.clone(), r.for_form);
@@ -2062,7 +1951,7 @@ impl SwitchController {
     /// Drop `g` from the committed layout and discard the credit of `stale` members.
     fn forget_group(&self, g: &SwitchGroup, stale: &[String]) {
         {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock();
             inner.formed.remove(&g.name);
             inner.new_tenure(&g.members);
             self.refresh_summary(&mut inner);
@@ -2089,13 +1978,7 @@ impl SwitchController {
         } = opts;
         let held = match pre_held {
             Some(held) => {
-                if expected_epoch.is_some_and(|e| {
-                    self.inner
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .manual_epoch
-                        != e
-                }) {
+                if self.lock().superseded(expected_epoch) {
                     drop(held);
                     return ("superseded:manual".to_string(), None);
                 }
@@ -2113,6 +1996,9 @@ impl SwitchController {
             return ("skipped:empty".to_string(), None);
         };
         let from = format!("tp{}", g.size());
+        let record = |why: &str| {
+            self.finish_record(n, &from, "tp1", reason, why, t0, Some(t0), json!({}), None, Some(&g.name));
+        };
         let down = || Duration::from_secs_f64(self.tuning.down_s.max(0.1)).min(budget.left());
 
         let (status, _) = self.command(leader, "tp1", Some(json!({"n": n})), down()).await;
@@ -2121,9 +2007,8 @@ impl SwitchController {
             self.abort_boxes(&targets, n, false).await;
             self.poll_targets(Some(g)).await;
             drop(held);
-            let why = format!("tp1_refused:{status}");
-            self.finish_record(n, &from, "tp1", reason, false, &why, t0, Some(t0), unix_now_s(), json!({}), None, Some(&g.name));
-            self.fail_group(g, "tp1 refused");
+            record(&format!("tp1_refused:{status}"));
+            self.count_group_failure(g, "tp1 refused", true);
             return (format!("failed:tp1:{status}"), None);
         }
 
@@ -2150,7 +2035,7 @@ impl SwitchController {
 
         let ok = missing.is_empty();
         let kept_hold = if ok && keep_held {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock();
             for r in inner
                 .reserved
                 .values_mut()
@@ -2163,18 +2048,16 @@ impl SwitchController {
             drop(held);
             None
         };
-        let why = if ok {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.switches_down = inner.switches_down.saturating_add(1);
-            "ok".to_string()
-        } else {
-            self.count_group_failure(g, "release", false);
-            format!("release:{}", missing.join(","))
-        };
-        self.finish_record(n, &from, "tp1", reason, ok, &why, t0, Some(t0), unix_now_s(), json!({}), None, Some(&g.name));
         if ok {
+            {
+                let mut inner = self.lock();
+                inner.switches_down = inner.switches_down.saturating_add(1);
+            }
+            record("ok");
             ("ok".to_string(), kept_hold)
         } else {
+            self.count_group_failure(g, "release", false);
+            record(&format!("release:{}", missing.join(",")));
             (format!("partial:{}", missing.join(",")), None)
         }
     }
@@ -2207,7 +2090,7 @@ impl SwitchController {
     fn skip_form(&self, g: &SwitchGroup, reason: &str, extra: Value) {
         let retry_at = (self.clock)() + self.config.backoff_s;
         {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let mut inner = self.lock();
             inner.skipped_count = inner.skipped_count.saturating_add(1);
             inner.group_backoff.insert(g.name.clone(), retry_at);
         }
@@ -2223,8 +2106,8 @@ impl SwitchController {
     /// Atomically verify operator epoch/width and commit `g` under a single `inner` lock.
     fn try_commit_group(&self, g: &SwitchGroup, n: u64, expected_epoch: Option<u64>) -> bool {
         {
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if expected_epoch.is_some_and(|e| inner.manual_epoch != e)
+            let mut inner = self.lock();
+            if inner.superseded(expected_epoch)
                 || inner.manual_width.is_some_and(|w| g.size() > w)
             {
                 return false;
@@ -2276,7 +2159,7 @@ impl SwitchController {
             self.defer_form(g);
             return DEFERRED_BUDGET.to_string();
         }
-        let Some(n) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).next_wire_n() else {
+        let Some(n) = self.lock().next_wire_n() else {
             return "skipped:counter".to_string();
         };
         let mut held = match self.reserve_for(g, n, expected_epoch, handoffs) {
@@ -2289,47 +2172,45 @@ impl SwitchController {
         if !self.write_switch_n(n) {
             return "failed:switch_n".to_string();
         }
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).last_attempt = n;
+        self.lock().last_attempt = n;
 
         self.quiesce_rdma(&targets, self.quiesce_timeout().min(budget.spare(need))).await;
         let out_of_time = || budget.spare(need).is_zero().then(|| DEFERRED_BUDGET.to_string());
         let mut stood_down = self.stand_down_reason(g, true).or_else(out_of_time);
-        let (mut ok, mut why, t1, per_box) = match stood_down {
-            Some(_) => (false, String::new(), None, json!({})),
-            None => self.form_group(n, Some(g), Some(&budget)).await,
+        let mut t1 = None;
+        let mut per_box = serde_json::Map::new();
+        let formed = match &stood_down {
+            Some(reason) => Err(reason.clone()),
+            None => self.form_group(n, Some(g), Some(&budget), &mut t1, &mut per_box).await,
         };
-        if ok {
+        let mut why = formed.err().unwrap_or_else(|| "ok".to_string());
+        if why == "ok" {
             stood_down = self.stand_down_reason(g, false);
         } else if why == DEFERRED_BUDGET {
             stood_down = Some(why.clone());
         }
         if let Some(reason) = &stood_down {
-            ok = false;
             why = reason.clone();
         }
-        if ok && !self.try_commit_group(g, n, expected_epoch) {
-            ok = false;
+        if why == "ok" && !self.try_commit_group(g, n, expected_epoch) {
             why = "superseded:manual".to_string();
             stood_down = Some(why.clone());
         }
-        if !ok {
+        if why == "ok" {
+            held.commit();
+        } else {
             self.host.invalidate_prompt_credits(&g.members);
             self.abort_boxes(&targets, n, false).await;
             self.poll_targets(Some(g)).await;
-        } else {
-            held.commit();
         }
         drop(held);
 
         let to = format!("tp{}", g.size());
-        self.finish_record(n, "tp1", &to, reason, ok, &why, t0, t1, unix_now_s(), per_box, Some(pre), Some(&g.name));
-        if ok {
-            return "ok".to_string();
-        }
-        if stood_down.is_some() || why == "stale" {
+        self.finish_record(n, "tp1", &to, reason, &why, t0, t1, per_box.into(), Some(pre), Some(&g.name));
+        if why == "ok" || stood_down.is_some() || why == "stale" {
             return why;
         }
-        self.fail_group(g, &why);
+        self.count_group_failure(g, &why, true);
         format!("failed:{why}")
     }
 
@@ -2342,7 +2223,9 @@ impl SwitchController {
         }
         let borrows = read_all_borrows(&self.layout_dir);
         let forced = self.forced_release(g, self.switch_on(), self.prompt_scope().holds(g), &borrows);
-        let unwanted = || (!self.demand_target(&borrows).contains(&g.name)).then_some("demand");
+        let unwanted = || {
+            (!self.demand_plan_with_epoch(&borrows).0.contains(&g.name)).then_some("demand")
+        };
         forced.or_else(unwanted).map(|why| format!("superseded:{why}"))
     }
 
@@ -2352,7 +2235,7 @@ impl SwitchController {
         let active_sessions = self.host.active_sessions();
         let active_generations = self.host.active_generations();
         let now = (self.clock)();
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = self.lock();
         let live_concurrency = Self::live_concurrency_locked(&inner, active_generations);
 
         let mut groups = serde_json::Map::new();

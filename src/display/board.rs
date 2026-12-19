@@ -1,20 +1,13 @@
 //! Board state machine, Peaks learning, Dimmer (jiff TZ), and RGB888 dimming.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use jiff::tz::TimeZone;
 use jiff::Timestamp;
 use serde_json::{json, Map, Value};
 
-use crate::display::canvas::Canvas;
-use crate::display::layouts::{
-    self, LatchJob, LatchStatus, Node, NodeState, HIST, LAYOUTS,
-};
+use crate::display::layouts::{LatchJob, LatchStatus, Node, NodeState, HIST, LAYOUTS};
 use crate::types::{unix_now_s, NodeMetrics};
 
 pub const TTL_S: f64 = 10.0;
@@ -44,75 +37,14 @@ pub const CONTENT_MIN: u8 = 50;
 
 pub type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// Default wall-clock Unix timestamp provider.
 pub fn system_clock() -> Clock {
     Arc::new(unix_now_s)
 }
 
-/// Expand leading `~` or `~/` using `HOME`.
-pub(crate) fn expand_user(path: &str) -> PathBuf {
-    if path == "~" {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home);
-        }
-    } else if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
-    PathBuf::from(path)
-}
-
-/// Atomically write `bytes` to `path` with mode `0600` on Unix.
-pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(
-        "{}.{}.{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("state"),
-        std::process::id(),
-        seq
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-
-    let res = (|| -> std::io::Result<()> {
-        let mut f = opts.open(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.flush()?;
-        std::fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    res
-}
-
 /// Parse a JSON value as a finite clamped number (rejecting bools/NaN/Inf).
 pub fn number(v: Option<&Value>, lo: f64, hi: f64) -> Option<f64> {
-    let val = v?;
-    let f = val.as_f64()?;
-    if !f.is_finite() {
-        return None;
-    }
-    Some(f.clamp(lo, hi))
+    clamp_finite(v.and_then(Value::as_f64), lo, hi)
 }
 
 #[inline]
@@ -127,47 +59,35 @@ pub struct PeakEntry {
     pub count: u64,
 }
 
+impl PeakEntry {
+    fn decayed(&self, now: f64) -> f64 {
+        self.value * 0.5f64.powf((now - self.updated_at).max(0.0) / HALF_LIFE_S)
+    }
+}
+
 /// Each metric's usual peak, learned by watching consecutive live samples.
 #[derive(Clone)]
 pub struct Peaks {
-    pub path: Option<String>,
     clock: Clock,
     pub peak: HashMap<(String, String), PeakEntry>,
     runs: HashMap<(String, String), (u64, VecDeque<f64>)>,
     pub dirty: bool,
-    pub saved_at: f64,
-    pub failing: bool,
 }
 
 impl Peaks {
-    pub fn new(path: Option<String>, clock: Clock) -> Self {
-        let mut peaks = Self {
-            path: path.clone(),
+    pub fn new(clock: Clock) -> Self {
+        Self {
             clock,
             peak: HashMap::new(),
             runs: HashMap::new(),
             dirty: false,
-            saved_at: 0.0,
-            failing: false,
-        };
-        if path.as_deref().is_some_and(|p| !p.is_empty()) {
-            peaks.load();
         }
-        peaks
-    }
-
-    #[inline]
-    fn decayed(&self, entry: &PeakEntry, now: f64) -> f64 {
-        entry.value * 0.5f64.powf((now - entry.updated_at).max(0.0) / HALF_LIFE_S)
     }
 
     pub fn observe(&mut self, key: &str, metric: &str, value: Option<f64>, tick: u64) {
-        let Some(val) = value else {
+        let Some(val) = value.filter(|v| v.is_finite() && *v > 0.0) else {
             return;
         };
-        if !val.is_finite() || val <= 0.0 {
-            return;
-        }
         let slot = (key.to_string(), metric.to_string());
         let run = self
             .runs
@@ -186,24 +106,18 @@ impl Peaks {
         }
         let held = run.1.iter().copied().fold(f64::INFINITY, f64::min);
         let now = (self.clock)();
-        match self.peak.get_mut(&slot) {
-            None => {
-                self.peak.insert(
-                    slot,
-                    PeakEntry {
-                        value: held,
-                        updated_at: now,
-                        count: 1,
-                    },
-                );
-            }
-            Some(entry) => {
-                let prev = entry.value * 0.5f64.powf((now - entry.updated_at).max(0.0) / HALF_LIFE_S);
-                entry.value = prev.max(held);
+        self.peak
+            .entry(slot)
+            .and_modify(|entry| {
+                entry.value = entry.decayed(now).max(held);
                 entry.updated_at = now;
                 entry.count += 1;
-            }
-        }
+            })
+            .or_insert(PeakEntry {
+                value: held,
+                updated_at: now,
+                count: 1,
+            });
         self.dirty = true;
     }
 
@@ -212,257 +126,169 @@ impl Peaks {
         if entry.count < LEARN_N as u64 {
             return seed;
         }
-        Some(self.decayed(entry, (self.clock)()))
+        Some(entry.decayed((self.clock)()))
     }
 
     pub fn dump_peaks(&self) -> Map<String, Value> {
-        let mut out = Map::new();
-        for ((k, m), e) in &self.peak {
-            out.insert(
-                format!("{}|{}", k, m),
-                json!([e.value, e.updated_at, e.count]),
-            );
-        }
-        out
+        self.peak
+            .iter()
+            .map(|((k, m), e)| {
+                (
+                    format!("{k}|{m}"),
+                    json!([e.value, e.updated_at, e.count]),
+                )
+            })
+            .collect()
     }
 
     pub fn load_peaks(&mut self, raw: &Value) {
-        let Some(obj) = raw.as_object() else {
-            return;
-        };
-        for (name, entry) in obj {
-            let Some((key, metric)) = name.rsplit_once('|') else {
-                continue;
-            };
-            if key.is_empty() || metric.is_empty() {
-                continue;
-            }
-            let Some(arr) = entry.as_array() else {
-                continue;
-            };
-            if arr.len() != 3 {
-                continue;
-            }
-            let Some(v0) = arr[0].as_f64().filter(|x| x.is_finite() && *x > 0.0) else {
-                continue;
-            };
-            let Some(v1) = arr[1].as_f64().filter(|x| x.is_finite()) else {
-                continue;
-            };
-            let Some(v2) = arr[2]
-                .as_f64()
-                .filter(|x| x.is_finite() && *x >= 0.0)
+        let finite = |v: &Value| v.as_f64().filter(|x| x.is_finite());
+        for (name, entry) in raw.as_object().into_iter().flatten() {
+            let Some((key, metric)) = name
+                .rsplit_once('|')
+                .filter(|(k, m)| !k.is_empty() && !m.is_empty())
             else {
+                continue;
+            };
+            let Some([value, updated_at, count]) = entry.as_array().map(Vec::as_slice) else {
+                continue;
+            };
+            let (Some(value), Some(updated_at), Some(count)) = (
+                finite(value).filter(|x| *x > 0.0),
+                finite(updated_at),
+                finite(count).filter(|x| *x >= 0.0),
+            ) else {
                 continue;
             };
             self.peak.insert(
                 (key.to_string(), metric.to_string()),
                 PeakEntry {
-                    value: v0,
-                    updated_at: v1,
-                    count: v2 as u64,
+                    value,
+                    updated_at,
+                    count: count as u64,
                 },
             );
         }
     }
+}
 
-    pub fn save_if_due(&mut self) -> bool {
-        let now = (self.clock)();
-        let Some(ref p) = self.path else {
-            return false;
-        };
-        if p.is_empty() || !self.dirty || (now - self.saved_at) < SAVE_EVERY_S {
-            return false;
-        }
-        let body = json!({ "peaks": self.dump_peaks() });
-        let bytes = match serde_json::to_vec(&body) {
-            Ok(b) => b,
-            Err(_) => {
-                self.failing = true;
-                return false;
-            }
-        };
-        let path = expand_user(p);
-        if atomic_write_bytes(&path, &bytes).is_err() {
-            self.failing = true;
-            return false;
-        }
-        self.dirty = false;
-        self.saved_at = now;
-        self.failing = false;
-        true
-    }
+/// Values one source last reported for a node, before freshness and busy rules apply.
+#[derive(Debug, Clone)]
+struct Reading {
+    node: Node,
+    seen: f64,
+    mem_gb: Option<f64>,
+    busy: bool,
+    dec_last_age: Option<f64>,
+    pre_last_age: Option<f64>,
+}
 
-    pub fn load(&mut self) {
-        let Some(ref p) = self.path else {
-            return;
-        };
-        let path = expand_user(p);
-        let Ok(raw_bytes) = std::fs::read(&path) else {
-            return;
-        };
-        let Ok(Value::Object(mut doc)) = serde_json::from_slice::<Value>(&raw_bytes) else {
-            return;
-        };
-        if let Some(peaks_val) = doc.remove("peaks") {
-            self.load_peaks(&peaks_val);
+impl Reading {
+    fn from_sampler(name: &str, seen: f64, m: NodeMetrics) -> Self {
+        let rate = |v| clamp_finite(v, 0.0, 1e9);
+        let mut node = Node::new(name);
+        node.gpu = clamp_finite(m.gpu_pct, 0.0, 100.0);
+        node.dec = rate(m.decode_tps);
+        node.pre = rate(m.prefill_tps);
+        node.dec_last = rate(m.decode_last);
+        node.pre_last = rate(m.prefill_last);
+        node.mem_total_gb = rate(m.mem_total_gb);
+        Self {
+            node,
+            seen,
+            mem_gb: rate(m.mem_gb),
+            busy: m.busy,
+            dec_last_age: rate(m.decode_last_age),
+            pre_last_age: rate(m.prefill_last_age),
         }
     }
 }
 
 #[derive(Debug, Clone)]
 struct AgentReport {
-    gpu: Option<f64>,
-    mem_gb: Option<f64>,
-    mem_total_gb: Option<f64>,
-    running: Option<f64>,
-    dec: Option<f64>,
-    pre: Option<f64>,
-    dec_last: Option<f64>,
-    pre_last: Option<f64>,
-    dec_last_age: Option<f64>,
-    pre_last_age: Option<f64>,
-    temp: Option<f64>,
-    watts: Option<f64>,
-    cpu: Option<f64>,
-    chip: Option<String>,
-    cpu_cores: Option<u32>,
-    gpu_cores: Option<u32>,
+    reading: Reading,
     worker: bool,
     follows: Option<String>,
-    latch: Option<LatchStatus>,
-    rdma_ports: Option<BTreeMap<String, String>>,
 }
 
 fn trunc_str(s: &str, max_chars: usize) -> String {
     let trimmed = s.trim();
-    let mut out = String::new();
-    for (i, ch) in trimmed.chars().enumerate() {
-        if i >= max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
+    let mut out: String = trimmed.chars().take(max_chars).collect();
+    if out.len() < trimmed.len() {
+        out.push('…');
     }
     out
 }
 
+/// The value under the first of `keys` present in `obj` (agents send snake or camel case).
+fn field<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().find_map(|k| obj.get(*k))
+}
+
+fn text_field(obj: &Map<String, Value>, keys: &[&str], max_chars: usize) -> Option<String> {
+    field(obj, keys)
+        .and_then(Value::as_str)
+        .map(|s| trunc_str(s, max_chars))
+        .filter(|s| !s.is_empty())
+}
+
+fn bool_field(obj: &Map<String, Value>, keys: &[&str]) -> Option<bool> {
+    field(obj, keys).and_then(Value::as_bool)
+}
+
+fn u32_field(obj: &Map<String, Value>, keys: &[&str]) -> Option<u32> {
+    field(obj, keys)
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+}
+
+fn parse_latch_job(item: &Value) -> Option<LatchJob> {
+    let j = item.as_object()?;
+    Some(LatchJob {
+        name: text_field(j, &["name"], 120)?,
+        state: text_field(j, &["state"], 32).unwrap_or_else(|| "running".to_string()),
+        classification: text_field(j, &["classification"], 32),
+        pid: u32_field(j, &["pid"]),
+        elapsed_s: field(j, &["elapsed_s", "elapsedSeconds"])
+            .and_then(Value::as_f64)
+            .filter(|x| (0.0..=1e9).contains(x)),
+        owner: text_field(j, &["owner", "who"], 80),
+        gpu: bool_field(j, &["gpu"]),
+        cpu_cores: u32_field(j, &["cpu_cores", "cpuCores"]),
+        memory_mib: field(j, &["memory_mib", "memoryMiB"]).and_then(Value::as_u64),
+        mode: text_field(j, &["mode"], 32),
+        blocked_by: text_field(j, &["blocked_by", "blockedBy"], 120),
+    })
+}
+
 fn parse_latch_status(val: Option<&Value>) -> Option<LatchStatus> {
     let obj = val?.as_object()?;
-    let process_latch = obj
-        .get("process_latch")
-        .or_else(|| obj.get("processLatch"))
-        .and_then(|v| v.as_str())
-        .map(|s| trunc_str(s, 32))
-        .filter(|s| !s.is_empty());
-    let isolated = obj
-        .get("isolated")
-        .or_else(|| obj.get("isolatedTaskRunning"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let gpu_reserved = obj
-        .get("gpu_reserved")
-        .or_else(|| obj.get("gpuReserved"))
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let mut jobs = Vec::new();
-    if let Some(arr) = obj.get("jobs").and_then(|v| v.as_array()) {
-        for item in arr.iter().take(8) {
-            let Some(j) = item.as_object() else {
-                continue;
-            };
-            let Some(name) = j
-                .get("name")
-                .and_then(|v| v.as_str())
-                .map(|s| trunc_str(s, 120))
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let state = j
-                .get("state")
-                .and_then(|v| v.as_str())
-                .map(|s| trunc_str(s, 32))
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "running".to_string());
-            let classification = j
-                .get("classification")
-                .and_then(|v| v.as_str())
-                .map(|s| trunc_str(s, 32))
-                .filter(|s| !s.is_empty());
-            let pid = j
-                .get("pid")
-                .and_then(|v| v.as_u64())
-                .and_then(|n| u32::try_from(n).ok());
-            let elapsed_s = j
-                .get("elapsed_s")
-                .or_else(|| j.get("elapsedSeconds"))
-                .and_then(|v| v.as_f64())
-                .filter(|x| x.is_finite() && *x >= 0.0 && *x <= 1e9);
-            let owner = j
-                .get("owner")
-                .or_else(|| j.get("who"))
-                .and_then(|v| v.as_str())
-                .map(|s| trunc_str(s, 80))
-                .filter(|s| !s.is_empty());
-            let gpu = j.get("gpu").and_then(|v| v.as_bool());
-            let cpu_cores = j
-                .get("cpu_cores")
-                .or_else(|| j.get("cpuCores"))
-                .and_then(|v| v.as_u64())
-                .and_then(|n| u32::try_from(n).ok());
-            let memory_mib = j
-                .get("memory_mib")
-                .or_else(|| j.get("memoryMiB"))
-                .and_then(|v| v.as_u64());
-            let mode = j
-                .get("mode")
-                .and_then(|v| v.as_str())
-                .map(|s| trunc_str(s, 32))
-                .filter(|s| !s.is_empty());
-            let blocked_by = j
-                .get("blocked_by")
-                .or_else(|| j.get("blockedBy"))
-                .and_then(|v| v.as_str())
-                .map(|s| trunc_str(s, 120))
-                .filter(|s| !s.is_empty());
-            jobs.push(LatchJob {
-                name,
-                state,
-                classification,
-                pid,
-                elapsed_s,
-                owner,
-                gpu,
-                cpu_cores,
-                memory_mib,
-                mode,
-                blocked_by,
-            });
-        }
-    }
+    let jobs = obj.get("jobs").and_then(Value::as_array);
     Some(LatchStatus {
-        process_latch,
-        isolated,
-        gpu_reserved,
-        jobs,
+        process_latch: text_field(obj, &["process_latch", "processLatch"], 32),
+        isolated: bool_field(obj, &["isolated", "isolatedTaskRunning"]).unwrap_or(false),
+        gpu_reserved: bool_field(obj, &["gpu_reserved", "gpuReserved"]).unwrap_or(false),
+        jobs: jobs
+            .into_iter()
+            .flatten()
+            .take(8)
+            .filter_map(parse_latch_job)
+            .collect(),
     })
 }
 
 fn parse_rdma_ports(val: Option<&Value>) -> Option<BTreeMap<String, String>> {
-    let obj = val?.as_object()?;
-    let mut out = BTreeMap::new();
-    for (k, v) in obj.iter().take(64) {
-        let dev = k.trim();
-        let Some(raw_state) = v.as_str() else {
-            continue;
-        };
-        let state = raw_state.trim().to_ascii_lowercase();
-        if dev.is_empty() || dev.len() > 64 || state.is_empty() || state.len() > 32 {
-            continue;
-        }
-        out.insert(dev.to_string(), state);
-    }
+    let out: BTreeMap<String, String> = val?
+        .as_object()?
+        .iter()
+        .take(64)
+        .filter_map(|(dev, state)| {
+            let dev = dev.trim();
+            let state = state.as_str()?.trim().to_ascii_lowercase();
+            let ok = (1..=64).contains(&dev.len()) && (1..=32).contains(&state.len());
+            ok.then(|| (dev.to_string(), state))
+        })
+        .collect();
     (!out.is_empty()).then_some(out)
 }
 
@@ -473,9 +299,7 @@ pub struct Board {
     pub ttl_s: f64,
     pub rotate_s: f64,
     reports: HashMap<String, AgentReport>,
-    seen: HashMap<String, f64>,
-    sampler_reports: HashMap<String, NodeMetrics>,
-    sampler_seen: HashMap<String, f64>,
+    sampler_reports: HashMap<String, Reading>,
     hist: HashMap<String, VecDeque<(f64, f64, f64)>>,
     pub pinned: String,
     pub rotation: Vec<String>,
@@ -508,28 +332,25 @@ impl Board {
         if pinned != "auto" && !LAYOUTS.contains(&pinned) {
             return Err(format!("unknown display layout: {:?}", pinned));
         }
-        let mut hist = HashMap::with_capacity(names.len());
-        for n in &names {
-            hist.insert(n.clone(), VecDeque::with_capacity(HIST));
-        }
-        let rot = match rotation {
-            Some(r) if !r.is_empty() => r,
-            _ => LAYOUTS.iter().map(|s| (*s).to_string()).collect(),
-        };
+        let hist = names
+            .iter()
+            .map(|n| (n.clone(), VecDeque::with_capacity(HIST)))
+            .collect();
+        let rotation = rotation
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| LAYOUTS.iter().map(|s| (*s).to_string()).collect());
         let started = (clock)();
-        let peaks = peaks.unwrap_or_else(|| Peaks::new(None, Arc::clone(&clock)));
+        let peaks = peaks.unwrap_or_else(|| Peaks::new(Arc::clone(&clock)));
         Ok(Self {
             names,
             clock,
             ttl_s,
             rotate_s,
             reports: HashMap::new(),
-            seen: HashMap::new(),
             sampler_reports: HashMap::new(),
-            sampler_seen: HashMap::new(),
             hist,
             pinned: pinned.to_string(),
-            rotation: rot,
+            rotation,
             started,
             peaks,
             ticks: 0,
@@ -537,83 +358,67 @@ impl Board {
     }
 
     pub fn ingest(&mut self, body: &Value) -> Result<(), String> {
-        let Some(name) = body.get("node").and_then(|v| v.as_str()) else {
+        let known = |name: &&str| self.names.iter().any(|n| n == name);
+        let Some(name) = body.get("node").and_then(Value::as_str).filter(known) else {
             return Err("unknown node".to_string());
         };
-        if !self.names.iter().any(|n| n == name) {
-            return Err("unknown node".to_string());
-        }
-        let temp = body
-            .get("temp")
-            .and_then(|v| v.as_f64())
-            .filter(|t| t.is_finite() && (10.0..=130.0).contains(t));
-        let watts = body
-            .get("watts")
-            .and_then(|v| v.as_f64())
-            .filter(|w| w.is_finite() && *w > 0.0 && *w <= 1000.0);
-        let cpu = body
-            .get("cpu")
-            .and_then(|v| v.as_f64())
-            .filter(|c| c.is_finite() && (0.0..=100.0).contains(c));
-        let follows = body
-            .get("follows")
-            .and_then(|v| v.as_str())
-            .filter(|f| self.names.iter().any(|n| n == *f))
-            .map(|s| s.to_string());
+        let rate = |key| number(body.get(key), 0.0, 1e9);
+        let float = |key| body.get(key).and_then(Value::as_f64);
+        let cores = |key| {
+            body.get(key)
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|&n| n > 0)
+        };
+
+        let mut node = Node::new(name);
+        node.gpu = number(body.get("gpu"), 0.0, 100.0);
+        node.dec = rate("dec");
+        node.pre = rate("pre");
+        node.dec_last = rate("dec_last");
+        node.pre_last = rate("pre_last");
+        node.mem_total_gb = rate("mem_total_gb");
+        node.temp = float("temp").filter(|t| (10.0..=130.0).contains(t));
+        node.watts = float("watts").filter(|w| *w > 0.0 && *w <= 1000.0);
+        node.cpu = float("cpu").filter(|c| (0.0..=100.0).contains(c));
+        node.chip = body
+            .get("chip")
+            .and_then(Value::as_str)
+            .and_then(crate::hw::normalize_chip_name);
+        node.cpu_cores = cores("cpu_cores");
+        node.gpu_cores = cores("gpu_cores");
+        node.latch = parse_latch_status(body.get("latch"));
+        node.rdma_ports = parse_rdma_ports(body.get("rdma_ports"));
 
         let report = AgentReport {
-            gpu: number(body.get("gpu"), 0.0, 100.0),
-            mem_gb: number(body.get("mem_gb"), 0.0, 1e9),
-            mem_total_gb: number(body.get("mem_total_gb"), 0.0, 1e9),
-            running: number(body.get("running"), 0.0, 1e9),
-            dec: number(body.get("dec"), 0.0, 1e9),
-            pre: number(body.get("pre"), 0.0, 1e9),
-            dec_last: number(body.get("dec_last"), 0.0, 1e9),
-            pre_last: number(body.get("pre_last"), 0.0, 1e9),
-            dec_last_age: number(body.get("dec_last_age"), 0.0, 1e9),
-            pre_last_age: number(body.get("pre_last_age"), 0.0, 1e9),
-            temp,
-            watts,
-            cpu,
-            chip: body
-                .get("chip")
-                .and_then(|v| v.as_str())
-                .and_then(crate::hw::normalize_chip_name),
-            cpu_cores: body
-                .get("cpu_cores")
-                .and_then(|v| v.as_u64())
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|&n| n > 0),
-            gpu_cores: body
-                .get("gpu_cores")
-                .and_then(|v| v.as_u64())
-                .and_then(|n| u32::try_from(n).ok())
-                .filter(|&n| n > 0),
-            worker: body.get("worker").and_then(|v| v.as_bool()) == Some(true),
-            follows,
-            latch: parse_latch_status(body.get("latch")),
-            rdma_ports: parse_rdma_ports(body.get("rdma_ports")),
+            reading: Reading {
+                node,
+                seen: (self.clock)(),
+                mem_gb: rate("mem_gb"),
+                busy: rate("running").is_some_and(|r| r > 0.0),
+                dec_last_age: rate("dec_last_age"),
+                pre_last_age: rate("pre_last_age"),
+            },
+            worker: body.get("worker").and_then(Value::as_bool) == Some(true),
+            follows: body
+                .get("follows")
+                .and_then(Value::as_str)
+                .filter(known)
+                .map(str::to_string),
         };
-
         self.reports.insert(name.to_string(), report);
-        self.seen.insert(name.to_string(), (self.clock)());
         Ok(())
     }
 
     pub fn apply_sampler_updates(&mut self, updates: Vec<(String, f64, NodeMetrics)>) {
-        for (name, ts, nm) in updates {
-            self.sampler_reports.insert(name.clone(), nm);
-            self.sampler_seen.insert(name, ts);
+        for (name, ts, metrics) in updates {
+            let reading = Reading::from_sampler(&name, ts, metrics);
+            self.sampler_reports.insert(name, reading);
         }
     }
 
     pub fn nodes(&self) -> Vec<Node> {
         self.nodes_snapshot().views
-    }
-
-    pub fn nodes_with_sources(&self) -> (Vec<Node>, HashMap<String, &'static str>) {
-        let snap = self.nodes_snapshot();
-        (snap.views, snap.sources)
     }
 
     /// Atomically snapshot node views, active sources, and observation timestamps from the same state.
@@ -623,15 +428,10 @@ impl Board {
         let mut sources = HashMap::with_capacity(self.names.len());
         let mut seen_at = HashMap::with_capacity(self.names.len());
         for n in &self.names {
-            let (view, src) = self.view_with_source(n, now);
-            let ts = match src {
-                "agent" => self.seen.get(n).copied(),
-                "sampler" => self.sampler_seen.get(n).copied(),
-                _ => None,
-            };
+            let (view, source, seen) = self.view_with_source(n, now);
             views.push(view);
-            sources.insert(n.clone(), src);
-            seen_at.insert(n.clone(), ts);
+            sources.insert(n.clone(), source);
+            seen_at.insert(n.clone(), seen);
         }
         let mut rates_seen_at = seen_at.clone();
         self.mirror_snapshot(&mut views, &seen_at, &mut rates_seen_at);
@@ -670,55 +470,34 @@ impl Board {
         seen_at: &HashMap<String, Option<f64>>,
         rates_seen_at: &mut HashMap<String, Option<f64>>,
     ) {
-        let is_worker: HashMap<&str, bool> = self
-            .names
-            .iter()
-            .map(|n| {
-                (
-                    n.as_str(),
-                    self.reports.get(n).is_some_and(|r| r.worker),
-                )
-            })
-            .collect();
+        let is_worker = |name: &str| self.reports.get(name).is_some_and(|r| r.worker);
 
         // Snapshot servers before mutating followers; keep each follower's own seen_at intact
         // and record the leader's observation timestamp separately in rates_seen_at.
         let snapshot: Vec<Node> = views.to_vec();
-        let mut busiest: Option<&Node> = None;
-        for s in &snapshot {
-            if s.fresh() && !is_worker.get(s.name.as_str()).copied().unwrap_or(false) {
-                match busiest {
-                    None => busiest = Some(s),
-                    Some(best) if s.activity() > best.activity() => busiest = Some(s),
-                    _ => {}
+        let busiest = snapshot
+            .iter()
+            .filter(|s| s.fresh() && !is_worker(&s.name))
+            .reduce(|best, s| {
+                if s.activity() > best.activity() {
+                    s
+                } else {
+                    best
                 }
-            }
-        }
+            });
 
         for v in views.iter_mut() {
-            let worker = is_worker.get(v.name.as_str()).copied().unwrap_or(false);
-            if !worker || !v.fresh() {
+            if !is_worker(&v.name) || !v.fresh() {
                 continue;
             }
-            let named = self
-                .reports
-                .get(&v.name)
-                .and_then(|r| r.follows.as_deref());
+            let named = self.reports.get(&v.name).and_then(|r| r.follows.as_deref());
             let lead = match named {
                 Some(target) => snapshot.iter().find(|s| s.name == target),
                 None => busiest,
             };
-            let Some(lead) = lead else {
+            let Some(lead) = lead.filter(|l| l.fresh() && !is_worker(&l.name)) else {
                 continue;
             };
-            if !lead.fresh()
-                || is_worker
-                    .get(lead.name.as_str())
-                    .copied()
-                    .unwrap_or(false)
-            {
-                continue;
-            }
             v.dec = lead.dec;
             v.pre = lead.pre;
             v.dec_last = lead.dec_last;
@@ -737,112 +516,57 @@ impl Board {
             .unwrap_or_default()
     }
 
-    fn view_from_agent(&self, name: &str, now: f64) -> Node {
-        let mut node = Node::new(name);
-        node.hist = self.hist_vec(name);
-        let seen_at = self.seen[name];
-        let age = (now - seen_at).max(0.0) as i64;
-        node.age = age;
+    /// Render one source's reading: stale past the TTL, else with memory %, busy state, and
+    /// only those last-rates younger than [`LAST_S`].
+    fn view(&self, reading: &Reading, now: f64) -> Node {
+        let name = &reading.node.name;
+        let age = (now - reading.seen).max(0.0) as i64;
         if (age as f64) > self.ttl_s {
+            let mut node = Node::new(name.clone());
+            node.hist = self.hist_vec(name);
+            node.age = age;
             node.state = NodeState::Stale;
             return node;
         }
-        let r = &self.reports[name];
-        node.gpu = r.gpu;
-        node.dec = r.dec;
-        node.pre = r.pre;
-        node.temp = r.temp;
-        node.watts = r.watts;
-        node.cpu = r.cpu;
-        node.dec_last = r.dec_last;
-        node.pre_last = r.pre_last;
-        node.mem_total_gb = r.mem_total_gb.filter(|v| v.is_finite() && *v > 0.0);
-        node.chip = r.chip.clone();
-        node.cpu_cores = r.cpu_cores;
-        node.gpu_cores = r.gpu_cores;
-        node.latch = r.latch.clone();
-        node.rdma_ports = r.rdma_ports.clone();
-        if let (Some(mem_gb), Some(mem_total)) = (r.mem_gb, r.mem_total_gb) {
-            if mem_total != 0.0 {
-                node.mem = Some((100.0 * mem_gb / mem_total).min(100.0));
-            }
-        }
-        let busy = r.running.unwrap_or(0.0) > 0.0
-            || node.dec.unwrap_or(0.0) > BUSY_TPS
-            || node.pre.unwrap_or(0.0) > BUSY_TPS;
-        node.state = if busy { NodeState::Live } else { NodeState::Idle };
-        let elapsed = now - seen_at;
-        if r.dec_last_age.is_none_or(|a| a + elapsed > LAST_S) {
-            node.dec_last = None;
-        }
-        if r.pre_last_age.is_none_or(|a| a + elapsed > LAST_S) {
-            node.pre_last = None;
-        }
-        node
-    }
-
-    fn view_from_sampler(&self, name: &str, now: f64) -> Node {
-        let mut node = Node::new(name);
+        let mut node = reading.node.clone();
         node.hist = self.hist_vec(name);
-        let seen_at = self.sampler_seen[name];
-        let age = (now - seen_at).max(0.0) as i64;
         node.age = age;
-        if (age as f64) > self.ttl_s {
-            node.state = NodeState::Stale;
-            return node;
-        }
-        let r = &self.sampler_reports[name];
-        node.gpu = clamp_finite(r.gpu_pct, 0.0, 100.0);
-        node.dec = clamp_finite(r.decode_tps, 0.0, 1e9);
-        node.pre = clamp_finite(r.prefill_tps, 0.0, 1e9);
-        node.dec_last = clamp_finite(r.decode_last, 0.0, 1e9);
-        node.pre_last = clamp_finite(r.prefill_last, 0.0, 1e9);
-        let mem_gb = clamp_finite(r.mem_gb, 0.0, 1e9);
-        let mem_total = clamp_finite(r.mem_total_gb, 0.0, 1e9);
-        node.mem_total_gb = mem_total.filter(|v| *v > 0.0);
-        if let (Some(mgb), Some(mtot)) = (mem_gb, mem_total) {
-            if mtot != 0.0 {
-                node.mem = Some((100.0 * mgb / mtot).min(100.0));
-            }
-        }
-        let busy = r.busy
+        node.mem_total_gb = node.mem_total_gb.filter(|v| *v > 0.0);
+        node.mem = reading
+            .mem_gb
+            .zip(node.mem_total_gb)
+            .map(|(used, total)| (100.0 * used / total).min(100.0));
+        let busy = reading.busy
             || node.dec.unwrap_or(0.0) > BUSY_TPS
             || node.pre.unwrap_or(0.0) > BUSY_TPS;
         node.state = if busy { NodeState::Live } else { NodeState::Idle };
-        let elapsed = now - seen_at;
-        let dec_age = clamp_finite(r.decode_last_age, 0.0, 1e9);
-        if dec_age.is_none_or(|a| a + elapsed > LAST_S) {
-            node.dec_last = None;
-        }
-        let pre_age = clamp_finite(r.prefill_last_age, 0.0, 1e9);
-        if pre_age.is_none_or(|a| a + elapsed > LAST_S) {
-            node.pre_last = None;
-        }
+        let elapsed = now - reading.seen;
+        let recent = |age: Option<f64>| age.is_some_and(|a| a + elapsed <= LAST_S);
+        node.dec_last = node.dec_last.filter(|_| recent(reading.dec_last_age));
+        node.pre_last = node.pre_last.filter(|_| recent(reading.pre_last_age));
         node
     }
 
-    fn view_with_source(&self, name: &str, now: f64) -> (Node, &'static str) {
-        let has_agent = self.seen.contains_key(name);
-        let has_sampler = self.sampler_seen.contains_key(name);
-        if has_agent {
-            let agent_view = self.view_from_agent(name, now);
-            if agent_view.fresh() {
-                return (agent_view, "agent");
-            }
-            if has_sampler {
-                let sampler_view = self.view_from_sampler(name, now);
-                if sampler_view.fresh() || self.sampler_seen[name] > self.seen[name] {
-                    return (sampler_view, "sampler");
+    fn view_with_source(&self, name: &str, now: f64) -> (Node, &'static str, Option<f64>) {
+        let sampled = self.sampler_reports.get(name);
+        let from_sampler = |r: &Reading| (self.view(r, now), "sampler", Some(r.seen));
+        let Some(agent) = self.reports.get(name).map(|r| &r.reading) else {
+            return sampled.map(from_sampler).unwrap_or_else(|| {
+                let mut node = Node::new(name);
+                node.hist = self.hist_vec(name);
+                (node, "none", None)
+            });
+        };
+        let agent_view = self.view(agent, now);
+        if !agent_view.fresh() {
+            if let Some(sampled) = sampled {
+                let fallback = from_sampler(sampled);
+                if fallback.0.fresh() || sampled.seen > agent.seen {
+                    return fallback;
                 }
             }
-            return (agent_view, "agent");
         }
-        if has_sampler {
-            return (self.view_from_sampler(name, now), "sampler");
-        }
-        let mut node = Node::new(name);
-        node.hist = self.hist_vec(name);
-        (node, "none")
+        (agent_view, "agent", Some(agent.seen))
     }
 
     pub fn tick(&mut self) -> Vec<Node> {
@@ -892,12 +616,6 @@ impl Board {
         self.pinned = name.to_string();
         true
     }
-
-    pub fn frame(&self) -> Result<(String, Canvas), String> {
-        let name = self.layout(None);
-        let canvas = layouts::render(&name, &self.nodes())?;
-        Ok((name, canvas))
-    }
 }
 
 /// Scales mirrored frames in a daily window: `HH:MM-HH:MM@LEVEL[:FLOOR]`, evaluated via `jiff::tz::TimeZone`.
@@ -910,39 +628,28 @@ pub struct Dimmer {
     pub tz: TimeZone,
 }
 
+/// Whether `s` is only ASCII digits, `min..=max` of them.
+fn digits(s: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn parse_hhmm(s: &str) -> Option<u32> {
-    let (h_str, m_str) = s.split_once(':')?;
-    if !(1..=2).contains(&h_str.len())
-        || m_str.len() != 2
-        || !h_str.bytes().all(|b| b.is_ascii_digit())
-        || !m_str.bytes().all(|b| b.is_ascii_digit())
-    {
+    let (h, m) = s.split_once(':')?;
+    if !digits(h, 1, 2) || !digits(m, 2, 2) {
         return None;
     }
-    let h: u32 = h_str.parse().ok()?;
-    let m: u32 = m_str.parse().ok()?;
-    if h > 23 || m > 59 {
-        return None;
-    }
-    Some(h * 60 + m)
+    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
+    (h <= 23 && m <= 59).then_some(h * 60 + m)
 }
 
 fn parse_level(s: &str) -> Option<f64> {
-    let mut parts = s.split('.');
-    let int_part = parts.next()?;
-    if int_part.len() != 1 || !int_part.bytes().all(|b| b.is_ascii_digit()) {
+    let (int, frac) = s
+        .split_once('.')
+        .map_or((s, None), |(int, frac)| (int, Some(frac)));
+    if !digits(int, 1, 1) || frac.is_some_and(|f| !digits(f, 1, usize::MAX)) {
         return None;
     }
-    if let Some(frac) = parts.next() {
-        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) || parts.next().is_some() {
-            return None;
-        }
-    }
-    let level: f64 = s.parse().ok()?;
-    if !level.is_finite() {
-        return None;
-    }
-    Some(level)
+    s.parse::<f64>().ok().filter(|level| level.is_finite())
 }
 
 impl Dimmer {
@@ -955,35 +662,24 @@ impl Dimmer {
         };
         let (times, rest) = spec.split_once('@').ok_or_else(err_fmt)?;
         let (start_s, end_s) = times.split_once('-').ok_or_else(err_fmt)?;
-        let start = parse_hhmm(start_s).ok_or_else(|| {
-            format!(
-                "dim spec {:?} has invalid or out-of-range clock time",
-                spec
-            )
-        })?;
-        let end = parse_hhmm(end_s).ok_or_else(|| {
-            format!(
-                "dim spec {:?} has invalid or out-of-range clock time",
-                spec
-            )
-        })?;
-
-        let (level_s, floor_s) = match rest.split_once(':') {
-            Some((l, f)) => (l, Some(f)),
-            None => (rest, None),
+        let clock = |s| {
+            parse_hhmm(s)
+                .ok_or_else(|| format!("dim spec {spec:?} has invalid or out-of-range clock time"))
         };
+        let (start, end) = (clock(start_s)?, clock(end_s)?);
+
+        let (level_s, floor_s) = rest
+            .split_once(':')
+            .map_or((rest, None), |(l, f)| (l, Some(f)));
         let level = parse_level(level_s).ok_or_else(err_fmt)?;
         let floor: u8 = match floor_s {
             None => NIGHT_FLOOR,
             Some(fs) => {
-                if !(1..=3).contains(&fs.len()) || !fs.bytes().all(|b| b.is_ascii_digit()) {
+                if !digits(fs, 1, 3) {
                     return Err(err_fmt());
                 }
                 let parsed: u16 = fs.parse().map_err(|_| err_fmt())?;
-                if parsed > 255 {
-                    return Err(format!("dim floor {} must be 0 to 255", parsed));
-                }
-                parsed as u8
+                u8::try_from(parsed).map_err(|_| format!("dim floor {parsed} must be 0 to 255"))?
             }
         };
 
@@ -994,15 +690,12 @@ impl Dimmer {
             ));
         }
         if level <= 0.0 || level > 1.0 {
-            return Err(format!(
-                "dim level {} must be above 0 and at most 1",
-                level
-            ));
+            return Err(format!("dim level {level} must be above 0 and at most 1"));
         }
 
         let tz_name = if tz.is_empty() { "UTC" } else { tz };
-        let parsed_tz = TimeZone::get(tz_name)
-            .map_err(|_| format!("unknown time zone {:?}", tz))?;
+        let parsed_tz =
+            TimeZone::get(tz_name).map_err(|_| format!("unknown time zone {:?}", tz))?;
 
         Ok(Self {
             start,
@@ -1208,7 +901,7 @@ mod tests {
     #[test]
     fn peaks_hold_learn_decay_and_serialization() {
         let (clk_ctrl, clk) = FakeClock::new(1000.0);
-        let mut p = Peaks::new(None, Arc::clone(&clk));
+        let mut p = Peaks::new(Arc::clone(&clk));
 
         p.observe("studio1/1", "dec", Some(500.0), 1);
         p.observe("studio1/1", "dec", Some(500.0), 2);
@@ -1228,12 +921,12 @@ mod tests {
         assert!((decayed - 60.0).abs() < 1e-2);
 
         let dumped = Value::Object(p.dump_peaks());
-        let mut p2 = Peaks::new(None, Arc::clone(&clk));
+        let mut p2 = Peaks::new(Arc::clone(&clk));
         p2.load_peaks(&dumped);
         let loaded = p2.get("studio1/1", "dec", None).unwrap();
         assert!((loaded - 60.0).abs() < 1e-2);
 
-        let mut p3 = Peaks::new(None, clk);
+        let mut p3 = Peaks::new(clk);
         p3.load_peaks(&json!({
             "bad": [1, 2, 3],
             "a|b": "not-a-list",

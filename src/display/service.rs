@@ -1,7 +1,7 @@
 //! DisplayService implementing the DisplayApi contract (docs/plan.md §6 + docs/plan-v2.md).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -10,8 +10,8 @@ use tokio::task::JoinHandle;
 
 use crate::cluster::rdma_topology::{parse_rdma_topology, RdmaTopologyStore};
 use crate::display::board::{
-    atomic_write_bytes, dim_image, expand_user, system_clock, Board, Clock, Dimmer, Peaks,
-    NIGHT_FLOOR, RATE_FIELDS, ROTATE_S, SAVE_EVERY_S, TICK_S, TTL_S,
+    dim_image, system_clock, Board, Clock, Dimmer, NIGHT_FLOOR, RATE_FIELDS, ROTATE_S,
+    SAVE_EVERY_S, TICK_S, TTL_S,
 };
 use crate::display::canvas::{H, W};
 use crate::display::ha_dim::HaDimmer;
@@ -20,8 +20,9 @@ use crate::display::png;
 use crate::display::sink::FrameSink;
 use crate::stats::{NodePowerSample, StatsStore};
 use crate::types::{DisplayApi, DisplayConfig, NodeMetrics, SamplerApi};
+use crate::util::{atomic_write_bytes, expand_tilde, read_secret_file};
 
-const NUMERIC_INGEST_FIELDS: [&str; 13] = [
+const NUMERIC_INGEST_FIELDS: [&str; 15] = [
     "gpu",
     "mem_gb",
     "mem_total_gb",
@@ -29,12 +30,24 @@ const NUMERIC_INGEST_FIELDS: [&str; 13] = [
     "temp",
     "watts",
     "cpu",
+    "cpu_cores",
+    "gpu_cores",
     RATE_FIELDS[0],
     RATE_FIELDS[1],
     RATE_FIELDS[2],
     RATE_FIELDS[3],
     RATE_FIELDS[4],
     RATE_FIELDS[5],
+];
+
+/// Other typed ingest fields: name, accepted JSON type, and how the error names that type.
+type TypedField = (&'static str, fn(&Value) -> bool, &'static str);
+const TYPED_INGEST_FIELDS: [TypedField; 5] = [
+    ("worker", Value::is_boolean, "a boolean"),
+    ("follows", Value::is_string, "a string or null"),
+    ("chip", Value::is_string, "a string or null"),
+    ("latch", Value::is_object, "an object or null"),
+    ("rdma_topology", Value::is_array, "an array or null"),
 ];
 
 struct DisplayInner {
@@ -96,9 +109,6 @@ impl DisplayService {
         if cfg.nodes.is_empty() {
             return Err("display.nodes must not be empty".to_string());
         }
-        if cfg.layout != "auto" && !LAYOUTS.contains(&cfg.layout.as_str()) {
-            return Err(format!("unknown display layout: {:?}", cfg.layout));
-        }
         let rotate_s = if cfg.rotate_s > 0.0 {
             cfg.rotate_s
         } else {
@@ -154,13 +164,12 @@ impl DisplayService {
             _ => None,
         };
 
-        let peaks = Peaks::new(None, Arc::clone(&clock));
         let board = Board::new(
             cfg.nodes,
             &cfg.layout,
             None,
             Arc::clone(&clock),
-            Some(peaks),
+            None,
             ttl_s,
             rotate_s,
         )?;
@@ -198,30 +207,29 @@ impl DisplayService {
         let _ = self.rdma_topology.set(store);
     }
 
+    fn lock(&self) -> MutexGuard<'_, DisplayInner> {
+        self.inner.lock().expect("display mutex poisoned")
+    }
+
     fn load_state(&self) {
         let Some(ref sf) = self.state_file else {
             return;
         };
-        let path = expand_user(sf);
-        let Ok(raw) = std::fs::read(&path) else {
+        let Ok(raw) = std::fs::read(expand_tilde(sf)) else {
             return;
         };
         let Ok(Value::Object(doc)) = serde_json::from_slice::<Value>(&raw) else {
             return;
         };
-        let mut inner = self.inner.lock().expect("display mutex poisoned");
-        if let Some(saved_layout) = doc.get("layout").and_then(|v| v.as_str()) {
-            if saved_layout == "auto" || LAYOUTS.contains(&saved_layout) {
-                inner.board.pin(saved_layout);
-            }
+        let mut inner = self.lock();
+        if let Some(saved_layout) = doc.get("layout").and_then(Value::as_str) {
+            inner.board.pin(saved_layout);
         }
-        if let Some(saved_mirror) = doc.get("mirror_enabled").and_then(|v| v.as_bool()) {
+        if let Some(saved_mirror) = doc.get("mirror_enabled").and_then(Value::as_bool) {
             inner.mirror_enabled = saved_mirror;
         }
         if let Some(saved_peaks) = doc.get("peaks") {
-            if saved_peaks.is_object() {
-                inner.board.peaks.load_peaks(saved_peaks);
-            }
+            inner.board.peaks.load_peaks(saved_peaks);
         }
     }
 
@@ -237,8 +245,7 @@ impl DisplayService {
         let Ok(bytes) = serde_json::to_vec(&body) else {
             return;
         };
-        let path = expand_user(sf);
-        if atomic_write_bytes(&path, &bytes).is_ok() {
+        if atomic_write_bytes(&expand_tilde(sf), &bytes, Some(0o600)).is_ok() {
             inner.board.peaks.dirty = false;
             inner.state_saved_at = (self.clock)();
         }
@@ -246,29 +253,28 @@ impl DisplayService {
 
     /// Persist display state atomically (pin, mirror flag, and learned peaks).
     pub fn save_state(&self) {
-        let mut inner = self.inner.lock().expect("display mutex poisoned");
-        self.save_state_locked(&mut inner);
+        self.save_state_locked(&mut self.lock());
     }
 
     fn poll_sampler_updates(&self) -> Vec<(String, f64, NodeMetrics)> {
         let Some(ref sampler) = self.sampler else {
             return Vec::new();
         };
-        let names = {
-            let inner = self.inner.lock().expect("display mutex poisoned");
-            inner.board.names.clone()
-        };
-        let mut updates = Vec::new();
-        for name in names {
-            if let Some(nm) = sampler.node_metrics(&name) {
-                if nm.ok {
-                    if let Some(ts) = nm.fetched_at {
-                        updates.push((name, ts, nm));
-                    }
-                }
-            }
-        }
-        updates
+        let names = self.lock().board.names.clone();
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let metrics = sampler.node_metrics(&name).filter(|m| m.ok)?;
+                let fetched_at = metrics.fetched_at?;
+                Some((name, fetched_at, metrics))
+            })
+            .collect()
+    }
+
+    fn dim_factor_and_floor(&self, now: f64) -> (f64, u8) {
+        self.dimmer
+            .as_ref()
+            .map_or((1.0, NIGHT_FLOOR), |d| d.factor_and_floor(now))
     }
 
     /// Spawn the 1 Hz background display tick loop (and HA dimmer loop when configured); saves state atomically on shutdown.
@@ -309,8 +315,8 @@ impl DisplayService {
     pub async fn tick(&self) {
         let updates = self.poll_sampler_updates();
 
-        let (mirror_enabled, dim_factor, dim_floor, rgb, tick_now, power_samples) = {
-            let mut inner = self.inner.lock().expect("display mutex poisoned");
+        let (mirror_enabled, rgb, now, power_samples) = {
+            let mut inner = self.lock();
             if !updates.is_empty() {
                 inner.board.apply_sampler_updates(updates);
             }
@@ -329,14 +335,9 @@ impl DisplayService {
                     .board
                     .nodes()
                     .into_iter()
+                    .filter(|v| v.fresh())
                     .filter_map(|v| {
-                        if !v.fresh() {
-                            return None;
-                        }
-                        let watts = v.watts?;
-                        if !watts.is_finite() || watts < 0.0 {
-                            return None;
-                        }
+                        let watts = v.watts.filter(|w| w.is_finite() && *w >= 0.0)?;
                         Some(NodePowerSample {
                             node: v.name,
                             watts,
@@ -355,39 +356,36 @@ impl DisplayService {
                 self.save_state_locked(&mut inner);
             }
 
-            let (dim_factor, dim_floor) = self
-                .dimmer
-                .as_ref()
-                .map(|d| d.factor_and_floor(now))
-                .unwrap_or((1.0, NIGHT_FLOOR));
-
-            (
-                inner.mirror_enabled,
-                dim_factor,
-                dim_floor,
-                rgb,
-                now,
-                power_samples,
-            )
+            (inner.mirror_enabled, rgb, now, power_samples)
         };
 
         if let Some(store) = self.stats_store.get() {
             if !power_samples.is_empty() {
-                store.record_power_tick(tick_now, &power_samples);
+                store.record_power_tick(now, &power_samples);
             }
         }
 
         if mirror_enabled {
             if let Some(ref sink) = self.sink {
-                if dim_factor < 1.0 {
-                    let mirrored = dim_image(&rgb, dim_factor, dim_floor);
-                    let _ = sink.push(&mirrored).await;
-                } else {
-                    let _ = sink.push(&rgb).await;
-                }
+                let (factor, floor) = self.dim_factor_and_floor(now);
+                let _ = sink.push(&dim_image(&rgb, factor, floor)).await;
             }
         }
     }
+}
+
+fn idle_mirror_status(private: bool, enabled: bool) -> Value {
+    let mut status = json!({
+        "enabled": enabled,
+        "sent": 0,
+        "last_sent_at": Value::Null,
+        "last_ok": Value::Null,
+    });
+    if private {
+        status["url"] = Value::Null;
+        status["last_error"] = Value::Null;
+    }
+    status
 }
 
 fn render_rgb_locked(inner: &mut DisplayInner, layout_name: &str) -> Result<Vec<u8>, String> {
@@ -419,73 +417,32 @@ impl DisplayApi for DisplayService {
     fn state(&self, private: bool) -> Value {
         let updates = self.poll_sampler_updates();
 
-        let (
-            pinned,
-            current,
-            rotate_s,
-            dim_factor,
-            dim_status,
-            views,
-            sources,
-            seen_map,
-            rates_seen_map,
-            mirror_enabled,
-        ) = {
-            let mut inner = self.inner.lock().expect("display mutex poisoned");
-            if !updates.is_empty() {
-                inner.board.apply_sampler_updates(updates);
-            }
-            let now = (self.clock)();
-            let snap = inner.board.nodes_snapshot();
-            let (dim_factor, _) = self
-                .dimmer
-                .as_ref()
-                .map(|d| d.factor_and_floor(now))
-                .unwrap_or((1.0, NIGHT_FLOOR));
-            let dim_status = self.dimmer.as_ref().and_then(|d| d.status(now, private));
-            (
-                inner.board.pinned.clone(),
-                inner.board.layout(Some(now)),
-                inner.board.rotate_s,
-                dim_factor,
-                dim_status,
-                snap.views,
-                snap.sources,
-                snap.seen_at,
-                snap.rates_seen_at,
-                inner.mirror_enabled,
-            )
-        };
+        let mut inner = self.lock();
+        if !updates.is_empty() {
+            inner.board.apply_sampler_updates(updates);
+        }
+        let now = (self.clock)();
+        let snap = inner.board.nodes_snapshot();
+        let (dim_factor, _) = self.dim_factor_and_floor(now);
+        let dim_status = self.dimmer.as_ref().and_then(|d| d.status(now, private));
+        let pinned = inner.board.pinned.clone();
+        let current = inner.board.layout(Some(now));
+        let rotate_s = inner.board.rotate_s;
+        let mirror_enabled = inner.mirror_enabled;
+        drop(inner);
 
         let mirror_info = match self.sink {
             Some(ref sink) => sink.status(private, mirror_enabled),
-            None => {
-                if private {
-                    json!({
-                        "enabled": mirror_enabled,
-                        "sent": 0,
-                        "last_sent_at": Value::Null,
-                        "last_ok": Value::Null,
-                        "url": Value::Null,
-                        "last_error": Value::Null,
-                    })
-                } else {
-                    json!({
-                        "enabled": mirror_enabled,
-                        "sent": 0,
-                        "last_sent_at": Value::Null,
-                        "last_ok": Value::Null,
-                    })
-                }
-            }
+            None => idle_mirror_status(private, mirror_enabled),
         };
 
-        let nodes_json: Vec<Value> = views
+        let nodes_json: Vec<Value> = snap
+            .views
             .into_iter()
             .map(|v| {
-                let src = sources.get(&v.name).copied().unwrap_or("none");
-                let seen_at = seen_map.get(&v.name).copied().flatten();
-                let rates_seen_at = rates_seen_map.get(&v.name).copied().flatten();
+                let src = snap.sources.get(&v.name).copied().unwrap_or("none");
+                let seen_at = snap.seen_at.get(&v.name).copied().flatten();
+                let rates_seen_at = snap.rates_seen_at.get(&v.name).copied().flatten();
                 json!({
                     "name": v.name,
                     "state": v.state.as_str(),
@@ -528,13 +485,13 @@ impl DisplayApi for DisplayService {
     }
 
     fn frame_rgb(&self, layout: Option<&str>) -> Result<Vec<u8>, String> {
-        let mut inner = self.inner.lock().expect("display mutex poisoned");
+        let mut inner = self.lock();
         let name = resolve_layout_locked(&inner, layout)?;
         render_rgb_locked(&mut inner, &name)
     }
 
     fn frame_png(&self, layout: Option<&str>) -> Result<Vec<u8>, String> {
-        let mut inner = self.inner.lock().expect("display mutex poisoned");
+        let mut inner = self.lock();
         let name = resolve_layout_locked(&inner, layout)?;
         if let Some(cached) = inner.png_cache.get(&name) {
             return Ok(cached.clone());
@@ -546,7 +503,7 @@ impl DisplayApi for DisplayService {
     }
 
     fn select(&self, layout: &str) -> Result<Value, String> {
-        let mut inner = self.inner.lock().expect("display mutex poisoned");
+        let mut inner = self.lock();
         if !inner.board.pin(layout) {
             return Err(format!("unknown layout: {:?}", layout));
         }
@@ -559,7 +516,7 @@ impl DisplayApi for DisplayService {
     }
 
     fn set_mirror(&self, enabled: bool) -> Value {
-        let mut inner = self.inner.lock().expect("display mutex poisoned");
+        let mut inner = self.lock();
         inner.mirror_enabled = enabled;
         if !enabled {
             if let Some(ref sink) = self.sink {
@@ -577,59 +534,29 @@ impl DisplayApi for DisplayService {
         let Some(obj) = payload.as_object() else {
             return Err("ingest payload must be a JSON object".to_string());
         };
-        let Some(node) = obj.get("node").and_then(|v| v.as_str()) else {
+        let Some(node) = obj
+            .get("node")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+        else {
             return Err("ingest payload missing valid 'node'".to_string());
         };
-        if node.is_empty() {
-            return Err("ingest payload missing valid 'node'".to_string());
-        }
-        for field_name in NUMERIC_INGEST_FIELDS {
-            if let Some(val) = obj.get(field_name) {
-                if !val.is_null() && !val.is_number() {
-                    return Err(format!(
-                        "ingest field {:?} must be a number or null",
-                        field_name
-                    ));
-                }
+        let mistyped = |name: &str, accepts: fn(&Value) -> bool| {
+            obj.get(name)
+                .is_some_and(|v| !v.is_null() && !accepts(v))
+        };
+        for name in NUMERIC_INGEST_FIELDS {
+            if mistyped(name, Value::is_number) {
+                return Err(format!("ingest field {name:?} must be a number or null"));
             }
         }
-        if let Some(val) = obj.get("worker") {
-            if !val.is_null() && !val.is_boolean() {
-                return Err("ingest field 'worker' must be a boolean".to_string());
-            }
-        }
-        if let Some(val) = obj.get("follows") {
-            if !val.is_null() && !val.is_string() {
-                return Err("ingest field 'follows' must be a string or null".to_string());
-            }
-        }
-        if let Some(val) = obj.get("chip") {
-            if !val.is_null() && !val.is_string() {
-                return Err("ingest field 'chip' must be a string or null".to_string());
-            }
-        }
-        for field_name in ["cpu_cores", "gpu_cores"] {
-            if let Some(val) = obj.get(field_name) {
-                if !val.is_null() && !val.is_number() {
-                    return Err(format!(
-                        "ingest field {:?} must be a number or null",
-                        field_name
-                    ));
-                }
-            }
-        }
-        if let Some(val) = obj.get("latch") {
-            if !val.is_null() && !val.is_object() {
-                return Err("ingest field 'latch' must be an object or null".to_string());
-            }
-        }
-        if let Some(val) = obj.get("rdma_topology") {
-            if !val.is_null() && !val.is_array() {
-                return Err("ingest field 'rdma_topology' must be an array or null".to_string());
+        for (name, accepts, kind) in TYPED_INGEST_FIELDS {
+            if mistyped(name, accepts) {
+                return Err(format!("ingest field '{name}' must be {kind}"));
             }
         }
 
-        let mut inner = self.inner.lock().expect("display mutex poisoned");
+        let mut inner = self.lock();
         inner.board.ingest(payload)?;
         inner.rgb_cache.clear();
         inner.png_cache.clear();
@@ -644,18 +571,10 @@ impl DisplayApi for DisplayService {
     }
 
     fn ingest_key(&self) -> Option<String> {
-        let kf = self.ingest_key_file.as_deref()?;
-        if kf.is_empty() {
-            return None;
-        }
-        let path = expand_user(kf);
-        let raw = std::fs::read_to_string(path).ok()?;
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        }
+        read_secret_file(self.ingest_key_file.as_deref())
+            .ok()
+            .flatten()
+            .filter(|key| !key.is_empty())
     }
 }
 

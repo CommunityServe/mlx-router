@@ -8,14 +8,13 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use http::HeaderMap;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use tokio::sync::{watch, Notify};
 
 use crate::cluster::layout::{is_drained, read_borrow};
 use crate::cluster::peer_fetch::{fetch_wait_cap, FetchOutcome, PeerFetchCoordinator};
-use crate::types::{
-    unix_now_s, BackendSpec, CacheTransport, MoverConfig, PeerFetchResult, PromptCredit,
-};
+use crate::types::{unix_now_s, BackendSpec, MoverConfig, PeerFetchResult, PromptCredit};
+use crate::util::{text_is_memory_refusal, MEMORY_REFUSAL_REASONS};
 
 /// Default tuning constants matching `ds41-router.py:72-80`.
 pub const DEFAULT_ACTIVE_S: f64 = 120.0;
@@ -26,8 +25,6 @@ pub const DEFAULT_MOVE_FETCH_S: f64 = 60.0;
 pub const DEFAULT_EVAC_ACTIVE_S: f64 = 600.0;
 pub const DEFAULT_EVAC_IDLE_MAX_S: f64 = 6.0 * 3600.0;
 pub const DEFAULT_EVAC_BUDGET_S: f64 = 60.0;
-
-const MEMORY_REFUSAL_REASONS: &[&str] = &["memory_refused", "no_memory", "import_no_room"];
 
 /// Configurable timing/budget knobs for `Mover`.
 #[derive(Debug, Clone)]
@@ -88,11 +85,6 @@ pub fn move_verdict(outcome: &str, import_message: &str) -> &'static str {
     "key"
 }
 
-fn text_is_memory_refusal(text: &str) -> bool {
-    text.contains("does not fit in GPU memory")
-        || (text.contains("requires ~") && text.contains("GPU memory but only"))
-}
-
 /// True if an import/pull failure represents destination GPU memory exhaustion.
 pub fn import_memory_refusal(outcome: &str, message: &str) -> bool {
     if matches!(
@@ -138,6 +130,14 @@ pub fn idle_candidates_within_budget(
         .into_iter()
         .take(count)
         .collect()
+}
+
+/// True while `group`'s borrow is in the `stopped` phase, so it cannot export.
+fn is_stopped(layout_dir: &Path, group: &str) -> bool {
+    read_borrow(layout_dir, group)
+        .and_then(|info| info.phase)
+        .as_deref()
+        == Some("stopped")
 }
 
 /// Kind of background move.
@@ -199,7 +199,7 @@ fn should_rebalance_pair(
 }
 
 /// Result returned by `Mover::preimport`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreimportReport {
     pub enabled: bool,
     pub candidates: usize,
@@ -251,7 +251,7 @@ pub trait MoverHost: Send + Sync {
     fn log_event(&self, entry: Value);
 }
 
-/// Transfer executor abstraction used by `Mover` (implemented by `PeerFetchCoordinator` or `CacheTransport`).
+/// Transfer executor abstraction used by `Mover` (production: `CoordinatorMoveExecutor`).
 #[async_trait]
 pub trait MoveTransferExecutor: Send + Sync {
     async fn execute_move(
@@ -314,35 +314,6 @@ impl MoveTransferExecutor for CoordinatorMoveExecutor {
                 duplicate: false,
             },
         }
-    }
-}
-
-/// Wraps any `CacheTransport` directly as a `MoveTransferExecutor`.
-pub struct TransportMoveExecutor {
-    transport: Arc<dyn CacheTransport>,
-}
-
-impl TransportMoveExecutor {
-    pub fn new(transport: Arc<dyn CacheTransport>) -> Self {
-        Self { transport }
-    }
-}
-
-#[async_trait]
-impl MoveTransferExecutor for TransportMoveExecutor {
-    async fn execute_move(
-        &self,
-        _key: &str,
-        sid: &str,
-        src: &BackendSpec,
-        dst: &BackendSpec,
-        auth_headers: &HeaderMap,
-        timeout: Duration,
-    ) -> PeerFetchResult {
-        let deadline = tokio::time::Instant::now() + timeout;
-        self.transport
-            .transfer(src, dst, sid, auth_headers, deadline)
-            .await
     }
 }
 
@@ -690,27 +661,15 @@ impl Mover {
                     continue;
                 }
                 // Stopped source cannot export over HTTP; skip queuing doomed exports.
-                if read_borrow(layout_dir, name)
-                    .and_then(|info| info.phase)
-                    .as_deref()
-                    == Some("stopped")
-                {
+                if is_stopped(layout_dir, name) {
                     continue;
                 }
 
                 let active_keys = self.host.active_session_keys(name, self.tuning.evac_active_s);
                 for key in &active_keys {
-                    if Self::enqueue_locked(
-                        &mut state,
-                        self.host.as_ref(),
-                        key,
-                        name,
-                        None,
-                        MoveKind::Evacuate,
-                        false,
-                    ) {
-                        woke = true;
-                    }
+                    let kind = MoveKind::Evacuate;
+                    let host = self.host.as_ref();
+                    woke |= Self::enqueue_locked(&mut state, host, key, name, None, kind, false);
                 }
                 let mut exclude: HashSet<String> = active_keys.into_iter().collect();
                 exclude.extend(state.pending.iter().cloned());
@@ -724,17 +683,9 @@ impl Mover {
                 };
                 for key in idle_candidates_within_budget(&idle, estimate, self.tuning.evac_budget_s)
                 {
-                    if Self::enqueue_locked(
-                        &mut state,
-                        self.host.as_ref(),
-                        &key,
-                        name,
-                        None,
-                        MoveKind::EvacuateIdle,
-                        false,
-                    ) {
-                        woke = true;
-                    }
+                    let kind = MoveKind::EvacuateIdle;
+                    let host = self.host.as_ref();
+                    woke |= Self::enqueue_locked(&mut state, host, &key, name, None, kind, false);
                 }
             }
         }
@@ -838,13 +789,7 @@ impl Mover {
         budget: Duration,
     ) -> PreimportReport {
         if !self.enabled() {
-            return PreimportReport {
-                enabled: false,
-                candidates: 0,
-                moved: 0,
-                cold: 0,
-                untagged: 0,
-            };
+            return PreimportReport::default();
         }
 
         let (mut tagged_items, untagged) = self
@@ -881,28 +826,7 @@ impl Mover {
             self.wake.notify_one();
         }
 
-        let deadline = tokio::time::Instant::now() + budget;
-        let key_set: HashSet<&str> = ordered_keys.iter().map(String::as_str).collect();
-        loop {
-            // Register for pending_done BEFORE inspecting state.pending so notify_waiters()
-            // cannot fire in between and cause a lost wakeup until `deadline`.
-            let notified = self.pending_done.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-
-            let any_pending = {
-                let state = self.state.lock().expect("mover mutex poisoned");
-                key_set.iter().any(|k| state.pending.contains(*k))
-            };
-            if !any_pending {
-                break;
-            }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let _ = tokio::time::timeout(deadline.saturating_duration_since(now), notified).await;
-        }
+        self.wait_for_pending(&ordered_keys, budget).await;
 
         let moved = ordered_keys
             .iter()
@@ -947,31 +871,42 @@ impl Mover {
         }
         self.wake.notify_one();
 
+        self.wait_for_pending(&active_keys, budget).await;
+
+        active_keys
+            .iter()
+            .filter(|k| self.host.table_home(k).as_deref() != Some(backend_name))
+            .count()
+    }
+
+    /// Wait until none of `keys` is pending, or `budget` elapses.
+    async fn wait_for_pending(&self, keys: &[String], budget: Duration) {
         let deadline = tokio::time::Instant::now() + budget;
-        let key_set: HashSet<&str> = active_keys.iter().map(String::as_str).collect();
         loop {
+            // Register for pending_done BEFORE inspecting state.pending so notify_waiters()
+            // cannot fire in between and cause a lost wakeup until `deadline`.
             let notified = self.pending_done.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
 
             let any_pending = {
                 let state = self.state.lock().expect("mover mutex poisoned");
-                key_set.iter().any(|k| state.pending.contains(*k))
+                keys.iter().any(|k| state.pending.contains(k))
             };
-            if !any_pending {
+            if !any_pending || tokio::time::Instant::now() >= deadline {
                 break;
             }
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                break;
-            }
-            let _ = tokio::time::timeout(deadline.saturating_duration_since(now), notified).await;
+            let _ = tokio::time::timeout_at(deadline, notified).await;
         }
+    }
 
-        active_keys
-            .iter()
-            .filter(|k| self.host.table_home(k).as_deref() != Some(backend_name))
-            .count()
+    /// True while `name` may take part in a move of `kind`.
+    fn is_open(&self, kind: MoveKind, name: &str) -> bool {
+        if kind == MoveKind::Preimport {
+            self.host.preimport_open(name)
+        } else {
+            self.host.transfer_open(name)
+        }
     }
 
     fn evacuation_budget_remaining(
@@ -1009,22 +944,11 @@ impl Mover {
         if src_snap.down {
             return Some("moved");
         }
-        let is_open = |name: &str| {
-            if mv.kind == MoveKind::Preimport {
-                self.host.preimport_open(name)
-            } else {
-                self.host.transfer_open(name)
-            }
-        };
-        if !is_open(&mv.src) || dst.is_some_and(|d| !is_open(&d.spec.name)) {
+        let open = |name: &str| self.is_open(mv.kind, name);
+        if !open(&mv.src) || dst.is_some_and(|d| !open(&d.spec.name)) {
             return Some("closed");
         }
-        if mv.kind.is_evacuation()
-            && read_borrow(self.host.layout_dir(), &mv.src)
-                .and_then(|info| info.phase)
-                .as_deref()
-                == Some("stopped")
-        {
+        if mv.kind.is_evacuation() && is_stopped(self.host.layout_dir(), &mv.src) {
             return Some("stopped");
         }
         let Some(dst_snap) = dst else {
@@ -1065,15 +989,9 @@ impl Mover {
         let mut state = self.state.lock().expect("mover mutex poisoned");
         if verdict == "mixed-build" {
             let expiry = now + Duration::from_secs_f64(self.tuning.mixed_build_pair_block_s);
-            state
-                .pair_block
-                .entry((src.to_string(), dst.to_string()))
-                .and_modify(|prev| {
-                    if expiry > *prev {
-                        *prev = expiry;
-                    }
-                })
-                .or_insert(expiry);
+            let pair = (src.to_string(), dst.to_string());
+            let until = state.pair_block.entry(pair).or_insert(expiry);
+            *until = expiry.max(*until);
             return verdict;
         }
 
@@ -1157,7 +1075,7 @@ impl Mover {
         &self,
         mv: &QueuedMove,
         inflight_guard: ReservedInflightGuard,
-        dst: &str,
+        dst: Option<&str>,
         reason: &'static str,
         started: Instant,
     ) {
@@ -1167,7 +1085,7 @@ impl Mover {
         self.log_move(MoveLog {
             key: &mv.key,
             src: &mv.src,
-            dst: Some(dst),
+            dst,
             kind: mv.kind,
             verdict: "drop",
             outcome: reason,
@@ -1176,13 +1094,19 @@ impl Mover {
         });
     }
 
+    fn count_failure(&self, outcome: &str) {
+        let mut state = self.state.lock().expect("mover mutex poisoned");
+        *state.failed.entry(outcome.to_string()).or_insert(0) += 1;
+    }
+
+    fn pop_queued(&self) -> Option<QueuedMove> {
+        let mut state = self.state.lock().expect("mover mutex poisoned");
+        state.queue.pop_front()
+    }
+
     /// Process a single queued move if one is available. Returns `true` if a move was popped and handled.
     pub async fn process_next(&self) -> bool {
-        let mv = {
-            let mut state = self.state.lock().expect("mover mutex poisoned");
-            state.queue.pop_front()
-        };
-        let Some(mv) = mv else {
+        let Some(mv) = self.pop_queued() else {
             return false;
         };
         self.process_move(mv).await;
@@ -1226,7 +1150,6 @@ impl Mover {
                         now,
                     ) <= 0.0
                 {
-                    state.dropped += 1;
                     Claim::Dropped(None, "evac_budget")
                 } else {
                     let chosen_dst_snap: Option<&BackendMoverSnapshot> =
@@ -1256,11 +1179,7 @@ impl Mover {
                     if let Some(reason) =
                         self.drop_reason(&state, &mv, chosen_dst_snap, &snapshots, now)
                     {
-                        state.dropped += 1;
-                        Claim::Dropped(
-                            chosen_dst_snap.map(|b| b.spec.name.clone()),
-                            reason,
-                        )
+                        Claim::Dropped(chosen_dst_snap.map(|b| b.spec.name.clone()), reason)
                     } else {
                         let src_spec = snapshots
                             .iter()
@@ -1286,19 +1205,8 @@ impl Mover {
                 inflight_guard.keep_parked();
                 return;
             }
-            Claim::Dropped(dst_name, reason) => {
-                self.release_pending(&mv.key);
-                drop(inflight_guard);
-                self.log_move(MoveLog {
-                    key: &mv.key,
-                    src: &mv.src,
-                    dst: dst_name.as_deref(),
-                    kind: mv.kind,
-                    verdict: "drop",
-                    outcome: reason,
-                    started,
-                    message: "",
-                });
+            Claim::Dropped(dst, reason) => {
+                self.drop_claimed(&mv, inflight_guard, dst.as_deref(), reason, started);
                 return;
             }
             Claim::Ready(pair) => *pair,
@@ -1309,19 +1217,13 @@ impl Mover {
         let (res, last_sid, last_credit) = loop {
             // Both slots are held here. A layout transition reserves a box and then reads its
             // slots, so one that began after this destination was chosen is visible now.
-            let is_open = |name: &str| {
-                if mv.kind == MoveKind::Preimport {
-                    self.host.preimport_open(name)
-                } else {
-                    self.host.transfer_open(name)
-                }
-            };
-            let src_open = is_open(&src_spec.name);
-            if !src_open || !is_open(&dst_spec.name) {
+            let src_open = self.is_open(mv.kind, &src_spec.name);
+            if !src_open || !self.is_open(mv.kind, &dst_spec.name) {
                 tried.insert(dst_spec.name.clone());
                 let retarget = src_open && mv.kind.is_evacuation();
                 let Some(next_dst) = retarget.then(|| self.next_target(&mv.src, &tried)).flatten() else {
-                    self.drop_claimed(&mv, inflight_guard, &dst_spec.name, "closed", started);
+                    let dst = Some(dst_spec.name.as_str());
+                    self.drop_claimed(&mv, inflight_guard, dst, "closed", started);
                     return;
                 };
                 inflight_guard.retarget(Some(next_dst.name.clone()));
@@ -1342,7 +1244,8 @@ impl Mover {
                 };
                 timeout_s = timeout_s.min(rem_budget);
                 if timeout_s <= 0.0 {
-                    self.drop_claimed(&mv, inflight_guard, &dst_spec.name, "evac_budget", started);
+                    let dst = Some(dst_spec.name.as_str());
+                    self.drop_claimed(&mv, inflight_guard, dst, "evac_budget", started);
                     return;
                 }
             }
@@ -1376,10 +1279,7 @@ impl Mover {
 
             if !res.ok && mv.kind.is_evacuation() && is_mem_refusal {
                 if let Some(next_dst) = self.next_target(&mv.src, &tried) {
-                    {
-                        let mut state = self.state.lock().expect("mover mutex poisoned");
-                        *state.failed.entry(res.outcome.clone()).or_insert(0) += 1;
-                    }
+                    self.count_failure(&res.outcome);
                     self.log_move(MoveLog {
                         key: &mv.key,
                         src: &mv.src,
@@ -1420,8 +1320,7 @@ impl Mover {
             verdict_kind,
         );
         if applied != "flip" {
-            let mut state = self.state.lock().expect("mover mutex poisoned");
-            *state.failed.entry(res.outcome.clone()).or_insert(0) += 1;
+            self.count_failure(&res.outcome);
         }
 
         self.release_pending(&mv.key);
@@ -1456,72 +1355,46 @@ impl Mover {
         let mut scan_tick = tokio::time::interval(interval);
         scan_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let max_conc = self.config.max_concurrent.max(1);
+        let sem = Arc::new(tokio::sync::Semaphore::new(max_conc));
 
-        if max_conc == 1 {
-            loop {
-                if *shutdown.borrow() {
-                    break;
-                }
-                if self.process_next().await {
-                    continue;
-                }
-                tokio::select! {
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() {
-                            break;
-                        }
-                    }
-                    _ = scan_tick.tick() => {
-                        self.scan_drains();
-                        self.scan_rebalance();
-                    }
-                    _ = self.wake.notified() => {}
-                }
-            }
-        } else {
-            let sem = Arc::new(tokio::sync::Semaphore::new(max_conc));
-            loop {
-                if *shutdown.borrow() {
-                    break;
-                }
-                let mv = {
-                    let mut state = self.state.lock().expect("mover mutex poisoned");
-                    state.queue.pop_front()
+        while !*shutdown.borrow() {
+            if let Some(mv) = self.pop_queued() {
+                let permit = tokio::select! {
+                    // A free slot wins over shutdown, so a serial mover always has one.
+                    biased;
+                    p = Arc::clone(&sem).acquire_owned() => p.ok(),
+                    _ = shutdown.changed() => None,
                 };
-                if let Some(mv) = mv {
-                    let permit = tokio::select! {
-                        p = Arc::clone(&sem).acquire_owned() => p.ok(),
-                        _ = shutdown.changed() => None,
-                    };
-                    let Some(permit) = permit else {
-                        // Release pending and inflight reservations held for this popped move on shutdown.
-                        let _guard = ReservedInflightGuard::new(
-                            Arc::clone(&self.host),
-                            mv.src.clone(),
-                            mv.dst.clone(),
-                        );
-                        self.release_pending(&mv.key);
-                        break;
-                    };
-                    let me = Arc::clone(&self);
-                    tokio::spawn(async move {
-                        let _permit = permit;
-                        me.process_move(mv).await;
-                    });
-                    continue;
+                let Some(permit) = permit else {
+                    // Release pending and inflight reservations held for this popped move on shutdown.
+                    let _guard = ReservedInflightGuard::new(
+                        Arc::clone(&self.host),
+                        mv.src.clone(),
+                        mv.dst.clone(),
+                    );
+                    self.release_pending(&mv.key);
+                    break;
+                };
+                let me = Arc::clone(&self);
+                let task = async move {
+                    let _permit = permit;
+                    me.process_move(mv).await;
+                };
+                // A serial mover finishes its move before it looks at shutdown again.
+                if max_conc == 1 {
+                    task.await;
+                } else {
+                    tokio::spawn(task);
                 }
-                tokio::select! {
-                    _ = shutdown.changed() => {
-                        if *shutdown.borrow() {
-                            break;
-                        }
-                    }
-                    _ = scan_tick.tick() => {
-                        self.scan_drains();
-                        self.scan_rebalance();
-                    }
-                    _ = self.wake.notified() => {}
+                continue;
+            }
+            tokio::select! {
+                _ = shutdown.changed() => {}
+                _ = scan_tick.tick() => {
+                    self.scan_drains();
+                    self.scan_rebalance();
                 }
+                _ = self.wake.notified() => {}
             }
         }
     }
@@ -1529,24 +1402,15 @@ impl Mover {
     /// Snapshot for `/stats.json["cluster"]["mover"]` (and legacy `/stats.json["mover"]`).
     pub fn stats(&self) -> Value {
         let state = self.state.lock().expect("mover mutex poisoned");
-        let mut failed_map = Map::new();
-        for (k, v) in &state.failed {
-            failed_map.insert(k.clone(), json!(*v));
-        }
         json!({
             "enabled": self.enabled(),
             "queued": state.queue.len(),
             "parked": state.parked.len(),
             "moved": state.moved,
             "dropped": state.dropped,
-            "failed": Value::Object(failed_map),
+            "failed": state.failed,
             "evacuations": state.evacuations,
         })
-    }
-
-    /// Current Unix timestamp helper (exposed for host implementations).
-    pub fn wall_now_s() -> f64 {
-        unix_now_s()
     }
 }
 
