@@ -1537,7 +1537,12 @@ impl Router {
                 let conv_empty = core.convs.get(key).is_none_or(|e| e.sids.is_empty());
                 let inflight_empty = core.inflight_branches.get(key).is_none_or(|m| m.is_empty());
                 if conv_empty && inflight_empty {
-                    key.to_string()
+                    core.key_meta
+                        .get(key)
+                        .filter(|m| m.group.is_empty() || m.group == backend_name)
+                        .and_then(|m| m.sid.as_deref())
+                        .filter(|s| !s.is_empty())
+                        .map_or_else(|| key.to_string(), ToString::to_string)
                 } else {
                     alloc_branch_sid(key, &tip, |d| {
                         core.convs.get(key).is_some_and(|e| e.sids.contains_key(d))
@@ -3043,6 +3048,45 @@ mod tests {
         drop(gb);
         assert_ne!(sid_b, sid1);
         assert!(sid_b.starts_with(&(key + ".")));
+    }
+
+    #[test]
+    fn claim_branch_reuses_persisted_key_meta_sid_after_restart() {
+        let r = Router::builder(vec![
+            make_spec("S1", 11311, "studio1"),
+            make_spec("S2", 11312, "studio2"),
+        ])
+        .build();
+        let persisted_sid = "conv-restart.deadbeef";
+        let mut meta = IndexMap::new();
+        meta.insert(
+            "conv-restart".to_string(),
+            KeyMeta {
+                last: 100.0,
+                tokens: Some(350_000),
+                group: "S2".to_string(),
+                sid: Some(persisted_sid.to_string()),
+            },
+        );
+        r.replace_key_meta(meta);
+
+        let msgs = vec![serde_json::json!({"role": "user", "content": "keep going"})];
+        // First request on the persisted home backend reuses the branch SID instead of clobbering it with `key`.
+        let (sid_s2, g1) = r.claim_branch_for_backend("conv-restart", &msgs, None, "S2");
+        assert_eq!(sid_s2, persisted_sid);
+        // A concurrent request on a different tip still allocates a distinct branch SID.
+        let msgs_other = vec![serde_json::json!({"role": "user", "content": "other branch"})];
+        let (sid_concurrent, g2) =
+            r.claim_branch_for_backend("conv-restart", &msgs_other, None, "S2");
+        assert_ne!(sid_concurrent, persisted_sid);
+        assert!(sid_concurrent.starts_with("conv-restart."));
+        drop(g2);
+        drop(g1);
+
+        // If landing on a different backend while `convs` is still empty, fall back to the base key.
+        let (sid_s1, g3) = r.claim_branch_for_backend("conv-restart", &msgs, None, "S1");
+        assert_eq!(sid_s1, "conv-restart");
+        drop(g3);
     }
 
     #[test]
