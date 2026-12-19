@@ -60,7 +60,6 @@ impl PromptScope {
 #[derive(Debug, Clone)]
 pub(super) enum Reservation {
     /// The formed group takes no new work and finishes what it has ahead of a release.
-    /// `holds_home` is true for planned (`demand`/`manual`) releases so sticky sessions wait instead of spilling cold.
     ReleaseDrain { group: String, n: u64, since: f64, holds_home: bool },
     /// Held while the group formed at attempt `n` releases.
     ReleaseHold { group: String, n: u64 },
@@ -664,12 +663,28 @@ impl SwitchController {
         }
         let _counted = WaiterCount::new(&self.inner, prompt.then(|| home.map(String::from)));
         let arrival = Instant::now();
+        let mut saw_drain = false;
+        let mut post_drain_deadline: Option<f64> = None;
         loop {
-            let waited_ms = arrival.elapsed().as_millis() as u64;
-            let Some(budget_s) = self.member_wait_budget(home, prompt) else {
+            let elapsed = arrival.elapsed();
+            let elapsed_s = elapsed.as_secs_f64();
+            let waited_ms = elapsed.as_millis() as u64;
+            let Some((budget_s, waits_on_drain)) = self.member_wait_budget_inner(home, prompt) else {
                 return Ok(waited_ms);
             };
-            let left_s = budget_s - arrival.elapsed().as_secs_f64();
+            let effective_budget_s = if waits_on_drain {
+                saw_drain = true;
+                post_drain_deadline = None;
+                budget_s
+            } else if saw_drain {
+                let dl = *post_drain_deadline.get_or_insert_with(|| {
+                    (elapsed_s + self.config.hold_max_s).min(self.admission.down_drain_wait_s())
+                });
+                budget_s.max(dl)
+            } else {
+                budget_s
+            };
+            let left_s = effective_budget_s - elapsed_s;
             if left_s <= 0.0 {
                 return if prompt {
                     Err("hold_timeout".to_string())
@@ -736,6 +751,10 @@ impl SwitchController {
     /// Seconds a request may keep waiting, or `None` when nothing holds it. Only a drain the
     /// request itself waits on earns the long drain budget.
     pub(super) fn member_wait_budget(&self, home: Option<&str>, prompt: bool) -> Option<f64> {
+        self.member_wait_budget_inner(home, prompt).map(|(b, _)| b)
+    }
+
+    fn member_wait_budget_inner(&self, home: Option<&str>, prompt: bool) -> Option<(f64, bool)> {
         let (home_held, waits_on_drain, any_reserved, adopting) = {
             let inner = self.lock();
             let draining = |name: &String| inner.reserved.get(name).is_some_and(|r| r.draining_since().is_some());
@@ -761,11 +780,12 @@ impl SwitchController {
         if !held && !stranded {
             return None;
         }
-        Some(if waits_on_drain {
+        let budget = if waits_on_drain {
             self.admission.down_drain_wait_s()
         } else {
             self.config.hold_max_s
-        })
+        };
+        Some((budget, waits_on_drain))
     }
 
     /// Tear `group` down, but only for the caller that still owns its attempt `n`.
@@ -2014,6 +2034,26 @@ impl SwitchController {
             return Ok(HeldMembers::new(self, &g.name, HoldKey::Attempt(n), Vec::new()));
         }
         if now - since < self.config.down_drain_s {
+            let released_hold = {
+                let mut inner = self.lock();
+                if inner.superseded(expected_epoch) {
+                    return Err("superseded:manual");
+                }
+                let want_hold = reason.is_planned();
+                let mut flipped_off = false;
+                for r in inner.reserved.values_mut().filter(|r| r.is(&g.name, HoldKey::Attempt(n))) {
+                    if let Reservation::ReleaseDrain { holds_home, .. } = r {
+                        if *holds_home && !want_hold {
+                            flipped_off = true;
+                        }
+                        *holds_home = want_hold;
+                    }
+                }
+                flipped_off
+            };
+            if released_hold {
+                self.wake();
+            }
             return Err("draining");
         }
         self.end_drain(&g.name, "timeout", Some(reason.as_str()), self.config.calm_s);
