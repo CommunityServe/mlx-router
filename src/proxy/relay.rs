@@ -564,20 +564,21 @@ pub fn extract_normalized_usage_counts(
     };
     let (raw_pt, ct, ctok) = extract_usage_counts(usage);
     let is_anthropic_shape = !u.contains_key("prompt_tokens")
-        && !u.contains_key("input_tokens_details")
         && (u.contains_key("cache_read_input_tokens")
             || u.contains_key("cache_creation_input_tokens")
-            || path == "/v1/messages");
+            || (!u.contains_key("input_tokens_details") && path == "/v1/messages"));
     if !is_anthropic_shape {
         return (raw_pt, ct, ctok);
     }
     let total = [
-        "input_tokens",
-        "cache_read_input_tokens",
-        "cache_creation_input_tokens",
+        u.get("input_tokens").and_then(Value::as_u64),
+        u.get("cache_read_input_tokens")
+            .and_then(Value::as_u64)
+            .or(ct),
+        u.get("cache_creation_input_tokens").and_then(Value::as_u64),
     ]
-    .iter()
-    .filter_map(|k| u.get(*k)?.as_u64())
+    .into_iter()
+    .flatten()
     .reduce(u64::saturating_add);
     (total.or(raw_pt), ct, ctok)
 }
@@ -1678,6 +1679,10 @@ mod tests {
         let usage = tail.usage().expect("usage extracted");
         assert_eq!(usage["cache_creation_input_tokens"], 200);
         assert_eq!(tail.live_prompt_tokens(), Some(1100));
+        assert_eq!(
+            extract_normalized_usage_counts("/v1/messages", Some(&usage)),
+            (Some(1100), Some(800), Some(45))
+        );
     }
 
     #[tokio::test]

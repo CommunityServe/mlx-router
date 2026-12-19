@@ -359,26 +359,7 @@ impl From<ConfirmedSession> for SessionRecord {
 /// Generation-checked rollback token for a provisional route claim in `table`/`sessions`.
 #[derive(Debug, Clone)]
 pub struct RouteClaim {
-    prev_confirmed: Option<ConfirmedSession>,
     gen: u64,
-}
-
-impl RouteClaim {
-    /// Combine an earlier attempt's claim with a retry's claim while preserving any
-    /// intervening concurrent request's write, and keeping the earlier claim when the final
-    /// retry finds no candidate backend (`next == None`).
-    pub fn chain(earlier: Option<Self>, next: Option<Self>, before_gen: Option<u64>) -> Option<Self> {
-        let Some(next) = next else {
-            return earlier;
-        };
-        match earlier {
-            Some(old) if before_gen == Some(old.gen) => Some(Self {
-                prev_confirmed: old.prev_confirmed,
-                gen: next.gen,
-            }),
-            _ => Some(next),
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -797,7 +778,7 @@ impl RouterCore {
         now: f64,
         demand: SessionDemand,
         allow_rebalance_spill: bool,
-    ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, Option<u64>) {
+    ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>) {
         let prev_name = key.and_then(|k| self.table.get(k).cloned());
         let prev = prev_name
             .as_deref()
@@ -805,7 +786,7 @@ impl RouterCore {
             .map(|b| b.spec.clone());
 
         if live_indices.is_empty() {
-            return (None, prev, None, None);
+            return (None, prev, None);
         }
 
         let prev_live_idx = prev_name.as_deref().and_then(|pn| {
@@ -861,16 +842,14 @@ impl RouterCore {
         };
 
         let Some(idx) = chosen_idx else {
-            return (None, prev, None, None);
+            return (None, prev, None);
         };
 
         let chosen_name = self.backends[idx].spec.name.clone();
         let mut claim = None;
-        let mut before_gen = None;
         if let Some(k) = key {
             self.set_home(k, &chosen_name);
             let existing = self.sessions.shift_remove(k);
-            before_gen = existing.as_ref().map(|r| r.gen);
             let prev_confirmed = existing.as_ref().and_then(SessionRecord::last_confirmed);
             let gen = self.next_session_gen();
             let demand = match &prev_confirmed {
@@ -882,19 +861,16 @@ impl RouterCore {
                 backend: chosen_name,
                 status: SessionStatus::Provisional {
                     demand,
-                    fallback: prev_confirmed.clone(),
+                    fallback: prev_confirmed,
                 },
                 gen,
             };
             lru_put(&mut self.sessions, k, rec, usize::MAX);
             self.prune_sessions_locked(now);
-            claim = Some(RouteClaim {
-                prev_confirmed,
-                gen,
-            });
+            claim = Some(RouteClaim { gen });
         }
         self.backends[idx].inflight += 1;
-        (Some(self.backends[idx].spec.clone()), prev, claim, before_gen)
+        (Some(self.backends[idx].spec.clone()), prev, claim)
     }
 
     pub fn mark_down_locked(&mut self, name: &str, now: f64) -> bool {
@@ -1356,7 +1332,7 @@ impl Router {
             &HashSet::new(),
             now,
         );
-        let (chosen, prev, _, _) =
+        let (chosen, prev, _) =
             core.pick_locked_with_claim(key, &live, &[], now, SessionDemand::Single, false);
         if chosen.is_some() {
             if let Some(rec) = key.and_then(|k| core.sessions.get_mut(k)) {
@@ -1380,7 +1356,7 @@ impl Router {
         cluster: &dyn ClusterApi,
         barred: &dyn Fn() -> Vec<String>,
     ) -> (Option<BackendSpec>, Option<BackendSpec>) {
-        let (chosen, prev, _, _) =
+        let (chosen, prev, _) =
             self.pick_route_for_request(key, skip, strict_live, pin_group, cluster, barred, false);
         if let Some(ref b) = chosen {
             self.confirm_route_claim(key, &b.name);
@@ -1400,7 +1376,7 @@ impl Router {
         cluster: &dyn ClusterApi,
         barred: &dyn Fn() -> Vec<String>,
         is_chat: bool,
-    ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, Option<u64>) {
+    ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>) {
         let demand = if is_chat {
             SessionDemand::ChatBranches
         } else {
@@ -1409,19 +1385,19 @@ impl Router {
         let mut prev = None;
         for _ in 0..=self.backend_specs().len() {
             let avoid: HashSet<String> = skip.iter().cloned().chain(barred()).collect();
-            let (chosen, before, claim, before_gen) =
+            let (chosen, before, claim) =
                 self.pick_from_snapshot(key, &avoid, strict_live, pin_group, cluster, demand);
             prev = before;
             let lost = chosen
                 .as_ref()
                 .filter(|b| !cluster.admits(&b.name) || barred().contains(&b.name));
             let Some(backend) = lost else {
-                return (chosen, prev, claim, before_gen);
+                return (chosen, prev, claim);
             };
             self.release_inflight(&backend.name);
             self.revert_route_claim(key, claim);
         }
-        (None, prev, None, None)
+        (None, prev, None)
     }
 
     fn pick_from_snapshot(
@@ -1432,7 +1408,7 @@ impl Router {
         pin_group: Option<&str>,
         cluster: &dyn ClusterApi,
         demand: SessionDemand,
-    ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, Option<u64>) {
+    ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>) {
         let names = self.backend_names_vec();
         let drained: HashSet<String> = names.iter().filter(|n| cluster.is_drained(n)).cloned().collect();
         let non_admitting: HashSet<String> = names.iter().filter(|n| !cluster.admits(n)).cloned().collect();
@@ -1983,10 +1959,10 @@ impl Router {
             return;
         };
         let mut core = self.core.lock().expect("router core poisoned");
-        if core.sessions.get(k).map(|r| r.gen) != Some(claim.gen) {
+        let Some(rec) = core.sessions.get(k).filter(|r| r.gen == claim.gen) else {
             return;
-        }
-        if let Some(prev) = claim.prev_confirmed {
+        };
+        if let Some(prev) = rec.last_confirmed() {
             core.set_home(k, &prev.backend);
             lru_put(&mut core.sessions, k, prev.into(), usize::MAX);
         } else if !core.has_inflight_branch_locked(k) {
@@ -3725,7 +3701,7 @@ mod tests {
         // RouteClaim::chain keeps the earlier claim when the final retry finds no candidate (next == None),
         // so reverting a non-chat key refused on every backend removes its provisional demand.
         let nc_key = "non-chat-all-refused";
-        let (nc1, _, nc_claim1, nc_gen1) = r.pick_route_for_request(
+        let (nc1, _, nc_claim1) = r.pick_route_for_request(
             Some(nc_key),
             &Default::default(),
             false,
@@ -3736,9 +3712,7 @@ mod tests {
         );
         let nc_b1 = nc1.unwrap().name;
         r.done(&nc_b1);
-        let chained_after_none = RouteClaim::chain(RouteClaim::chain(None, nc_claim1, nc_gen1), None, None);
-        assert!(chained_after_none.is_some(), "final None pick must preserve earlier claim");
-        r.revert_route_claim(Some(nc_key), chained_after_none);
+        r.revert_route_claim(Some(nc_key), nc_claim1);
         assert_eq!(r.sticky_home(nc_key), None);
         assert_eq!(r.active_session_total(), 1, "reverted non-chat key leaves 0 demand");
 
@@ -3746,7 +3720,7 @@ mod tests {
         assert_eq!(r.sticky_home(key).as_deref(), Some("S1"));
         let mut skip_s1 = HashSet::new();
         skip_s1.insert("S1".to_string());
-        let (c_s2, _, claim_s2, _) = r.pick_route_for_request(
+        let (c_s2, _, claim_s2) = r.pick_route_for_request(
             Some(key),
             &skip_s1,
             false,
@@ -3767,7 +3741,7 @@ mod tests {
 
         // Concurrent request A failing cannot erase concurrent request B's committed branch on a new key.
         let conc_key = "concurrent-new-key";
-        let (c_a, _, claim_a, _) = r.pick_route_for_request(
+        let (c_a, _, claim_a) = r.pick_route_for_request(
             Some(conc_key),
             &Default::default(),
             false,
@@ -3777,7 +3751,7 @@ mod tests {
             true,
         );
         let b_a = c_a.unwrap().name;
-        let (c_b, _, _claim_b, _) = r.pick_route_for_request(
+        let (c_b, _, _claim_b) = r.pick_route_for_request(
             Some(conc_key),
             &Default::default(),
             false,
@@ -3798,7 +3772,7 @@ mod tests {
 
         // First-request chat pick that never commits (e.g. HTTP 200 SSE refusal) leaves zero phantom demand.
         let sse_ref_key = "sse-refused-first";
-        let (c_sse, _, _, _) = r.pick_route_for_request(
+        let (c_sse, _, _) = r.pick_route_for_request(
             Some(sse_ref_key),
             &Default::default(),
             false,
@@ -3816,7 +3790,7 @@ mod tests {
 
         // Concurrent divergent first-turn requests on a fresh key get distinct sids and never overwrite each other.
         let fresh_key = "fresh-shared-key";
-        let (chosen, _, _, _) = r.pick_route_for_request(
+        let (chosen, _, _) = r.pick_route_for_request(
             Some(fresh_key),
             &Default::default(),
             false,
@@ -4064,7 +4038,7 @@ mod tests {
         let keys: Vec<String> = (1..=8).map(|i| format!("sess-{i}")).collect();
         for k in &keys {
             let msgs = vec![msg("user", k)];
-            let (chosen, _, _, _) = r.pick_route_for_request(
+            let (chosen, _, _) = r.pick_route_for_request(
                 Some(k),
                 &skip,
                 false,
@@ -4087,7 +4061,7 @@ mod tests {
         let mut per_node: HashMap<String, usize> = HashMap::new();
         let mut spilled_from_s1 = 0usize;
         for k in &keys {
-            let (chosen, prev, _, _) = r.pick_route_for_request(
+            let (chosen, prev, _) = r.pick_route_for_request(
                 Some(k),
                 &skip,
                 false,
@@ -4124,7 +4098,7 @@ mod tests {
             .filter(|(_, d)| d == "S1")
             .map(|(k, _)| k.clone())
             .collect();
-        let (c1, _, _, _) = r.pick_route_for_request(
+        let (c1, _, _) = r.pick_route_for_request(
             Some(&s1_keys[0]),
             &skip,
             false,
@@ -4134,7 +4108,7 @@ mod tests {
             true,
         );
         assert_eq!(c1.unwrap().name, "S1");
-        let (c2, _, _, _) = r.pick_route_for_request(
+        let (c2, _, _) = r.pick_route_for_request(
             Some(&s1_keys[1]),
             &skip,
             false,
@@ -4165,15 +4139,15 @@ mod tests {
             .map(|(k, _)| k.clone())
             .collect();
         // Seed a 3rd sticky session on S4 and hold S1=2, S3=2, S2=1, S4=2 inflight.
-        let (k3_c, _, _, _) = r.pick_route_for_request(Some("s4-extra"), &skip, false, Some("S4"), &cluster, &no_barred, true);
+        let (k3_c, _, _) = r.pick_route_for_request(Some("s4-extra"), &skip, false, Some("S4"), &cluster, &no_barred, true);
         assert_eq!(k3_c.unwrap().name, "S4");
         r.confirm_route_claim(Some("s4-extra"), "S4");
         r.release_inflight("S4");
         for k in [&s1_keys[0], &s1_keys[1], &s3_keys[0], &s3_keys[1], &s2_keys[0], &s4_keys[0], &s4_keys[1]] {
-            let (c, _, _, _) = r.pick_route_for_request(Some(k), &skip, false, None, &cluster, &no_barred, true);
+            let (c, _, _) = r.pick_route_for_request(Some(k), &skip, false, None, &cluster, &no_barred, true);
             assert!(c.is_some());
         }
-        let (c3, prev3, _, _) = r.pick_route_for_request(Some("s4-extra"), &skip, false, None, &cluster, &no_barred, true);
+        let (c3, prev3, _) = r.pick_route_for_request(Some("s4-extra"), &skip, false, None, &cluster, &no_barred, true);
         assert_eq!(prev3.as_ref().map(|b| b.name.as_str()), Some("S4"));
         assert_eq!(c3.unwrap().name, "S2", "3rd colliding request on S4 must spill to 1-inflight S2");
     }
@@ -4209,7 +4183,7 @@ mod tests {
         let no_barred = || Vec::<String>::new();
 
         // Keyed session: idle S3 (TP2) beats idle S2 (TP1) despite S2 appearing earlier in config.
-        let (c1, _, _, _) = r.pick_route_for_request(
+        let (c1, _, _) = r.pick_route_for_request(
             Some("sess-a"),
             &skip,
             false,
@@ -4222,7 +4196,7 @@ mod tests {
         r.confirm_route_claim(Some("sess-a"), "S3");
 
         // Second concurrent session spreads onto idle S2 rather than queueing behind S3.
-        let (c2, _, _, _) = r.pick_route_for_request(
+        let (c2, _, _) = r.pick_route_for_request(
             Some("sess-b"),
             &skip,
             false,
@@ -4237,7 +4211,7 @@ mod tests {
         r.release_inflight("S2");
 
         // Keyless request when both are idle (inflight=0) still prefers wider S3 over S2.
-        let (c3, _, _, _) = r.pick_route_for_request(
+        let (c3, _, _) = r.pick_route_for_request(
             None,
             &skip,
             false,
@@ -4309,10 +4283,10 @@ mod tests {
             }
         }
         let cluster = FetchEnabledCluster;
-        let (active_a, _, claim_a, _) =
+        let (active_a, _, claim_a) =
             r.pick_from_snapshot(Some("coding-a"), &skip, false, None, &cluster, SessionDemand::ChatBranches);
         assert_eq!(active_a.unwrap().name, "S3");
-        let (spilled_c, _, claim_c, _) =
+        let (spilled_c, _, claim_c) =
             r.pick_from_snapshot(Some("coding-c"), &skip, false, None, &cluster, SessionDemand::ChatBranches);
         assert_eq!(
             spilled_c.unwrap().name,
@@ -4366,8 +4340,8 @@ mod tests {
         let chat_pick = || {
             r.pick_route_for_request(Some("k"), &skip, false, None, &NoopCluster, &Vec::new, true)
         };
-        let (_, _, first, _) = chat_pick();
-        let (_, _, second, _) = chat_pick();
+        let (_, _, first) = chat_pick();
+        let (_, _, second) = chat_pick();
         assert!(matches!(
             r.core.lock().unwrap().sessions["k"].status,
             SessionStatus::Provisional { demand: SessionDemand::Single, fallback: Some(_) }

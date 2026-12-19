@@ -733,7 +733,11 @@ fn upstream_request(
         .header(header::HOST, addr);
     for (name, value) in &parts.headers {
         let lower = name.as_str();
-        if !is_hop_header(lower) && !conn_hops.contains(lower) && lower != "x-ds41-request-id" {
+        if !is_hop_header(lower)
+            && !conn_hops.contains(lower)
+            && lower != "x-ds41-request-id"
+            && lower != "x-session-key"
+        {
             req = req.header(name, value);
         }
     }
@@ -1290,8 +1294,8 @@ struct RouteClaimGuard {
 }
 
 impl RouteClaimGuard {
-    fn chain(&mut self, next: Option<crate::router::RouteClaim>, before_gen: Option<u64>) {
-        self.claim = crate::router::RouteClaim::chain(self.claim.take(), next, before_gen);
+    fn chain(&mut self, next: Option<crate::router::RouteClaim>) {
+        self.claim = next.or(self.claim.take());
     }
 
     fn revert_now(&mut self) {
@@ -1579,8 +1583,15 @@ async fn proxy_request(
                 .headers
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok());
-            if let Some(merged) = sc.merged_models_json(auth_hdr).await {
-                return Ok(json_reply(StatusCode::OK, &merged));
+            let use_auth = if auth_hdr.is_some() || client_ip.is_loopback() {
+                auth_hdr
+            } else {
+                None
+            };
+            if auth_hdr.is_some() || client_ip.is_loopback() {
+                if let Some(merged) = sc.merged_models_json(use_auth).await {
+                    return Ok(json_reply(StatusCode::OK, &merged));
+                }
             }
         }
     }
@@ -1846,7 +1857,7 @@ async fn proxy_request(
                 }
                 out
             };
-            let (chosen, prev, next_claim, before_gen) = state.router.pick_route_for_request(
+            let (chosen, prev, next_claim) = state.router.pick_route_for_request(
                 key.as_deref(),
                 &skip,
                 strict_live,
@@ -1855,7 +1866,7 @@ async fn proxy_request(
                 &barred,
                 kind.is_primary_chat(),
             );
-            holds.route_claim.chain(next_claim, before_gen);
+            holds.route_claim.chain(next_claim);
             if matches!(origin, RetryOrigin::Unpicked) {
                 origin = prev.clone().map_or(RetryOrigin::NoPrev, RetryOrigin::Prev);
             }
@@ -2117,8 +2128,7 @@ async fn proxy_request(
                         state.router.refused(&backend.name);
                         skip.insert(backend.name.clone());
                         last_refusal = Some((backend, headers, body));
-                        holds.branch = None;
-                        holds.inflight = None;
+                        holds.abandon_pick();
                         continue;
                     }
                     return Ok(ctx.buffered_400(&trail, &backend.name, &headers, body, refused));
@@ -2153,7 +2163,7 @@ async fn proxy_request(
             let usage = outcome.tail.usage();
             let ok = (200..300).contains(&status_u16);
             let stream_refused = ok && outcome.tail.is_stream() && outcome.tail.has_refusal();
-            let completed = ok && outcome.end != RelayEnd::UpstreamCut;
+            let completed = ok && outcome.end == RelayEnd::Complete;
             match &mut target {
                 AttemptTarget::Sidecar(guard) => {
                     if completed && !stream_refused {
@@ -4582,7 +4592,19 @@ mod tests {
         let (sidecar, sidecar_seen) = raw_stub(|_| http_response("200 OK", "{}")).await;
 
         let (addr, tx, handle) = spawn_test_server(Arc::new(sidecar_state(primary, sidecar))).await;
-        assert_eq!(post_chat(addr, QWEN_CHAT).await, 200);
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Session-Key", "victim-sid"),
+            ],
+            Some(QWEN_CHAT),
+        )
+        .await
+        .unwrap();
+        assert_eq!(st, 200);
         let chat_head = |seen: &Arc<Mutex<Vec<String>>>| {
             let seen = seen.lock().unwrap();
             seen.iter()
@@ -4724,6 +4746,37 @@ mod tests {
         assert_eq!(router.sticky_home(&probe.key), None);
         let _ = tx.send(true);
         let _ = handle.await;
+    }
+
+    #[test]
+    fn route_claim_guard_chain_keeps_earlier_claim_when_next_is_none() {
+        let router = Router::builder(vec![make_spec("A", 11311, "s1"), make_spec("B", 11312, "s2")])
+            .prober(StaticProber::new(&[("A", true), ("B", true)]))
+            .build();
+        let (picked, _, claim) = router.pick_route_for_request(
+            Some("chain-k"),
+            &HashSet::new(),
+            false,
+            None,
+            &NoopCluster,
+            &Vec::new,
+            true,
+        );
+        assert!(picked.is_some());
+        router.done(&picked.unwrap().name);
+        let mut guard = RouteClaimGuard {
+            router: Arc::clone(&router),
+            key: Some("chain-k".to_string()),
+            claim: None,
+        };
+        guard.chain(claim);
+        guard.chain(None);
+        drop(guard);
+        assert_eq!(
+            router.sticky_home("chain-k"),
+            None,
+            "chaining None must retain the earlier claim so drop reverts it"
+        );
     }
 
     #[tokio::test]

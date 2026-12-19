@@ -1319,6 +1319,13 @@ impl Mover {
             return Claim::Parked;
         }
         if matches!(mv.spec, MoveSpec::EvacuateIdle) {
+            let src_live_drained = snapshots
+                .iter()
+                .find(|b| b.spec.name == mv.src)
+                .is_some_and(|b| b.drained);
+            if !src_live_drained {
+                return Claim::Dropped(None, DropReason::Undrained);
+            }
             let Some(clock) = state.drained.get_mut(&mv.src) else {
                 return Claim::Dropped(None, DropReason::Undrained);
             };
@@ -1536,29 +1543,35 @@ impl Mover {
         let max_conc = self.config.max_concurrent.max(1);
         let sem = Arc::new(tokio::sync::Semaphore::new(max_conc));
 
+        let mut spawned = tokio::task::JoinSet::new();
+
         while !*shutdown.borrow() {
+            while spawned.try_join_next().is_some() {}
             if let Some(mv) = self.pop_queued() {
                 let permit = tokio::select! {
-                    // A free slot wins over shutdown, so a serial mover always has one.
                     biased;
-                    p = Arc::clone(&sem).acquire_owned() => p.ok(),
                     _ = shutdown.changed() => None,
+                    p = Arc::clone(&sem).acquire_owned() => p.ok(),
                 };
                 let Some(permit) = permit else {
                     let mut state = self.state.lock().expect("mover mutex poisoned");
                     state.requeue(&mv.key, KeyMovePhase::Running);
                     break;
                 };
+                if *shutdown.borrow() {
+                    let mut state = self.state.lock().expect("mover mutex poisoned");
+                    state.requeue(&mv.key, KeyMovePhase::Running);
+                    break;
+                }
                 let me = Arc::clone(&self);
                 let task = async move {
                     let _permit = permit;
                     me.process_move(mv).await;
                 };
-                // A serial mover finishes its move before it looks at shutdown again.
                 if max_conc == 1 {
                     task.await;
                 } else {
-                    tokio::spawn(task);
+                    spawned.spawn(task);
                 }
                 continue;
             }
@@ -1571,6 +1584,7 @@ impl Mover {
                 _ = self.wake.notified() => {}
             }
         }
+        while spawned.join_next().await.is_some() {}
         self.abandon_unstarted();
     }
 
@@ -2150,6 +2164,28 @@ mod tests {
 
         fs::remove_file(dir.path().join("drain.A")).unwrap();
         mover.scan_drains();
+        assert!(mover.process_next().await);
+
+        assert!(exec.attempts.lock().unwrap().is_empty());
+        assert_eq!(host.table_home("k1").as_deref(), Some("A"));
+        assert_eq!((host.inflight_of("A"), host.inflight_of("C")), (0, 0));
+        assert_eq!(host.logs.lock().unwrap()[0]["outcome"], "undrained");
+    }
+
+    #[tokio::test]
+    async fn idle_evacuation_dropped_even_without_rescan_after_drain_lift() {
+        let (dir, host, exec, mover) = evacuation_rig(&["A", "C"]);
+        host.key_meta
+            .lock()
+            .unwrap()
+            .insert("k1".into(), (unix_now_s(), Some(10)));
+
+        fs::write(dir.path().join("drain.A"), "").unwrap();
+        mover.scan_drains();
+        assert_eq!(mover.stats()["queued"], 1);
+
+        // Remove drain.A WITHOUT calling scan_drains(); claim_locked must check live drained state.
+        fs::remove_file(dir.path().join("drain.A")).unwrap();
         assert!(mover.process_next().await);
 
         assert!(exec.attempts.lock().unwrap().is_empty());

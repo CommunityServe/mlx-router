@@ -47,6 +47,21 @@ const SIDECAR_SCALE_OUT_INFLIGHT: u64 = 2;
 /// concurrent requests and the Sidecar box has been idle >= `idle_reclaim_s`.
 const PRIMARY_PRESSURE_INFLIGHT: u64 = 2;
 
+const RECONCILE_BACKOFF_S: f64 = 15.0;
+
+enum UnloadErr {
+    Definitive(String),
+    Ambiguous(String),
+}
+
+impl UnloadErr {
+    fn message(&self) -> &str {
+        match self {
+            Self::Definitive(m) | Self::Ambiguous(m) => m,
+        }
+    }
+}
+
 /// Which engine owns a box's GPU, including the in-between and unknown states.
 ///
 /// `unload_sent` records that `POST /v1/unload-model` has been issued, so a cancelled switch can
@@ -61,7 +76,7 @@ enum BoxPhase {
     },
     Sidecar {
         inflight: u64,
-        last_activity: Option<f64>,
+        last_activity: f64,
         loaded_models: HashSet<String>,
         last_error: Option<String>,
     },
@@ -70,6 +85,8 @@ enum BoxPhase {
     },
     NeedsReconcile {
         error: String,
+        retry_at: f64,
+        probing: bool,
     },
 }
 
@@ -133,14 +150,9 @@ struct BoxEntry {
     switch_lock: tokio::sync::Mutex<()>,
 }
 
-#[derive(Debug, Clone, Default)]
-struct BoxState {
-    phase: BoxPhase,
-}
-
 #[derive(Default)]
 struct PoolState {
-    boxes: BTreeMap<String, BoxState>,
+    boxes: BTreeMap<String, BoxPhase>,
     /// Sticky conversation key -> box name for sidecar models.
     sticky: HashMap<String, String>,
     /// Switch counters for telemetry.
@@ -175,10 +187,10 @@ impl Drop for SidecarInflightGuard {
             last_activity,
             loaded_models,
             ..
-        }) = st.boxes.get_mut(&self.backend_name).map(|bs| &mut bs.phase)
+        }) = st.boxes.get_mut(&self.backend_name)
         {
             *inflight = inflight.saturating_sub(1);
-            *last_activity = Some(now);
+            *last_activity = now;
             if self.succeeded {
                 loaded_models.insert(self.model.clone());
             }
@@ -198,8 +210,8 @@ impl Drop for SidecarInflightGuard {
 struct SwitchGuard<'a> {
     pool: &'a SidecarPool,
     backend_name: &'a str,
+    /// `None` once the switch has been resolved.
     prior: Option<BoxPhase>,
-    committed: bool,
 }
 
 impl<'a> SwitchGuard<'a> {
@@ -213,46 +225,61 @@ impl<'a> SwitchGuard<'a> {
             pool,
             backend_name,
             prior: Some(std::mem::replace(slot, switching)),
-            committed: false,
         }
     }
 
     /// Call immediately before issuing the first `/v1/unload-model`.
     fn mark_unload_sent(&self) {
         if let Some(bs) = self.pool.lock().boxes.get_mut(self.backend_name) {
-            bs.phase.mark_unload_sent();
+            bs.mark_unload_sent();
         }
     }
 
-    /// Fail-closed refusal: restore the prior phase, record `error`, count the failure.
+    /// Fail-closed refusal on a definitive pre-execution error: restore the prior phase, record
+    /// `error`, count the failure.
     fn fail(mut self, error: &str) {
         let pool = self.pool;
         let mut st = pool.lock();
         if let (Some(bs), Some(mut prior)) = (st.boxes.get_mut(self.backend_name), self.prior.take())
         {
             prior.set_error(error);
-            bs.phase = prior;
+            *bs = prior;
         }
         st.flip_failures += 1;
-        self.committed = true;
     }
 
-    fn commit(mut self, next: BoxPhase, update: impl FnOnce(&mut PoolState)) {
+    /// Ambiguous post-send failure after `mark_unload_sent()`: move to `NeedsReconcile` rather
+    /// than restoring `Primary`/`Sidecar` with unknown GPU residency.
+    fn fail_uncertain(mut self, error: &str) {
+        self.prior = None;
         let pool = self.pool;
         let mut st = pool.lock();
         if let Some(bs) = st.boxes.get_mut(self.backend_name) {
-            bs.phase = next;
+            *bs = BoxPhase::NeedsReconcile {
+                error: error.to_string(),
+                retry_at: unix_now_s() + RECONCILE_BACKOFF_S,
+                probing: false,
+            };
+        }
+        st.flip_failures += 1;
+    }
+
+    fn commit(mut self, next: BoxPhase, update: impl FnOnce(&mut PoolState)) {
+        self.prior = None;
+        let pool = self.pool;
+        let mut st = pool.lock();
+        if let Some(bs) = st.boxes.get_mut(self.backend_name) {
+            *bs = next;
         }
         update(&mut st);
-        self.committed = true;
     }
 }
 
 impl Drop for SwitchGuard<'_> {
     fn drop(&mut self) {
-        if self.committed {
+        let Some(prior) = self.prior.take() else {
             return;
-        }
+        };
         let mut st = self
             .pool
             .state
@@ -261,17 +288,20 @@ impl Drop for SwitchGuard<'_> {
         let Some(bs) = st.boxes.get_mut(self.backend_name) else {
             return;
         };
-        let unload_sent = bs.phase.unload_sent();
-        bs.phase = match self.prior.take() {
-            Some(prior) if !unload_sent => prior,
-            _ => BoxPhase::NeedsReconcile {
+        let unload_sent = bs.unload_sent();
+        *bs = if unload_sent {
+            BoxPhase::NeedsReconcile {
                 error: "switch cancelled after unload was sent".to_string(),
-            },
+                retry_at: unix_now_s() + RECONCILE_BACKOFF_S,
+                probing: false,
+            }
+        } else {
+            prior
         };
         emit_structured_log(&json!({
             "event": "sidecar_switch_cancelled",
             "backend": self.backend_name,
-            "owner": bs.phase.as_str(),
+            "owner": bs.as_str(),
         }));
     }
 }
@@ -315,7 +345,7 @@ impl SidecarPool {
                 switch_lock: tokio::sync::Mutex::new(()),
             };
             entries.insert(spec.name.clone(), entry);
-            boxes.insert(spec.name.clone(), BoxState::default());
+            boxes.insert(spec.name.clone(), BoxPhase::default());
             order.push(spec.name.clone());
         }
 
@@ -380,6 +410,9 @@ impl SidecarPool {
             (name, probe_loaded_models(&entry.sidecar, auth).await)
         });
         for (name, loaded) in join_all(probes).await {
+            let Some(loaded) = loaded else {
+                continue;
+            };
             if loaded.is_empty() {
                 continue;
             }
@@ -393,24 +426,25 @@ impl SidecarPool {
         }
     }
 
-    /// Fold a sidecar `/v1/models` probe into a `Primary` or `NeedsReconcile` box: resident
-    /// sidecar models mean the sidecar owns the GPU; an empty sidecar means Primary may have it.
+    /// Fold a validated sidecar `/v1/models` probe into a `Primary` or `NeedsReconcile` box:
+    /// resident sidecar models mean the sidecar owns the GPU; an empty sidecar means Primary may
+    /// have it.
     fn apply_probe(&self, backend_name: &str, loaded: &[String]) {
         let mut st = self.lock();
         let Some(bs) = st.boxes.get_mut(backend_name) else {
             return;
         };
-        match (&bs.phase, loaded.is_empty()) {
+        match (&*bs, loaded.is_empty()) {
             (BoxPhase::Primary { .. } | BoxPhase::NeedsReconcile { .. }, false) => {
-                bs.phase = BoxPhase::Sidecar {
+                *bs = BoxPhase::Sidecar {
                     inflight: 0,
-                    last_activity: Some(unix_now_s()),
+                    last_activity: unix_now_s(),
                     loaded_models: loaded.iter().cloned().collect(),
                     last_error: None,
                 };
             }
-            (BoxPhase::NeedsReconcile { error }, true) => {
-                bs.phase = BoxPhase::Primary {
+            (BoxPhase::NeedsReconcile { error, .. }, true) => {
+                *bs = BoxPhase::Primary {
                     last_error: Some(error.clone()),
                 };
             }
@@ -418,21 +452,76 @@ impl SidecarPool {
         }
     }
 
+    fn note_reconcile_failed(&self, backend_name: &str, error: &str) {
+        let mut st = self.lock();
+        if let Some(BoxPhase::NeedsReconcile {
+            error: e,
+            retry_at,
+            probing,
+        }) = st.boxes.get_mut(backend_name)
+        {
+            *e = error.to_string();
+            *retry_at = unix_now_s() + RECONCILE_BACKOFF_S;
+            *probing = false;
+        }
+    }
+
     /// Resolve a `NeedsReconcile` box by probing its sidecar. Call under the box's switch lock.
     async fn reconcile_if_needed(&self, backend_name: &str, entry: &BoxEntry) -> Result<(), String> {
         let needs = matches!(
-            self.lock().boxes.get(backend_name).map(|bs| &bs.phase),
+            self.lock().boxes.get(backend_name),
             Some(BoxPhase::NeedsReconcile { .. })
         );
         if !needs {
             return Ok(());
         }
         let auth = bearer(self.api_key.as_deref());
-        let models = fetch_models(&entry.sidecar, auth.as_deref())
-            .await
-            .ok_or_else(|| format!("box {backend_name} needs reconcile: sidecar unreachable"))?;
-        self.apply_probe(backend_name, &loaded_model_ids(&models));
+        let Some(models) = fetch_models(&entry.sidecar, auth.as_deref()).await else {
+            let msg = format!("box {backend_name} needs reconcile: sidecar unreachable");
+            self.note_reconcile_failed(backend_name, &msg);
+            return Err(msg);
+        };
+        let Some(loaded) = parse_loaded_model_ids(&models) else {
+            let msg = format!("box {backend_name} needs reconcile: malformed /v1/models response");
+            self.note_reconcile_failed(backend_name, &msg);
+            return Err(msg);
+        };
+        self.apply_probe(backend_name, &loaded);
         Ok(())
+    }
+
+    /// Kick off background probes for any `NeedsReconcile` boxes whose backoff elapsed.
+    fn spawn_due_reconciles(self: &Arc<Self>) {
+        let now = unix_now_s();
+        let due: Vec<String> = {
+            let mut st = self.lock();
+            let mut out = Vec::new();
+            for (name, bs) in &mut st.boxes {
+                if let BoxPhase::NeedsReconcile {
+                    retry_at, probing, ..
+                } = bs
+                {
+                    if !*probing && now >= *retry_at {
+                        *probing = true;
+                        out.push(name.clone());
+                    }
+                }
+            }
+            out
+        };
+        for name in due {
+            let pool = Arc::clone(self);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    if let Ok(entry) = pool.entry(&name) {
+                        let _switch_lock = entry.switch_lock.lock().await;
+                        let _ = pool.reconcile_if_needed(&name, entry).await;
+                    }
+                });
+            } else {
+                self.note_reconcile_failed(&name, "no runtime for reconcile");
+            }
+        }
     }
 
     /// True if `model` should be served by the `mlx-serve` sidecar pool rather than primary `sushi`.
@@ -453,7 +542,7 @@ impl SidecarPool {
         self.lock()
             .boxes
             .get(backend_name)
-            .is_some_and(|bs| !bs.phase.is_primary())
+            .is_some_and(|bs| !bs.is_primary())
     }
 
     /// All backend names currently unavailable to Primary DS4.1 because they are sidecar-owned or switching.
@@ -461,7 +550,7 @@ impl SidecarPool {
         self.lock()
             .boxes
             .iter()
-            .filter(|(_, bs)| !bs.phase.is_primary())
+            .filter(|(_, bs)| !bs.is_primary())
             .map(|(name, _)| name.clone())
             .collect()
     }
@@ -490,16 +579,15 @@ impl SidecarPool {
             return Ok(warm);
         }
 
-        // Scale-out guard: when at least one Sidecar box already exists, keep at least half of the
-        // cluster (rounded up, e.g. >= 2 of 4 boxes) on Primary DS4.1 rather than letting a sidecar
-        // burst evict warm DS4.1 caches down to a single node.
-        let (sidecar_count, primary_count) = {
+        // Scale-out guard: count every non-Primary box (including SwitchingToPrimary and
+        // NeedsReconcile) so cancelled flips can never drain the entire cluster out of Primary.
+        let (non_primary_count, primary_count) = {
             let st = self.lock();
             let count = |wanted: fn(&BoxPhase) -> bool| {
-                st.boxes.values().filter(|bs| wanted(&bs.phase)).count()
+                st.boxes.values().filter(|bs| wanted(bs)).count()
             };
             (
-                count(|p| matches!(p, BoxPhase::Sidecar { .. } | BoxPhase::SwitchingToSidecar { .. })),
+                count(|p| !p.is_primary()),
                 count(BoxPhase::is_primary),
             )
         };
@@ -509,12 +597,12 @@ impl SidecarPool {
         } else {
             total_boxes.div_ceil(2)
         };
-        let allow_scale_out = sidecar_count == 0 || primary_count > min_primary_keep;
+        let allow_scale_out = non_primary_count == 0 || primary_count > min_primary_keep;
 
-        // Need to flip an idle Primary box (either 0 Sidecar boxes exist, or all Sidecar boxes
+        // Need to flip an idle Primary box (either 0 non-Primary boxes exist, or all Sidecar boxes
         // have >= SIDECAR_SCALE_OUT_INFLIGHT concurrent requests and Primary headroom allows scale-out).
         let candidates = if allow_scale_out {
-            self.rank_primary_candidates_for_flip(router, cluster, sidecar_count > 0)
+            self.rank_primary_candidates_for_flip(router, cluster, non_primary_count > 0)
         } else {
             Vec::new()
         };
@@ -558,6 +646,10 @@ impl SidecarPool {
             return Ok(());
         }
 
+        // Kick off non-blocking background probes for due NeedsReconcile boxes without stalling
+        // healthy Primary traffic or starving reclaim of idle Sidecar boxes.
+        self.spawn_due_reconciles();
+
         if let Some(name) = self.reclaim_candidate(router) {
             let _ = self.reclaim_box_to_primary(&name).await;
         }
@@ -567,17 +659,10 @@ impl SidecarPool {
     fn reclaim_candidate(&self, router: &Router) -> Option<String> {
         let now = unix_now_s();
         let st = self.lock();
-        if let Some((name, _)) = st
-            .boxes
-            .iter()
-            .find(|(_, bs)| matches!(bs.phase, BoxPhase::NeedsReconcile { .. }))
-        {
-            return Some(name.clone());
-        }
         let inflight: Vec<u64> = st
             .boxes
             .iter()
-            .filter(|(_, bs)| bs.phase.is_primary())
+            .filter(|(_, bs)| bs.is_primary())
             .map(|(name, _)| router.inflight_of(std::slice::from_ref(name)))
             .collect();
         let need_reclaim = inflight.is_empty()
@@ -589,12 +674,12 @@ impl SidecarPool {
         let require_idle_window = !inflight.is_empty();
         st.boxes
             .iter()
-            .filter_map(|(name, bs)| match &bs.phase {
+            .filter_map(|(name, bs)| match bs {
                 BoxPhase::Sidecar {
                     inflight: 0,
                     last_activity,
                     ..
-                } => Some((name, last_activity.unwrap_or(0.0))),
+                } => Some((name, *last_activity)),
                 _ => None,
             })
             .filter(|(_, last)| !require_idle_window || (now - last) >= self.cfg.idle_reclaim_s)
@@ -637,7 +722,7 @@ impl SidecarPool {
                     inflight,
                     loaded_models,
                     ..
-                } = &st.boxes.get(name)?.phase
+                } = st.boxes.get(name)?
                 else {
                     return None;
                 };
@@ -658,10 +743,10 @@ impl SidecarPool {
             inflight,
             last_activity,
             ..
-        }) = st.boxes.get_mut(chosen).map(|bs| &mut bs.phase)
+        }) = st.boxes.get_mut(chosen)
         {
             *inflight += 1;
-            *last_activity = Some(now);
+            *last_activity = now;
         }
         drop(st);
         Some((spec, self.guard(chosen, model, sticky_key)))
@@ -709,7 +794,7 @@ impl SidecarPool {
                     .and_then(|b| b.get("down"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if !st.boxes.get(name)?.phase.is_primary()
+                if !st.boxes.get(name)?.is_primary()
                     || cluster.is_drained(name)
                     || down
                     || router.inflight_of(std::slice::from_ref(name)) > 0
@@ -746,20 +831,20 @@ impl SidecarPool {
                 .boxes
                 .get_mut(backend_name)
                 .ok_or_else(|| format!("missing sidecar state for {backend_name}"))?;
-            match &mut bs.phase {
+            match bs {
                 BoxPhase::Sidecar {
                     inflight,
                     last_activity,
                     ..
                 } => {
                     *inflight += 1;
-                    *last_activity = Some(unix_now_s());
+                    *last_activity = unix_now_s();
                     None
                 }
                 BoxPhase::Primary { .. } => Some(SwitchGuard::enter(
                     self,
                     backend_name,
-                    &mut bs.phase,
+                    bs,
                     BoxPhase::SwitchingToSidecar { unload_sent: false },
                 )),
                 BoxPhase::SwitchingToSidecar { .. } | BoxPhase::SwitchingToPrimary { .. } => {
@@ -818,8 +903,12 @@ impl SidecarPool {
         // Fail-closed: unload Primary DS4.1 model BEFORE allowing Sidecar to touch GPU RAM.
         let body = json!({ "model": self.cfg.primary_model });
         switch.mark_unload_sent();
-        if let Err(msg) = self.unload(primary, "primary unload", &body).await {
-            switch.fail(&msg);
+        if let Err(err) = self.unload(primary, "primary unload", &body).await {
+            let msg = err.message().to_string();
+            match err {
+                UnloadErr::Definitive(_) => switch.fail(&msg),
+                UnloadErr::Ambiguous(_) => switch.fail_uncertain(&msg),
+            }
             emit_structured_log(&json!({
                 "event": "sidecar_flip_failed",
                 "backend": backend_name,
@@ -832,7 +921,7 @@ impl SidecarPool {
         switch.commit(
             BoxPhase::Sidecar {
                 inflight: 1,
-                last_activity: Some(unix_now_s()),
+                last_activity: unix_now_s(),
                 loaded_models: HashSet::new(),
                 last_error: None,
             },
@@ -849,9 +938,9 @@ impl SidecarPool {
     }
 
     /// `POST /v1/unload-model`; anything but 2xx or 404 is a refusal.
-    async fn unload(&self, spec: &BackendSpec, what: &str, body: &Value) -> Result<(), String> {
+    async fn unload(&self, spec: &BackendSpec, what: &str, body: &Value) -> Result<(), UnloadErr> {
         let auth = bearer(self.api_key.as_deref());
-        let response = admin_request(
+        let response = admin_request_raw(
             spec,
             "/v1/unload-model",
             auth.as_deref(),
@@ -859,13 +948,25 @@ impl SidecarPool {
             UNLOAD_TIMEOUT,
         )
         .await
-        .map_err(|e| format!("{what} failed: {e}"))?;
+        .map_err(|e| {
+            let msg = format!("{what} failed: {e}");
+            match e {
+                HttpRawErr::Connect(_) | HttpRawErr::ConnectTimeout | HttpRawErr::Build(_) => {
+                    UnloadErr::Definitive(msg)
+                }
+                HttpRawErr::Timeout
+                | HttpRawErr::Tls(_)
+                | HttpRawErr::Handshake(_)
+                | HttpRawErr::Send(_)
+                | HttpRawErr::Body(_) => UnloadErr::Ambiguous(msg),
+            }
+        })?;
         match response.status {
             200..=299 | 404 => Ok(()),
-            status => Err(format!(
+            status => Err(UnloadErr::Definitive(format!(
                 "{what} returned {status}: {}",
                 String::from_utf8_lossy(&response.body)
-            )),
+            ))),
         }
     }
 
@@ -880,7 +981,7 @@ impl SidecarPool {
                 .boxes
                 .get_mut(backend_name)
                 .ok_or_else(|| format!("missing sidecar state for {backend_name}"))?;
-            match &bs.phase {
+            match bs {
                 BoxPhase::Primary { .. } => return Ok(()),
                 BoxPhase::Sidecar { inflight, .. } if *inflight > 0 => {
                     return Err(format!("box {backend_name} sidecar busy"));
@@ -896,7 +997,7 @@ impl SidecarPool {
             SwitchGuard::enter(
                 self,
                 backend_name,
-                &mut bs.phase,
+                bs,
                 BoxPhase::SwitchingToPrimary { unload_sent: false },
             )
         };
@@ -906,8 +1007,12 @@ impl SidecarPool {
         for model in &self.cfg.models {
             let body = json!({ "model": model, "if_idle": true });
             let what = format!("sidecar unload {model}");
-            if let Err(msg) = self.unload(&entry.sidecar, &what, &body).await {
-                switch.fail(&msg);
+            if let Err(err) = self.unload(&entry.sidecar, &what, &body).await {
+                let msg = err.message().to_string();
+                match err {
+                    UnloadErr::Definitive(_) => switch.fail(&msg),
+                    UnloadErr::Ambiguous(_) => switch.fail_uncertain(&msg),
+                }
                 return Err(msg);
             }
         }
@@ -974,7 +1079,7 @@ impl SidecarPool {
             .order
             .iter()
             .filter_map(|name| {
-                let phase = &st.boxes.get(name)?.phase;
+                let phase = st.boxes.get(name)?;
                 let (loaded, idle_s, last_error) = match phase {
                     BoxPhase::Sidecar {
                         inflight,
@@ -984,13 +1089,14 @@ impl SidecarPool {
                     } => {
                         let mut loaded: Vec<&String> = loaded_models.iter().collect();
                         loaded.sort();
-                        let idle_s = last_activity
-                            .filter(|&at| *inflight == 0 && at > 0.0)
-                            .map(|at| round_dp((now - at).max(0.0), 1));
+                        let idle_s = (*inflight == 0)
+                            .then(|| round_dp((now - last_activity).max(0.0), 1));
                         (loaded, idle_s, last_error.as_deref())
                     }
                     BoxPhase::Primary { last_error } => (Vec::new(), None, last_error.as_deref()),
-                    BoxPhase::NeedsReconcile { error } => (Vec::new(), None, Some(error.as_str())),
+                    BoxPhase::NeedsReconcile { error, .. } => {
+                        (Vec::new(), None, Some(error.as_str()))
+                    }
                     BoxPhase::SwitchingToSidecar { .. } | BoxPhase::SwitchingToPrimary { .. } => {
                         (Vec::new(), None, None)
                     }
@@ -1022,22 +1128,35 @@ fn bearer(api_key: Option<&str>) -> Option<String> {
     api_key.map(|key| format!("Bearer {key}"))
 }
 
-async fn probe_loaded_models(spec: &BackendSpec, auth: Option<&str>) -> Vec<String> {
-    loaded_model_ids(&fetch_models(spec, auth).await.unwrap_or_default())
+fn parse_loaded_model_ids(models: &Value) -> Option<Vec<String>> {
+    let data = models.get("data")?.as_array()?;
+    let mut loaded = Vec::new();
+    for item in data {
+        let obj = item.as_object()?;
+        let id = obj.get("id")?.as_str()?;
+        let is_loaded = match obj.get("loaded") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return None,
+        };
+        let bytes = match obj.get("bytes_resident") {
+            None | Some(Value::Null) => 0,
+            Some(v) => v.as_u64()?,
+        };
+        if is_loaded || bytes > 0 {
+            loaded.push(id.to_string());
+        }
+    }
+    Some(loaded)
 }
 
-fn loaded_model_ids(models: &Value) -> Vec<String> {
-    models["data"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|item| item["loaded"] == true || item["bytes_resident"].as_u64().unwrap_or(0) > 0)
-        .filter_map(|item| item["id"].as_str().map(String::from))
-        .collect()
+async fn probe_loaded_models(spec: &BackendSpec, auth: Option<&str>) -> Option<Vec<String>> {
+    let models = fetch_models(spec, auth).await?;
+    parse_loaded_model_ids(&models)
 }
 
 async fn fetch_models(spec: &BackendSpec, auth: Option<&str>) -> Option<Value> {
-    let response = admin_request(spec, "/v1/models", auth, None, MODELS_FETCH_TIMEOUT)
+    let response = admin_request_raw(spec, "/v1/models", auth, None, MODELS_FETCH_TIMEOUT)
         .await
         .ok()?;
     if !(200..300).contains(&response.status) {
@@ -1047,13 +1166,13 @@ async fn fetch_models(spec: &BackendSpec, auth: Option<&str>) -> Option<Value> {
 }
 
 /// One engine admin call without redirects: `GET`, or `POST` when a JSON `body` is given.
-async fn admin_request(
+async fn admin_request_raw(
     spec: &BackendSpec,
     path: &str,
     auth: Option<&str>,
     body: Option<&Value>,
     timeout: Duration,
-) -> Result<HttpRawResp, String> {
+) -> Result<HttpRawResp, HttpRawErr> {
     let addr = spec.addr();
     let method = if body.is_some() {
         Method::POST
@@ -1080,16 +1199,7 @@ async fn admin_request(
         nodelay: true,
         tls: None,
     };
-    http_raw_request(&addr, &request)
-        .await
-        .map_err(|e| match e {
-            HttpRawErr::ConnectTimeout => format!("connect timeout to {addr}"),
-            HttpRawErr::Connect(e) => format!("connect to {addr}: {e}"),
-            HttpRawErr::Handshake(e) => format!("handshake {addr}: {e}"),
-            HttpRawErr::Build(e) => format!("build request: {e}"),
-            HttpRawErr::Timeout => format!("timeout {method} {path} on {addr}"),
-            HttpRawErr::Tls(e) | HttpRawErr::Send(e) | HttpRawErr::Body(e) => e,
-        })
+    http_raw_request(&addr, &request).await
 }
 
 #[cfg(test)]
@@ -1505,9 +1615,9 @@ mod tests {
             let mut st = pool.state.lock().unwrap();
             for name in ["S2", "S3"] {
                 if let Some(BoxPhase::Sidecar { last_activity, .. }) =
-                    st.boxes.get_mut(name).map(|bs| &mut bs.phase)
+                    st.boxes.get_mut(name)
                 {
-                    *last_activity = Some(unix_now_s() - 120.0);
+                    *last_activity = unix_now_s() - 120.0;
                 }
             }
         }
@@ -1665,5 +1775,158 @@ mod tests {
         let rep = pool.report();
         assert_eq!(rep["boxes"]["S1"]["owner"], "sidecar");
         assert_eq!(rep["boxes"]["S1"]["loaded_models"], json!(["Qwen4"]));
+    }
+
+    #[test]
+    fn parse_loaded_model_ids_rejects_malformed_payloads() {
+        for bad in [
+            json!({}),
+            json!({"data": null}),
+            json!({"error": "loading"}),
+            json!({"data": [{"id": "Qwen4", "loaded": "true"}]}),
+            json!({"data": [{"id": 123, "bytes_resident": 4096}]}),
+            json!({"data": [{"id": "Qwen4", "bytes_resident": "nope"}]}),
+        ] {
+            assert!(parse_loaded_model_ids(&bad).is_none(), "should reject {bad}");
+        }
+        assert_eq!(parse_loaded_model_ids(&json!({"data": []})), Some(vec![]));
+        assert_eq!(
+            parse_loaded_model_ids(&json!({"data": [{"id": "Qwen4", "loaded": true}]})),
+            Some(vec!["Qwen4".to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_models_json_keeps_needs_reconcile() {
+        let p = ok_engine(r#"{"data":[]}"#).await;
+        let s = spawn_hanging_unload_engine(r#"{"error":"loading"}"#).await;
+        let (pool, router) = single_box_pool(p, s);
+        let (_, g) = pool
+            .acquire_for_sidecar(&router, &NoopCluster, "Qwen4", None, Some("S1"))
+            .await
+            .unwrap();
+        drop(g);
+        let _ = tokio::time::timeout(Duration::from_millis(500), pool.reclaim_box_to_primary("S1"))
+            .await;
+        assert_eq!(pool.report()["boxes"]["S1"]["owner"], "needs_reconcile");
+        assert!(pool.reclaim_box_to_primary("S1").await.is_err());
+        assert_eq!(
+            pool.report()["boxes"]["S1"]["owner"], "needs_reconcile",
+            "malformed /v1/models must never fail open to Primary"
+        );
+    }
+
+    #[tokio::test]
+    async fn hung_needs_reconcile_does_not_delay_primary_or_block_reclaim_of_healthy_box() {
+        let p1 = spawn_hanging_unload_engine(r#"{"data":[]}"#).await;
+        let p2 = ok_engine(r#"{"data":[]}"#).await;
+        let p3 = ok_engine(r#"{"data":[]}"#).await;
+        // s1 accepts TCP then stalls forever on /v1/models.
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s1 = l.local_addr().unwrap().port();
+        let _stall = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = l.accept().await {
+                held.push(sock);
+            }
+        });
+        let s2 = ok_engine(r#"{"data":[]}"#).await;
+        let s3 = ok_engine(r#"{"data":[]}"#).await;
+
+        let specs = vec![
+            make_spec("S1", p1),
+            make_spec("S2", p2),
+            make_spec("S3", p3),
+        ];
+        let mut backends = BTreeMap::new();
+        backends.insert("S1".to_string(), format!("http://127.0.0.1:{s1}"));
+        backends.insert("S2".to_string(), format!("http://127.0.0.1:{s2}"));
+        backends.insert("S3".to_string(), format!("http://127.0.0.1:{s3}"));
+        let cfg = SidecarConfig {
+            enabled: true,
+            models: vec!["Qwen4".to_string()],
+            primary_model: "DS41".to_string(),
+            idle_reclaim_s: 0.0,
+            backends,
+        };
+        let router = Router::builder(specs.clone()).build();
+        let pool = SidecarPool::new(cfg, &specs, None).unwrap();
+        {
+            let mut st = pool.lock();
+            st.boxes.insert(
+                "S1".to_string(),
+                BoxPhase::NeedsReconcile {
+                    error: "cancelled".to_string(),
+                    retry_at: unix_now_s() + 60.0,
+                    probing: false,
+                },
+            );
+            st.boxes.insert(
+                "S2".to_string(),
+                BoxPhase::Sidecar {
+                    inflight: 0,
+                    last_activity: 0.0,
+                    loaded_models: HashSet::new(),
+                    last_error: None,
+                },
+            );
+        }
+
+        // Healthy idle Primary call must return immediately without waiting for hung S1.
+        let t0 = std::time::Instant::now();
+        pool.ensure_primary_available(&router, None).await.unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "hung NeedsReconcile must not delay Primary traffic"
+        );
+
+        // Under Primary pressure, S2 is reclaimed even while S1 remains in NeedsReconcile.
+        let _g1 = router.acquire_inflight("S3");
+        let _g2 = router.acquire_inflight("S3");
+        pool.ensure_primary_available(&router, None).await.unwrap();
+        assert_eq!(pool.report()["boxes"]["S2"]["owner"], "primary");
+        assert_eq!(pool.report()["boxes"]["S1"]["owner"], "needs_reconcile");
+    }
+
+    #[tokio::test]
+    async fn needs_reconcile_counts_toward_min_primary_keep() {
+        let p = ok_engine(r#"{"data":[]}"#).await;
+        let s = ok_engine(r#"{"data":[]}"#).await;
+        let specs = (1..=4)
+            .map(|i| make_spec(&format!("S{i}"), p))
+            .collect::<Vec<_>>();
+        let mut backends = BTreeMap::new();
+        for i in 1..=4 {
+            backends.insert(format!("S{i}"), format!("http://127.0.0.1:{s}"));
+        }
+        let cfg = SidecarConfig {
+            enabled: true,
+            models: vec!["Qwen4".to_string()],
+            primary_model: "DS41".to_string(),
+            idle_reclaim_s: 0.0,
+            backends,
+        };
+        let router = Router::builder(specs.clone()).build();
+        let pool = SidecarPool::new(cfg, &specs, None).unwrap();
+        {
+            let mut st = pool.lock();
+            for name in ["S1", "S2"] {
+                st.boxes.insert(
+                    name.to_string(),
+                    BoxPhase::NeedsReconcile {
+                        error: "cancelled".to_string(),
+                        retry_at: unix_now_s() + 60.0,
+                        probing: false,
+                    },
+                );
+            }
+        }
+        // With 2 of 4 boxes in NeedsReconcile, min_primary_keep=2 blocks flipping S3/S4.
+        let res = pool
+            .acquire_for_sidecar(&router, &NoopCluster, "Qwen4", None, None)
+            .await;
+        assert!(res.is_err());
+        assert_eq!(pool.report()["boxes"]["S3"]["owner"], "primary");
+        assert_eq!(pool.report()["boxes"]["S4"]["owner"], "primary");
     }
 }

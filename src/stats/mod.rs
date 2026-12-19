@@ -399,7 +399,8 @@ struct Worker {
 
 enum WorkerState {
     Running(Worker),
-    Stopped,
+    ShuttingDown(tokio::sync::watch::Receiver<Option<Result<(), String>>>),
+    Stopped(Result<(), String>),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -479,7 +480,9 @@ impl StatsStore {
         // :memory: producer can never hold the lock and stall shutdown_checked().
         let tx = match &*lock_unpoisoned(&self.worker) {
             WorkerState::Running(worker) => worker.tx.clone(),
-            WorkerState::Stopped => return Err(TrySendError::Disconnected(msg)),
+            WorkerState::ShuttingDown(_) | WorkerState::Stopped(_) => {
+                return Err(TrySendError::Disconnected(msg))
+            }
         };
         match self.send_policy {
             SendPolicy::Blocking => tx.send(msg).map_err(|e| TrySendError::Disconnected(e.0)),
@@ -725,18 +728,45 @@ impl StatsStore {
     /// returning an error if SQLite could not commit remaining queued writes or gap metadata.
     pub fn shutdown_checked(&self) -> Result<(), String> {
         self.shutting_down.store(true, Ordering::Release);
-        let state = std::mem::replace(&mut *lock_unpoisoned(&self.worker), WorkerState::Stopped);
-        let WorkerState::Running(Worker {
-            tx,
-            handle,
-            done_rx,
-        }) = state
-        else {
-            return Ok(());
+        let (tx, handle, done_rx, done_tx) = {
+            let mut w = lock_unpoisoned(&self.worker);
+            match std::mem::replace(&mut *w, WorkerState::Stopped(Ok(()))) {
+                WorkerState::Running(Worker {
+                    tx,
+                    handle,
+                    done_rx,
+                }) => {
+                    let (done_tx, done_rx_shared) = tokio::sync::watch::channel(None);
+                    *w = WorkerState::ShuttingDown(done_rx_shared);
+                    (tx, handle, done_rx, done_tx)
+                }
+                WorkerState::ShuttingDown(rx) => {
+                    *w = WorkerState::ShuttingDown(rx.clone());
+                    drop(w);
+                    let deadline = std::time::Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+                    loop {
+                        if let Some(res) = rx.borrow().clone() {
+                            return res;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            return Err(format!(
+                                "stats db worker shutdown timed out after {}s",
+                                SHUTDOWN_JOIN_TIMEOUT.as_secs()
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                        let _ = rx.has_changed();
+                    }
+                }
+                WorkerState::Stopped(res) => {
+                    *w = WorkerState::Stopped(res.clone());
+                    return res;
+                }
+            }
         };
         // Closing the sender signals EOF after queued writes drain, so join can never deadlock.
         drop(tx);
-        match done_rx.recv_timeout(SHUTDOWN_JOIN_TIMEOUT) {
+        let res = match done_rx.recv_timeout(SHUTDOWN_JOIN_TIMEOUT) {
             Ok(res) => {
                 let _ = handle.join();
                 res
@@ -751,13 +781,15 @@ impl StatsStore {
                     "event": "stats_db_shutdown_timeout",
                     "error": msg,
                 }));
-                // Detach handle so a hung blocking read syscall cannot stall process exit forever.
                 Err(msg)
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => handle
                 .join()
                 .unwrap_or_else(|_| Err("stats db worker thread panicked".to_string())),
-        }
+        };
+        *lock_unpoisoned(&self.worker) = WorkerState::Stopped(res.clone());
+        let _ = done_tx.send(Some(res.clone()));
+        res
     }
 
     /// Close the channel and join the DB worker cleanly, logging any terminal flush failure.
@@ -3130,7 +3162,10 @@ mod tests {
                 assert_eq!(racer.join().unwrap(), Ok(()));
             }
         });
-        assert!(matches!(*lock_unpoisoned(&store.worker), WorkerState::Stopped));
+        assert!(matches!(
+            *lock_unpoisoned(&store.worker),
+            WorkerState::Stopped(_)
+        ));
     }
 
     #[test]
