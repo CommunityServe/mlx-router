@@ -29,6 +29,7 @@ CANONICAL_ROUTES = {
     "/ingest",
     "/cluster/mode",
     "/cluster/lease",
+    "/requests/cancel",
 }
 
 

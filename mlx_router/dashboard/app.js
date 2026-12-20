@@ -12,6 +12,7 @@
     displayMirror: "/display/mirror",
     clusterMode: "/cluster/mode",
     clusterLease: "/cluster/lease",
+    requestsCancel: "/requests/cancel",
   };
 
   const POLL_MS = 3000;
@@ -4733,24 +4734,59 @@
       knownOvTails.add(recentTailKey(r));
     }
 
-    const reuseSecHead = (key, leftTxt, rightTxt, extraCls) => {
+    const reuseSecHead = (key, leftTxt, rightTxt, extraCls, rightBtn) => {
       const prev = existingByKey.get(key);
       if (prev) {
         existingByKey.delete(key);
         const spans = prev.children || [];
         if (spans[0] && spans[0].textContent !== leftTxt) spans[0].textContent = leftTxt;
-        if (spans[1] && spans[1].textContent !== rightTxt) spans[1].textContent = rightTxt;
+        const rightWrap = spans[1];
+        if (rightWrap && rightBtn) {
+          const existingBtn = typeof rightWrap.querySelector === "function"
+            ? rightWrap.querySelector(".req-stop-all-btn")
+            : null;
+          const labelSpan = rightWrap.children && rightWrap.children[0];
+          if (existingBtn && labelSpan) {
+            if (labelSpan.textContent !== rightTxt) labelSpan.textContent = rightTxt;
+          } else {
+            rightWrap.replaceChildren(el("span", { textContent: rightTxt }), rightBtn);
+          }
+        } else if (rightWrap && rightWrap.textContent !== rightTxt) {
+          rightWrap.textContent = rightTxt;
+        }
         return prev;
       }
+      const rightNode = rightBtn
+        ? el("span", { className: "req-sec-right" }, [el("span", { textContent: rightTxt }), rightBtn])
+        : el("span", { className: "req-sec-sub", textContent: rightTxt });
       return el("div", { className: "req-sec-head" + (extraCls ? " " + extraCls : ""), dataset: { rowKey: key } }, [
         el("span", { className: "req-sec-title", textContent: leftTxt }),
-        el("span", { className: "req-sec-sub", textContent: rightTxt }),
+        rightNode,
       ]);
     };
 
     // Option A: 2-line structured Live cards with click-to-expand prompt preview & metadata
     if (activeLive.length > 0) {
-      rows.push(reuseSecHead("hdr:live", "LIVE · " + activeLive.length, "click row for preview", "is-live-head"));
+      const stopAllBtn = el("button", {
+        type: "button",
+        className: "req-stop-all-btn",
+        title: "Force-close all live requests",
+        textContent: "Stop all",
+      });
+      stopAllBtn.addEventListener("click", async (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (stopAllBtn.disabled) return;
+        stopAllBtn.disabled = true;
+        stopAllBtn.textContent = "Stopping…";
+        try {
+          await cancelRequests({ all: true });
+        } finally {
+          stopAllBtn.disabled = false;
+          stopAllBtn.textContent = "Stop all";
+        }
+      });
+      rows.push(reuseSecHead("hdr:live", "LIVE · " + activeLive.length, "click row for preview", "is-live-head", stopAllBtn));
     }
     for (const item of activeLive) {
       const pathStr = String(item.path || "");
@@ -4832,6 +4868,27 @@
         addMeta("Input", fmtBytes(item.bytesIn));
       }
 
+      const stopBtn = item.fullId ? el("button", {
+        type: "button",
+        className: "req-stop-btn",
+        title: "Force-close request",
+        "aria-label": "Force-close request",
+        textContent: "×",
+      }) : null;
+      if (stopBtn) {
+        stopBtn.addEventListener("click", async (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (stopBtn.disabled) return;
+          stopBtn.disabled = true;
+          try {
+            await cancelRequests({ id: String(item.fullId) });
+          } finally {
+            stopBtn.disabled = false;
+          }
+        });
+      }
+
       const summaryCard = el("div", { className: "live-card" }, [
         el("div", { className: "live-card-top" }, [
           el("div", { className: "live-card-id" }, [
@@ -4849,6 +4906,7 @@
             buildStepPillNode(item, "trace-step"),
             el("span", { className: "trace-speed live-speed" + (item.speedTps != null ? "" : " is-empty"), textContent: speedTxt }),
             el("span", { className: "live-elapsed", textContent: latTxt }),
+            stopBtn,
           ]),
         ]),
         el("div", { className: "live-card-bot" }, [
@@ -5650,9 +5708,10 @@
     renderTelemetryStrip(false);
   }
 
-  async function fetchJson(url, options) {
+  async function fetchJson(url, options, timeoutMs) {
     const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), FETCH_TIMEOUT_MS);
+    const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : FETCH_TIMEOUT_MS;
+    const timer = setTimeout(() => ctl.abort(), ms);
     try {
       const opts = Object.assign({ cache: "no-store", signal: ctl.signal }, options || {});
       return await fetch(url, opts);
@@ -5788,6 +5847,31 @@
     }
   }
 
+  async function cancelRequests(body) {
+    try {
+      const res = await fetchJson(ROUTES.requestsCancel, {
+        method: "POST",
+        headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+        body: JSON.stringify(body),
+      });
+      if (res.status === 401) {
+        setBanner("requests", "Router API key required to force-close requests (401)", "warn", "key");
+        showKeyDrawer(true);
+        return;
+      }
+      if (!res.ok) {
+        const parsed = typeof res.json === "function" ? await res.json().catch(() => null) : null;
+        setBanner("requests", "Stop failed (" + (parsed && parsed.error ? String(parsed.error) : ("HTTP " + res.status)) + ")");
+        return;
+      }
+      setBanner("requests", null);
+      await pollRequests();
+      setTimeout(() => { pollRequests(); }, 400);
+    } catch (err) {
+      setBanner("requests", "Stop failed (" + err.message + ")");
+    }
+  }
+
   async function postClusterLease(node, action, body, failPrefix) {
     if (pendingLeaseNodes.has(node)) return;
     pendingLeaseNodes.set(node, action);
@@ -5798,7 +5882,7 @@
         method: "POST",
         headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
         body: JSON.stringify(body),
-      });
+      }, 40000);
       if (res.status === 401) {
         leaseErrors.set(node, "Router API key required to manage leases (401)");
         showKeyDrawer(true);
@@ -5812,6 +5896,13 @@
         return;
       }
       if (action === "acquire") {
+        const parsed = typeof res.json === "function" ? await res.json().catch(() => null) : null;
+        if (parsed && parsed.pending === true) {
+          leaseErrors.set(node, "Lease still draining — check node status shortly");
+          await pollStats();
+          setTimeout(() => { pollStats(); }, 1500);
+          return;
+        }
         leaseFormNode = null;
       }
       leaseErrors.delete(node);

@@ -157,6 +157,7 @@ class ProxyRouteTests(unittest.TestCase):
             "/ingest": ("POST",),
             "/cluster/mode": ("POST",),
             "/cluster/lease": ("POST",),
+            "/requests/cancel": ("POST",),
         }
         self.assertEqual(proxy.ROUTES, expected)
 
@@ -435,6 +436,16 @@ class ProxyRouteTests(unittest.TestCase):
             self.assertEqual(st, 401)
             st, _, _ = http_req(port, "POST", "/layout", {"layout": "rows"}, headers={"X-Api-Key": "ingest-secret"})
             self.assertEqual(st, 401)
+
+            # POST /requests/cancel: rejected locally with 501 (never forwarded upstream).
+            before_reqs = len(ba_srv.seen)
+            st, _, _ = http_req(port, "POST", "/requests/cancel", {"all": True}, headers={"Authorization": "Bearer router-secret"})
+            self.assertEqual(st, 501)
+            self.assertEqual(len(ba_srv.seen), before_reqs)
+            client_ip[0] = "10.0.0.9"
+            st, _, _ = http_req(port, "POST", "/requests/cancel", {"all": True})
+            self.assertEqual(st, 401)
+            self.assertEqual(len(ba_srv.seen), before_reqs)
         finally:
             srv.shutdown()
             srv.server_close()

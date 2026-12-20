@@ -25,7 +25,9 @@ use crate::cluster::layout::{
     resolve_switch_groups, SwitchGroup,
 };
 use crate::cluster::rdma_topology::{RdmaTopologySnapshot, RdmaTopologyStore};
+use crate::solver::policy::{SolverAction, StandDownReason, WaiterSnapshot};
 use crate::solver::signature::{classify_topology_snapshot, TopologyClass};
+use crate::solver::SolverPolicy;
 use crate::types::{
     unix_now_s, BackendSpec, InternalApi, ModeReport, RdmaLinkConfig, SwitcherConfig,
 };
@@ -100,6 +102,7 @@ pub struct GroupSolverSnapshot {
 pub struct SwitchSolverSnapshot {
     pub manual_mode_auto: bool,
     pub manual_epoch: u64,
+    pub layout_rev: u64,
     pub has_active_lease_or_sidecar: bool,
     pub member_waiters: usize,
     pub backend_states: BTreeMap<String, BackendSolverSnapshot>,
@@ -531,6 +534,8 @@ struct SwitchInner {
     /// Counts the role changes of each box: reserved, formed, adopted, released or fallen.
     /// Something observed on a box holds only while this number stays the same.
     tenure: HashMap<String, u64>,
+    /// Monotonic revision bumped on every tenure transition so sibling faults are never masked by max().
+    layout_rev: u64,
     /// Authoritative formation-bound RDMA snapshot for each currently formed group.
     /// Absent for adopted groups so callers treat them as `TopologyClass::Unknown`.
     formed_matrices: HashMap<String, FormedTopology>,
@@ -538,6 +543,21 @@ struct SwitchInner {
     tenure_history: VecDeque<TenureRecord>,
     /// Last logged grouped policy-state signature so `policy_state` logs on every meaningful change without spam.
     last_policy_sig: Option<String>,
+    /// Active immutable action handed off from `SolverEngine` when `policy == "solver"`.
+    active_solver_action: Option<SolverAction>,
+    /// Latched when `SolverEngine` falls back to legacy policy.
+    solver_fallback_legacy: bool,
+    /// Subset of `member_waiters` currently held by `active_solver_action`'s own reservations.
+    own_action_hold_waiters: usize,
+    /// Pending release outcomes drained by `run_solver_tick` outside `SwitchInner`.
+    solver_release_outcomes: Vec<SolverReleaseOutcome>,
+}
+
+/// Release outcome queued under `SwitchInner` and drained by `run_solver_tick` outside the lock.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SolverReleaseOutcome {
+    DrainTimeout { group: String, now_s: f64 },
+    ReleaseOk { group: String },
 }
 
 static NO_GROUPS: BTreeMap<String, u64> = BTreeMap::new();
@@ -627,6 +647,7 @@ impl SwitchInner {
     }
 
     fn new_tenure(&mut self, members: &[String]) {
+        self.layout_rev = self.layout_rev.saturating_add(1);
         for member in members {
             *self.tenure.entry(member.clone()).or_insert(0) += 1;
         }

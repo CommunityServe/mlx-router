@@ -18,6 +18,9 @@ struct GroupFacts {
     prompt: bool,
 }
 
+/// Result of validating `SwitchInner::active_solver_action`.
+type SolverPlanCheck = Result<(u64, Vec<String>), StandDownReason>;
+
 /// A group demand would pick that cannot form: `(group, reason, detail)`.
 type Unfit = (SwitchGroup, String, Value);
 
@@ -261,6 +264,7 @@ struct ReleaseOpts<'a> {
     keep_held: bool,
     wait_idle: &'a [String],
     pre_held: Option<HeldMembers<'a>>,
+    owned_action_id: Option<u64>,
 }
 
 impl Drop for HeldMembers<'_> {
@@ -292,18 +296,33 @@ impl Drop for HeldMembers<'_> {
 struct WaiterCount<'a> {
     inner: &'a Mutex<SwitchInner>,
     prompt_home: Option<Option<String>>,
+    own_action_hold: bool,
 }
 
 impl<'a> WaiterCount<'a> {
-    fn new(inner: &'a Mutex<SwitchInner>, prompt_home: Option<Option<String>>) -> Self {
+    fn new(
+        inner: &'a Mutex<SwitchInner>,
+        prompt_home: Option<Option<String>>,
+        own_action_hold: bool,
+    ) -> Self {
         {
             let mut guard = lock_unpoisoned(inner);
             match &prompt_home {
                 Some(home) => guard.prompt_homes.push(home.clone()),
-                None => guard.member_waiters = guard.member_waiters.saturating_add(1),
+                None => {
+                    guard.member_waiters = guard.member_waiters.saturating_add(1);
+                    if own_action_hold {
+                        guard.own_action_hold_waiters =
+                            guard.own_action_hold_waiters.saturating_add(1);
+                    }
+                }
             }
         }
-        Self { inner, prompt_home }
+        Self {
+            inner,
+            prompt_home,
+            own_action_hold,
+        }
     }
 }
 
@@ -312,6 +331,10 @@ impl Drop for WaiterCount<'_> {
         let mut guard = lock_unpoisoned(self.inner);
         let Some(home) = &self.prompt_home else {
             guard.member_waiters = guard.member_waiters.saturating_sub(1);
+            if self.own_action_hold {
+                guard.own_action_hold_waiters =
+                    guard.own_action_hold_waiters.saturating_sub(1);
+            }
             return;
         };
         if let Some(at) = guard.prompt_homes.iter().position(|waiting| waiting == home) {
@@ -672,7 +695,12 @@ impl SwitchController {
         if self.member_wait_budget(home, prompt).is_none() {
             return Ok(0);
         }
-        let _counted = WaiterCount::new(&self.inner, prompt.then(|| home.map(String::from)));
+        let own_action_hold = !prompt && self.is_waiter_held_by_solver_action(home);
+        let _counted = WaiterCount::new(
+            &self.inner,
+            prompt.then(|| home.map(String::from)),
+            own_action_hold,
+        );
         let arrival = Instant::now();
         let mut saw_drain = false;
         let mut post_drain_deadline: Option<f64> = None;
@@ -1380,12 +1408,341 @@ impl SwitchController {
         self.host.log_event(event);
     }
 
+    fn solver_active_locked(&self, inner: &SwitchInner) -> bool {
+        self.config.solver.policy == SolverPolicy::Solver
+            && !inner.solver_fallback_legacy
+            && inner.control.pinned().is_none()
+    }
+
+    fn solver_target_groups(&self, action: &SolverAction) -> Result<Vec<String>, StandDownReason> {
+        let mut names = Vec::new();
+        for name in &action.target_groups {
+            if self.group(name).is_some() {
+                names.push(name.clone());
+            } else if !self.backends.iter().any(|b| b.name == *name) {
+                return Err(StandDownReason::SupersededDemand);
+            }
+        }
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+
+    fn solver_target_leader_count(&self, target: &[String]) -> usize {
+        let mut covered: HashSet<&str> = HashSet::new();
+        for name in target {
+            if let Some(g) = self.group(name) {
+                for m in &g.members {
+                    covered.insert(m.as_str());
+                }
+            }
+        }
+        let standalone = self
+            .backends
+            .iter()
+            .filter(|b| !covered.contains(b.name.as_str()))
+            .count();
+        target.len().saturating_add(standalone)
+    }
+
+    fn push_solver_release_outcome(&self, inner: &mut SwitchInner, outcome: SolverReleaseOutcome) {
+        if self.config.solver.policy != SolverPolicy::Legacy {
+            inner.solver_release_outcomes.push(outcome);
+        }
+    }
+
+    fn flush_expired_release_drains(&self, inner: &mut SwitchInner, now: f64) -> Vec<(String, f64)> {
+        let mut expired: Vec<(String, f64)> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for r in inner.reserved.values() {
+            if let Reservation::ReleaseDrain { group, since, .. } = r {
+                if now - *since >= self.config.down_drain_s && seen.insert(group.clone()) {
+                    expired.push((group.clone(), *since));
+                }
+            }
+        }
+        for (group, _) in &expired {
+            inner.reserved.retain(|_, r| r.group() != group);
+            inner
+                .release_retry_at
+                .insert(group.clone(), now + self.config.calm_s);
+            self.push_solver_release_outcome(
+                inner,
+                SolverReleaseOutcome::DrainTimeout {
+                    group: group.clone(),
+                    now_s: now,
+                },
+            );
+        }
+        expired
+    }
+
+    fn log_expired_drains(&self, expired: Vec<(String, f64)>, now: f64) {
+        if expired.is_empty() {
+            return;
+        }
+        for (group, since) in expired {
+            self.log_drain(
+                "down_drain",
+                &group,
+                "timeout",
+                Some("timeout"),
+                Some("demand"),
+                Some(round_ms(now - since)),
+            );
+        }
+        self.wake();
+    }
+
+    fn validate_active_solver_action_locked(
+        &self,
+        inner: &mut SwitchInner,
+        now: f64,
+    ) -> (Option<SolverPlanCheck>, Vec<(String, f64)>) {
+        let Some(action) = inner.active_solver_action.clone() else {
+            return (None, Vec::new());
+        };
+        let target = match self.solver_target_groups(&action) {
+            Ok(t) => t,
+            Err(reason) => {
+                inner.active_solver_action = None;
+                return (Some(Err(reason)), Vec::new());
+            }
+        };
+        let target_leaders = self.solver_target_leader_count(&target);
+        let waiters = WaiterSnapshot {
+            total_waiters: inner.member_waiters,
+            own_action_hold_waiters: inner.own_action_hold_waiters,
+        };
+        if let Some(reason) = action.check_stand_down(
+            inner.epoch.current,
+            inner.layout_rev,
+            inner.solver_fallback_legacy,
+            waiters,
+            target_leaders,
+            now,
+        ) {
+            let expired = self.flush_expired_release_drains(inner, now);
+            inner.active_solver_action = None;
+            return (Some(Err(reason)), expired);
+        }
+        (Some(Ok((action.id, target))), Vec::new())
+    }
+
+    fn safe_formed_names_locked(&self, inner: &SwitchInner) -> Vec<String> {
+        let mut names: Vec<String> = inner
+            .formed()
+            .keys()
+            .filter(|name| {
+                self.group(name).is_some_and(|g| {
+                    !self.group_pinned(inner, &g.name)
+                        && g.members.iter().all(|m| self.member_healthy(inner, m))
+                })
+            })
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn filter_unblocked_groups(&self, names: &mut Vec<String>, borrows: &HashSet<String>) {
+        names.retain(|name| {
+            self.group(name).is_some_and(|g| {
+                self.width_cap(g.size()).is_some()
+                    && !self.targets(Some(g)).iter().any(|b| self.box_blocked(b, borrows))
+            })
+        });
+    }
+
+    fn is_waiter_held_by_solver_action(&self, home: Option<&str>) -> bool {
+        let inner = self.lock();
+        if !self.solver_active_locked(&inner) {
+            return false;
+        }
+        let Some(action) = inner.active_solver_action.as_ref() else {
+            return false;
+        };
+        let Ok(target_groups) = self.solver_target_groups(action) else {
+            return false;
+        };
+        let action_owns_member = |m: &str| {
+            target_groups
+                .iter()
+                .any(|t| self.group(t).is_some_and(|tg| tg.contains(m)))
+        };
+        let action_owns_res = |m: &str, r: &Reservation| {
+            target_groups.iter().any(|t| t == r.group())
+                || action_owns_member(m)
+                || inner.formed().contains_key(r.group())
+        };
+        match home {
+            Some(h) => inner
+                .reserved
+                .get(h)
+                .is_some_and(|r| r.holds_home() && action_owns_res(h, r)),
+            None => {
+                !inner.reserved.is_empty()
+                    && inner.reserved.iter().all(|(m, r)| action_owns_res(m, r))
+            }
+        }
+    }
+
+    fn advance_solver_tenure(
+        &self,
+        inner: &mut SwitchInner,
+        before: Option<(u64, u64)>,
+    ) {
+        let Some((action_id, before_rev)) = before else {
+            return;
+        };
+        let after_rev = inner.layout_rev;
+        let failed = match inner.active_solver_action.as_mut() {
+            Some(action) if action.id == action_id => {
+                action
+                    .advance_owned_leg(action_id, before_rev, after_rev)
+                    .is_err()
+            }
+            _ => false,
+        };
+        if failed {
+            inner.active_solver_action = None;
+        }
+    }
+
+    /// Clear `active_solver_action` when `SolverEngine` latches fallback to legacy policy.
+    pub fn set_solver_fallback_legacy(&self, fallback: bool) {
+        let mut inner = self.lock();
+        inner.solver_fallback_legacy = fallback;
+        if fallback {
+            inner.active_solver_action = None;
+        }
+    }
+
+    pub fn has_active_solver_action(&self) -> bool {
+        self.lock().active_solver_action.is_some()
+    }
+
+    pub fn take_solver_release_outcomes(&self) -> Vec<SolverReleaseOutcome> {
+        let mut inner = self.lock();
+        std::mem::take(&mut inner.solver_release_outcomes)
+    }
+
+    pub fn accept_solver_action(
+        &self,
+        action: SolverAction,
+        cur_solver_rev: u64,
+    ) -> Result<(), StandDownReason> {
+        let mut inner = self.lock();
+        if inner.control.pinned().is_some() {
+            return Err(StandDownReason::ManualPreempt);
+        }
+        self.solver_target_groups(&action)?;
+        action.validate_on_accept(
+            inner.epoch.current,
+            inner.layout_rev,
+            cur_solver_rev,
+            inner.solver_fallback_legacy,
+        )?;
+        inner.active_solver_action = Some(action);
+        Ok(())
+    }
+
+    fn solver_action_still_valid(&self, action_id: u64) -> bool {
+        let now = (self.clock)();
+        let (ok, expired) = {
+            let mut inner = self.lock();
+            if inner.active_solver_action.as_ref().map(|a| a.id) != Some(action_id) {
+                (false, Vec::new())
+            } else {
+                let (validated, expired) = self.validate_active_solver_action_locked(&mut inner, now);
+                (matches!(validated, Some(Ok((id, _))) if id == action_id), expired)
+            }
+        };
+        self.log_expired_drains(expired, now);
+        ok
+    }
+
+    /// Active plan: immutable `SolverAction` when `policy == "solver"` and auto mode;
+    /// otherwise delegates to the legacy `demand_plan_with_epoch`.
+    fn plan_with_epoch(
+        &self,
+        borrows: &HashSet<String>,
+    ) -> (Vec<String>, Vec<Unfit>, u64, Option<u64>) {
+        let now = (self.clock)();
+        let (solver_pick, expired_drains) = {
+            let mut inner = self.lock();
+            if !self.solver_active_locked(&inner) {
+                (None, Vec::new())
+            } else {
+                let (validated, expired) = self.validate_active_solver_action_locked(&mut inner, now);
+                let pick = match validated {
+                    None | Some(Err(_)) => {
+                        let cur = self.safe_formed_names_locked(&inner);
+                        (cur, Vec::new(), inner.epoch.current, None)
+                    }
+                    Some(Ok((action_id, target))) => {
+                        let mut unfit = Vec::new();
+                        let mut ok = true;
+                        for name in &target {
+                            let g = self.group(name).expect("validated by solver_target_groups");
+                            if self.group_pinned(&inner, &g.name)
+                                || !g.members.iter().all(|m| self.member_healthy(&inner, m))
+                            {
+                                ok = false;
+                                break;
+                            }
+                            if !inner.formed().contains_key(&g.name) {
+                                if let Err((reason, extra)) = self.fit_to_form(&inner, Some(g), false) {
+                                    unfit.push((g.clone(), reason, extra));
+                                    ok = false;
+                                }
+                            }
+                        }
+                        if ok {
+                            (target, unfit, inner.epoch.current, Some(action_id))
+                        } else {
+                            inner.active_solver_action = None;
+                            let cur = self.safe_formed_names_locked(&inner);
+                            (cur, unfit, inner.epoch.current, None)
+                        }
+                    }
+                };
+                (Some(pick), expired)
+            }
+        };
+        self.log_expired_drains(expired_drains, now);
+        if let Some((mut target, unfit, epoch, owned_action_id)) = solver_pick {
+            if owned_action_id.is_some() {
+                let blocked = target.iter().any(|name| {
+                    let g = self.group(name).expect("validated by solver_target_groups");
+                    self.width_cap(g.size()).is_none()
+                        || self.targets(Some(g)).iter().any(|b| self.box_blocked(b, borrows))
+                });
+                if blocked {
+                    let mut inner = self.lock();
+                    if inner.active_solver_action.as_ref().map(|a| a.id) == owned_action_id {
+                        inner.active_solver_action = None;
+                    }
+                    target = self.safe_formed_names_locked(&inner);
+                    drop(inner);
+                    self.filter_unblocked_groups(&mut target, borrows);
+                    return (target, unfit, epoch, None);
+                }
+            } else {
+                self.filter_unblocked_groups(&mut target, borrows);
+            }
+            return (target, unfit, epoch, owned_action_id);
+        }
+        let (target, unfit, epoch) = self.demand_plan_with_epoch(borrows);
+        (target, unfit, epoch, None)
+    }
+
     async fn policy_groups(&self) {
         self.sync_pin_state();
         self.sync_group_pins();
         let switch_on = self.switch_on();
         let borrows = read_all_borrows(&self.layout_dir);
-        let (target, unfit, plan_epoch) = self.demand_plan_with_epoch(&borrows);
+        let (target, unfit, plan_epoch, owned_action_id) = self.plan_with_epoch(&borrows);
         self.report_unfit(unfit);
         let target_width = target
             .iter()
@@ -1398,6 +1755,9 @@ impl SwitchController {
             let changed = inner.desired.as_ref().map_or(!target.is_empty(), |d| d.groups != target);
             let due_at = if inner.epoch.applied != plan_epoch {
                 inner.epoch.applied = plan_epoch;
+                Some(now)
+            } else if owned_action_id.is_some() {
+                // Solver's leaky bucket already enforced confirm_down_s/confirm_up_s and min_dwell_s.
                 Some(now)
             } else if changed {
                 let escalating_step_down = inner
@@ -1471,11 +1831,19 @@ impl SwitchController {
                 &target,
                 &releases,
                 plan_epoch,
+                owned_action_id,
                 &mut pre_held_releases,
                 &mut handoff_holds,
             );
         }
         for (g, n, reason) in &releases {
+            if reason.is_planned() {
+                if let Some(action_id) = owned_action_id {
+                    if !self.solver_action_still_valid(action_id) {
+                        continue;
+                    }
+                }
+            }
             let expected_epoch = reason.is_planned().then_some(plan_epoch);
             let keep_held = due
                 && target
@@ -1496,10 +1864,19 @@ impl SwitchController {
                 keep_held,
                 wait_idle,
                 pre_held: pre_held_releases.remove(&g.name),
+                owned_action_id: reason.is_planned().then_some(owned_action_id).flatten(),
             };
             let (outcome, maybe_held) = self
                 .release_group_for(g, *n, *reason, &budget, opts)
                 .await;
+            if reason.is_planned() && (outcome.starts_with("failed:") || outcome.starts_with("partial:")) {
+                if let Some(action_id) = owned_action_id {
+                    let mut inner = self.lock();
+                    if inner.active_solver_action.as_ref().map(|a| a.id) == Some(action_id) {
+                        inner.active_solver_action = None;
+                    }
+                }
+            }
             if outcome != "superseded:manual" {
                 held_legs.push((g, budget));
             }
@@ -1522,6 +1899,11 @@ impl SwitchController {
         for name in &target {
             if self.lock().epoch.current != plan_epoch {
                 return;
+            }
+            if let Some(action_id) = owned_action_id {
+                if !self.solver_action_still_valid(action_id) {
+                    break;
+                }
             }
             let Some(g) = self.group(name) else {
                 continue;
@@ -1565,23 +1947,44 @@ impl SwitchController {
                 .filter(|(released, _)| released.overlaps(g))
                 .map(|(_, budget)| *budget)
                 .min_by_key(HoldBudget::work_until);
-            self.run_form_for(g, shared, Some(plan_epoch), &active_handoffs, release_reason.as_str())
+            let form_out = self
+                .run_form_for(
+                    g,
+                    shared,
+                    Some(plan_epoch),
+                    owned_action_id,
+                    &active_handoffs,
+                    release_reason.as_str(),
+                )
                 .await;
+            if let Some(action_id) = owned_action_id {
+                if form_out.starts_with("failed:") || form_out.starts_with("skipped:") {
+                    let mut inner = self.lock();
+                    if inner.active_solver_action.as_ref().map(|a| a.id) == Some(action_id) {
+                        inner.active_solver_action = None;
+                    }
+                }
+            }
             drop(form_drain_hold);
         }
         drop(handoff_holds);
         {
             let mut inner = self.lock();
-            if inner.control.step_down().is_some() {
-                let settled = inner.formed().len() == target.len()
-                    && target.iter().all(|name| inner.formed().contains_key(name));
-                if settled {
-                    inner.control.set_step_down(None);
-                    inner.desired = Some(DesiredTarget {
-                        groups: target.clone(),
-                        due_at: (self.clock)() + self.config.hold_s,
-                    });
+            let settled = inner.formed().len() == target.len()
+                && target.iter().all(|name| inner.formed().contains_key(name));
+            if let Some(action_id) = owned_action_id {
+                if settled
+                    && inner.active_solver_action.as_ref().map(|a| a.id) == Some(action_id)
+                {
+                    inner.active_solver_action = None;
                 }
+            }
+            if inner.control.step_down().is_some() && settled {
+                inner.control.set_step_down(None);
+                inner.desired = Some(DesiredTarget {
+                    groups: target.clone(),
+                    due_at: (self.clock)() + self.config.hold_s,
+                });
             }
         }
         self.log_policy_state(&target, due, &borrows);
@@ -1595,6 +1998,7 @@ impl SwitchController {
         target: &[String],
         releases: &[Release],
         plan_epoch: u64,
+        owned_action_id: Option<u64>,
         pre_held_releases: &mut HashMap<String, HeldMembers<'a>>,
         handoff_holds: &mut Vec<HeldMembers<'a>>,
     ) {
@@ -1648,7 +2052,9 @@ impl SwitchController {
                         ended_drains.push(("down_drain", og.name.clone(), oreason.as_str(), since));
                     }
                     let hold = Reservation::ReleaseHold { group: og.name.clone(), n: *on };
+                    let before_rev = owned_action_id.map(|id| (id, inner.layout_rev));
                     Self::insert_reservation(&mut inner, &og.members, &hold);
+                    self.advance_solver_tenure(&mut inner, before_rev);
                     group_holds.push(HeldMembers::new(self, &og.name, hold.key(), restore));
                 }
                 let mut plain_hold = None;
@@ -1840,6 +2246,7 @@ impl SwitchController {
         reservation: Reservation,
         expected_epoch: Option<u64>,
         handoffs: &[(String, HoldKey)],
+        owned_action_id: Option<u64>,
     ) -> Result<Option<HeldMembers<'_>>, &'static str> {
         let saved = {
             let mut inner = self.lock();
@@ -1855,7 +2262,9 @@ impl SwitchController {
                 return Ok(None);
             }
             let saved = saved_reservations(&inner, &g.members, |r| Self::is_handoff_owned(r, handoffs));
+            let before_rev = owned_action_id.map(|id| (id, inner.layout_rev));
             Self::insert_reservation(&mut inner, &g.members, &reservation);
+            self.advance_solver_tenure(&mut inner, before_rev);
             saved
         };
         let held = HeldMembers::new(self, &g.name, reservation.key(), saved);
@@ -2038,6 +2447,7 @@ impl SwitchController {
         reason: ReleaseReason,
         expected_epoch: Option<u64>,
         wait_idle: &[String],
+        owned_action_id: Option<u64>,
     ) -> Result<HeldMembers<'_>, &'static str> {
         let now = (self.clock)();
         let draining_since = {
@@ -2052,7 +2462,35 @@ impl SwitchController {
                 .and_then(Reservation::draining_since)
         };
         let Some(since) = draining_since else {
-            return self.begin_release_hold(g, n, reason, now, expected_epoch, wait_idle);
+            if self.host.inflight_of(wait_idle) == 0 {
+                let hold = Reservation::ReleaseHold { group: g.name.clone(), n };
+                if let Some(held) = self.reserve_for(g, hold, expected_epoch, &[], owned_action_id)? {
+                    return Ok(held);
+                }
+            }
+            {
+                let mut inner = self.lock();
+                if inner.superseded(expected_epoch) {
+                    return Err("superseded:manual");
+                }
+                let taken = g.members.iter().any(|m| inner.reserved.contains_key(m));
+                let retry_at = inner.release_retry_at.get(&g.name).copied().unwrap_or(0.0);
+                if taken || now < retry_at {
+                    return Err("busy");
+                }
+                let drain = Reservation::ReleaseDrain {
+                    group: g.name.clone(),
+                    n,
+                    since: now,
+                    holds_home: reason.is_planned(),
+                };
+                let before_rev = owned_action_id.map(|id| (id, inner.layout_rev));
+                Self::insert_reservation(&mut inner, &g.members, &drain);
+                self.advance_solver_tenure(&mut inner, before_rev);
+            }
+            self.log_drain("down_drain", &g.name, "start", None, Some(reason.as_str()), None);
+            self.wake();
+            return Err("draining");
         };
         if self.host.inflight_of(wait_idle) == 0 {
             {
@@ -2094,45 +2532,6 @@ impl SwitchController {
         }
         self.end_drain(&g.name, "timeout", Some(reason.as_str()), self.config.calm_s);
         Err("drain_timeout")
-    }
-
-    /// Hold an idle group at once when `wait_idle` is clear; otherwise stop taking work and drain.
-    fn begin_release_hold(
-        &self,
-        g: &SwitchGroup,
-        n: u64,
-        reason: ReleaseReason,
-        now: f64,
-        expected_epoch: Option<u64>,
-        wait_idle: &[String],
-    ) -> Result<HeldMembers<'_>, &'static str> {
-        if self.host.inflight_of(wait_idle) == 0 {
-            let hold = Reservation::ReleaseHold { group: g.name.clone(), n };
-            if let Some(held) = self.reserve_for(g, hold, expected_epoch, &[])? {
-                return Ok(held);
-            }
-        }
-        {
-            let mut inner = self.lock();
-            if inner.superseded(expected_epoch) {
-                return Err("superseded:manual");
-            }
-            let taken = g.members.iter().any(|m| inner.reserved.contains_key(m));
-            let retry_at = inner.release_retry_at.get(&g.name).copied().unwrap_or(0.0);
-            if taken || now < retry_at {
-                return Err("busy");
-            }
-            let drain = Reservation::ReleaseDrain {
-                group: g.name.clone(),
-                n,
-                since: now,
-                holds_home: reason.is_planned(),
-            };
-            Self::insert_reservation(&mut inner, &g.members, &drain);
-        }
-        self.log_drain("down_drain", &g.name, "start", None, Some(reason.as_str()), None);
-        self.wake();
-        Err("draining")
     }
 
     fn end_drain(&self, group: &str, outcome: &str, reason: Option<&str>, retry_after: f64) {
@@ -2319,15 +2718,23 @@ impl SwitchController {
     }
 
     /// Drop `g` from the committed layout and discard the credit of `stale` members.
-    pub(super) fn forget_group(&self, g: &SwitchGroup, stale: &[String], reason: &str) {
+    pub(super) fn forget_group(
+        &self,
+        g: &SwitchGroup,
+        stale: &[String],
+        reason: &str,
+        owned_action_id: Option<u64>,
+    ) {
         let now = (self.clock)();
         {
             let mut inner = self.lock();
+            let before_rev = owned_action_id.map(|id| (id, inner.layout_rev));
             if let Some(formed) = inner.formed_mut() {
                 formed.remove(&g.name);
             }
             let prev_topo = inner.formed_matrices.remove(&g.name);
             inner.record_tenure(g, prev_topo, now, Some(now), reason);
+            self.advance_solver_tenure(&mut inner, before_rev);
             Self::refresh_summary(&mut inner);
         }
         self.host.invalidate_prompt_credits(stale);
@@ -2349,6 +2756,7 @@ impl SwitchController {
             keep_held,
             wait_idle,
             pre_held,
+            owned_action_id,
         } = opts;
         let held = match pre_held {
             Some(held) => {
@@ -2358,9 +2766,34 @@ impl SwitchController {
                 }
                 held
             }
-            None => match self.hold_for_release(g, n, reason, expected_epoch, wait_idle) {
+            None => match self.hold_for_release(
+                g,
+                n,
+                reason,
+                expected_epoch,
+                wait_idle,
+                owned_action_id,
+            ) {
                 Ok(held) => held,
-                Err(waiting) => return (waiting.to_string(), None),
+                Err(waiting) => {
+                    if waiting == "drain_timeout" {
+                        let now_s = (self.clock)();
+                        let mut inner = self.lock();
+                        if owned_action_id.is_some()
+                            && inner.active_solver_action.as_ref().map(|a| a.id) == owned_action_id
+                        {
+                            inner.active_solver_action = None;
+                        }
+                        self.push_solver_release_outcome(
+                            &mut inner,
+                            SolverReleaseOutcome::DrainTimeout {
+                                group: g.name.clone(),
+                                now_s,
+                            },
+                        );
+                    }
+                    return (waiting.to_string(), None);
+                }
             },
         };
         let t0 = unix_now_s();
@@ -2376,7 +2809,7 @@ impl SwitchController {
 
         let (status, _) = self.command(leader, "tp1", Some(json!({"n": n})), down()).await;
         if status != 200 {
-            self.forget_group(g, &g.members, "release_tp1_refused");
+            self.forget_group(g, &g.members, "release_tp1_refused", None);
             self.abort_boxes(&targets, n, false).await;
             self.poll_targets(Some(g)).await;
             drop(held);
@@ -2404,7 +2837,12 @@ impl SwitchController {
             .filter(|m| m.as_str() != g.leader() || missing.contains(m))
             .cloned()
             .collect();
-        self.forget_group(g, &stale, if missing.is_empty() { "released" } else { "release_partial" });
+        self.forget_group(
+            g,
+            &stale,
+            if missing.is_empty() { "released" } else { "release_partial" },
+            owned_action_id,
+        );
 
         let ok = missing.is_empty();
         let kept_hold = if ok && keep_held {
@@ -2423,6 +2861,12 @@ impl SwitchController {
             {
                 let mut inner = self.lock();
                 inner.switches_down = inner.switches_down.saturating_add(1);
+                self.push_solver_release_outcome(
+                    &mut inner,
+                    SolverReleaseOutcome::ReleaseOk {
+                        group: g.name.clone(),
+                    },
+                );
             }
             record("ok");
             ("ok".to_string(), kept_hold)
@@ -2439,16 +2883,17 @@ impl SwitchController {
         g: &SwitchGroup,
         shared: Option<HoldBudget>,
         expected_epoch: Option<u64>,
+        owned_action_id: Option<u64>,
         handoffs: &[(String, HoldKey)],
         reason: &str,
     ) -> String {
         let mut budget = shared;
         let mut out = self
-            .form_once(g, &mut budget, expected_epoch, handoffs, reason)
+            .form_once(g, &mut budget, expected_epoch, owned_action_id, handoffs, reason)
             .await;
         if out == "stale" {
             out = self
-                .form_once(g, &mut budget, expected_epoch, handoffs, reason)
+                .form_once(g, &mut budget, expected_epoch, owned_action_id, handoffs, reason)
                 .await;
         }
         if out == "stale" {
@@ -2481,6 +2926,7 @@ impl SwitchController {
         n: u64,
         expected_epoch: Option<u64>,
         formed_topology: Option<FormedTopology>,
+        owned_action_id: Option<u64>,
     ) -> bool {
         let now = (self.clock)();
         {
@@ -2490,6 +2936,7 @@ impl SwitchController {
             {
                 return false;
             }
+            let before_rev = owned_action_id.map(|id| (id, inner.layout_rev));
             if let Some(formed) = inner.formed_mut() {
                 formed.insert(g.name.clone(), n);
             }
@@ -2502,6 +2949,7 @@ impl SwitchController {
                 }
             }
             inner.record_tenure(g, formed_topology, now, None, "formed");
+            self.advance_solver_tenure(&mut inner, before_rev);
             for member in &g.members {
                 inner.recovery.remove(member);
             }
@@ -2518,6 +2966,7 @@ impl SwitchController {
         g: &SwitchGroup,
         shared: &mut Option<HoldBudget>,
         expected_epoch: Option<u64>,
+        owned_action_id: Option<u64>,
         handoffs: &[(String, HoldKey)],
         reason: &str,
     ) -> String {
@@ -2550,7 +2999,7 @@ impl SwitchController {
             return "skipped:counter".to_string();
         };
         let forming = Reservation::Forming { group: g.name.clone(), n };
-        let mut held = match self.reserve_for(g, forming, expected_epoch, handoffs) {
+        let mut held = match self.reserve_for(g, forming, expected_epoch, handoffs, owned_action_id) {
             Ok(Some(held)) => held,
             Ok(None) => return "busy".to_string(),
             Err(reason) => return reason.to_string(),
@@ -2586,7 +3035,9 @@ impl SwitchController {
         if let Some(reason) = &stood_down {
             why = reason.clone();
         }
-        if why == "ok" && !self.try_commit_group(g, n, expected_epoch, formed_topology) {
+        if why == "ok"
+            && !self.try_commit_group(g, n, expected_epoch, formed_topology, owned_action_id)
+        {
             why = "superseded:manual".to_string();
             stood_down = Some(why.clone());
         }
@@ -2616,10 +3067,33 @@ impl SwitchController {
         }
         let borrows = read_all_borrows(&self.layout_dir);
         let forced = self.forced_release(g, self.switch_on(), self.prompt_scope().holds(g), &borrows);
-        let unwanted = || {
-            (!self.demand_plan_with_epoch(&borrows).0.contains(&g.name)).then_some(ReleaseReason::Demand)
+        if let Some(why) = forced {
+            return Some(format!("superseded:{}", why.as_str()));
+        }
+        let now = (self.clock)();
+        let (solver_check, expired_drains) = {
+            let mut inner = self.lock();
+            if !self.solver_active_locked(&inner) {
+                (None, Vec::new())
+            } else {
+                let (validated, expired) = self.validate_active_solver_action_locked(&mut inner, now);
+                let out = match validated {
+                    None => Some(Some("superseded:demand".to_string())),
+                    Some(Err(reason)) => Some(Some(reason.as_str().to_string())),
+                    Some(Ok((_, target))) if !target.contains(&g.name) => {
+                        Some(Some("superseded:demand".to_string()))
+                    }
+                    Some(Ok(_)) => Some(None),
+                };
+                (out, expired)
+            }
         };
-        forced.or_else(unwanted).map(|why| format!("superseded:{}", why.as_str()))
+        self.log_expired_drains(expired_drains, now);
+        if let Some(res) = solver_check {
+            return res;
+        }
+        (!self.demand_plan_with_epoch(&borrows).0.contains(&g.name))
+            .then_some("superseded:demand".to_string())
     }
 
     /// Take a single brief `SwitchInner` snapshot for read-only solver consumption.
@@ -2705,6 +3179,7 @@ impl SwitchController {
         SwitchSolverSnapshot {
             manual_mode_auto: inner.control.pinned().is_none(),
             manual_epoch: inner.epoch.current,
+            layout_rev: inner.layout_rev,
             has_active_lease_or_sidecar,
             member_waiters: inner.member_waiters,
             backend_states,

@@ -22,7 +22,7 @@ const UI_LEASE_PREFIX: &str = "ui-lease:";
 const RELEASE_PREFIX: &str = ".ui-lease-";
 const RELEASE_SUFFIX: &str = ".release";
 const MAX_OWNER_CHARS: usize = 48;
-const STARTUP_CHECK_TIMEOUT: Duration = Duration::from_millis(500);
+const STARTUP_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[cfg(target_os = "macos")]
@@ -259,6 +259,7 @@ pub fn acquire_lease(
     let pid = child.id();
 
     let start = Instant::now();
+    let mut pending = false;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
@@ -270,7 +271,15 @@ pub fn acquire_lease(
                 return Err((409, detail));
             }
             Ok(None) => {
+                if read_borrow_with_id(layout_dir, group_name).is_some_and(|(bid, _)| {
+                    let raw_cmd = read_raw_borrow_cmd(layout_dir, &bid);
+                    extract_ui_release_path(layout_dir, raw_cmd.as_deref()).as_deref()
+                        == Some(release_path.as_path())
+                }) {
+                    break;
+                }
                 if start.elapsed() >= STARTUP_CHECK_TIMEOUT {
+                    pending = true;
                     break;
                 }
                 thread::sleep(STARTUP_POLL_INTERVAL);
@@ -285,6 +294,7 @@ pub fn acquire_lease(
 
     Ok(json!({
         "ok": true,
+        "pending": pending,
         "action": "acquire",
         "node": group_name,
         "box": target,
@@ -499,6 +509,48 @@ mod tests {
 
         let rel = release_lease(&layout, &script, "studio4", "S4").unwrap();
         assert_eq!(rel["already_released"], true);
+    }
+
+    #[test]
+    fn acquire_catches_delayed_refusal_and_waits_for_claim() {
+        let base = TempDir::new().unwrap();
+        let layout = base.path().join("layout");
+        fs::create_dir(&layout).unwrap();
+        let refuse = write_fake_script(
+            base.path(),
+            "#!/bin/bash\nsleep 0.8\necho 'BORROW-REFUSED studio4 is the last serving capacity'\nexit 1\n",
+        );
+
+        let err = acquire_lease(&layout, &refuse, "studio4", "S4", Some("sam"), Some(900))
+            .expect_err("delayed refusal beyond 500ms must still return 409");
+        assert_eq!(err.0, 409);
+        assert!(err.1.contains("BORROW-REFUSED"), "got: {}", err.1);
+
+        let delayed_ok = write_fake_script(
+            base.path(),
+            r#"#!/bin/bash
+set -euo pipefail
+LAYOUT="$(dirname "$0")/layout"
+cmd="$1"; target="$2"; shift 2
+if [ "$cmd" = "borrow" ]; then
+  max="$2"; shift 3
+  sleep 0.7
+  printf 'holder=%s\ncmd=%s\nstart=100\nmax_s=%s\nphase=stopped\nboxes=%s\ngroups=S4\nhold=borrow-%s\n' \
+    "$$" "$*" "$max" "$target" "$target" > "$LAYOUT/borrow.$target"
+  trap 'rm -f "$LAYOUT/borrow.$target"' EXIT
+  "$@"
+fi
+"#,
+        );
+
+        let res = acquire_lease(&layout, &delayed_ok, "studio4", "S4", Some("sam"), Some(900))
+            .expect("delayed claim must succeed");
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["pending"], false);
+        assert!(read_borrow_with_id(&layout, "S4").is_some());
+
+        let rel = release_lease(&layout, &delayed_ok, "studio4", "S4").expect("release must succeed");
+        assert_eq!(rel["method"], "sentinel");
     }
 
     #[test]

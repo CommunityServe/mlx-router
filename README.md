@@ -23,7 +23,7 @@ Running multiple `mlx-serve` boxes today forces ugly trade-offs:
 - **Safe spillover gating and deferred commits** - Voluntary sticky spillovers check per-pair `transfer_open` outside `RouterCore`'s lock and hold only an `inflight` reservation during validation. `core.table` and `core.sessions` stay untouched until `admits`, `barred`, and post-slot `transfer_open` all pass, preventing cold `skipped:closed` spills across formed TP groups, preserving restored sticky homes, and hiding unchecked spill targets from concurrent picks.
 - **Live 4x TP1 <-> 2x TP2 <-> TP4 switching and 3-tier admission holds** - Steps between 4x TP1, paired 2x TP2 (`P12`/`P34`), and 4-way TP4 (`T4`), quiescing RDMA QPs before `jaccl` group formation and holding callers in `AdmissionQueue` across transitions, large prompts, ablation requests, or leased boxes.
 - **Dual-engine sidecar switching (`src/sidecar.rs`)** - Runs headless `mlx-serve` sidecars beside primary inference processes on separate ports (`0 MB` GPU idle). Flipping to sidecar drains primary inflight, evacuates hot KV caches, and unloads the primary model fail-closed; reclaiming unloads idle sidecar models fail-closed.
-- **Live-calibrated TP layout solver core (`src/solver/`)** - A pure, zero-I/O simulation and online calibration core designed to replace hardcoded stream-count cliffs (currently unwired; see [Live-calibrated TP layout solver](#live-calibrated-tp-layout-solver)).
+- **Live-calibrated TP layout solver (`src/solver/`)** - A pure, zero-I/O simulation and online calibration engine wired into `SwitchController` and `server.rs` (`policy: "legacy" | "shadow" | "solver"`) that seeds weak hardware priors and continuously adapts from live traffic (see [Live-calibrated TP layout solver](#live-calibrated-tp-layout-solver)).
 - **Proactive evacuation, rebalancing, and stall recovery** - Background `Mover` drains stopped/leased boxes and rebalances hot nodes; `ProgressWatchdog` watches live token progress counters (decode and prefill) and orders atomic `restart.<box>` recovery if an instance hangs.
 - **Built-in live dashboard and 128x64 pixel display** - Embedded web UI at `/dashboard` (zero external assets, zero CDN) plus a pure-Rust 128x64 cluster status board that mirrors to a [pixoticker](https://github.com/STRML/pixoticker) / ESP32 LED matrix.
 
@@ -118,7 +118,7 @@ Static concurrency thresholds break down across mixed prefill/decode workloads, 
 
 ![Live-calibrated TP layout solver overview showing the 5-stage closed control loop, 3 decoupled EKF sub-models, uncensored flow-time objective, and fail-closed safety guarantees](docs/images/solver-overview.png)
 
-> **Status:** `src/solver/` is the pure Phase 0 core (no I/O, no async, zero new crate dependencies). It is not yet wired into `SwitchController`, `server.rs`, or `router.json` config parsing; Phase 1 will add shadow-mode wiring, SQLite meta persistence, and auth-gated diagnostics.
+> **Status:** Wired end-to-end into `SwitchController`, `server.rs`, `sampler.rs`, `stats.rs` (`meta['solver_posterior_v1']`), and `router.json` validation. Set `cluster.switcher.solver.policy` to `"legacy"` (default), `"shadow"` (observe and score without switching), or `"solver"` (live actuation with immutable `SolverAction` handoff, monotonic `layout_rev` tenure tracking, per-leg validation, and fail-closed fallback). `probe_enabled` defaults to `false`.
 
 ### Module layout (`src/solver/`)
 
@@ -388,6 +388,8 @@ Protected inspection and control routes use **feed auth**:
 | `POST /display/mirror` | feed auth | Toggle hardware frame mirroring (`{"enabled": true \| false}`). |
 | `POST /layout` | `X-Api-Key` == ingest key | Alias of `/display/select` for pixoticker scripts (refused if no ingest key configured). |
 | `POST /ingest` | `X-Api-Key` == ingest key | Accepts `mlx-router agent` telemetry JSON (refused if no ingest key configured). |
+| `POST /cluster/lease` | feed auth + same-origin | Acquire or release a node lease (`{"action": "acquire" \| "release", "node": ..., "owner": ..., "duration_s": ...}`), waiting up to `30 s` to surface refusal reasons (`409`) or accepted claim status (`200`, `pending: true` when still draining). |
+| `POST /requests/cancel` | feed auth + same-origin | Force-close a single live request (`{"id": "<rid>"}`) or all live requests (`{"all": true}`); rejects mixed payloads (`400`) and logs structured audit events. Immediately cancels queued, peer-fetch, prefilling, buffered-400, and streaming SSE requests. Python proxy rejects locally with `501`. |
 | `/display/*`, `/ingest`, `/layout` (display off) | - | Always `404`; never forwarded to backends. |
 | `/v1/cache*`, `/v1/internal*` | - | Always `404`; never forwarded to backends (used only by router <-> `mlx-serve` with `cache_transfer_key` / `internal_key`). |
 | Any other path | backend auth | Forwarded to selected backend with `X-DS41-Request-Id` and response `X-DS41-Group`. |

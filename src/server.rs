@@ -29,7 +29,9 @@ use crate::cluster::peer_fetch::{
     PeerFetchLogFn, RdmaTransport, RelayTransport,
 };
 use crate::cluster::rdma_topology::{RdmaTopologyStore, TopologyOrigin};
-use crate::cluster::switcher::{SwitchController, SwitchHost, SwitchSolverSnapshot};
+use crate::cluster::switcher::{
+    SolverReleaseOutcome, SwitchController, SwitchHost, SwitchSolverSnapshot,
+};
 use crate::cluster::watchdog::{ProgressWatchdog, WatchdogHost};
 use crate::config::{resolve_api_key, resolve_backend_api_key, resolve_cache_transfer_key};
 use crate::display::service::DisplayService;
@@ -50,7 +52,9 @@ use crate::solver::signature::{
 use crate::solver::sim::{
     generate_candidates, GroupSpec, Partition, RoutingPolicy, SimJob, TransitionParams,
 };
-use crate::solver::{SolverConfig, SolverEngine, SolverObs, SolverPolicy, WorkloadSnapshot};
+use crate::solver::{
+    SolverConfig, SolverEngine, SolverObs, SolverPolicy, TickDecision, WorkloadSnapshot,
+};
 use crate::stats::{MetaKey, StatsStore, MAX_META_VALUE_BYTES};
 use crate::types::{
     unix_now_s, AppConfig, BackendSpec, ClusterApi, ClusterConfig, DisplayApi, NoopCluster,
@@ -1063,8 +1067,7 @@ fn build_workload_snapshot(
     let mut covered: HashSet<String> = HashSet::new();
     let mut current_groups: Vec<GroupSpec> = Vec::new();
     let mut formed_by_name: BTreeMap<String, GroupSpec> = BTreeMap::new();
-    let mut current_tenure = 0u64;
-
+    let current_tenure = sw_snap.layout_rev;
     for g in sw_snap.groups.iter().filter(|g| g.formed) {
         let topo = g
             .formed_topology
@@ -1092,8 +1095,6 @@ fn build_workload_snapshot(
         for m in &g.members {
             covered.insert(m.clone());
         }
-        current_tenure =
-            current_tenure.max(sw_snap.backend_states.get(&g.leader).map_or(0, |s| s.tenure));
         formed_by_name.insert(g.name.clone(), gs.clone());
         current_groups.push(gs);
     }
@@ -1184,11 +1185,14 @@ fn build_workload_snapshot(
         }
     }
 
-    let candidates: Vec<Partition> =
-        generate_candidates(&current_partition, &available_groups, true)
-            .into_iter()
-            .filter(|p| p.id != current_partition.id)
-            .collect();
+    let candidates: Vec<Partition> = generate_candidates(
+        &current_partition,
+        &available_groups,
+        cfg.switcher.solver.allow_asymmetric,
+    )
+    .into_iter()
+    .filter(|p| p.id != current_partition.id)
+    .collect();
 
     let home_group_for = |backend: &str| {
         current_partition
@@ -1367,6 +1371,17 @@ fn run_solver_tick(
     if cfg.switcher.solver.policy == SolverPolicy::Legacy {
         return;
     }
+    for outcome in switcher.take_solver_release_outcomes() {
+        match outcome {
+            SolverReleaseOutcome::DrainTimeout { group, now_s } => {
+                rt.engine
+                    .record_drain_timeout(&group, now_s, cfg.switcher.calm_s);
+            }
+            SolverReleaseOutcome::ReleaseOk { group } => {
+                rt.engine.record_release_success(&group);
+            }
+        }
+    }
     let r_snap = router.solver_router_snapshot();
     let sw_snap = Arc::new(switcher.solver_switch_snapshot());
     if let Ok(mut guard) = rt.switch_cache.write() {
@@ -1377,7 +1392,43 @@ fn run_solver_tick(
     let wl = build_workload_snapshot(rt, cfg, rdma_topology, &r_snap, &sw_snap, sampler_now);
     rt.engine.prepare_drain(&wl);
     drain_solver_obs(rt, &sw_snap, &meta_map);
-    let _outcome = rt.engine.tick(&wl);
+    let outcome = rt.engine.tick(&wl);
+    if cfg.switcher.solver.policy != SolverPolicy::Solver {
+        return;
+    }
+    match outcome.decision {
+        TickDecision::FallbackLegacy => {
+            switcher.set_solver_fallback_legacy(true);
+            emit_structured_log(&json!({
+                "event": "solver_fallback_legacy",
+                "reason": rt.engine.snapshot().fallback_reason,
+            }));
+        }
+        TickDecision::Proposed(action) => {
+            if switcher.has_active_solver_action() {
+                return;
+            }
+            let solver_rev = rt.engine.snapshot().solver_rev;
+            let action_id = action.id;
+            let targets = action.target_groups.clone();
+            match switcher.accept_solver_action(action, solver_rev) {
+                Ok(()) => emit_structured_log(&json!({
+                    "event": "solver_action_accepted",
+                    "action_id": action_id,
+                    "solver_rev": solver_rev,
+                    "targets": targets,
+                })),
+                Err(reason) => emit_structured_log(&json!({
+                    "event": "solver_action_rejected",
+                    "action_id": action_id,
+                    "solver_rev": solver_rev,
+                    "targets": targets,
+                    "reason": reason.as_str(),
+                })),
+            }
+        }
+        TickDecision::KeepCurrent | TickDecision::NoOp => {}
+    }
 }
 
 /// Production `ClusterApi` integrating `Layout` / `WindowProber`, `InternalClient`,
@@ -2821,6 +2872,7 @@ mod tests {
         SwitchSolverSnapshot {
             manual_mode_auto: true,
             manual_epoch: 1,
+            layout_rev: 0,
             has_active_lease_or_sidecar: false,
             member_waiters: 0,
             backend_states,
@@ -2876,6 +2928,7 @@ mod tests {
     fn workload_candidates_include_2xtp2_partition() {
         let (_dir, rt, cfg) = test_solver_runtime(&["S1", "S2", "S3", "S4"], true);
         let mut sw = clean_sw_snap(&["S1", "S2", "S3", "S4"]);
+        sw.layout_rev = 99;
         let mk_g = |name: &str, members: &[&str], leader: &str| {
             crate::cluster::switcher::GroupSolverSnapshot {
                 name: name.to_string(),
@@ -3207,6 +3260,7 @@ mod tests {
         let r_snap = router.solver_router_snapshot();
         assert!(r_snap.sticky_sessions.is_empty(), "finished sticky keys must not look live");
         let mut sw = clean_sw_snap(&["S1", "S2", "S3", "S4"]);
+        sw.layout_rev = 99;
         let mk_g = |name: &str, members: &[&str], leader: &str| {
             crate::cluster::switcher::GroupSolverSnapshot {
                 name: name.to_string(),
@@ -3488,6 +3542,7 @@ mod tests {
         let (_dir, rt, cfg) = test_solver_runtime(&["S1", "S2", "S3", "S4"], true);
         let topo = full_mesh_4();
         let mut sw = clean_sw_snap(&["S1", "S2", "S3", "S4"]);
+        sw.layout_rev = 99;
         sw.backend_states.get_mut("S1").unwrap().tenure = 99;
         sw.backend_states.get_mut("S2").unwrap().tenure = 99;
         let formed_topo = crate::cluster::switcher::FormedTopology::from_snapshot(
@@ -3599,6 +3654,7 @@ mod tests {
         let router = Router::builder(rt.specs.clone()).build();
         let topo = full_mesh_4();
         let mut sw = clean_sw_snap(&["S1", "S2", "S3", "S4"]);
+        sw.layout_rev = 99;
         let mk_g = |name: &str, members: &[&str], leader: &str| {
             crate::cluster::switcher::GroupSolverSnapshot {
                 name: name.to_string(),

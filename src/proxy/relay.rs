@@ -800,11 +800,27 @@ impl Body for RelayBody {
     }
 }
 
+pub(super) async fn wait_force_cancel(rx: Option<&mut tokio::sync::watch::Receiver<bool>>) {
+    let Some(rx) = rx else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
 /// Start streaming `upstream_body` to the client via a `RelayBody`, with optional live progress.
 /// The returned `ProxyBody` yields `Err(RelayCutError)` if upstream fails or truncates before
 /// `expected_len`, and invokes `on_finish` before releasing upstream resources.
 #[allow(clippy::too_many_arguments)]
-pub fn start_streaming_relay_with_progress(
+pub fn start_streaming_relay_cancellable(
     router: Arc<Router>,
     backend: BackendSpec,
     upstream_headers: &HeaderMap,
@@ -815,6 +831,7 @@ pub fn start_streaming_relay_with_progress(
     status: StatusCode,
     is_head: bool,
     mut on_progress: Option<RelayProgressFn>,
+    mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
     on_finish: RelayFinalizeFn,
 ) -> http::Response<ProxyBody> {
     let expected_len = content_length(upstream_headers);
@@ -868,10 +885,15 @@ pub fn start_streaming_relay_with_progress(
         let mut last_progress_at: f64 = 0.0;
         let mut last_progress_phase: Option<RelayPhase> = None;
 
+        let mut forced_cancel = false;
         let end = loop {
             let next_frame = tokio::select! {
                 res = tokio::time::timeout(read_timeout, upstream_body.frame()) => res,
                 _ = tx.closed() => break RelayEnd::ClientGone,
+                _ = wait_force_cancel(cancel_rx.as_mut()) => {
+                    forced_cancel = true;
+                    break RelayEnd::ClientGone;
+                }
             };
 
             match next_frame {
@@ -916,10 +938,16 @@ pub fn start_streaming_relay_with_progress(
                         }
                     }
                     let send = tx.send(Ok(Frame::data(data.clone())));
-                    match tokio::time::timeout(read_timeout, send).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(_)) => break RelayEnd::ClientGone,
-                        Err(_) => break RelayEnd::ClientStalledCut,
+                    tokio::select! {
+                        res = tokio::time::timeout(read_timeout, send) => match res {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => break RelayEnd::ClientGone,
+                            Err(_) => break RelayEnd::ClientStalledCut,
+                        },
+                        _ = wait_force_cancel(cancel_rx.as_mut()) => {
+                            forced_cancel = true;
+                            break RelayEnd::ClientGone;
+                        }
                     }
                 }
                 Ok(Some(Err(_))) | Err(_) => break RelayEnd::UpstreamCut,
@@ -942,8 +970,12 @@ pub fn start_streaming_relay_with_progress(
         };
 
         // Set before on_finish and drop(tx) so a client that resumes late never reads a clean EOF.
-        if end.truncates() {
+        if end.truncates() || forced_cancel {
             cut_flag_c.store(true, Ordering::Release);
+        }
+        if forced_cancel {
+            let cut_send_wait = read_timeout.min(Duration::from_secs(1));
+            let _ = tokio::time::timeout(cut_send_wait, tx.send(Err(RelayCutError))).await;
         }
         if end == RelayEnd::UpstreamCut {
             router.cut(&backend.name);
@@ -1736,7 +1768,7 @@ mod tests {
         .build();
         let backend = router.backend_specs().remove(0);
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let response = start_streaming_relay_with_progress(
+        let response = start_streaming_relay_cancellable(
             Arc::clone(&router),
             backend,
             &parts.headers,
@@ -1746,6 +1778,7 @@ mod tests {
             router.now(),
             parts.status,
             false,
+            None,
             None,
             Box::new(move |outcome| {
                 let _ = done_tx.send(outcome.end);
@@ -1757,6 +1790,84 @@ mod tests {
             .expect("stall must finalize")
             .unwrap();
         assert_eq!(end, RelayEnd::ClientStalledCut);
+        assert!(response.into_body().collect().await.is_err());
+        upstream.abort();
+    }
+
+    #[tokio::test]
+    async fn streaming_relay_force_cancel_unblocks_full_channel() {
+        use hyper_util::rt::TokioIo;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await;
+            for i in 0..8 {
+                let chunk = format!("data: {i}\n\n");
+                let wire = format!("{:x}\r\n{chunk}\r\n", chunk.len());
+                if sock.write_all(wire.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = http::Request::builder()
+            .uri("/v1/chat/completions")
+            .body(Empty::<Bytes>::new())
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        let (parts, body) = resp.into_parts();
+
+        let router = Router::builder(vec![crate::router::test_support::make_spec(
+            "A",
+            addr.port(),
+            "studio1",
+        )])
+        .build();
+        let backend = router.backend_specs().remove(0);
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let response = start_streaming_relay_cancellable(
+            Arc::clone(&router),
+            backend,
+            &parts.headers,
+            body,
+            None,
+            Duration::from_secs(8),
+            router.now(),
+            parts.status,
+            false,
+            None,
+            Some(cancel_rx),
+            Box::new(move |outcome| {
+                let _ = done_tx.send(outcome.end);
+            }),
+        );
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        cancel_tx.send(true).unwrap();
+
+        let end = tokio::time::timeout(Duration::from_secs(2), done_rx)
+            .await
+            .expect("force-cancel must unblock full channel within 2s")
+            .unwrap();
+        assert_eq!(end, RelayEnd::ClientGone);
         assert!(response.into_body().collect().await.is_err());
         upstream.abort();
     }

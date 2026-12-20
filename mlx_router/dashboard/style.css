@@ -2064,6 +2064,51 @@ h2.panel-title {
   color: var(--ok);
 }
 
+.req-sec-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.req-stop-all-btn,
+.req-stop-btn {
+  appearance: none;
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--fg-sec);
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: color 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+
+.req-stop-all-btn {
+  padding: 3px 7px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.req-stop-btn {
+  padding: 2px 5px;
+  font-size: 12px;
+  margin-left: 4px;
+}
+
+.req-stop-all-btn:hover,
+.req-stop-btn:hover {
+  color: var(--err);
+  border-color: var(--err);
+  background: var(--err-bg);
+}
+
+.req-stop-all-btn:disabled,
+.req-stop-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .req-sec-head.is-recent-head .req-sec-title {
   color: var(--fg-sec);
 }
