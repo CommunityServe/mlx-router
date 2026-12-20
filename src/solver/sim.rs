@@ -195,9 +195,12 @@ pub fn signed_advantage(t_cur: f64, t_cand: f64) -> f64 {
 
 /// Return whether a group spec is structurally and topologically valid for a **new** candidate.
 pub fn is_valid_new_group(g: &GroupSpec) -> bool {
+    let mut member_seen = BTreeSet::new();
+    let unique_members = g.members.iter().all(|m| member_seen.insert(m.as_str()));
     g.healthy
         && !g.leased_or_sidecar
         && g.max_slots > 0
+        && unique_members
         && g.members.len() == g.width as usize
         && g.signature.width == g.width
         && g.signature.validate().is_ok()
@@ -205,8 +208,17 @@ pub fn is_valid_new_group(g: &GroupSpec) -> bool {
         && (g.width < 2 || g.signature.topology == TopologyClass::FullMesh)
 }
 
-/// Validate a non-current candidate partition: disjoint members, exact node coverage of `p_cur`,
-/// valid group specs, and forming floor `room_mib >= floor_mib` for newly formed `width >= 2` groups.
+/// Return whether `g` is retained verbatim (`name`, `members`, `width`) from `p_cur`.
+pub fn is_retained_group(p_cur: &Partition, g: &GroupSpec) -> bool {
+    p_cur
+        .groups
+        .iter()
+        .any(|cg| cg.name == g.name && cg.members == g.members && cg.width == g.width)
+}
+
+/// Validate a non-current candidate partition: unique group names, unique disjoint members,
+/// exact node coverage of `p_cur`, valid group specs, and forming floor `room_mib >= floor_mib`
+/// for newly formed `width >= 2` groups.
 pub fn is_valid_new_partition(p_cur: &Partition, cand: &Partition) -> bool {
     if cand.groups.is_empty() {
         return false;
@@ -216,16 +228,13 @@ pub fn is_valid_new_partition(p_cur: &Partition, cand: &Partition) -> bool {
         .iter()
         .flat_map(|g| g.members.iter().map(String::as_str))
         .collect();
+    let mut names: BTreeSet<&str> = BTreeSet::new();
     let mut covered: BTreeSet<&str> = BTreeSet::new();
     for g in &cand.groups {
-        if !is_valid_new_group(g) {
+        if !names.insert(g.name.as_str()) || !is_valid_new_group(g) {
             return false;
         }
-        let retained_from_cur = p_cur
-            .groups
-            .iter()
-            .any(|cg| cg.name == g.name && cg.members == g.members);
-        if !retained_from_cur && g.width >= 2 && g.room_mib < g.floor_mib {
+        if !is_retained_group(p_cur, g) && g.width >= 2 && g.room_mib < g.floor_mib {
             return false;
         }
         for m in &g.members {
@@ -238,7 +247,7 @@ pub fn is_valid_new_partition(p_cur: &Partition, cand: &Partition) -> bool {
 }
 
 /// Generate up to `MAX_CANDIDATES_PER_TICK` valid non-overlapping candidate partitions.
-/// `p_cur` is always included and exempt from the forming `room_mib >= floor_mib` requirement.
+/// `p_cur` and retained groups (`name`, `members`, `width`) are exempt from forming floor checks.
 pub fn generate_candidates(
     p_cur: &Partition,
     available_groups: &[GroupSpec],
@@ -251,7 +260,10 @@ pub fn generate_candidates(
 
     let usable: Vec<&GroupSpec> = available_groups
         .iter()
-        .filter(|g| g.room_mib >= g.floor_mib && is_valid_new_group(g))
+        .filter(|g| {
+            is_valid_new_group(g)
+                && (g.width < 2 || g.room_mib >= g.floor_mib || is_retained_group(p_cur, g))
+        })
         .collect();
     let target_nodes: BTreeSet<&str> = p_cur
         .groups
@@ -303,9 +315,10 @@ fn backtrack_partitions<'a>(
             return;
         }
         let g = usable[idx];
-        if g.members
-            .iter()
-            .any(|m| !target_nodes.contains(m.as_str()) || covered.contains(m.as_str()))
+        if chosen.iter().any(|c| c.name == g.name)
+            || g.members
+                .iter()
+                .any(|m| !target_nodes.contains(m.as_str()) || covered.contains(m.as_str()))
         {
             continue;
         }
@@ -1409,14 +1422,44 @@ mod tests {
         let overlap = Partition::from_groups(vec![
             mk_group("P12o", vec!["s1", "s3"], s2.clone(), 8, 200_000, 100_000),
             mk_group("P34o", vec!["s3", "s4"], s2.clone(), 8, 200_000, 100_000),
+            p_cur.groups[1].clone(),
         ]);
         assert!(!is_valid_new_partition(&p_cur, &overlap));
+
+        let dup_name = Partition::from_groups(vec![
+            mk_group("P12", vec!["s1", "s2"], s2.clone(), 8, 200_000, 100_000),
+            mk_group("P12", vec!["s3", "s4"], s2.clone(), 8, 200_000, 100_000),
+        ]);
+        assert!(!is_valid_new_partition(&p_cur, &dup_name));
+
+        let dup_member = mk_group("P12d", vec!["s1", "s1"], s2.clone(), 8, 200_000, 100_000);
+        assert!(!is_valid_new_group(&dup_member));
+
+        let incomplete = Partition::from_groups(vec![
+            mk_group("P12i", vec!["s1", "s2"], s2.clone(), 8, 200_000, 100_000),
+        ]);
+        assert!(!is_valid_new_partition(&p_cur, &incomplete));
+
+        let extra = Partition::from_groups(vec![
+            mk_group("P12x", vec!["s1", "s2"], s2.clone(), 8, 200_000, 100_000),
+            mk_group("P34x", vec!["s3", "s4"], s2.clone(), 8, 200_000, 100_000),
+            p_cur.groups[0].clone(),
+        ]);
+        assert!(!is_valid_new_partition(&p_cur, &extra));
 
         let below_floor = Partition::from_groups(vec![
             mk_group("P12f", vec!["s1", "s2"], s2.clone(), 8, 0, 100_000),
             mk_group("P34f", vec!["s3", "s4"], s2, 8, 200_000, 100_000),
         ]);
         assert!(!is_valid_new_partition(&p_cur, &below_floor));
+
+        let (p_tp2_low, _) = two_tp2(99_999, 100_000);
+        let retained_cands = generate_candidates(
+            &p_tp2_low,
+            &[p_tp2_low.groups[0].clone(), p_cur.groups[2].clone(), p_cur.groups[3].clone()],
+            true,
+        );
+        assert_eq!(retained_cands.len(), 2);
 
         let neg_active = vec![SimJob { id: 10, sticky_key: None, home_group: Some("T1".into()), arrival_s: -5.0, prefill_remaining: 0.0, decode_remaining: 100.0, ctx_tokens: 1024.0, kv_bytes: 0, is_active: true }];
         let sc_neg = simulate_partition(&p_cur, &p_cur, &neg_active, 30.0, &models, &edges, RoutingPolicy::ActualLegacyRouter, &TransitionParams::default(), None);

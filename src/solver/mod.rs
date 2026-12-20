@@ -32,8 +32,8 @@ use crate::solver::signature::{
     MAX_CANDIDATES_PER_TICK, MAX_EDGE_MODELS, MAX_UNIT_SIGNATURES,
 };
 use crate::solver::sim::{
-    is_valid_new_partition, score_candidates, Partition, RoutingPolicy, ScoreBreakdown, SimJob,
-    TransitionParams, MAX_SIM_JOBS,
+    is_retained_group, is_valid_new_partition, score_candidates, Partition, RoutingPolicy,
+    ScoreBreakdown, SimJob, TransitionParams, MAX_SIM_JOBS,
 };
 use crate::util::lock_unpoisoned;
 
@@ -981,8 +981,8 @@ impl SolverState {
                     return true;
                 }
                 !workload.current_partition.groups.iter().any(|cur_g| {
-                    let removed = !p.groups.iter().any(|cg| cg.name == cur_g.name);
-                    removed && self.backoff.is_backed_off(&cur_g.name, workload.now_s)
+                    !is_retained_group(p, cur_g)
+                        && self.backoff.is_backed_off(&cur_g.name, workload.now_s)
                 })
             })
             .min_by(|a, b| {

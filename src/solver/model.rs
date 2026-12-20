@@ -249,8 +249,8 @@ pub fn derive_interval_obs(
     cur: &PollSample,
     min_coverage: f64,
 ) -> Result<IntervalObs, ObsRejectReason> {
-    attribution_clean(prev)?;
-    attribution_clean(cur)?;
+    validate_single_poll(prev, min_coverage)?;
+    validate_single_poll(cur, min_coverage)?;
     if prev.instance_id != cur.instance_id {
         return Err(ObsRejectReason::InstanceMismatch);
     }
@@ -260,32 +260,13 @@ pub fn derive_interval_obs(
     if prev.signature != cur.signature {
         return Err(ObsRejectReason::SignatureChanged);
     }
-    if !prev.ts.is_finite() || !cur.ts.is_finite() {
-        return Err(ObsRejectReason::InvalidDt);
-    }
     let dt = cur.ts - prev.ts;
     if !dt.is_finite() || dt <= 0.0 || dt > MAX_INTERVAL_DT_S {
         return Err(ObsRejectReason::InvalidDt);
     }
-    if !prev.ctx_mean.is_finite()
-        || !cur.ctx_mean.is_finite()
-        || prev.ctx_mean < 0.0
-        || cur.ctx_mean < 0.0
-        || prev.ctx_mean > MAX_CTX_TOKENS
-        || cur.ctx_mean > MAX_CTX_TOKENS
-    {
-        return Err(ObsRejectReason::NonFiniteOrAbsurd);
-    }
     match (prev.process_start_s, cur.process_start_s) {
         (Some(p), Some(c)) if p.is_finite() && c.is_finite() && p == c => {}
         _ => return Err(ObsRejectReason::ProcessRestart),
-    }
-    if !prev.router_id_coverage_frac.is_finite()
-        || !cur.router_id_coverage_frac.is_finite()
-        || prev.router_id_coverage_frac < min_coverage
-        || cur.router_id_coverage_frac < min_coverage
-    {
-        return Err(ObsRejectReason::LowRouterIdCoverage);
     }
 
     let prev_map = index_sessions(&prev.sessions)?;
@@ -293,8 +274,6 @@ pub fn derive_interval_obs(
     if prev_map.len() != cur_map.len() {
         return Err(ObsRejectReason::CohortChanged);
     }
-    let mut prev_dec = 0u32;
-    let mut prev_pre = 0u32;
     for (rid, ps) in &prev_map {
         let Some(cs) = cur_map.get(rid) else {
             return Err(ObsRejectReason::CohortChanged);
@@ -302,13 +281,8 @@ pub fn derive_interval_obs(
         if ps.phase != cs.phase {
             return Err(ObsRejectReason::CohortChanged);
         }
-        match ps.phase {
-            SessionPhase::Decode => prev_dec = prev_dec.saturating_add(1),
-            SessionPhase::Prefill => prev_pre = prev_pre.saturating_add(1),
-            SessionPhase::Other => {}
-        }
     }
-    if prev_dec != prev.c_dec || prev_pre != prev.c_pre || prev.c_dec != cur.c_dec || prev.c_pre != cur.c_pre {
+    if prev.c_dec != cur.c_dec || prev.c_pre != cur.c_pre {
         return Err(ObsRejectReason::CohortCountMismatch);
     }
 

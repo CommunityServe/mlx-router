@@ -625,6 +625,43 @@ fn release_backoff_blocks_removing_group_but_allows_keeping_it() {
         }
     }
     assert!(proposed_keep_p12, "keeping backed-off P12 must stay allowed");
+
+    let e_diff = seeded_engine();
+    let _ = e_diff.record_drain_timeout("P12", 2000.0, 120.0).unwrap();
+    let p_remapped = Partition::from_groups(vec![
+        group("P12", vec!["s1", "s3"], "b1", 2, 200_000, 100_000),
+        p_tp1.groups[1].clone(),
+        p_tp1.groups[3].clone(),
+    ]);
+    for sec in 1..30 {
+        let out = e_diff.tick(&make_workload(
+            2000.0 + sec as f64,
+            p_tp2.clone(),
+            vec![p_remapped.clone()],
+            4,
+            true,
+            false,
+            0.0,
+        ));
+        assert!(!matches!(out.decision, TickDecision::Proposed(_)), "remapped P12 bypassed backoff");
+    }
+
+    for invalid_groups in [
+        vec![group("P12", vec!["s1", "s2"], "b1", 2, 200_000, 100_000)],
+        vec![
+            group("P12", vec!["s1", "s2"], "b1", 2, 200_000, 100_000),
+            group("P34", vec!["s3", "s4"], "b1", 2, 200_000, 100_000),
+            p_tp1.groups[0].clone(),
+        ],
+        vec![
+            group("P12", vec!["s1", "s2"], "b1", 2, 0, 100_000),
+            group("P34", vec!["s3", "s4"], "b1", 2, 200_000, 100_000),
+        ],
+    ] {
+        let e_inv = SolverEngine::new(SolverConfig { policy: SolverPolicy::Solver, ..Default::default() }).unwrap();
+        let out = e_inv.tick(&make_workload(1.0, p_tp1.clone(), vec![Partition::from_groups(invalid_groups)], 0, true, false, 0.0));
+        assert_eq!(out.scores.len(), 1);
+    }
 }
 
 #[test]
