@@ -933,7 +933,7 @@ fn backend_attribution(
     let group_parked = sw
         .groups
         .iter()
-        .any(|g| g.members.iter().any(|m| m == backend_name) && g.leased_or_sidecar);
+        .any(|g| g.formed && g.members.iter().any(|m| m == backend_name) && g.leased_or_sidecar);
     Some(BackendAttribution {
         signature,
         tenure: b_state.map_or(0, |s| s.tenure),
@@ -1106,7 +1106,7 @@ fn build_workload_snapshot(
         let group_parked = sw_snap
             .groups
             .iter()
-            .any(|g| g.members.iter().any(|m| m == &spec.name) && g.leased_or_sidecar);
+            .any(|g| g.formed && g.members.iter().any(|m| m == &spec.name) && g.leased_or_sidecar);
         let leased_or_sidecar = b_state.is_some_and(|s| s.leased_or_sidecar) || group_parked;
         let router_healthy = r_snap
             .backend_healthy
@@ -3585,6 +3585,51 @@ mod tests {
         };
         let wl = build_workload_snapshot(&rt, &cfg, &topo, &r_snap, &sw, Some(1000.0));
         assert_eq!(wl.current_tenure, 99, "workload current_tenure must ignore wrapped history");
+    }
+
+    #[test]
+    fn unformed_group_lease_does_not_mark_standalone_peer_leased() {
+        let (_dir, rt, cfg) = test_solver_runtime(&["S1", "S2", "S3", "S4"], true);
+        let topo = full_mesh_4();
+        let mut sw = clean_sw_snap(&["S1", "S2", "S3", "S4"]);
+        sw.has_active_lease_or_sidecar = true;
+        sw.backend_states.get_mut("S1").unwrap().leased_or_sidecar = true;
+        sw.groups = vec![crate::cluster::switcher::GroupSolverSnapshot {
+            name: "T4".to_string(),
+            members: vec!["S1".into(), "S2".into(), "S3".into(), "S4".into()],
+            leader: "S1".to_string(),
+            formed: false,
+            formed_topology: None,
+            room_mib: Some(65_536),
+            transfer_open: true,
+            healthy: true,
+            leased_or_sidecar: true,
+        }];
+        let meta = rt.meta_snapshot();
+        assert!(
+            backend_attribution(&rt, &sw, &meta, "S1")
+                .unwrap()
+                .leased_or_sidecar
+        );
+        assert!(
+            !backend_attribution(&rt, &sw, &meta, "S2")
+                .unwrap()
+                .leased_or_sidecar,
+            "standalone S2 must not inherit leased_or_sidecar from unformed T4"
+        );
+        let r_snap = RouterSolverSnapshot {
+            now_s: 1000.0,
+            active_generations: 0,
+            backend_inflight: BTreeMap::new(),
+            backend_healthy: BTreeMap::new(),
+            sticky_sessions: vec![],
+        };
+        let wl = build_workload_snapshot(&rt, &cfg, &topo, &r_snap, &sw, Some(1000.0));
+        let s1 = wl.current_partition.groups.iter().find(|g| g.name == "S1").unwrap();
+        let s2 = wl.current_partition.groups.iter().find(|g| g.name == "S2").unwrap();
+        assert!(s1.leased_or_sidecar);
+        assert!(!s2.leased_or_sidecar);
+        assert!(wl.has_active_lease_or_sidecar);
     }
 
     #[test]
