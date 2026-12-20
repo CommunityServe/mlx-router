@@ -846,6 +846,10 @@ impl ClusterApi for WiredCluster {
         }
     }
 
+    fn transfer_open(&self, backend_name: &str) -> bool {
+        !self.cfg.switcher.enabled || self.switcher.transfer_open(backend_name)
+    }
+
     fn barred_backends(
         &self,
         home: Option<&str>,
@@ -1528,5 +1532,155 @@ mod tests {
             .expect_err("disabled switcher must reject mode changes");
         assert_eq!(err.0, 404);
         assert!(wired.is_drained("S1"));
+    }
+
+    #[tokio::test]
+    async fn wired_cluster_transfer_open_gates_admitting_closed_endpoint() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("fetch.on"), "").unwrap();
+        let key_path = dir.path().join("internal.key");
+        std::fs::write(&key_path, "test-internal-key\n").unwrap();
+
+        let status_s1 = Arc::new(std::sync::atomic::AtomicU16::new(200));
+        let spawn_stub = |status: Arc<std::sync::atomic::AtomicU16>| {
+            let rt = tokio::runtime::Handle::current();
+            let std_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            std_listener.set_nonblocking(true).unwrap();
+            let addr = std_listener.local_addr().unwrap();
+            let listener = TcpListener::from_std(std_listener).unwrap();
+            rt.spawn(async move {
+                let body = serde_json::json!({
+                    "mode": "tp1",
+                    "n": 1,
+                    "high_water": 1,
+                    "state": "idle",
+                    "role": "none",
+                    "peers": 0,
+                    "progress": null,
+                    "quarantined": false,
+                    "admitting": true,
+                    "in_flight": 0,
+                    "stalled_ms": 0,
+                    "failure": "",
+                    "failure_rank": null,
+                    "clock_ms": null,
+                    "room_mib": 20000,
+                    "build_id": "test",
+                    "cache_rdma": true
+                })
+                .to_string();
+                loop {
+                    let Ok((mut sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let code = status.load(std::sync::atomic::Ordering::SeqCst);
+                    let resp = if code == 200 {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            addr.port()
+        };
+
+        let p1 = spawn_stub(Arc::clone(&status_s1));
+        let p2 = spawn_stub(Arc::new(std::sync::atomic::AtomicU16::new(200)));
+
+        let mut cfg = test_cfg(dir.path());
+        cfg.cluster.internal_key_file = Some(key_path.to_string_lossy().to_string());
+        cfg.cluster.switcher.leader = None;
+        cfg.cluster.switcher.groups = Some(
+            [(
+                "P12".to_string(),
+                crate::types::SwitchGroupConfig {
+                    members: vec!["S1".to_string(), "S2".to_string()],
+                    coordinator: "127.0.0.1:11442".to_string(),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        );
+        cfg.backends[0].url = format!("http://127.0.0.1:{p1}");
+        cfg.backends[1].url = format!("http://127.0.0.1:{p2}");
+
+        let specs = vec![
+            make_spec("S1", p1, "studio1"),
+            make_spec("S2", p2, "studio2"),
+        ];
+        let router = Router::builder(specs).build();
+        let wired = WiredCluster::new(&cfg, Arc::clone(&router), None, None).unwrap();
+
+        // Tick 1: both S1 and S2 report healthy TP1 and startup adoption resolves -> admitting and transfer_open.
+        wired.switcher.tick().await;
+        assert!(wired.admits("S1"));
+        assert!(ClusterApi::transfer_open(wired.as_ref(), "S1"));
+        assert!(ClusterApi::transfer_open(wired.as_ref(), "S2"));
+
+        // Seed chat key sticky-homed on S1.
+        let skip = HashSet::new();
+        let no_barred = || Vec::new();
+        let msgs = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let (chosen, _, _) = router.pick_route_for_request(
+            Some("k"),
+            &skip,
+            false,
+            Some("S1"),
+            wired.as_ref(),
+            &no_barred,
+            true,
+        );
+        assert_eq!(chosen.unwrap().name, "S1");
+        let (sid, g) = router.claim_branch_for_backend("k", &msgs, None, "S1");
+        let _ = router.commit_session_branch("k", &sid, &msgs, None, "S1");
+        router.confirm_route_claim(Some("k"), "S1");
+        drop(g);
+        router.release_inflight("S1");
+
+        // Poll 2: S1 returns one 503 -> admits stays true, transfer_open flips false.
+        status_s1.store(503, std::sync::atomic::Ordering::SeqCst);
+        wired.switcher.poll_all().await;
+        assert!(wired.admits("S1"), "single 503 must keep S1 admitting");
+        assert!(
+            !ClusterApi::transfer_open(wired.as_ref(), "S1"),
+            "single 503 must close ClusterApi::transfer_open on S1"
+        );
+
+        let _h1 = router.inflight_guard("S1");
+        let _h2 = router.inflight_guard("S1");
+        let (chosen, _, claim) = router.pick_route_for_request(
+            Some("k"),
+            &skip,
+            false,
+            None,
+            wired.as_ref(),
+            &no_barred,
+            true,
+        );
+        assert_eq!(
+            chosen.unwrap().name,
+            "S1",
+            "admitting but transfer-closed S1 must stay sticky instead of spilling to S2"
+        );
+        router.release_inflight("S1");
+        router.revert_route_claim(Some("k"), claim);
+        drop(_h1);
+        drop(_h2);
+
+        // Disabled switcher keeps default true.
+        let mut cfg_off = cfg.clone();
+        cfg_off.cluster.switcher.enabled = false;
+        let wired_off = WiredCluster::new(&cfg_off, Arc::clone(&router), None, None).unwrap();
+        assert!(ClusterApi::transfer_open(wired_off.as_ref(), "S1"));
     }
 }
