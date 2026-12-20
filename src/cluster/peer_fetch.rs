@@ -80,15 +80,15 @@ const MAX_IDENTITY_LEN: usize = 80;
 
 /// Full peer identity retained across `offer -> pull` and `export -> import`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PeerIdentity {
-    pub server_version: String,
-    pub pack_identity: Option<String>,
-    pub settings_key: Option<String>,
+struct PeerIdentity {
+    server_version: String,
+    pack_identity: Option<String>,
+    settings_key: Option<String>,
 }
 
 /// Compare two `PeerIdentity` tuples (both absent is permissive for legacy peers;
 /// one-sided absent refuses as mismatch), returning the first mismatched field name.
-pub fn compare_peer_identity(a: &PeerIdentity, b: &PeerIdentity) -> Result<(), &'static str> {
+fn compare_peer_identity(a: &PeerIdentity, b: &PeerIdentity) -> Result<(), &'static str> {
     if a.server_version != b.server_version {
         return Err("server_version");
     }
@@ -113,7 +113,7 @@ pub struct PropsCapabilities {
 }
 
 impl PropsCapabilities {
-    pub fn identity(&self) -> PeerIdentity {
+    fn identity(&self) -> PeerIdentity {
         PeerIdentity {
             server_version: self.server_version.clone(),
             pack_identity: self.pack_identity.clone(),
@@ -1162,9 +1162,11 @@ impl RdmaTransport {
         }
 
         // Step 1.5 (cold QP only): handshake via /v1/cache/rdma/accept.
+        let mut did_cold_handshake = false;
         let handshake = match QpMode::of(&offer) {
             Ok(QpMode::Persistent) => Ok(()),
             Ok(QpMode::Accept(sender)) => {
+                did_cold_handshake = true;
                 let id = &offer.transfer_id;
                 handshake_qp_pair(ctx, src_dev, dst_dev, id, &sender, bearer_key).await
             }
@@ -1177,6 +1179,13 @@ impl RdmaTransport {
             return Err(res);
         }
         drop(link_guard);
+        if did_cold_handshake {
+            if let Err(res) =
+                gate_props(ctx, Gate::RdmaPull, auth_headers, api_key, Some(&expected_id)).await
+            {
+                return Err(pin_guard.fail(PinRelease::Clean, res, ctx.t0).await);
+            }
+        }
 
         // A `qp_reset` refusal earns one rebuilt QP and a second pull.
         let pin = &mut pin_guard;
@@ -4752,7 +4761,6 @@ mod tests {
     #[test]
     fn parse_props_report_validates_optional_identity_fields() {
         let valid_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        // Legacy peer omitting both fields -> Ok(None, None).
         let legacy = json!({
             "server_version": "v1",
             "cache_transfer": { "enabled": true, "http": true, "rdma": true }
@@ -4761,7 +4769,7 @@ mod tests {
         assert_eq!(parsed.pack_identity, None);
         assert_eq!(parsed.settings_key, None);
 
-        // Explicit null matches sushi when identity is unavailable -> Ok(None, None).
+        // Explicit null matches sushi when identity is unavailable.
         let nulls = json!({
             "server_version": "v1",
             "pack_identity": null,
@@ -4772,7 +4780,6 @@ mod tests {
         assert_eq!(parsed_null.pack_identity, None);
         assert_eq!(parsed_null.settings_key, None);
 
-        // Valid 64-char hex digests -> retained verbatim.
         let full = json!({
             "server_version": "v1",
             "pack_identity": valid_hex,
@@ -4783,9 +4790,9 @@ mod tests {
         assert_eq!(parsed_full.pack_identity.as_deref(), Some(valid_hex));
         assert_eq!(parsed_full.settings_key.as_deref(), Some(valid_hex));
 
-        // Malformed values fail closed (return None) for both pack_identity and settings_key,
-        // including exact boundary lengths MAX_IDENTITY_LEN (80) accepted and 81 rejected.
-        let max_valid = "a".repeat(MAX_IDENTITY_LEN);
+        // Literal 80-byte valid / 81-byte rejected boundary checks for both fields.
+        let max_valid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(max_valid.len(), 80);
         let max_ok = json!({
             "server_version": "v1",
             "pack_identity": max_valid,
@@ -4793,10 +4800,11 @@ mod tests {
             "cache_transfer": { "enabled": true }
         });
         let parsed_max = parse_props_report(&max_ok).unwrap();
-        assert_eq!(parsed_max.pack_identity.as_deref(), Some(max_valid.as_str()));
-        assert_eq!(parsed_max.settings_key.as_deref(), Some(max_valid.as_str()));
+        assert_eq!(parsed_max.pack_identity.as_deref(), Some(max_valid));
+        assert_eq!(parsed_max.settings_key.as_deref(), Some(max_valid));
 
-        let over_max = "a".repeat(MAX_IDENTITY_LEN + 1);
+        let over_max = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(over_max.len(), 81);
         for bad in [
             json!(1234),
             json!(true),
@@ -4848,6 +4856,28 @@ mod tests {
             }
             if let Some(s) = settings {
                 body["settings_key"] = json!(s);
+            }
+            Response::builder()
+                .status(200)
+                .header("Content-Type", "application/json")
+                .body(Full::new(Bytes::from(body.to_string())))
+                .unwrap()
+        };
+
+        let rdma_offer_response = |transfer_id: &str, qp_mode: &str| {
+            let mut body = json!({
+                "transfer_id": transfer_id,
+                "server_version": "v1",
+                "byte_len": 1024,
+                "rdma_dev": "rdma_en2",
+                "qp_mode": qp_mode,
+                "regions": [],
+                "expires_ms": 5000
+            });
+            if qp_mode == "accept" {
+                body["gid"] = json!("fe80::1");
+                body["qpn"] = json!(2);
+                body["psn"] = json!(2);
             }
             Response::builder()
                 .status(200)
@@ -4916,20 +4946,7 @@ mod tests {
                         .unwrap();
                 }
                 if method == Method::POST && path == "/v1/cache/rdma/offer" {
-                    let body = json!({
-                        "transfer_id": "t-reload",
-                        "server_version": "v1",
-                        "byte_len": 1024,
-                        "rdma_dev": "rdma_en2",
-                        "qp_mode": "persistent",
-                        "regions": [],
-                        "expires_ms": 5000
-                    });
-                    return Response::builder()
-                        .status(200)
-                        .header("Content-Type", "application/json")
-                        .body(Full::new(Bytes::from(body.to_string())))
-                        .unwrap();
+                    return rdma_offer_response("t-reload", "persistent");
                 }
                 if method == Method::DELETE && path == "/v1/cache/rdma/offer/t-reload" {
                     if query.contains("clean=1") {
@@ -5034,14 +5051,14 @@ mod tests {
         es_task.abort();
         ed_task.abort();
 
-        // 4. RDMA dst pack_identity reload during 409 qp_reset recovery at unchanged server_version
-        //    -> terminal mixed_build, DELETE ?clean=1, and NO second pull.
+        // 4. Both src and dst reload pack_identity A->B during 409 qp_reset recovery at unchanged
+        //    server_version -> terminal mixed_build (changed since export), DELETE ?clean=1, no 2nd pull.
         let drifted = Arc::new(AtomicBool::new(false));
         let clean_qpr = Arc::new(AtomicUsize::new(0));
         let drifted_s = Arc::clone(&drifted);
         let clean_qpr_s = Arc::clone(&clean_qpr);
         let (qs_port, qs_task) = spawn_mock_backend(move |req| {
-            let _d = Arc::clone(&drifted_s);
+            let drifted = Arc::clone(&drifted_s);
             let clean = Arc::clone(&clean_qpr_s);
             async move {
                 let method = req.method().clone();
@@ -5049,23 +5066,11 @@ mod tests {
                 let query = req.uri().query().unwrap_or("").to_string();
                 let req_body = req.into_body().collect().await.unwrap().to_bytes();
                 if path == "/props" {
-                    return props_with(Some(pack_a), Some(set_a));
+                    let pack = if drifted.load(Ordering::SeqCst) { pack_b } else { pack_a };
+                    return props_with(Some(pack), Some(set_a));
                 }
                 if method == Method::POST && path == "/v1/cache/rdma/offer" {
-                    let body = json!({
-                        "transfer_id": "t-qpr",
-                        "server_version": "v1",
-                        "byte_len": 1024,
-                        "rdma_dev": "rdma_en2",
-                        "qp_mode": "persistent",
-                        "regions": [],
-                        "expires_ms": 5000
-                    });
-                    return Response::builder()
-                        .status(200)
-                        .header("Content-Type", "application/json")
-                        .body(Full::new(Bytes::from(body.to_string())))
-                        .unwrap();
+                    return rdma_offer_response("t-qpr", "persistent");
                 }
                 if method == Method::POST && path == "/v1/cache/rdma/accept" {
                     let v: Value = serde_json::from_slice(&req_body).unwrap_or(Value::Null);
@@ -5145,10 +5150,100 @@ mod tests {
         assert!(!r_qpr.ok);
         assert_eq!(r_qpr.outcome, "mixed_build", "qp_reset drift must refuse as mixed_build: {r_qpr:?}");
         assert!(r_qpr.terminal);
-        assert!(r_qpr.message.contains("pack_identity mismatch"));
+        assert!(r_qpr.message.contains("pack_identity changed since export"));
         assert_eq!(pull_hits.load(Ordering::SeqCst), 1, "must not issue a second pull after drift");
         assert_eq!(clean_qpr.load(Ordering::SeqCst), 1, "must clean-unpin after drift");
         qs_task.abort();
         qd_task.abort();
+
+        // 5. Cold RDMA (qp_mode=accept) dst reloads pack_identity A->B during dst:/accept
+        //    at unchanged server_version -> terminal mixed_build, DELETE ?clean=1, and 0 pulls.
+        let cold_drifted = Arc::new(AtomicBool::new(false));
+        let clean_cold = Arc::new(AtomicUsize::new(0));
+        let clean_cold_s = Arc::clone(&clean_cold);
+        let (cs_port, cs_task) = spawn_mock_backend(move |req| {
+            let clean = Arc::clone(&clean_cold_s);
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                let query = req.uri().query().unwrap_or("").to_string();
+                let _ = req.into_body().collect().await;
+                if path == "/props" {
+                    return props_with(Some(pack_a), Some(set_a));
+                }
+                if method == Method::POST && path == "/v1/cache/rdma/offer" {
+                    return rdma_offer_response("t-cold", "accept");
+                }
+                if method == Method::POST && path == "/v1/cache/rdma/accept" {
+                    let body = json!({"status": "ready", "gid": "fe80::1", "qpn": 2, "psn": 2});
+                    return Response::builder()
+                        .status(200)
+                        .header("Content-Type", "application/json")
+                        .body(Full::new(Bytes::from(body.to_string())))
+                        .unwrap();
+                }
+                if method == Method::DELETE && path == "/v1/cache/rdma/offer/t-cold" {
+                    if query.contains("clean=1") {
+                        clean.fetch_add(1, Ordering::SeqCst);
+                    }
+                    return Response::builder().status(204).body(Full::new(Bytes::new())).unwrap();
+                }
+                Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+        let cold_pulls = Arc::new(AtomicUsize::new(0));
+        let cold_pulls_d = Arc::clone(&cold_pulls);
+        let cold_drifted_d = Arc::clone(&cold_drifted);
+        let (cd_port, cd_task) = spawn_mock_backend(move |req| {
+            let pulls = Arc::clone(&cold_pulls_d);
+            let drifted = Arc::clone(&cold_drifted_d);
+            async move {
+                let path = req.uri().path().to_string();
+                let _ = req.into_body().collect().await;
+                if path == "/props" {
+                    let pack = if drifted.load(Ordering::SeqCst) { pack_b } else { pack_a };
+                    return props_with(Some(pack), Some(set_a));
+                }
+                if path == "/v1/cache/rdma/accept" {
+                    drifted.store(true, Ordering::SeqCst);
+                    let body = json!({"status": "ready", "gid": "fe80::2", "qpn": 3, "psn": 3});
+                    return Response::builder()
+                        .status(200)
+                        .header("Content-Type", "application/json")
+                        .body(Full::new(Bytes::from(body.to_string())))
+                        .unwrap();
+                }
+                if path == "/v1/cache/rdma/pull" {
+                    pulls.fetch_add(1, Ordering::SeqCst);
+                    let body = json!({"status": "imported", "bytes": 4096});
+                    return Response::builder()
+                        .status(200)
+                        .header("Content-Type", "application/json")
+                        .body(Full::new(Bytes::from(body.to_string())))
+                        .unwrap();
+                }
+                Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+        let rdma_cold = RdmaTransport::new(vec![link_s1_s2()], None, 5000);
+        let r_cold = rdma_cold
+            .transfer(
+                &backend_spec("S1", cs_port, "studio1"),
+                &backend_spec("S2", cd_port, "studio2"),
+                "sess-cold-drift",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!r_cold.ok);
+        assert_eq!(r_cold.outcome, "mixed_build", "cold accept drift must refuse as mixed_build: {r_cold:?}");
+        assert!(r_cold.terminal);
+        assert!(r_cold.message.contains("pack_identity mismatch"));
+        assert_eq!(cold_pulls.load(Ordering::SeqCst), 0, "must issue 0 pulls after cold accept drift");
+        assert_eq!(clean_cold.load(Ordering::SeqCst), 1, "must clean-unpin after cold accept drift");
+        cs_task.abort();
+        cd_task.abort();
     }
 }
