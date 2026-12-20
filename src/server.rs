@@ -1406,6 +1406,7 @@ fn run_solver_tick(
         }
         TickDecision::Proposed(action) => {
             if switcher.has_active_solver_action() {
+                rt.engine.rollback_rejected_action(action.id);
                 return;
             }
             let solver_rev = rt.engine.snapshot().solver_rev;
@@ -1418,13 +1419,16 @@ fn run_solver_tick(
                     "solver_rev": solver_rev,
                     "targets": targets,
                 })),
-                Err(reason) => emit_structured_log(&json!({
-                    "event": "solver_action_rejected",
-                    "action_id": action_id,
-                    "solver_rev": solver_rev,
-                    "targets": targets,
-                    "reason": reason.as_str(),
-                })),
+                Err(reason) => {
+                    rt.engine.rollback_rejected_action(action_id);
+                    emit_structured_log(&json!({
+                        "event": "solver_action_rejected",
+                        "action_id": action_id,
+                        "solver_rev": solver_rev,
+                        "targets": targets,
+                        "reason": reason.as_str(),
+                    }));
+                }
             }
         }
         TickDecision::KeepCurrent | TickDecision::NoOp => {}

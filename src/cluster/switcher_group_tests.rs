@@ -4628,3 +4628,46 @@ async fn solver_action_invariants_tenure_cancel_timeout_and_legacy_gate() {
     );
     assert!(!rig_refuse.ctl.has_active_solver_action());
 }
+
+#[tokio::test]
+async fn fit_to_form_refuses_mismatched_build_id_and_allows_absent() {
+    let rig = Rig::build(solver_group_cfg(), [1; 4], |_, boxes| {
+        boxes.insert("S1".into(), FakeBox::tp1());
+        boxes.insert("S2".into(), FakeBox::tp1());
+        boxes.insert("S3".into(), FakeBox::tp1());
+        boxes.insert("S4".into(), FakeBox::tp1());
+    });
+    rig.tick().await;
+
+    let inner = rig.ctl.lock();
+    let g = rig
+        .ctl
+        .groups
+        .iter()
+        .find(|g| g.name == "P12")
+        .expect("P12 group");
+    let mut inner = inner;
+    if let Some(p) = inner.polls.get_mut("S1") {
+        if let Some(r) = p.report.as_mut() {
+            r.build_id = Some("build-alpha".to_string());
+        }
+    }
+    if let Some(p) = inner.polls.get_mut("S2") {
+        if let Some(r) = p.report.as_mut() {
+            r.build_id = Some("build-beta".to_string());
+        }
+    }
+    let err = rig
+        .ctl
+        .fit_to_form(&inner, Some(g), false)
+        .expect_err("mismatched build_id must fail");
+    assert_eq!(err.0, "mixed_build");
+
+    // Absent/empty build_id stays permissive for rolling upgrades.
+    if let Some(p) = inner.polls.get_mut("S2") {
+        if let Some(r) = p.report.as_mut() {
+            r.build_id = None;
+        }
+    }
+    assert!(rig.ctl.fit_to_form(&inner, Some(g), false).is_ok());
+}

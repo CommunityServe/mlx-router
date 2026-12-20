@@ -1235,3 +1235,51 @@ fn rejected_candidate_signatures_do_not_authorize_learning() {
     );
     assert_eq!(e_cap.snapshot().model_count, 0);
 }
+
+#[test]
+fn rollback_rejected_action_restores_switch_budget_and_dwell() {
+    let p_tp2 = Partition::from_groups(vec![
+        group("P12", vec!["s1", "s2"], "b1", 2, 200_000, 100_000),
+        group("P34", vec!["s3", "s4"], "b1", 2, 200_000, 100_000),
+    ]);
+    let p_tp1 = Partition::from_groups(vec![
+        group("S1", vec!["s1"], "b1", 0, 200_000, 100_000),
+        group("S2", vec!["s2"], "b1", 0, 200_000, 100_000),
+        group("S3", vec!["s3"], "b1", 0, 200_000, 100_000),
+        group("S4", vec!["s4"], "b1", 0, 200_000, 100_000),
+    ]);
+    let engine = seeded_engine();
+
+    let mut ts = 1000.0;
+    let mut rejected = 0usize;
+    while rejected < 3 && ts < 1200.0 {
+        let wl = make_workload(ts, p_tp2.clone(), vec![p_tp1.clone()], 4, true, false, 0.0);
+        if let TickDecision::Proposed(act) = engine.tick(&wl).decision {
+            assert!(engine.rollback_rejected_action(act.id));
+            assert!(!engine.rollback_rejected_action(act.id), "second rollback must be a no-op");
+            rejected += 1;
+        }
+        ts += 1.0;
+    }
+    assert_eq!(rejected, 3, "must still propose after 2 rejected proposals (2/hr cap not burned)");
+
+    // Next proposal right after the 3rd rollback must succeed even without waiting 30s dwell or 3600s cap.
+    let mut accepted = false;
+    for step in 0..30 {
+        let wl = make_workload(
+            ts + step as f64,
+            p_tp2.clone(),
+            vec![p_tp1.clone()],
+            4,
+            true,
+            false,
+            0.0,
+        );
+        if let TickDecision::Proposed(act) = engine.tick(&wl).decision {
+            assert_eq!(engine.snapshot().last_action.as_ref().map(|a| a.id), Some(act.id));
+            accepted = true;
+            break;
+        }
+    }
+    assert!(accepted, "expected a 4th proposal once rejected proposals rolled back");
+}

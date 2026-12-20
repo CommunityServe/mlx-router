@@ -71,6 +71,7 @@
   let leaseOwnerDraft = "";
   let leaseDurationDraft = "3600";
   const pendingLeaseNodes = new Map();
+  const returningLeaseNodes = new Map();
   const leaseErrors = new Map();
 
   const openTails = new Map();
@@ -2647,6 +2648,11 @@
         + (tpInfo ? " is-tp-member" : "")
         + (isTpFollower ? " is-tp-follower" : "");
       const pendingLeaseAct = pendingLeaseNodes.get(name) || null;
+      const returningSince = returningLeaseNodes.get(name) || 0;
+      if (returningSince && (!isBorrowed || Date.now() - returningSince > 180000)) {
+        returningLeaseNodes.delete(name);
+      }
+      const isReturning = returningLeaseNodes.has(name) && isBorrowed;
       const leaseErrMsg = leaseErrors.get(name) || null;
       const leaseBarChildren = [];
       if (leaseEnabled) {
@@ -2655,21 +2661,29 @@
           const ph = lay && lay.phase ? String(lay.phase) : "leased";
           const statusText = pendingLeaseAct === "release"
             ? "releasing…"
-            : !isUiLease
-              ? "CLI lease (" + ph + ")"
-              : ph === "stopped"
-                ? "unloaded · RAM free"
-                : ph === "drain"
-                  ? "draining…"
-                  : ph === "hold"
-                    ? "holding Latch…"
-                    : "leased";
+            : isReturning
+              ? "returning to service…"
+              : !isUiLease
+                ? "CLI lease (" + ph + ")"
+                : ph === "stopped"
+                  ? "unloaded · RAM free"
+                  : ph === "drain"
+                    ? "draining…"
+                    : ph === "hold"
+                      ? "holding Latch…"
+                      : "leased";
           const relBtn = isUiLease ? el("button", {
             type: "button",
             className: "node-lease-btn is-release",
-            disabled: pendingLeaseAct !== null,
-            textContent: pendingLeaseAct === "release" ? "Releasing…" : "Release",
-            title: "Release Latch lease and return " + name + " to service",
+            disabled: pendingLeaseAct !== null || isReturning,
+            textContent: pendingLeaseAct === "release"
+              ? "Releasing…"
+              : isReturning
+                ? "Returning…"
+                : "Release",
+            title: isReturning
+              ? "Reloading model and returning " + name + " to service"
+              : "Release Latch lease and return " + name + " to service",
           }) : null;
           if (relBtn) relBtn.addEventListener("click", () => { releaseNodeLease(name); });
           leaseBarChildren.push(el("div", { className: "node-lease-row" }, [
@@ -5904,6 +5918,13 @@
           return;
         }
         leaseFormNode = null;
+      } else if (action === "release") {
+        const parsed = typeof res.json === "function" ? await res.json().catch(() => null) : null;
+        if (!parsed || parsed.already_released !== true) {
+          returningLeaseNodes.set(node, Date.now());
+        } else {
+          returningLeaseNodes.delete(node);
+        }
       }
       leaseErrors.delete(node);
       await pollStats();
