@@ -778,7 +778,7 @@ impl RouterCore {
         spill_open: Option<&[bool]>,
         now: f64,
         demand: SessionDemand,
-    ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, Option<String>) {
+    ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, bool) {
         let prev_name = key.and_then(|k| self.table.get(k).cloned());
         let prev = prev_name
             .as_deref()
@@ -786,7 +786,7 @@ impl RouterCore {
             .map(|b| b.spec.clone());
 
         if live_indices.is_empty() {
-            return (None, prev, None, None);
+            return (None, prev, None, false);
         }
 
         let prev_live_idx = prev_name.as_deref().and_then(|pn| {
@@ -796,7 +796,7 @@ impl RouterCore {
                 .find(|&i| self.backends[i].spec.name == pn)
         });
 
-        let (chosen_idx, spill_from) = match (prev_live_idx, spill_open) {
+        let (chosen_idx, is_spill) = match (prev_live_idx, spill_open) {
             (Some(home_idx), Some(open))
                 if live_indices.len() > 1 && open.get(home_idx).copied().unwrap_or(false) =>
             {
@@ -825,11 +825,11 @@ impl RouterCore {
                             && home_act >= other_act + 2)
                 });
                 match spill {
-                    Some(other_idx) => (Some(other_idx), Some(self.backends[home_idx].spec.name.clone())),
-                    None => (Some(home_idx), None),
+                    Some(other_idx) => (Some(other_idx), true),
+                    None => (Some(home_idx), false),
                 }
             }
-            (Some(home_idx), _) => (Some(home_idx), None),
+            (Some(home_idx), _) => (Some(home_idx), false),
             (None, _) => {
                 let idx = if key.is_some() {
                     self.lightest_with_widths_locked(live_indices, serving_widths, now)
@@ -843,12 +843,12 @@ impl RouterCore {
                         )
                     })
                 };
-                (idx, None)
+                (idx, false)
             }
         };
 
         let Some(idx) = chosen_idx else {
-            return (None, prev, None, None);
+            return (None, prev, None, false);
         };
 
         let chosen_name = self.backends[idx].spec.name.clone();
@@ -876,7 +876,7 @@ impl RouterCore {
             claim = Some(RouteClaim { gen });
         }
         self.backends[idx].inflight += 1;
-        (Some(self.backends[idx].spec.clone()), prev, claim, spill_from)
+        (Some(self.backends[idx].spec.clone()), prev, claim, is_spill)
     }
 
     pub fn mark_down_locked(&mut self, name: &str, now: f64) -> bool {
@@ -1393,7 +1393,7 @@ impl Router {
         for attempt in 0..=max_attempts {
             let allow_spill = attempt < max_attempts;
             let avoid: HashSet<String> = skip.iter().cloned().chain(barred()).collect();
-            let (chosen, before, claim, spill_from) = self.pick_from_snapshot(
+            let (chosen, before, claim, is_spill) = self.pick_from_snapshot(
                 key,
                 &avoid,
                 strict_live,
@@ -1403,8 +1403,10 @@ impl Router {
                 allow_spill,
             );
             prev = before;
-            let spill_closed = spill_from
-                .as_deref()
+            let spill_home = is_spill
+                .then(|| prev.as_ref().map(|p| p.name.as_str()))
+                .flatten();
+            let spill_closed = spill_home
                 .zip(chosen.as_ref())
                 .is_some_and(|(src, dst)| {
                     !cluster.transfer_open(src) || !cluster.transfer_open(&dst.name)
@@ -1416,7 +1418,11 @@ impl Router {
                 return (chosen, prev, claim);
             };
             self.release_inflight(&backend.name);
-            self.revert_route_claim(key, claim);
+            if let Some(home) = spill_home.filter(|_| spill_closed) {
+                self.revert_route_claim_to_home(key, claim, home);
+            } else {
+                self.revert_route_claim(key, claim);
+            }
         }
         (None, prev, None)
     }
@@ -1431,7 +1437,7 @@ impl Router {
         cluster: &dyn ClusterApi,
         demand: SessionDemand,
         allow_spill: bool,
-    ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, Option<String>) {
+    ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, bool) {
         let names = self.backend_names_vec();
         let drained: HashSet<String> = names.iter().filter(|n| cluster.is_drained(n)).cloned().collect();
         let non_admitting: HashSet<String> = names.iter().filter(|n| !cluster.admits(n)).cloned().collect();
@@ -1999,6 +2005,27 @@ impl Router {
         } else if !core.has_inflight_branch_locked(k) {
             core.table.remove(k);
             core.sessions.shift_remove(k);
+        }
+    }
+
+    /// Revert a rejected voluntary spill under the generation check while preserving `home` in
+    /// `core.table` (covers keys restored from `StickyStore` without a confirmed `SessionRecord`).
+    fn revert_route_claim_to_home(&self, key: Option<&str>, claim: Option<RouteClaim>, home: &str) {
+        let (Some(k), Some(claim)) = (key, claim) else {
+            return;
+        };
+        let mut core = self.core.lock().expect("router core poisoned");
+        let Some(rec) = core.sessions.get(k).filter(|r| r.gen == claim.gen) else {
+            return;
+        };
+        if let Some(prev) = rec.last_confirmed() {
+            core.set_home(k, &prev.backend);
+            lru_put(&mut core.sessions, k, prev.into(), usize::MAX);
+        } else {
+            core.set_home(k, home);
+            if !core.has_inflight_branch_locked(k) {
+                core.sessions.shift_remove(k);
+            }
         }
     }
 
@@ -4594,7 +4621,7 @@ mod tests {
 
     #[test]
     fn voluntary_spill_rechecks_transfer_open_under_slot_after_snapshot_race() {
-        // Simulates S1 or S4 closing transfer_open AFTER pick_from_snapshot read open=true
+        // Simulates S1 or S2 closing transfer_open AFTER pick_from_snapshot read open=true
         // but BEFORE the post-slot recheck runs (while admits remains true).
         struct FlappingCluster {
             calls: std::sync::atomic::AtomicUsize,
@@ -4666,5 +4693,111 @@ mod tests {
             drop(_h1);
             drop(_h2);
         }
+    }
+
+    #[test]
+    fn sticky_restored_key_and_repeated_closure_stay_on_home() {
+        // 1. Restored key from StickyStore (table["k0"]="S1", no confirmed SessionRecord):
+        //    a rejected voluntary spill must keep "S1" in table instead of removing it and
+        //    routing the retry as a fresh request onto closed S2.
+        struct RaceOnceCluster {
+            calls: std::sync::atomic::AtomicUsize,
+            close_target: &'static str,
+        }
+        impl ClusterApi for RaceOnceCluster {
+            fn fetch_enabled(&self) -> bool {
+                true
+            }
+            fn transfer_open(&self, backend_name: &str) -> bool {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                !(n >= 2 && backend_name == self.close_target)
+            }
+        }
+
+        for close_target in ["S1", "S2"] {
+            let r = Router::builder(vec![
+                make_spec("S1", 11311, "studio1"),
+                make_spec("S2", 11312, "studio2"),
+            ])
+            .build();
+            {
+                let mut core = r.core.lock().unwrap();
+                core.set_home("k0", "S1");
+            }
+            let _h1 = r.inflight_guard("S1");
+            let _h2 = r.inflight_guard("S1");
+            let cluster = RaceOnceCluster {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                close_target,
+            };
+            let (chosen, _, claim) = r.pick_route_for_request(
+                Some("k0"),
+                &HashSet::new(),
+                false,
+                None,
+                &cluster,
+                &|| Vec::new(),
+                true,
+            );
+            assert_eq!(
+                chosen.unwrap().name,
+                "S1",
+                "restored key with {close_target} closing mid-spill must stay on S1"
+            );
+            assert_eq!(r.inflight_of(&["S2".to_string()]), 0);
+            r.release_inflight("S1");
+            r.revert_route_claim(Some("k0"), claim);
+            drop(_h1);
+            drop(_h2);
+        }
+
+        // 2. Repeated closure: S2 looks open at every snapshot (calls 0,1) and closed under slot
+        //    (calls 2,3), repeating on every retry -> final attempt disables spill and returns S1.
+        struct AlwaysFlapAtSlotCluster {
+            calls: std::sync::atomic::AtomicUsize,
+        }
+        impl ClusterApi for AlwaysFlapAtSlotCluster {
+            fn fetch_enabled(&self) -> bool {
+                true
+            }
+            fn transfer_open(&self, _backend_name: &str) -> bool {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                (n / 2).is_multiple_of(2)
+            }
+        }
+
+        let r = Router::builder(vec![
+            make_spec("S1", 11311, "studio1"),
+            make_spec("S2", 11312, "studio2"),
+        ])
+        .build();
+        {
+            let mut core = r.core.lock().unwrap();
+            core.set_home("k0", "S1");
+        }
+        let _h1 = r.inflight_guard("S1");
+        let _h2 = r.inflight_guard("S1");
+        let flapping = AlwaysFlapAtSlotCluster {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let (chosen, _, claim) = r.pick_route_for_request(
+            Some("k0"),
+            &HashSet::new(),
+            false,
+            None,
+            &flapping,
+            &|| Vec::new(),
+            true,
+        );
+        assert_eq!(
+            chosen.unwrap().name,
+            "S1",
+            "repeated closure across retries must fall back to sticky S1, not None"
+        );
+        assert_eq!(r.inflight_of(&["S2".to_string()]), 0);
+        r.release_inflight("S1");
+        r.revert_route_claim(Some("k0"), claim);
+        drop(_h1);
+        drop(_h2);
     }
 }
