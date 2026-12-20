@@ -543,6 +543,15 @@ class Handler(BaseHTTPRequestHandler):
             if not self.feed_caller():
                 return self.reply(401, b'{"error":"unauthorized"}', "application/json")
             return self.reply(404, b'{"error":"cluster switcher not enabled"}', "application/json")
+        if path == "/requests/cancel":
+            self._drain_small_body(True)
+            if not self.feed_caller():
+                return self.reply(401, b'{"error":"unauthorized"}', "application/json")
+            return self.reply(
+                501,
+                b'{"error":"request cancellation is only supported by Rust mlx-router"}',
+                "application/json",
+            )
         if path in ROUTES and "POST" not in ROUTES[path]:
             return self.reject_method_not_allowed(ROUTES[path], True)
 

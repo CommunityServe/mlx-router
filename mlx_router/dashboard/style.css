@@ -2098,9 +2098,9 @@ h2.panel-title {
 
 .req-stop-all-btn:hover,
 .req-stop-btn:hover {
-  color: var(--err, #ff6452);
-  border-color: var(--err, #ff6452);
-  background: rgba(255, 100, 82, 0.1);
+  color: var(--err);
+  border-color: var(--err);
+  background: var(--err-bg);
 }
 
 .req-stop-all-btn:disabled,

@@ -4406,7 +4406,7 @@ async fn solver_action_executes_t4_to_pairs_and_clears_on_settle() {
     assert!(!rig.ctl.has_active_solver_action());
     assert_eq!(
         rig.ctl.take_solver_release_outcomes(),
-        vec![crate::cluster::switcher::SolverReleaseOutcome::ReleaseOk {
+        vec![SolverReleaseOutcome::ReleaseOk {
             group: "T4".to_string()
         }]
     );
@@ -4439,7 +4439,7 @@ async fn solver_action_drain_timeout_clears_action_and_queues_outcome() {
     assert!(
         matches!(
             outcomes.as_slice(),
-            [crate::cluster::switcher::SolverReleaseOutcome::DrainTimeout { group, .. }]
+            [SolverReleaseOutcome::DrainTimeout { group, .. }]
                 if group == "T4"
         ),
         "expected DrainTimeout for T4, got {outcomes:?}"
@@ -4487,7 +4487,7 @@ async fn solver_action_rejects_stale_inputs_and_fallback_returns_to_legacy() {
 
 #[tokio::test]
 async fn solver_mode_releases_pinned_or_dead_formed_group() {
-    // P1a: breaker pin file releases formed T4 under policy == "solver".
+    // Breaker pin file releases formed T4 under policy == "solver".
     let rig_pin = Rig::build(solver_group_cfg(), [1; 4], |dir, boxes| {
         std::fs::write(dir.join("switch_n"), "100\n").unwrap();
         boxes.insert("S1".into(), FakeBox::formed("T4", 4, 100, "leader"));
@@ -4507,7 +4507,7 @@ async fn solver_mode_releases_pinned_or_dead_formed_group() {
         rig_pin.formed()
     );
 
-    // P1b: dead member releases formed T4 under policy == "solver".
+    // Dead member releases formed T4 under policy == "solver".
     let rig_down = Rig::build(solver_group_cfg(), [1; 4], |dir, boxes| {
         std::fs::write(dir.join("switch_n"), "100\n").unwrap();
         boxes.insert("S1".into(), FakeBox::formed("T4", 4, 100, "leader"));
@@ -4529,8 +4529,8 @@ async fn solver_mode_releases_pinned_or_dead_formed_group() {
 }
 
 #[tokio::test]
-async fn chaos_c1_c2_c3_c7_solver_action_invariants() {
-    // C1: sibling fault before acceptance must never be masked by surviving leader's tenure.
+async fn solver_action_invariants_tenure_cancel_timeout_and_legacy_gate() {
+    // Sibling fault before acceptance must never be masked by surviving leader's tenure.
     let rig_c1 = Rig::build(solver_group_cfg(), [1; 4], |dir, boxes| {
         std::fs::write(dir.join("switch_n"), "7\n").unwrap();
         boxes.insert("S1".into(), FakeBox::formed("P12", 2, 5, "leader"));
@@ -4549,7 +4549,7 @@ async fn chaos_c1_c2_c3_c7_solver_action_invariants() {
     rig_c1.tick().await;
     assert_eq!(rig_c1.formed(), only("P34", 7));
 
-    // C2: DrainTimeout on first pair must cancel remaining planned pair releases in same tick.
+    // DrainTimeout on first pair must cancel remaining planned pair releases in same tick.
     let rig_c2 = Rig::build(solver_group_cfg(), [1; 4], |dir, boxes| {
         std::fs::write(dir.join("switch_n"), "100\n").unwrap();
         boxes.insert("S1".into(), FakeBox::formed("P12", 2, 100, "leader"));
@@ -4571,7 +4571,7 @@ async fn chaos_c1_c2_c3_c7_solver_action_invariants() {
     assert!(!rig_c2.ctl.has_active_solver_action());
     assert_eq!(rig_c2.ctl.take_solver_release_outcomes().len(), 1);
 
-    // C3: hold_s=0 ceiling race must still emit DrainTimeout once down_drain_s expires.
+    // hold_s=0 ceiling race must still emit DrainTimeout once down_drain_s expires.
     let mut cfg_c3 = solver_group_cfg();
     cfg_c3.hold_s = 0.0;
     let rig_c3 = Rig::build(cfg_c3, [1; 4], |dir, boxes| {
@@ -4593,16 +4593,38 @@ async fn chaos_c1_c2_c3_c7_solver_action_invariants() {
     assert!(
         matches!(
             outcomes_c3.as_slice(),
-            [crate::cluster::switcher::SolverReleaseOutcome::DrainTimeout { group, .. }]
+            [SolverReleaseOutcome::DrainTimeout { group, .. }]
                 if group == "T4"
         ),
         "expected DrainTimeout even when hold_s=0 hits drain ceiling first, got {outcomes_c3:?}"
     );
 
-    // C7: Legacy mode must never accumulate solver_release_outcomes.
+    // Legacy mode must never accumulate solver_release_outcomes.
     let rig_c7 = Rig::with_pairs().await;
     rig_c7.ctl.set_manual_mode("tp1").unwrap();
     rig_c7.tick().await;
     assert_eq!(rig_c7.formed(), vec![]);
     assert!(rig_c7.ctl.take_solver_release_outcomes().is_empty());
+
+    // Refused release on first pair clears action and prevents tearing down surviving pair.
+    let rig_refuse = Rig::build(solver_group_cfg(), [1; 4], |dir, boxes| {
+        std::fs::write(dir.join("switch_n"), "100\n").unwrap();
+        boxes.insert("S1".into(), FakeBox::formed("P12", 2, 100, "leader"));
+        boxes.insert("S2".into(), FakeBox::formed("P12", 2, 100, "follower"));
+        boxes.insert("S3".into(), FakeBox::formed("P34", 2, 100, "leader"));
+        boxes.insert("S4".into(), FakeBox::formed("P34", 2, 100, "follower"));
+    });
+    rig_refuse.tick().await;
+    rig_refuse.with_box("S1", |b| {
+        b.fail.insert("tp1");
+    });
+    let act_refuse = solver_action(&rig_refuse, 13, &["S1", "S2", "S3", "S4"], 2, 13);
+    rig_refuse.ctl.accept_solver_action(act_refuse, 13).unwrap();
+    rig_refuse.tick().await;
+    assert_eq!(
+        rig_refuse.formed(),
+        only("P34", 100),
+        "P34 must remain formed when P12 tp1 release is refused"
+    );
+    assert!(!rig_refuse.ctl.has_active_solver_action());
 }

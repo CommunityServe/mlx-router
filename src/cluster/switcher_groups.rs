@@ -1478,6 +1478,9 @@ impl SwitchController {
     }
 
     fn log_expired_drains(&self, expired: Vec<(String, f64)>, now: f64) {
+        if expired.is_empty() {
+            return;
+        }
         for (group, since) in expired {
             self.log_drain(
                 "down_drain",
@@ -1488,6 +1491,7 @@ impl SwitchController {
                 Some(round_ms(now - since)),
             );
         }
+        self.wake();
     }
 
     fn validate_active_solver_action_locked(
@@ -1643,6 +1647,21 @@ impl SwitchController {
         Ok(())
     }
 
+    fn solver_action_still_valid(&self, action_id: u64) -> bool {
+        let now = (self.clock)();
+        let (ok, expired) = {
+            let mut inner = self.lock();
+            if inner.active_solver_action.as_ref().map(|a| a.id) != Some(action_id) {
+                (false, Vec::new())
+            } else {
+                let (validated, expired) = self.validate_active_solver_action_locked(&mut inner, now);
+                (matches!(validated, Some(Ok((id, _))) if id == action_id), expired)
+            }
+        };
+        self.log_expired_drains(expired, now);
+        ok
+    }
+
     /// Active plan: immutable `SolverAction` when `policy == "solver"` and auto mode;
     /// otherwise delegates to the legacy `demand_plan_with_epoch`.
     fn plan_with_epoch(
@@ -1691,10 +1710,7 @@ impl SwitchController {
                 (Some(pick), expired)
             }
         };
-        if !expired_drains.is_empty() {
-            self.log_expired_drains(expired_drains, now);
-            self.wake();
-        }
+        self.log_expired_drains(expired_drains, now);
         if let Some((mut target, unfit, epoch, owned_action_id)) = solver_pick {
             if owned_action_id.is_some() {
                 let blocked = target.iter().any(|name| {
@@ -1823,12 +1839,7 @@ impl SwitchController {
         for (g, n, reason) in &releases {
             if reason.is_planned() {
                 if let Some(action_id) = owned_action_id {
-                    let still_owned = self
-                        .lock()
-                        .active_solver_action
-                        .as_ref()
-                        .is_some_and(|a| a.id == action_id);
-                    if !still_owned {
+                    if !self.solver_action_still_valid(action_id) {
                         continue;
                     }
                 }
@@ -1858,6 +1869,14 @@ impl SwitchController {
             let (outcome, maybe_held) = self
                 .release_group_for(g, *n, *reason, &budget, opts)
                 .await;
+            if reason.is_planned() && (outcome.starts_with("failed:") || outcome.starts_with("partial:")) {
+                if let Some(action_id) = owned_action_id {
+                    let mut inner = self.lock();
+                    if inner.active_solver_action.as_ref().map(|a| a.id) == Some(action_id) {
+                        inner.active_solver_action = None;
+                    }
+                }
+            }
             if outcome != "superseded:manual" {
                 held_legs.push((g, budget));
             }
@@ -1882,12 +1901,7 @@ impl SwitchController {
                 return;
             }
             if let Some(action_id) = owned_action_id {
-                let still_owned = self
-                    .lock()
-                    .active_solver_action
-                    .as_ref()
-                    .is_some_and(|a| a.id == action_id);
-                if !still_owned {
+                if !self.solver_action_still_valid(action_id) {
                     break;
                 }
             }
@@ -3074,10 +3088,7 @@ impl SwitchController {
                 (out, expired)
             }
         };
-        if !expired_drains.is_empty() {
-            self.log_expired_drains(expired_drains, now);
-            self.wake();
-        }
+        self.log_expired_drains(expired_drains, now);
         if let Some(res) = solver_check {
             return res;
         }

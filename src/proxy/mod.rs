@@ -732,9 +732,28 @@ async fn handle_request_cancel(
         Ok(p) => p,
         Err(resp) => return *resp,
     };
-    let cancel_all = payload.get("all").and_then(Value::as_bool).unwrap_or(false);
+    let has_all = payload.get("all").is_some();
+    let has_id = payload.get("id").is_some();
+    if has_all && has_id {
+        return error_reply(
+            StatusCode::BAD_REQUEST,
+            "specify either id or all: true, not both",
+        );
+    }
+    let cancel_all = match payload.get("all") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return error_reply(StatusCode::BAD_REQUEST, "expected boolean all"),
+    };
     if cancel_all {
         let cancelled = state.feed.rows().cancel_all();
+        crate::util::emit_structured_log(&json!({
+            "ts": unix_now_s(),
+            "event": "requests_force_closed",
+            "caller": client_ip.to_string(),
+            "all": true,
+            "cancelled": cancelled,
+        }));
         return json_reply(StatusCode::OK, &json!({ "ok": true, "cancelled": cancelled }));
     }
     let Some(id) = payload
@@ -749,6 +768,13 @@ async fn handle_request_cancel(
         );
     };
     if state.feed.rows().cancel_request(id) {
+        crate::util::emit_structured_log(&json!({
+            "ts": unix_now_s(),
+            "event": "requests_force_closed",
+            "caller": client_ip.to_string(),
+            "id": id,
+            "cancelled": 1,
+        }));
         json_reply(StatusCode::OK, &json!({ "ok": true, "cancelled": 1, "id": id }))
     } else {
         error_reply(StatusCode::NOT_FOUND, format!("request {id} is not live"))
@@ -1028,29 +1054,18 @@ async fn unless_client_gone_or_cancel<F: std::future::Future>(
     cancel_rx: &mut watch::Receiver<bool>,
     fut: F,
 ) -> Option<F::Output> {
-    let wait_cancel = async {
-        if *cancel_rx.borrow() {
-            return;
-        }
-        while cancel_rx.changed().await.is_ok() {
-            if *cancel_rx.borrow() {
-                return;
-            }
-        }
-        std::future::pending::<()>().await;
-    };
     let Some(rx) = spawn_client_gone_monitor(stream) else {
         return tokio::select! {
             biased;
             res = fut => Some(res),
-            _ = wait_cancel => None,
+            _ = relay::wait_force_cancel(Some(cancel_rx)) => None,
         };
     };
     tokio::select! {
         biased;
         res = fut => Some(res),
         _ = rx => None,
-        _ = wait_cancel => None,
+        _ = relay::wait_force_cancel(Some(cancel_rx)) => None,
     }
 }
 
@@ -2003,8 +2018,9 @@ async fn proxy_request(
         ctx.set_phase(FeedPhase::Queued);
         let t_wait = state.router.now();
         let uncached = uncached_now();
+        // Pass None for stream because wait_admission already monitors client disconnects.
         let wait_res = unless_client_gone_or_cancel(
-            peek,
+            None,
             &mut force_cancel_rx,
             wait_admission(&state, peek, home.as_deref(), prompt_tokens, uncached),
         )
@@ -2105,15 +2121,15 @@ async fn proxy_request(
                 let t_rewait = state.router.now();
                 let uncached = uncached_now();
                 let wait_res = unless_client_gone_or_cancel(
-            peek,
-            &mut force_cancel_rx,
-            wait_admission(&state, peek, home.as_deref(), prompt_tokens, uncached),
-        )
-        .await;
-        let Some(wait_res) = wait_res else {
-            return Err(client_disconnected("request force-closed while queued"));
-        };
-        match wait_res {
+                    None,
+                    &mut force_cancel_rx,
+                    wait_admission(&state, peek, home.as_deref(), prompt_tokens, uncached),
+                )
+                .await;
+                let Some(wait_res) = wait_res else {
+                    return Err(client_disconnected("request force-closed while queued"));
+                };
+                match wait_res {
                     Ok(ms) => {
                         trail.held_ms = trail.held_ms.saturating_add(ms);
                         trail.t0 = state.router.now();
@@ -2420,7 +2436,16 @@ async fn proxy_request(
         // Special handling for 400 (non-HEAD): buffer completely to check memory refusal vs
         // truncated 400.
         if status == StatusCode::BAD_REQUEST && method != Method::HEAD {
-            match read_buffered_400(up_parts.headers, up_body, state.read_timeout).await {
+            let buffered = tokio::select! {
+                biased;
+                res = read_buffered_400(up_parts.headers, up_body, state.read_timeout) => Some(res),
+                _ = relay::wait_force_cancel(Some(&mut force_cancel_rx)) => None,
+            };
+            let Some(buffered) = buffered else {
+                ctx.finish(&trail, Finish::client_gone(&backend.name));
+                return Err(client_disconnected("request force-closed during 400 body"));
+            };
+            match buffered {
                 Buffered400::Truncated => {
                     state.router.proxied(&backend.name);
                     state.router.status(&backend.name, 400);
@@ -5634,6 +5659,17 @@ mod tests {
         let (st, _, _) = http_send(addr, "POST", "/requests/cancel", auth, Some(br#"{}"#))
             .await
             .unwrap();
+        assert_eq!(st, 400);
+
+        let (st, _, _) = http_send(
+            addr,
+            "POST",
+            "/requests/cancel",
+            auth,
+            Some(br#"{"all":true,"id":"rid-1"}"#),
+        )
+        .await
+        .unwrap();
         assert_eq!(st, 400);
 
         let (st, _, _) = http_send(

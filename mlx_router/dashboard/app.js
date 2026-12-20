@@ -4742,7 +4742,15 @@
         if (spans[0] && spans[0].textContent !== leftTxt) spans[0].textContent = leftTxt;
         const rightWrap = spans[1];
         if (rightWrap && rightBtn) {
-          rightWrap.replaceChildren(el("span", { textContent: rightTxt }), rightBtn);
+          const existingBtn = typeof rightWrap.querySelector === "function"
+            ? rightWrap.querySelector(".req-stop-all-btn")
+            : null;
+          const labelSpan = rightWrap.children && rightWrap.children[0];
+          if (existingBtn && labelSpan) {
+            if (labelSpan.textContent !== rightTxt) labelSpan.textContent = rightTxt;
+          } else {
+            rightWrap.replaceChildren(el("span", { textContent: rightTxt }), rightBtn);
+          }
         } else if (rightWrap && rightWrap.textContent !== rightTxt) {
           rightWrap.textContent = rightTxt;
         }
@@ -4864,10 +4872,10 @@
         type: "button",
         className: "req-stop-btn",
         title: "Force-close request",
+        "aria-label": "Force-close request",
         textContent: "×",
       }) : null;
       if (stopBtn) {
-        stopBtn.setAttribute("aria-label", "Force-close request");
         stopBtn.addEventListener("click", async (ev) => {
           ev.preventDefault();
           ev.stopPropagation();
