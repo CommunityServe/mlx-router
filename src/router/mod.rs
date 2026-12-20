@@ -475,9 +475,6 @@ pub struct RouterCore {
     pub key_refusals: IndexMap<String, HashSet<String>>,
     convs: IndexMap<String, ConvEntry>,
     inflight_branches: HashMap<String, HashMap<String, InflightBranchEntry>>,
-    /// Keys currently between `pick_locked_with_claim` and post-slot validation; prevents
-    /// `prune_sessions_locked` from evicting a provisional claim before rollback can check its gen.
-    pending_picks: HashMap<String, usize>,
     pub records: VecDeque<TrafficRecord>,
     pub total_bytes_in: u64,
     pub total_bytes_out: u64,
@@ -500,7 +497,6 @@ impl RouterCore {
             key_refusals: IndexMap::new(),
             convs: IndexMap::new(),
             inflight_branches: HashMap::new(),
-            pending_picks: HashMap::new(),
             records: VecDeque::with_capacity(history_size.min(1024)),
             total_bytes_in: 0,
             total_bytes_out: 0,
@@ -532,15 +528,11 @@ impl RouterCore {
         self.backends.iter().find(|b| b.spec.name == name)
     }
 
-    fn is_session_pinned_locked(&self, key: &str) -> bool {
-        self.has_inflight_branch_locked(key) || self.pending_picks.contains_key(key)
-    }
-
     pub fn prune_sessions_locked(&mut self, now: f64) {
         let stale: Vec<String> = self
             .sessions
             .iter()
-            .filter(|(k, rec)| now - rec.ts > SESSION_S && !self.is_session_pinned_locked(k))
+            .filter(|(k, rec)| now - rec.ts > SESSION_S && !self.has_inflight_branch_locked(k))
             .map(|(k, _)| k.clone())
             .collect();
         for k in stale {
@@ -550,7 +542,7 @@ impl RouterCore {
             let victim = self
                 .sessions
                 .iter()
-                .find(|(k, _)| !self.is_session_pinned_locked(k))
+                .find(|(k, _)| !self.has_inflight_branch_locked(k))
                 .map(|(k, _)| k.clone());
             match victim {
                 Some(k) => {
@@ -778,6 +770,35 @@ impl RouterCore {
         }
     }
 
+    fn record_provisional_locked(
+        &mut self,
+        key: &str,
+        chosen_name: &str,
+        demand: SessionDemand,
+        now: f64,
+    ) -> RouteClaim {
+        self.set_home(key, chosen_name);
+        let existing = self.sessions.shift_remove(key);
+        let prev_confirmed = existing.as_ref().and_then(SessionRecord::last_confirmed);
+        let gen = self.next_session_gen();
+        let demand = match &prev_confirmed {
+            Some(prior) if prior.demand == SessionDemand::Single => SessionDemand::Single,
+            _ => demand,
+        };
+        let rec = SessionRecord {
+            ts: now,
+            backend: chosen_name.to_string(),
+            status: SessionStatus::Provisional {
+                demand,
+                fallback: prev_confirmed,
+            },
+            gen,
+        };
+        lru_put(&mut self.sessions, key, rec, usize::MAX);
+        self.prune_sessions_locked(now);
+        RouteClaim { gen }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn pick_locked_with_claim(
         &mut self,
@@ -787,7 +808,7 @@ impl RouterCore {
         spill_open: Option<&[bool]>,
         now: f64,
         demand: SessionDemand,
-        pin_pending: bool,
+        defer_spill_commit: bool,
     ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, bool) {
         let prev_name = key.and_then(|k| self.table.get(k).cloned());
         let prev = prev_name
@@ -862,32 +883,13 @@ impl RouterCore {
         };
 
         let chosen_name = self.backends[idx].spec.name.clone();
-        let mut claim = None;
-        if let Some(k) = key {
-            self.set_home(k, &chosen_name);
-            let existing = self.sessions.shift_remove(k);
-            let prev_confirmed = existing.as_ref().and_then(SessionRecord::last_confirmed);
-            let gen = self.next_session_gen();
-            let demand = match &prev_confirmed {
-                Some(prior) if prior.demand == SessionDemand::Single => SessionDemand::Single,
-                _ => demand,
-            };
-            let rec = SessionRecord {
-                ts: now,
-                backend: chosen_name,
-                status: SessionStatus::Provisional {
-                    demand,
-                    fallback: prev_confirmed,
-                },
-                gen,
-            };
-            lru_put(&mut self.sessions, k, rec, usize::MAX);
-            if pin_pending {
-                *self.pending_picks.entry(k.to_string()).or_default() += 1;
-            }
-            self.prune_sessions_locked(now);
-            claim = Some(RouteClaim { gen });
-        }
+        let claim = if is_spill && defer_spill_commit {
+            // Keep speculative voluntary spills invisible in `table`/`sessions` until
+            // `admits`, `barred`, and `transfer_open` are verified with the slot held.
+            None
+        } else {
+            key.map(|k| self.record_provisional_locked(k, &chosen_name, demand, now))
+        };
         self.backends[idx].inflight += 1;
         (Some(self.backends[idx].spec.clone()), prev, claim, is_spill)
     }
@@ -950,28 +952,6 @@ impl RouterCore {
 pub struct InflightGuard {
     router: Arc<Router>,
     backend_name: String,
-}
-
-struct PendingPickGuard<'a> {
-    router: &'a Router,
-    key: Option<&'a str>,
-}
-
-impl Drop for PendingPickGuard<'_> {
-    fn drop(&mut self) {
-        let Some(k) = self.key else {
-            return;
-        };
-        let now = self.router.now();
-        let mut core = self.router.core.lock().expect("router core poisoned");
-        if let Some(count) = core.pending_picks.get_mut(k) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                core.pending_picks.remove(k);
-            }
-        }
-        core.prune_sessions_locked(now);
-    }
 }
 
 impl Drop for InflightGuard {
@@ -1438,10 +1418,6 @@ impl Router {
                 allow_spill,
                 true,
             );
-            let _pending_guard = PendingPickGuard {
-                router: self,
-                key: claim.is_some().then_some(key).flatten(),
-            };
             prev = before;
             let spill_home = is_spill
                 .then(|| prev.as_ref().map(|p| p.name.as_str()))
@@ -1454,11 +1430,32 @@ impl Router {
             let lost = chosen.as_ref().filter(|b| {
                 !cluster.admits(&b.name) || barred().contains(&b.name) || spill_closed
             });
-            let Some(backend) = lost else {
-                return (chosen, prev, claim);
-            };
-            self.release_inflight(&backend.name);
-            self.revert_route_claim_with_home(key, claim, spill_home);
+            if let Some(backend) = lost {
+                self.release_inflight(&backend.name);
+                if !is_spill {
+                    self.revert_route_claim(key, claim);
+                }
+                continue;
+            }
+            if let (true, Some(k), Some(dst), Some(home)) =
+                (is_spill, key, chosen.as_ref(), prev.as_ref())
+            {
+                let now = self.now();
+                let committed = {
+                    let mut core = self.core.lock().expect("router core poisoned");
+                    if core.table.get(k).map(String::as_str) == Some(home.name.as_str()) {
+                        Some(core.record_provisional_locked(k, &dst.name, demand, now))
+                    } else {
+                        None
+                    }
+                };
+                let Some(claim) = committed else {
+                    self.release_inflight(&dst.name);
+                    continue;
+                };
+                return (chosen, prev, Some(claim));
+            }
+            return (chosen, prev, claim);
         }
         (None, prev, None)
     }
@@ -1473,7 +1470,7 @@ impl Router {
         cluster: &dyn ClusterApi,
         demand: SessionDemand,
         allow_spill: bool,
-        pin_pending: bool,
+        defer_spill_commit: bool,
     ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, bool) {
         let names = self.backend_names_vec();
         let drained: HashSet<String> = names.iter().filter(|n| cluster.is_drained(n)).cloned().collect();
@@ -1503,7 +1500,7 @@ impl Router {
             spill_open.as_deref(),
             now,
             demand,
-            pin_pending,
+            defer_spill_commit,
         )
     }
 
@@ -2030,15 +2027,6 @@ impl Router {
     /// confirmed session record when present, or removes the provisional record when none
     /// existed and no branch is currently in flight.
     pub fn revert_route_claim(&self, key: Option<&str>, claim: Option<RouteClaim>) {
-        self.revert_route_claim_with_home(key, claim, None);
-    }
-
-    fn revert_route_claim_with_home(
-        &self,
-        key: Option<&str>,
-        claim: Option<RouteClaim>,
-        fallback_home: Option<&str>,
-    ) {
         let (Some(k), Some(claim)) = (key, claim) else {
             return;
         };
@@ -2049,11 +2037,6 @@ impl Router {
         if let Some(prev) = rec.last_confirmed() {
             core.set_home(k, &prev.backend);
             lru_put(&mut core.sessions, k, prev.into(), usize::MAX);
-        } else if let Some(home) = fallback_home {
-            core.set_home(k, home);
-            if !core.has_inflight_branch_locked(k) {
-                core.sessions.shift_remove(k);
-            }
         } else if !core.has_inflight_branch_locked(k) {
             core.table.remove(k);
             core.sessions.shift_remove(k);
@@ -4793,8 +4776,8 @@ mod tests {
         drop(_h2);
 
         // 2. sticky_size=1 with A actively streaming on S1 and B committed on S1:
-        //    pending_picks must shield B from self-eviction inside pick_locked_with_claim so
-        //    rollback restores B's home to S1 instead of leaving B mapped to closed S2.
+        //    unvalidated voluntary spills never mutate table/sessions, so rejecting S2 leaves
+        //    B mapped to S1 with prev=Some("S1").
         let r_cap = Arc::new(
             Router::builder(vec![
                 make_spec("S1", 11311, "studio1"),
@@ -4873,5 +4856,100 @@ mod tests {
         drop(_b3);
         drop(_b2);
         drop(_b1);
+    }
+
+    #[test]
+    fn concurrent_spill_rejection_keeps_home_invisible_to_peer_pick() {
+        // Thread A reserves S2 for a voluntary spill of k (home S1) and pauses at the
+        // post-slot transfer_open recheck. S2 closes while Thread A is paused. Thread B
+        // picks k concurrently -> must still see home S1 (never unchecked S2), and Thread A
+        // must release S2 and land on S1 with prev=Some("S1").
+        struct PausingCluster {
+            router: Arc<Router>,
+            s2_open: std::sync::atomic::AtomicBool,
+            entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            resume: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            pause_once: std::sync::atomic::AtomicBool,
+        }
+        impl ClusterApi for PausingCluster {
+            fn fetch_enabled(&self) -> bool {
+                true
+            }
+            fn transfer_open(&self, backend_name: &str) -> bool {
+                if backend_name == "S2"
+                    && self.router.inflight_of(&["S2".to_string()]) > 0
+                    && self.pause_once.swap(false, Ordering::SeqCst)
+                {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.resume.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                }
+                backend_name != "S2" || self.s2_open.load(Ordering::SeqCst)
+            }
+        }
+
+        let r = Arc::new(
+            Router::builder(vec![
+                make_spec("S1", 11311, "studio1"),
+                make_spec("S2", 11312, "studio2"),
+            ])
+            .build(),
+        );
+        {
+            let mut core = r.core.lock().unwrap();
+            core.set_home("k", "S1");
+        }
+        let _h1 = r.inflight_guard("S1");
+        let _h2 = r.inflight_guard("S1");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let cluster = Arc::new(PausingCluster {
+            router: Arc::clone(&r),
+            s2_open: std::sync::atomic::AtomicBool::new(true),
+            entered: std::sync::Mutex::new(Some(entered_tx)),
+            resume: std::sync::Mutex::new(Some(resume_rx)),
+            pause_once: std::sync::atomic::AtomicBool::new(true),
+        });
+        let r_a = Arc::clone(&r);
+        let c_a = Arc::clone(&cluster);
+        let th_a = std::thread::spawn(move || {
+            r_a.pick_route_for_request(
+                Some("k"),
+                &HashSet::new(),
+                false,
+                None,
+                c_a.as_ref(),
+                &|| Vec::new(),
+                true,
+            )
+        });
+        entered_rx.recv().unwrap();
+        // Close S2 and confirm Thread B sees home S1 while Thread A holds S2's unchecked slot.
+        cluster.s2_open.store(false, Ordering::SeqCst);
+        let (b_chosen, b_prev, _) = r.pick_route_for_request(
+            Some("k"),
+            &HashSet::new(),
+            false,
+            None,
+            cluster.as_ref(),
+            &|| Vec::new(),
+            true,
+        );
+        assert_eq!(b_chosen.unwrap().name, "S1", "peer pick must not adopt unchecked spill home S2");
+        assert_eq!(b_prev.as_ref().map(|b| b.name.as_str()), Some("S1"));
+        r.release_inflight("S1");
+
+        resume_tx.send(()).unwrap();
+        let (a_chosen, a_prev, _) = th_a.join().unwrap();
+        assert_eq!(a_chosen.unwrap().name, "S1");
+        assert_eq!(a_prev.as_ref().map(|b| b.name.as_str()), Some("S1"));
+        assert_eq!(r.inflight_of(&["S2".to_string()]), 0);
+        r.release_inflight("S1");
+        drop(_h1);
+        drop(_h2);
     }
 }
