@@ -376,6 +376,7 @@ fn group_cfg() -> SwitcherConfig {
             ("P12".to_string(), group(&["S1", "S2"], "10.254.12.1:11442")),
             ("P34".to_string(), group(&["S3", "S4"], "10.254.34.3:11444")),
         ])),
+        solver: crate::solver::SolverConfig::default(),
     }
 }
 
