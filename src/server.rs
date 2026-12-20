@@ -4013,6 +4013,13 @@ mod tests {
 
     #[test]
     fn chaos_restart_loss_unattributed_and_saturated() {
+        let r_snap_base_a = |names: &[&str]| RouterSolverSnapshot {
+            now_s: 1000.0,
+            active_generations: 0,
+            backend_inflight: BTreeMap::new(),
+            backend_healthy: names.iter().map(|n| ((*n).to_string(), true)).collect(),
+            sticky_sessions: vec![],
+        };
         let mk_poll = |backend: &str, ts: f64, gen_tok: i64, model: &str, restarted: bool| {
             RawBackendPoll {
                 backend_name: backend.to_string(),
@@ -4102,14 +4109,53 @@ mod tests {
             }
             let snap = rt.engine.snapshot();
             assert_eq!(snap.model_count, 0, "tick_each={tick_each} trained across unattributed restart");
+            let unsafe_after_reset = snap
+                .reject_counts
+                .get(&ObsRejectReason::AttributionUnsafe)
+                .copied()
+                .unwrap_or(0);
             assert!(
-                snap.reject_counts
-                    .get(&ObsRejectReason::AttributionUnsafe)
-                    .copied()
-                    .unwrap_or(0)
-                    >= 1,
+                unsafe_after_reset >= 1,
                 "tick_each={tick_each} missing AttributionUnsafe: {:?}",
                 snap.reject_counts
+            );
+
+            // Recovery: nine clean 1s polls after the reset must resume learning with zero extra rejects.
+            let mut last_gen = 90i64;
+            for step in 0..9 {
+                let ts = 1005.0 + step as f64;
+                last_gen += 20;
+                let raw = mk_poll("S1", ts, last_gen, "Qwen3", false);
+                let poll = build_poll_sample_from_raw(&rt, &raw).unwrap();
+                rt.try_send_obs(SolverObs::Poll(poll));
+            }
+            let meta = rt.meta_snapshot();
+            let wl_rec = build_workload_snapshot(
+                &rt,
+                &cfg,
+                &topo,
+                &RouterSolverSnapshot {
+                    now_s: 1014.0,
+                    ..r_snap_base_a(&["S1"])
+                },
+                &sw,
+                Some(1014.0),
+            );
+            rt.engine.prepare_drain(&wl_rec);
+            drain_solver_obs(&rt, &sw, &meta);
+            let _ = rt.engine.tick(&wl_rec);
+            let rec = rt.engine.snapshot();
+            assert!(
+                !rec.buckets.is_empty(),
+                "tick_each={tick_each} failed to resume PureDecode learning after reset"
+            );
+            assert_eq!(
+                rec.reject_counts
+                    .get(&ObsRejectReason::AttributionUnsafe)
+                    .copied()
+                    .unwrap_or(0),
+                unsafe_after_reset,
+                "tick_each={tick_each} emitted extra AttributionUnsafe after reset"
             );
         }
 
@@ -4192,14 +4238,52 @@ mod tests {
                 "fill={fill_count} trained a PureDecode bucket across restart: {:?}",
                 snap.buckets
             );
+            let unsafe_after_reset = snap
+                .reject_counts
+                .get(&ObsRejectReason::AttributionUnsafe)
+                .copied()
+                .unwrap_or(0);
             assert!(
-                snap.reject_counts
-                    .get(&ObsRejectReason::AttributionUnsafe)
-                    .copied()
-                    .unwrap_or(0)
-                    >= 1,
+                unsafe_after_reset >= 1,
                 "fill={fill_count} missing AttributionUnsafe: {:?}",
                 snap.reject_counts
+            );
+
+            // Recovery: nine clean 1s S1 polls after the reset must resume PureDecode learning.
+            let mut last_gen = 90i64;
+            for step in 0..9 {
+                let ts = 1005.0 + step as f64;
+                last_gen += 20;
+                let raw = mk_poll("S1", ts, last_gen, "Qwen3", false);
+                let poll = build_poll_sample_from_raw(&rt, &raw).unwrap();
+                rt.try_send_obs(SolverObs::Poll(poll));
+            }
+            let wl_rec = build_workload_snapshot(
+                &rt,
+                &cfg,
+                &topo,
+                &RouterSolverSnapshot {
+                    now_s: 1014.0,
+                    ..r_snap_base_a(&["S1", "S2"])
+                },
+                &sw,
+                Some(1014.0),
+            );
+            rt.engine.prepare_drain(&wl_rec);
+            drain_solver_obs(&rt, &sw, &meta);
+            let _ = rt.engine.tick(&wl_rec);
+            let rec = rt.engine.snapshot();
+            assert!(
+                !rec.buckets.is_empty(),
+                "fill={fill_count} failed to resume PureDecode learning after reset"
+            );
+            assert_eq!(
+                rec.reject_counts
+                    .get(&ObsRejectReason::AttributionUnsafe)
+                    .copied()
+                    .unwrap_or(0),
+                unsafe_after_reset,
+                "fill={fill_count} emitted extra AttributionUnsafe after reset"
             );
         }
     }
