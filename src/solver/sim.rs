@@ -200,7 +200,41 @@ pub fn is_valid_new_group(g: &GroupSpec) -> bool {
         && g.max_slots > 0
         && g.members.len() == g.width as usize
         && g.signature.width == g.width
+        && g.signature.validate().is_ok()
+        && g.members.iter().any(|m| m == &g.leader)
         && (g.width < 2 || g.signature.topology == TopologyClass::FullMesh)
+}
+
+/// Validate a non-current candidate partition: disjoint members, exact node coverage of `p_cur`,
+/// valid group specs, and forming floor `room_mib >= floor_mib` for newly formed `width >= 2` groups.
+pub fn is_valid_new_partition(p_cur: &Partition, cand: &Partition) -> bool {
+    if cand.groups.is_empty() {
+        return false;
+    }
+    let cur_nodes: BTreeSet<&str> = p_cur
+        .groups
+        .iter()
+        .flat_map(|g| g.members.iter().map(String::as_str))
+        .collect();
+    let mut covered: BTreeSet<&str> = BTreeSet::new();
+    for g in &cand.groups {
+        if !is_valid_new_group(g) {
+            return false;
+        }
+        let retained_from_cur = p_cur
+            .groups
+            .iter()
+            .any(|cg| cg.name == g.name && cg.members == g.members);
+        if !retained_from_cur && g.width >= 2 && g.room_mib < g.floor_mib {
+            return false;
+        }
+        for m in &g.members {
+            if !covered.insert(m.as_str()) {
+                return false;
+            }
+        }
+    }
+    covered == cur_nodes
 }
 
 /// Generate up to `MAX_CANDIDATES_PER_TICK` valid non-overlapping candidate partitions.
@@ -442,22 +476,7 @@ fn simulate_once(
         })
         .collect();
     if arrivals.is_empty() {
-        let (room_min, floor_mib) = candidate.room_min_and_floor();
-        let mem_barrier = memory_barrier_s(is_current, room_min, floor_mib);
-        return ScoreBreakdown {
-            decode_s: 0.0,
-            prefill_s: 0.0,
-            queue_s: 0.0,
-            transition_s: 0.0,
-            kv_miss_s: 0.0,
-            mem_barrier_s: mem_barrier,
-            total_s: mem_barrier,
-            adv: 0.0,
-            drained_jobs: 0,
-            capped_jobs: 0,
-            partial_timeout_simulated: false,
-            hit_event_cap: false,
-        };
+        arrivals.push(synth_idle[0].clone());
     }
     arrivals.sort_by(|a, b| a.arrival_s.total_cmp(&b.arrival_s).then_with(|| a.id.cmp(&b.id)));
 
@@ -1374,10 +1393,30 @@ mod tests {
         let models = BoundedLruMap::new(4, DEFAULT_TTL_S);
         let edges = BoundedLruMap::new(4, DEFAULT_TTL_S);
         let late_only = vec![SimJob { id: 9, sticky_key: None, home_group: None, arrival_s: 45.0, prefill_remaining: 100.0, decode_remaining: 100.0, ctx_tokens: 1024.0, kv_bytes: 0, is_active: false }];
-        let sc_empty = simulate_partition(&p_cur, &p_cur, &late_only, 30.0, &models, &edges, RoutingPolicy::ActualLegacyRouter, &TransitionParams::default(), None);
-        assert_eq!(sc_empty.total_s, 0.0);
-        assert_eq!(sc_empty.drained_jobs, 0);
-        assert_eq!(sc_empty.capped_jobs, 0);
+        let sc_late_idle = simulate_partition(&p_cur, &p_cur, &late_only, 30.0, &models, &edges, RoutingPolicy::ActualLegacyRouter, &TransitionParams::default(), None);
+        let sc_empty_idle = simulate_partition(&p_cur, &p_cur, &[], 30.0, &models, &edges, RoutingPolicy::ActualLegacyRouter, &TransitionParams::default(), None);
+        assert_eq!(sc_late_idle, sc_empty_idle);
+
+        let mut bad_edge = mk_group("P12e", vec!["s1", "s2"], sig_for(&[("s1", "M5 Ultra", 80, 512), ("s2", "M5 Ultra", 80, 512)], 2), 8, 200_000, 100_000);
+        bad_edge.signature.canonical_edge_k[0] = 0;
+        assert!(!is_valid_new_group(&bad_edge));
+
+        let mut bad_leader = mk_group("P12l", vec!["s1", "s2"], sig_for(&[("s1", "M5 Ultra", 80, 512), ("s2", "M5 Ultra", 80, 512)], 2), 8, 200_000, 100_000);
+        bad_leader.leader = "absent".into();
+        assert!(!is_valid_new_group(&bad_leader));
+
+        let s2 = sig_for(&[("s1", "M5 Ultra", 80, 512), ("s2", "M5 Ultra", 80, 512)], 2);
+        let overlap = Partition::from_groups(vec![
+            mk_group("P12o", vec!["s1", "s3"], s2.clone(), 8, 200_000, 100_000),
+            mk_group("P34o", vec!["s3", "s4"], s2.clone(), 8, 200_000, 100_000),
+        ]);
+        assert!(!is_valid_new_partition(&p_cur, &overlap));
+
+        let below_floor = Partition::from_groups(vec![
+            mk_group("P12f", vec!["s1", "s2"], s2.clone(), 8, 0, 100_000),
+            mk_group("P34f", vec!["s3", "s4"], s2, 8, 200_000, 100_000),
+        ]);
+        assert!(!is_valid_new_partition(&p_cur, &below_floor));
 
         let neg_active = vec![SimJob { id: 10, sticky_key: None, home_group: Some("T1".into()), arrival_s: -5.0, prefill_remaining: 0.0, decode_remaining: 100.0, ctx_tokens: 1024.0, kv_bytes: 0, is_active: true }];
         let sc_neg = simulate_partition(&p_cur, &p_cur, &neg_active, 30.0, &models, &edges, RoutingPolicy::ActualLegacyRouter, &TransitionParams::default(), None);

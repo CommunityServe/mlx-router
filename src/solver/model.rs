@@ -208,6 +208,7 @@ pub fn validate_single_poll(s: &PollSample, min_coverage: f64) -> Result<(), Obs
         || !s.ctx_mean.is_finite()
         || !(0.0..=MAX_CTX_TOKENS).contains(&s.ctx_mean)
         || !s.router_id_coverage_frac.is_finite()
+        || !(0.0..=1.0).contains(&s.router_id_coverage_frac)
     {
         return Err(ObsRejectReason::NonFiniteOrAbsurd);
     }
@@ -294,8 +295,6 @@ pub fn derive_interval_obs(
     }
     let mut prev_dec = 0u32;
     let mut prev_pre = 0u32;
-    let mut cur_dec = 0u32;
-    let mut cur_pre = 0u32;
     for (rid, ps) in &prev_map {
         let Some(cs) = cur_map.get(rid) else {
             return Err(ObsRejectReason::CohortChanged);
@@ -306,11 +305,6 @@ pub fn derive_interval_obs(
         match ps.phase {
             SessionPhase::Decode => prev_dec = prev_dec.saturating_add(1),
             SessionPhase::Prefill => prev_pre = prev_pre.saturating_add(1),
-            SessionPhase::Other => {}
-        }
-        match cs.phase {
-            SessionPhase::Decode => cur_dec = cur_dec.saturating_add(1),
-            SessionPhase::Prefill => cur_pre = cur_pre.saturating_add(1),
             SessionPhase::Other => {}
         }
     }

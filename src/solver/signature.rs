@@ -110,13 +110,14 @@ pub fn sanitize_solver_node_id(raw: &str) -> String {
 }
 
 fn is_unknown_tag(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
+    let lower = s.trim().to_ascii_lowercase();
     lower == "unknown" || lower.starts_with("unknown:")
 }
 
 fn is_unqualified_unknown_build(s: &str) -> bool {
-    let lower = s.to_ascii_lowercase();
-    lower == "unknown" || (lower.starts_with("unknown:") && s[8..].trim().is_empty())
+    let trimmed = s.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "unknown" || (lower.starts_with("unknown:") && trimmed[8..].trim().is_empty())
 }
 
 /// Sanitize `engine_build`, mapping missing, bare `"unknown"`, or `"unknown:*"` values to
@@ -206,7 +207,11 @@ impl NodeHwProfile {
 
     pub fn validate(&self) -> Result<(), SignatureError> {
         let chip_s = self.chip.as_str();
-        if chip_s.is_empty() || !is_clean_printable_ascii(chip_s, MAX_CHIP_LEN) {
+        if chip_s.is_empty()
+            || chip_s.trim() != chip_s
+            || !is_clean_printable_ascii(chip_s, MAX_CHIP_LEN)
+            || (!self.chip.is_unknown() && is_unknown_tag(chip_s))
+        {
             return Err(SignatureError::NonAsciiField("chip"));
         }
         if let Some(c) = self.gpu_cores {
@@ -365,10 +370,14 @@ impl UnitSignature {
     }
 
     pub fn validate(&self) -> Result<(), SignatureError> {
-        if self.model_id.is_empty() || !is_clean_printable_ascii(&self.model_id, MAX_MODEL_ID_LEN) {
+        if self.model_id.is_empty()
+            || self.model_id.trim() != self.model_id
+            || !is_clean_printable_ascii(&self.model_id, MAX_MODEL_ID_LEN)
+        {
             return Err(SignatureError::NonAsciiField("model_id"));
         }
         if self.engine_build.is_empty()
+            || self.engine_build.trim() != self.engine_build
             || !is_clean_printable_ascii(&self.engine_build, MAX_ENGINE_BUILD_LEN)
         {
             return Err(SignatureError::NonAsciiField("engine_build"));
@@ -860,9 +869,12 @@ mod tests {
             Err(SignatureError::UnknownBuildTag)
         );
         assert_eq!(
-            UnitSignature::canonicalize("m", "unknown:", 0, vec![n1], TopologyClass::SingleNode, &[vec![0]]),
+            UnitSignature::canonicalize("m", "unknown:", 0, vec![n1.clone()], TopologyClass::SingleNode, &[vec![0]]),
             Err(SignatureError::UnknownBuildTag)
         );
+        let mut padded = UnitSignature::canonicalize("m", "b1", 0, vec![n1], TopologyClass::SingleNode, &[vec![0]]).unwrap();
+        padded.engine_build = " UNKNOWN ".into();
+        assert_eq!(padded.validate(), Err(SignatureError::NonAsciiField("engine_build")));
         assert!(NodeHwProfile::from_raw("s1", Some("M5"), Some(1025), Some(512)).is_err());
         assert!(NodeHwProfile::from_raw("s1", Some("M5"), Some(80), Some(16_385)).is_err());
     }

@@ -32,7 +32,7 @@ use crate::solver::signature::{
     MAX_CANDIDATES_PER_TICK, MAX_EDGE_MODELS, MAX_UNIT_SIGNATURES,
 };
 use crate::solver::sim::{
-    is_valid_new_group, score_candidates, Partition, RoutingPolicy, ScoreBreakdown, SimJob,
+    is_valid_new_partition, score_candidates, Partition, RoutingPolicy, ScoreBreakdown, SimJob,
     TransitionParams, MAX_SIM_JOBS,
 };
 use crate::util::lock_unpoisoned;
@@ -362,8 +362,14 @@ impl SolverState {
             return Err("restored window buffer failed validation".to_string());
         }
         self.audit.validate_and_prune(now_s);
-        if !self.bucket.is_valid() {
-            return Err("restored leaky bucket failed validation".to_string());
+        let approx_eq = |a: f64, b: f64| (a - b).abs() <= 1.0e-12;
+        if !self.bucket.is_valid()
+            || !approx_eq(self.bucket.margin_down, self.config.margin_down)
+            || !approx_eq(self.bucket.confirm_down_s, self.config.confirm_down_s)
+            || !approx_eq(self.bucket.margin_up, self.config.margin_up)
+            || !approx_eq(self.bucket.confirm_up_s, self.config.confirm_up_s)
+        {
+            return Err("restored leaky bucket failed validation or config match".to_string());
         }
         if self.engine_clock_s.is_some_and(|t| !t.is_finite() || !(0.0..=MAX_VALID_TS_S).contains(&t))
             || self.last_tick_s.is_some_and(|t| !t.is_finite() || !(0.0..=MAX_VALID_TS_S).contains(&t))
@@ -501,16 +507,20 @@ impl SolverState {
             self.record_reject(ObsRejectReason::StaleTimestamp);
             return;
         };
+        let id = cur.instance_id.clone();
         if cur.signature.validate().is_err() {
+            self.windows.remove(&id);
+            self.last_polls.remove(&id);
             self.record_reject(ObsRejectReason::InvalidSignature);
             return;
         }
         if !self.signature_allowed(&cur.signature) {
+            self.windows.remove(&id);
+            self.last_polls.remove(&id);
             self.record_reject(ObsRejectReason::UnknownSignature);
             return;
         }
 
-        let id = cur.instance_id.clone();
         if let Err(reason) = validate_single_poll(&cur, DEFAULT_MIN_COVERAGE) {
             self.windows.remove(&id);
             self.last_polls.remove(&id);
@@ -906,7 +916,7 @@ impl SolverState {
             if cand.id == workload.current_partition.id {
                 continue;
             }
-            if cand.groups.iter().all(is_valid_new_group) {
+            if is_valid_new_partition(&workload.current_partition, cand) {
                 candidates.push(cand.clone());
             }
         }
@@ -1018,24 +1028,13 @@ impl SolverState {
             };
         };
 
-        let drain_ceiling_s = workload.down_drain_s + workload.hold_s;
-        let calm_until_candidate = workload.now_s + workload.calm_s;
-        if !drain_ceiling_s.is_finite() || !calm_until_candidate.is_finite() {
-            self.latch_fallback("non-finite action timing output".to_string());
-            return TickOutcome {
-                decision: TickDecision::FallbackLegacy,
-                scores: Vec::new(),
-                tombstone_required: self.tombstone_pending(),
-            };
-        }
-
         let id = self.next_action_id;
         self.next_action_id = self.next_action_id.saturating_add(1);
         self.solver_rev = self.solver_rev.saturating_add(1);
         self.last_switch_s = Some(workload.now_s);
         self.demand_switch_times.push_back(workload.now_s);
         if confirmed_dir == SwitchDirection::StepDown {
-            self.calm_until_s = Some(calm_until_candidate);
+            self.calm_until_s = Some(workload.now_s + workload.calm_s);
         }
         self.bucket.reset();
 
@@ -1048,7 +1047,7 @@ impl SolverState {
             base_jobs: workload.jobs.len(),
             solver_rev: self.solver_rev,
             created_at_s: workload.now_s,
-            drain_ceiling_s,
+            drain_ceiling_s: workload.down_drain_s + workload.hold_s,
         };
         self.last_action = Some(action.clone());
 
@@ -1159,20 +1158,37 @@ impl SolverEngine {
     }
 
     /// Collect bounded signatures BEFORE acquiring `self.state` so caller iterators can
-    /// safely inspect `SolverEngine` without self-deadlocking.
+    /// safely inspect `SolverEngine` without self-deadlocking, and latch fallback if the
+    /// iterator panics instead of unwinding.
     pub fn set_allowed_signatures(&self, sigs: impl IntoIterator<Item = UnitSignature>) {
-        let mut collected = Vec::with_capacity(MAX_UNIT_SIGNATURES);
-        for (seen, sig) in sigs.into_iter().enumerate() {
-            if seen >= MAX_UNIT_SIGNATURES * 4 || collected.len() >= MAX_UNIT_SIGNATURES {
-                break;
+        let collected = catch_unwind(AssertUnwindSafe(|| {
+            let mut out = Vec::with_capacity(MAX_UNIT_SIGNATURES);
+            let mut iter = sigs.into_iter();
+            let mut seen = 0usize;
+            while out.len() < MAX_UNIT_SIGNATURES && seen < MAX_UNIT_SIGNATURES * 4 {
+                let Some(sig) = iter.next() else {
+                    break;
+                };
+                seen += 1;
+                if sig.validate().is_ok() {
+                    out.push(sig);
+                }
             }
-            if sig.validate().is_ok() {
-                collected.push(sig);
+            out
+        }));
+        match collected {
+            Ok(sigs) => {
+                let _ = self.run_guarded("set_allowed_signatures", |state| {
+                    state.set_allowed_signatures_vec(sigs);
+                });
+            }
+            Err(_) => {
+                let mut state = lock_unpoisoned(&self.state);
+                state.latch_fallback("panic inside SolverEngine::set_allowed_signatures iterator".to_string());
+                let snap = state.build_snapshot();
+                self.publish_snapshot_locked(snap);
             }
         }
-        let _ = self.run_guarded("set_allowed_signatures", |state| {
-            state.set_allowed_signatures_vec(collected);
-        });
     }
 
     pub fn record_drain_timeout(&self, group: &str, now_s: f64, calm_s: f64) -> Option<f64> {
@@ -1282,6 +1298,9 @@ mod tests {
         st.bucket.adv_ema = f64::NAN;
         assert!(st.validate_restored(100.0).is_err());
         st.bucket.adv_ema = 0.0;
+        st.bucket.confirm_up_s = 0.0;
+        assert!(st.validate_restored(100.0).is_err());
+        st.bucket.confirm_up_s = st.config.confirm_up_s;
         st.demand_switch_times.push_back(f64::INFINITY);
         assert!(st.validate_restored(100.0).is_err());
     }

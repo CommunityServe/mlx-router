@@ -479,6 +479,53 @@ fn interrupted_poll_bridge_and_spike_recovery() {
         e.ingest(SolverObs::Poll(x));
     }
     assert_eq!(e.snapshot().model_count, 1, "clean pure decode after one prefill spike must recover");
+
+    for mode in ["invalid", "unlisted", "unsafe", "coverage"] {
+        let e2 = SolverEngine::new(SolverConfig { policy: SolverPolicy::Solver, ..Default::default() }).unwrap();
+        for i in [0, 2, 3, 4, 6] {
+            let t = i as f64;
+            let _ = e2.tick(&make_workload(t, p_cur.clone(), vec![], 1, true, false, 0.0));
+            let mut x = simple_poll(t, 1, i * 100, &t1.signature);
+            if i == 3 {
+                match mode {
+                    "invalid" => x.signature.engine_build = "unknown".to_string(),
+                    "unlisted" => x.signature.engine_build = "b2".to_string(),
+                    "unsafe" => x.is_reserved = true,
+                    "coverage" => x.router_id_coverage_frac = 1.0e300,
+                    _ => {}
+                }
+            }
+            e2.ingest(SolverObs::Poll(x));
+        }
+        assert_eq!(e2.snapshot().model_count, 0, "mode={mode} crossed interrupted poll at t=3");
+    }
+}
+
+#[test]
+fn set_allowed_signatures_caps_pulls_at_64_and_catches_panic() {
+    use std::cell::Cell;
+    let (_, _, _, t1) = setups_4node();
+    let e = SolverEngine::new(SolverConfig { policy: SolverPolicy::Solver, ..Default::default() }).unwrap();
+    let pulls = Cell::new(0usize);
+    e.set_allowed_signatures(std::iter::repeat_with(|| {
+        pulls.set(pulls.get() + 1);
+        t1.signature.clone()
+    }));
+    assert_eq!(pulls.get(), 64);
+
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        e.set_allowed_signatures(std::iter::once_with(|| -> UnitSignature { panic!("boom") }));
+    }));
+    assert!(res.is_ok());
+    assert!(e.is_fallback_latched());
+    assert!(e.pending_tombstone_gen().is_some());
+
+    let mut bad_cur = Partition::from_groups(vec![t1]);
+    bad_cur.groups[0].signature.engine_build = " UNKNOWN ".into();
+    let e2 = SolverEngine::new(SolverConfig { policy: SolverPolicy::Solver, ..Default::default() }).unwrap();
+    let _ = e2.tick(&make_workload(1.0, bad_cur.clone(), vec![], 1, true, false, 0.0));
+    feed_decode_window(&e2, "s1", &bad_cur.groups[0].signature, 1.0, 1, 100);
+    assert_eq!(e2.snapshot().model_count, 0);
 }
 
 #[test]
