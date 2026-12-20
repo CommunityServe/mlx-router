@@ -1050,6 +1050,7 @@ fn build_completion_obs_from_report(
     })
 }
 
+#[cfg(test)]
 fn build_workload_snapshot(
     rt: &SolverRuntime,
     cfg: &ClusterConfig,
@@ -1059,9 +1060,21 @@ fn build_workload_snapshot(
     sampler_now: Option<f64>,
 ) -> WorkloadSnapshot {
     let meta_map = rt.meta_snapshot();
+    build_workload_snapshot_with_meta(rt, cfg, rdma_topology, r_snap, sw_snap, &meta_map, sampler_now)
+}
+
+fn build_workload_snapshot_with_meta(
+    rt: &SolverRuntime,
+    cfg: &ClusterConfig,
+    rdma_topology: &RdmaTopologyStore,
+    r_snap: &RouterSolverSnapshot,
+    sw_snap: &SwitchSolverSnapshot,
+    meta_map: &BackendMetaCache,
+    sampler_now: Option<f64>,
+) -> WorkloadSnapshot {
     let ctx = SolverBuildCtx {
         rt,
-        meta_map: &meta_map,
+        meta_map,
         cfg,
     };
     let mut covered: HashSet<String> = HashSet::new();
@@ -1311,7 +1324,9 @@ fn obs_matches_attribution(
     if tenure != live.tenure {
         return Err(ObsRejectReason::TenureChanged);
     }
-    if sig.width != live.signature.width
+    if sig.model_id != live.signature.model_id
+        || sig.engine_build != live.signature.engine_build
+        || sig.width != live.signature.width
         || sig.topology != live.signature.topology
         || sig.member_profiles != live.signature.member_profiles
         || sig.canonical_edge_k != live.signature.canonical_edge_k
@@ -1321,43 +1336,110 @@ fn obs_matches_attribution(
     Ok(())
 }
 
+fn drain_queued_solver_obs(rt: &SolverRuntime) -> Vec<QueuedSolverObs> {
+    let mut batch = Vec::new();
+    if let Ok(rx) = rt.obs_rx.lock() {
+        while let Ok(item) = rx.try_recv() {
+            batch.push(item);
+        }
+    }
+    batch
+}
+
+#[cfg(test)]
 fn drain_solver_obs(
     rt: &SolverRuntime,
     sw_snap: &SwitchSolverSnapshot,
     meta_map: &BackendMetaCache,
 ) {
-    if let Ok(rx) = rt.obs_rx.lock() {
-        while let Ok(item) = rx.try_recv() {
-            if let SolverObs::Poll(ref p) = item.obs {
-                let mut seen_reset = false;
-                if let Ok(mut seen) = rt.seen_restart_gen.lock() {
-                    match seen.get_mut(&p.instance_id) {
-                        Some(prev) if *prev != item.restart_gen => {
-                            *prev = item.restart_gen;
-                            seen_reset = true;
-                        }
-                        None => {
-                            seen.insert(p.instance_id.clone(), item.restart_gen);
-                        }
-                        Some(_) => {}
+    let batch = drain_queued_solver_obs(rt);
+    drain_solver_obs_batch(rt, sw_snap, meta_map, batch);
+}
+
+fn drain_solver_obs_batch(
+    rt: &SolverRuntime,
+    sw_snap: &SwitchSolverSnapshot,
+    meta_map: &BackendMetaCache,
+    batch: Vec<QueuedSolverObs>,
+) {
+    for item in batch {
+        if let SolverObs::Poll(ref p) = item.obs {
+            let mut seen_reset = false;
+            if let Ok(mut seen) = rt.seen_restart_gen.lock() {
+                match seen.get_mut(&p.instance_id) {
+                    Some(prev) if *prev != item.restart_gen => {
+                        *prev = item.restart_gen;
+                        seen_reset = true;
                     }
-                }
-                if seen_reset {
-                    rt.engine
-                        .reject_poll(&p.instance_id, ObsRejectReason::AttributionUnsafe);
-                    continue;
+                    None => {
+                        seen.insert(p.instance_id.clone(), item.restart_gen);
+                    }
+                    Some(_) => {}
                 }
             }
-            if let Err(reason) = obs_matches_attribution(rt, sw_snap, meta_map, &item.obs) {
-                match item.obs {
-                    SolverObs::Poll(p) => rt.engine.reject_poll(&p.instance_id, reason),
-                    _ => rt.engine.note_reject(reason),
-                }
+            if seen_reset {
+                rt.engine
+                    .reject_poll(&p.instance_id, ObsRejectReason::AttributionUnsafe);
                 continue;
             }
-            rt.engine.ingest(item.obs);
         }
+        if let Err(reason) = obs_matches_attribution(rt, sw_snap, meta_map, &item.obs) {
+            match item.obs {
+                SolverObs::Poll(p) => rt.engine.reject_poll(&p.instance_id, reason),
+                _ => rt.engine.note_reject(reason),
+            }
+            continue;
+        }
+        rt.engine.ingest(item.obs);
     }
+}
+
+fn prepare_and_drain_solver_obs(
+    rt: &SolverRuntime,
+    cfg: &ClusterConfig,
+    rdma_topology: &RdmaTopologyStore,
+    r_snap: &RouterSolverSnapshot,
+    sw_snap: &SwitchSolverSnapshot,
+    sampler_now: Option<f64>,
+) -> WorkloadSnapshot {
+    prepare_and_drain_solver_obs_with_meta_fn(
+        rt,
+        cfg,
+        rdma_topology,
+        r_snap,
+        sw_snap,
+        sampler_now,
+        || rt.meta_snapshot(),
+    )
+}
+
+fn prepare_and_drain_solver_obs_with_meta_fn<F: FnOnce() -> BackendMetaCache>(
+    rt: &SolverRuntime,
+    cfg: &ClusterConfig,
+    rdma_topology: &RdmaTopologyStore,
+    r_snap: &RouterSolverSnapshot,
+    sw_snap: &SwitchSolverSnapshot,
+    sampler_now: Option<f64>,
+    read_meta: F,
+) -> WorkloadSnapshot {
+    // Capture the queue boundary BEFORE snapshotting backend metadata so both
+    // `build_workload_snapshot_with_meta` and `drain_solver_obs_batch` judge the
+    // batch against one coherent metadata view without accepting stale observations
+    // or rejecting newer ones.
+    let batch = drain_queued_solver_obs(rt);
+    let meta_map = read_meta();
+    let wl = build_workload_snapshot_with_meta(
+        rt,
+        cfg,
+        rdma_topology,
+        r_snap,
+        sw_snap,
+        &meta_map,
+        sampler_now,
+    );
+    rt.engine.prepare_drain(&wl);
+    drain_solver_obs_batch(rt, sw_snap, &meta_map, batch);
+    wl
 }
 
 fn apply_solver_decision(
@@ -1431,11 +1513,8 @@ fn run_solver_tick(
     if let Ok(mut guard) = rt.switch_cache.write() {
         *guard = Some(Arc::clone(&sw_snap));
     }
-    let meta_map = rt.meta_snapshot();
     let sampler_now = sampler.and_then(|s| s.snapshot().get("now").and_then(Value::as_f64));
-    let wl = build_workload_snapshot(rt, cfg, rdma_topology, &r_snap, &sw_snap, sampler_now);
-    rt.engine.prepare_drain(&wl);
-    drain_solver_obs(rt, &sw_snap, &meta_map);
+    let wl = prepare_and_drain_solver_obs(rt, cfg, rdma_topology, &r_snap, &sw_snap, sampler_now);
     let outcome = rt.engine.tick(&wl);
     if cfg.switcher.solver.policy != SolverPolicy::Solver {
         return;
@@ -1680,12 +1759,11 @@ impl WiredCluster {
             if let Ok(mut guard) = self.solver_rt.switch_cache.write() {
                 *guard = Some(Arc::clone(&sw_snap));
             }
-            let meta_map = self.solver_rt.meta_snapshot();
             let sampler_now = self
                 .sampler
                 .as_deref()
                 .and_then(|s| s.snapshot().get("now").and_then(Value::as_f64));
-            let wl = build_workload_snapshot(
+            let _wl = prepare_and_drain_solver_obs(
                 &self.solver_rt,
                 &self.cfg,
                 &self.rdma_topology,
@@ -1693,8 +1771,6 @@ impl WiredCluster {
                 &sw_snap,
                 sampler_now,
             );
-            self.solver_rt.engine.prepare_drain(&wl);
-            drain_solver_obs(&self.solver_rt, &sw_snap, &meta_map);
         }
         let Some(ref store) = self.solver_rt.stats_store else {
             return;
@@ -4622,6 +4698,175 @@ mod tests {
             engine.snapshot().last_action.as_ref().map(|a| a.id),
             Some(act1.id),
             "accept_solver_action Err must restore prior non-None last_action"
+        );
+    }
+
+    #[test]
+    fn coherent_solver_drain_uses_one_meta_snapshot_and_queue_boundary() {
+        let (_dir, rt, cfg) = test_solver_runtime(&["S1"], true);
+        let sw_snap = clean_sw_snap(&["S1"]);
+        let topo = RdmaTopologyStore::new(Vec::new());
+        let r_snap = RouterSolverSnapshot {
+            now_s: 11.0,
+            active_generations: 0,
+            backend_inflight: BTreeMap::new(),
+            backend_healthy: BTreeMap::new(),
+            sticky_sessions: vec![],
+        };
+        let mk_raw = |model: &str, build: &str, ts: f64| RawBackendPoll {
+            backend_name: "S1".to_string(),
+            ts,
+            process_start_s: Some(100.0),
+            prefill_tokens_total: Some(0.0),
+            restarted: false,
+            model: Some(model.to_string()),
+            engine_build: Some(build.to_string()),
+            chip: Some("M5 Ultra".to_string()),
+            gpu_cores: Some(80),
+            mem_total_gb: Some(256.0),
+            sessions: vec![],
+        };
+        // Record initial Qwen3/v1 metadata and enqueue a Qwen3/v1 completion.
+        let m1 = rt.record_backend_meta(&mk_raw("Qwen3", "v1", 9.0));
+        let sig_v1 = backend_attribution(&rt, &sw_snap, &m1, "S1")
+            .unwrap()
+            .signature;
+        let _ = rt.obs_tx.send(QueuedSolverObs {
+            restart_gen: 0,
+            obs: SolverObs::Completion(CompletionObs {
+                ts: 10.0,
+                instance_id: "S1".to_string(),
+                tenure: 1,
+                signature: sig_v1,
+                prompt_tokens: 1000,
+                cached_tokens: 0,
+                prompt_tokens_incomplete: false,
+                finish_ok: true,
+                client_gone: false,
+                ttft_ms: 100.0,
+                fetch_ms: 0.0,
+                admission_hold_ms: 0.0,
+                ctx_tokens: 1000.0,
+            }),
+        });
+        // Simulate a concurrent reload to ModelB/v2 and enqueueing its completion at the exact
+        // instant `prepare_and_drain_solver_obs_with_meta_fn` snapshots metadata, then publish
+        // ModelC/v3 live before returning m2 so any extra `rt.meta_snapshot()` call inside
+        // `build_workload_snapshot_with_meta` leaks ModelC into `wl`.
+        let wl = prepare_and_drain_solver_obs_with_meta_fn(
+            &rt,
+            &cfg,
+            &topo,
+            &r_snap,
+            &sw_snap,
+            Some(11.0),
+            || {
+                let m2 = rt.record_backend_meta(&mk_raw("ModelB", "v2", 10.5));
+                let sig_v2 = backend_attribution(&rt, &sw_snap, &m2, "S1")
+                    .unwrap()
+                    .signature;
+                let _ = rt.obs_tx.send(QueuedSolverObs {
+                    restart_gen: 0,
+                    obs: SolverObs::Completion(CompletionObs {
+                        ts: 11.0,
+                        instance_id: "S1".to_string(),
+                        tenure: 1,
+                        signature: sig_v2,
+                        prompt_tokens: 1000,
+                        cached_tokens: 0,
+                        prompt_tokens_incomplete: false,
+                        finish_ok: true,
+                        client_gone: false,
+                        ttft_ms: 100.0,
+                        fetch_ms: 0.0,
+                        admission_hold_ms: 0.0,
+                        ctx_tokens: 1000.0,
+                    }),
+                });
+                let _m3 = rt.record_backend_meta(&mk_raw("ModelC", "v3", 10.8));
+                m2
+            },
+        );
+        assert_eq!(
+            wl.current_partition.groups[0].signature.model_id, "ModelB",
+            "workload construction must reuse the single snapshotted meta_map, not re-read live ModelC"
+        );
+        let snap = rt.engine.snapshot();
+        assert_eq!(snap.obs_ingested, 0, "stale Qwen3/v1 completion must not train live ModelB/v2 and new completion must wait");
+        assert_eq!(
+            snap.reject_counts.get(&ObsRejectReason::SignatureChanged).copied(),
+            Some(1)
+        );
+        // Next tick sees live ModelC/v3, so the queued ModelB/v2 completion is rejected instead of training ModelC.
+        let _wl2 = prepare_and_drain_solver_obs(&rt, &cfg, &topo, &r_snap, &sw_snap, Some(12.0));
+        let snap2 = rt.engine.snapshot();
+        assert_eq!(snap2.obs_ingested, 0);
+        assert_eq!(
+            snap2.reject_counts.get(&ObsRejectReason::SignatureChanged).copied(),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn obs_matches_attribution_rejects_model_id_and_engine_build_mismatch() {
+        let (_dir, rt, _cfg) = test_solver_runtime(&["S1"], true);
+        let mut meta = BackendMetaCache::new();
+        meta.insert(
+            "S1".to_string(),
+            BackendRuntimeMeta {
+                model: Some("ModelA".to_string()),
+                build: Some("v1".to_string()),
+                ..Default::default()
+            },
+        );
+        let sw_snap = clean_sw_snap(&["S1"]);
+        let live = backend_attribution(&rt, &sw_snap, &meta, "S1").unwrap();
+        let mk_obs = |sig: UnitSignature| {
+            SolverObs::Poll(PollSample {
+                ts: 1.0,
+                instance_id: "S1".to_string(),
+                tenure: live.tenure,
+                signature: sig,
+                process_start_s: None,
+                prefill_tokens_total: None,
+                c_dec: 0,
+                c_pre: 0,
+                ctx_mean: 0.0,
+                sessions: Vec::new(),
+                router_id_coverage_frac: 1.0,
+                is_leader: true,
+                is_reserved: false,
+                is_draining: false,
+                is_borrowed: false,
+                is_sidecar: false,
+                boundary_straddling: false,
+            })
+        };
+
+        assert_eq!(
+            obs_matches_attribution(&rt, &sw_snap, &meta, &mk_obs(live.signature.clone())),
+            Ok(())
+        );
+
+        let mut wrong_model = live.signature.clone();
+        wrong_model.model_id = "ModelB".to_string();
+        assert_eq!(
+            obs_matches_attribution(&rt, &sw_snap, &meta, &mk_obs(wrong_model)),
+            Err(ObsRejectReason::SignatureChanged)
+        );
+
+        let mut wrong_build = live.signature.clone();
+        wrong_build.engine_build = "v2".to_string();
+        assert_eq!(
+            obs_matches_attribution(&rt, &sw_snap, &meta, &mk_obs(wrong_build)),
+            Err(ObsRejectReason::SignatureChanged)
+        );
+
+        let mut unknown_build = live.signature.clone();
+        unknown_build.engine_build = "unknown:S1".to_string();
+        assert_eq!(
+            obs_matches_attribution(&rt, &sw_snap, &meta, &mk_obs(unknown_build)),
+            Err(ObsRejectReason::SignatureChanged)
         );
     }
 }

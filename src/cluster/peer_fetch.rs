@@ -75,13 +75,73 @@ pub fn positive_decimal_header(value: Option<&str>) -> Option<String> {
     }
 }
 
-/// Capabilities and version parsed from `GET /props`.
+/// Maximum accepted length for `/props` identity digest fields (`pack_identity`, `settings_key`).
+const MAX_IDENTITY_LEN: usize = 80;
+
+/// Full peer identity retained across `offer -> pull` and `export -> import`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PeerIdentity {
+    server_version: String,
+    pack_identity: Option<String>,
+    settings_key: Option<String>,
+}
+
+/// Compare two `PeerIdentity` tuples (both absent is permissive for legacy peers;
+/// one-sided absent refuses as mismatch), returning the first mismatched field name.
+fn compare_peer_identity(a: &PeerIdentity, b: &PeerIdentity) -> Result<(), &'static str> {
+    if a.server_version != b.server_version {
+        return Err("server_version");
+    }
+    if a.pack_identity != b.pack_identity {
+        return Err("pack_identity");
+    }
+    if a.settings_key != b.settings_key {
+        return Err("settings_key");
+    }
+    Ok(())
+}
+
+/// Capabilities and identity parsed from `GET /props`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PropsCapabilities {
     pub server_version: String,
+    pub pack_identity: Option<String>,
+    pub settings_key: Option<String>,
     pub enabled: bool,
     pub http: bool,
     pub rdma: bool,
+}
+
+impl PropsCapabilities {
+    fn identity(&self) -> PeerIdentity {
+        PeerIdentity {
+            server_version: self.server_version.clone(),
+            pack_identity: self.pack_identity.clone(),
+            settings_key: self.settings_key.clone(),
+        }
+    }
+}
+
+fn parse_optional_identity_field(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Option<String>, ()> {
+    let Some(val) = obj.get(key) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(s) = val.as_str() else {
+        return Err(());
+    };
+    if s.is_empty()
+        || s.trim() != s
+        || !crate::solver::signature::is_clean_printable_ascii(s, MAX_IDENTITY_LEN)
+    {
+        return Err(());
+    }
+    Ok(Some(s.to_string()))
 }
 
 fn extract_props_version(val: &Value, reject_unknown: bool) -> Option<String> {
@@ -100,10 +160,13 @@ fn extract_props_version(val: &Value, reject_unknown: bool) -> Option<String> {
         })
 }
 
-/// Parses `GET /props` JSON for `server_version` (or `settings.version`) and `cache_transfer.{enabled, http, rdma}`.
+/// Parses `GET /props` JSON for `server_version` (or `settings.version`), optional
+/// `pack_identity` / `settings_key`, and `cache_transfer.{enabled, http, rdma}`.
 pub fn parse_props_report(val: &Value) -> Option<PropsCapabilities> {
     let obj = val.as_object()?;
     let server_version = extract_props_version(val, true)?;
+    let pack_identity = parse_optional_identity_field(obj, "pack_identity").ok()?;
+    let settings_key = parse_optional_identity_field(obj, "settings_key").ok()?;
 
     let ct = obj.get("cache_transfer")?.as_object()?;
     let enabled = ct.get("enabled")?.as_bool()?;
@@ -112,6 +175,8 @@ pub fn parse_props_report(val: &Value) -> Option<PropsCapabilities> {
 
     Some(PropsCapabilities {
         server_version,
+        pack_identity,
+        settings_key,
         enabled,
         http,
         rdma,
@@ -341,13 +406,13 @@ enum Gate {
     RelayImport,
 }
 
-/// Poll both `/props` and require one shared `server_version` (equal to `expected` when set).
+/// Poll both `/props` and require one shared `PeerIdentity` (equal to `expected` when set).
 async fn gate_props(
     ctx: &FetchCtx<'_>,
     gate: Gate,
     auth_headers: &HeaderMap,
     backend_api_key: Option<&str>,
-    expected: Option<&str>,
+    expected: Option<&PeerIdentity>,
 ) -> Step<(PropsCapabilities, PropsCapabilities)> {
     let (stage, leg, dst_leg) = match gate {
         Gate::RdmaOffer => ("export", "offer", "pull"),
@@ -442,11 +507,23 @@ async fn gate_props(
     let (Some(src_caps), Some(dst_caps)) = (src_caps, dst_caps) else {
         return mixed(" (failed or invalid /props poll)");
     };
-    if src_caps.server_version != dst_caps.server_version {
-        return mixed("");
+    let src_id = src_caps.identity();
+    let dst_id = dst_caps.identity();
+    if let Err(field) = compare_peer_identity(&src_id, &dst_id) {
+        return if field == "server_version" {
+            mixed("")
+        } else {
+            mixed(&format!(" ({field} mismatch)"))
+        };
     }
-    if let Some(exp) = expected.filter(|exp| src_caps.server_version != *exp) {
-        return mixed(&format!(" (both were {exp} at export)"));
+    if let Some(exp) = expected {
+        if let Err(field) = compare_peer_identity(&src_id, exp) {
+            return if field == "server_version" {
+                mixed(&format!(" (both were {} at export)", exp.server_version))
+            } else {
+                mixed(&format!(" ({field} changed since export)"))
+            };
+        }
     }
     Ok((src_caps, dst_caps))
 }
@@ -1006,7 +1083,7 @@ impl RdmaTransport {
             let msg = "cache_transfer.rdma=false on endpoint";
             return Err(ctx.err_fallback("offer", "rdma_unsupported", msg));
         }
-        let version = src_caps.server_version;
+        let expected_id = src_caps.identity();
 
         ctx.remaining("offer")?;
         // Serialize cold (offer + accept) per directed (src_box, dst_box) pair so two concurrent
@@ -1063,25 +1140,33 @@ impl RdmaTransport {
             INFLIGHT_HOLD.try_with(Arc::clone).ok(),
         );
 
-        if offer.server_version != version {
+        if offer.server_version != expected_id.server_version {
             let msg = format!(
-                "offer server_version {} != expected {version}",
-                offer.server_version
+                "offer server_version {} != expected {}",
+                offer.server_version, expected_id.server_version
             );
             let res = ctx.err("offer", "mixed_build", msg);
             return Err(pin_guard.fail(PinRelease::Clean, res, ctx.t0).await);
         }
 
-        // Fresh server_version gate before Step 2 (Pull).
-        let pull_gate = gate_props(ctx, Gate::RdmaPull, auth_headers, api_key, Some(&version));
+        // Fresh (server_version, pack_identity, settings_key) gate before Step 2 (Pull).
+        let pull_gate = gate_props(
+            ctx,
+            Gate::RdmaPull,
+            auth_headers,
+            api_key,
+            Some(&expected_id),
+        );
         if let Err(res) = pull_gate.await {
             return Err(pin_guard.fail(PinRelease::Clean, res, ctx.t0).await);
         }
 
         // Step 1.5 (cold QP only): handshake via /v1/cache/rdma/accept.
+        let mut did_cold_handshake = false;
         let handshake = match QpMode::of(&offer) {
             Ok(QpMode::Persistent) => Ok(()),
             Ok(QpMode::Accept(sender)) => {
+                did_cold_handshake = true;
                 let id = &offer.transfer_id;
                 handshake_qp_pair(ctx, src_dev, dst_dev, id, &sender, bearer_key).await
             }
@@ -1094,6 +1179,13 @@ impl RdmaTransport {
             return Err(res);
         }
         drop(link_guard);
+        if did_cold_handshake {
+            if let Err(res) =
+                gate_props(ctx, Gate::RdmaPull, auth_headers, api_key, Some(&expected_id)).await
+            {
+                return Err(pin_guard.fail(PinRelease::Clean, res, ctx.t0).await);
+            }
+        }
 
         // A `qp_reset` refusal earns one rebuilt QP and a second pull.
         let pin = &mut pin_guard;
@@ -1114,6 +1206,11 @@ impl RdmaTransport {
                 return Err(res);
             }
             drop(reset_guard);
+            if let Err(res) =
+                gate_props(ctx, Gate::RdmaPull, auth_headers, api_key, Some(&expected_id)).await
+            {
+                return Err(pin.fail(PinRelease::Clean, res, ctx.t0).await);
+            }
             (status, bytes) =
                 pull_once(ctx, pin, &offer, session_key, dst_dev, bearer_key).await?;
         }
@@ -1272,7 +1369,7 @@ impl RelayTransport {
             let msg = "cache_transfer.http=false on endpoint";
             return Err(ctx.err("export", "cache_transfer_disabled", msg));
         }
-        let expected_version = src_caps.server_version;
+        let expected_id = src_caps.identity();
 
         // 2. Open export on src: POST /v1/cache/export.
         let mut src_sender = connect_http1(ctx, src, "export").await?;
@@ -1322,9 +1419,15 @@ impl RelayTransport {
             ctx.deadline = ctx.deadline.checked_add(extra).unwrap_or(ctx.deadline);
         }
 
-        // 3. Fresh server_version check before import.
-        let expected = Some(expected_version.as_str());
-        gate_props(ctx, Gate::RelayImport, auth_headers, api_key, expected).await?;
+        // 3. Fresh (server_version, pack_identity, settings_key) check before import.
+        gate_props(
+            ctx,
+            Gate::RelayImport,
+            auth_headers,
+            api_key,
+            Some(&expected_id),
+        )
+        .await?;
 
         // 4. Open import on dst: POST /v1/cache/import.
         let t_relay = Instant::now();
@@ -2124,7 +2227,7 @@ mod tests {
         assert_eq!(seen.map(|r| r.outcome).as_deref(), Some("pull_500"));
     }
     use std::convert::Infallible;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use http::HeaderValue;
     use hyper::server::conn::http1 as server_http1;
     use hyper::service::service_fn;
@@ -4653,5 +4756,524 @@ mod tests {
 
         src_task.abort();
         dst_task.abort();
+    }
+
+    #[test]
+    fn parse_props_report_validates_optional_identity_fields() {
+        let valid_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let legacy = json!({
+            "server_version": "v1",
+            "cache_transfer": { "enabled": true, "http": true, "rdma": true }
+        });
+        let parsed = parse_props_report(&legacy).unwrap();
+        assert_eq!(parsed.pack_identity, None);
+        assert_eq!(parsed.settings_key, None);
+
+        // Explicit null matches sushi when identity is unavailable.
+        let nulls = json!({
+            "server_version": "v1",
+            "pack_identity": null,
+            "settings_key": null,
+            "cache_transfer": { "enabled": true }
+        });
+        let parsed_null = parse_props_report(&nulls).unwrap();
+        assert_eq!(parsed_null.pack_identity, None);
+        assert_eq!(parsed_null.settings_key, None);
+
+        let full = json!({
+            "server_version": "v1",
+            "pack_identity": valid_hex,
+            "settings_key": valid_hex,
+            "cache_transfer": { "enabled": true, "http": true, "rdma": false }
+        });
+        let parsed_full = parse_props_report(&full).unwrap();
+        assert_eq!(parsed_full.pack_identity.as_deref(), Some(valid_hex));
+        assert_eq!(parsed_full.settings_key.as_deref(), Some(valid_hex));
+
+        // Literal 80-byte valid / 81-byte rejected boundary checks for both fields.
+        let max_valid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(max_valid.len(), 80);
+        let max_ok = json!({
+            "server_version": "v1",
+            "pack_identity": max_valid,
+            "settings_key": max_valid,
+            "cache_transfer": { "enabled": true }
+        });
+        let parsed_max = parse_props_report(&max_ok).unwrap();
+        assert_eq!(parsed_max.pack_identity.as_deref(), Some(max_valid));
+        assert_eq!(parsed_max.settings_key.as_deref(), Some(max_valid));
+
+        let over_max = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        assert_eq!(over_max.len(), 81);
+        for bad in [
+            json!(1234),
+            json!(true),
+            json!([]),
+            json!(""),
+            json!("   "),
+            json!(" abc "),
+            json!("abc\n"),
+            json!("é"),
+            json!(over_max),
+        ] {
+            let v_pack = json!({
+                "server_version": "v1",
+                "pack_identity": bad.clone(),
+                "settings_key": valid_hex,
+                "cache_transfer": { "enabled": true }
+            });
+            assert!(
+                parse_props_report(&v_pack).is_none(),
+                "malformed pack_identity must fail closed: {bad}"
+            );
+            let v_settings = json!({
+                "server_version": "v1",
+                "pack_identity": valid_hex,
+                "settings_key": bad.clone(),
+                "cache_transfer": { "enabled": true }
+            });
+            assert!(
+                parse_props_report(&v_settings).is_none(),
+                "malformed settings_key must fail closed: {bad}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn props_gate_rejects_one_sided_absent_and_reload_during_transfer() {
+        let pack_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let pack_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let set_a = "1111111111111111111111111111111111111111111111111111111111111111";
+        let set_b = "2222222222222222222222222222222222222222222222222222222222222222";
+
+        let props_with = |pack: Option<&str>, settings: Option<&str>| {
+            let mut body = json!({
+                "server_version": "v1",
+                "cache_transfer": { "enabled": true, "http": true, "rdma": true }
+            });
+            if let Some(p) = pack {
+                body["pack_identity"] = json!(p);
+            }
+            if let Some(s) = settings {
+                body["settings_key"] = json!(s);
+            }
+            Response::builder()
+                .status(200)
+                .header("Content-Type", "application/json")
+                .body(Full::new(Bytes::from(body.to_string())))
+                .unwrap()
+        };
+
+        let rdma_offer_response = |transfer_id: &str, qp_mode: &str| {
+            let mut body = json!({
+                "transfer_id": transfer_id,
+                "server_version": "v1",
+                "byte_len": 1024,
+                "rdma_dev": "rdma_en2",
+                "qp_mode": qp_mode,
+                "regions": [],
+                "expires_ms": 5000
+            });
+            if qp_mode == "accept" {
+                body["gid"] = json!("fe80::1");
+                body["qpn"] = json!(2);
+                body["psn"] = json!(2);
+            }
+            Response::builder()
+                .status(200)
+                .header("Content-Type", "application/json")
+                .body(Full::new(Bytes::from(body.to_string())))
+                .unwrap()
+        };
+
+        // 1. Equal server_version + one-sided missing pack_identity -> terminal mixed_build.
+        let (s1_port, s1_task) = spawn_mock_backend(move |req| async move {
+            let _ = req.into_body().collect().await;
+            props_with(Some(pack_a), Some(set_a))
+        })
+        .await;
+        let (s2_port, s2_task) = spawn_mock_backend(move |req| async move {
+            let _ = req.into_body().collect().await;
+            props_with(None, Some(set_a))
+        })
+        .await;
+        let rdma = RdmaTransport::new(vec![link_s1_s2()], None, 5000);
+        let relay = RelayTransport::new(None, 50_000_000);
+        let r_one_sided = rdma
+            .transfer(
+                &backend_spec("S1", s1_port, "studio1"),
+                &backend_spec("S2", s2_port, "studio2"),
+                "sess-1",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!r_one_sided.ok);
+        assert_eq!(r_one_sided.outcome, "mixed_build");
+        assert!(r_one_sided.terminal);
+        assert!(r_one_sided.message.contains("pack_identity"));
+        s1_task.abort();
+        s2_task.abort();
+
+        // 1b. Equal server_version + equal pack_identity + one-sided missing settings_key -> terminal mixed_build.
+        let (sk1_port, sk1_task) = spawn_mock_backend(move |req| async move {
+            let _ = req.into_body().collect().await;
+            props_with(Some(pack_a), Some(set_a))
+        })
+        .await;
+        let (sk2_port, sk2_task) = spawn_mock_backend(move |req| async move {
+            let _ = req.into_body().collect().await;
+            props_with(Some(pack_a), None)
+        })
+        .await;
+        let r_one_sided_settings = rdma
+            .transfer(
+                &backend_spec("S1", sk1_port, "studio1"),
+                &backend_spec("S2", sk2_port, "studio2"),
+                "sess-1b",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!r_one_sided_settings.ok);
+        assert_eq!(r_one_sided_settings.outcome, "mixed_build");
+        assert!(r_one_sided_settings.terminal);
+        assert!(r_one_sided_settings.message.contains("settings_key"));
+        sk1_task.abort();
+        sk2_task.abort();
+
+        // 2. RDMA A->B pack_identity reload at unchanged server_version between offer and pull
+        //    -> terminal mixed_build, DELETE ?clean=1, and zero relay retry.
+        let polls = Arc::new(AtomicUsize::new(0));
+        let clean_unpins = Arc::new(AtomicUsize::new(0));
+        let export_hits = Arc::new(AtomicUsize::new(0));
+        let polls_s = Arc::clone(&polls);
+        let clean_s = Arc::clone(&clean_unpins);
+        let export_s = Arc::clone(&export_hits);
+        let (rs_port, rs_task) = spawn_mock_backend(move |req| {
+            let polls = Arc::clone(&polls_s);
+            let clean = Arc::clone(&clean_s);
+            let export_hits = Arc::clone(&export_s);
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                let query = req.uri().query().unwrap_or("").to_string();
+                let _ = req.into_body().collect().await;
+                if path == "/props" {
+                    let n = polls.fetch_add(1, Ordering::SeqCst);
+                    let pack = if n == 0 { pack_a } else { pack_b };
+                    return props_with(Some(pack), Some(set_a));
+                }
+                if method == Method::POST && path == "/v1/cache/export" {
+                    export_hits.fetch_add(1, Ordering::SeqCst);
+                    return Response::builder()
+                        .status(200)
+                        .header("Content-Length", "4")
+                        .body(Full::new(Bytes::from_static(b"abcd")))
+                        .unwrap();
+                }
+                if method == Method::POST && path == "/v1/cache/rdma/offer" {
+                    return rdma_offer_response("t-reload", "persistent");
+                }
+                if method == Method::DELETE && path == "/v1/cache/rdma/offer/t-reload" {
+                    if query.contains("clean=1") {
+                        clean.fetch_add(1, Ordering::SeqCst);
+                    }
+                    return Response::builder().status(204).body(Full::new(Bytes::new())).unwrap();
+                }
+                Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+        let polls_d = Arc::new(AtomicUsize::new(0));
+        let polls_d_c = Arc::clone(&polls_d);
+        let (rd_port, rd_task) = spawn_mock_backend(move |req| {
+            let polls_d = Arc::clone(&polls_d_c);
+            async move {
+                let path = req.uri().path().to_string();
+                let _ = req.into_body().collect().await;
+                if path == "/props" {
+                    let n = polls_d.fetch_add(1, Ordering::SeqCst);
+                    let pack = if n == 0 { pack_a } else { pack_b };
+                    return props_with(Some(pack), Some(set_a));
+                }
+                Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+        let rdma_reload = RdmaTransport::new(vec![link_s1_s2()], None, 5000);
+        let ladder = AutoTransport::new(TransportMode::Auto, rdma_reload, RelayTransport::new(None, 50_000_000));
+        let (res_reload, fell_back) = ladder
+            .transfer_with_meta(
+                &backend_spec("S1", rs_port, "studio1"),
+                &backend_spec("S2", rd_port, "studio2"),
+                "sess-reload",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!res_reload.ok);
+        assert!(!fell_back, "mixed_build must never fall back to relay");
+        assert_eq!(res_reload.outcome, "mixed_build");
+        assert!(res_reload.terminal);
+        assert!(res_reload.message.contains("pack_identity changed since export"));
+        assert_eq!(clean_unpins.load(Ordering::SeqCst), 1, "must unpin with ?clean=1");
+        assert_eq!(export_hits.load(Ordering::SeqCst), 0, "must never retry via relay");
+        rs_task.abort();
+        rd_task.abort();
+
+        // 3. Relay A->B settings_key reload between export and import -> terminal mixed_build.
+        let rpolls_s = Arc::new(AtomicUsize::new(0));
+        let rpolls_s_c = Arc::clone(&rpolls_s);
+        let (es_port, es_task) = spawn_mock_backend(move |req| {
+            let p = Arc::clone(&rpolls_s_c);
+            async move {
+                let path = req.uri().path().to_string();
+                let _ = req.into_body().collect().await;
+                if path == "/props" {
+                    let n = p.fetch_add(1, Ordering::SeqCst);
+                    let set = if n == 0 { set_a } else { set_b };
+                    return props_with(Some(pack_a), Some(set));
+                }
+                if path == "/v1/cache/export" {
+                    return Response::builder()
+                        .status(200)
+                        .header("Content-Length", "4")
+                        .body(Full::new(Bytes::from_static(b"abcd")))
+                        .unwrap();
+                }
+                Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+        let rpolls_d = Arc::new(AtomicUsize::new(0));
+        let rpolls_d_c = Arc::clone(&rpolls_d);
+        let (ed_port, ed_task) = spawn_mock_backend(move |req| {
+            let p = Arc::clone(&rpolls_d_c);
+            async move {
+                let path = req.uri().path().to_string();
+                let _ = req.into_body().collect().await;
+                if path == "/props" {
+                    let n = p.fetch_add(1, Ordering::SeqCst);
+                    let set = if n == 0 { set_a } else { set_b };
+                    return props_with(Some(pack_a), Some(set));
+                }
+                Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+        let r_relay_reload = relay
+            .transfer(
+                &backend_spec("S1", es_port, "studio1"),
+                &backend_spec("S2", ed_port, "studio2"),
+                "sess-relay-reload",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!r_relay_reload.ok);
+        assert_eq!(r_relay_reload.outcome, "mixed_build");
+        assert!(r_relay_reload.terminal);
+        assert!(r_relay_reload.message.contains("settings_key changed since export"));
+        es_task.abort();
+        ed_task.abort();
+
+        // 4. Both src and dst reload pack_identity A->B during 409 qp_reset recovery at unchanged
+        //    server_version -> terminal mixed_build (changed since export), DELETE ?clean=1, no 2nd pull.
+        let drifted = Arc::new(AtomicBool::new(false));
+        let clean_qpr = Arc::new(AtomicUsize::new(0));
+        let drifted_s = Arc::clone(&drifted);
+        let clean_qpr_s = Arc::clone(&clean_qpr);
+        let (qs_port, qs_task) = spawn_mock_backend(move |req| {
+            let drifted = Arc::clone(&drifted_s);
+            let clean = Arc::clone(&clean_qpr_s);
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                let query = req.uri().query().unwrap_or("").to_string();
+                let req_body = req.into_body().collect().await.unwrap().to_bytes();
+                if path == "/props" {
+                    let pack = if drifted.load(Ordering::SeqCst) { pack_b } else { pack_a };
+                    return props_with(Some(pack), Some(set_a));
+                }
+                if method == Method::POST && path == "/v1/cache/rdma/offer" {
+                    return rdma_offer_response("t-qpr", "persistent");
+                }
+                if method == Method::POST && path == "/v1/cache/rdma/accept" {
+                    let v: Value = serde_json::from_slice(&req_body).unwrap_or(Value::Null);
+                    let reply = if v.get("reset").and_then(Value::as_bool) == Some(true) {
+                        json!({"status": "init", "gid": "fe80::1", "qpn": 2, "psn": 2})
+                    } else {
+                        json!({"status": "ready", "gid": "fe80::1", "qpn": 2, "psn": 2})
+                    };
+                    return Response::builder()
+                        .status(200)
+                        .header("Content-Type", "application/json")
+                        .body(Full::new(Bytes::from(reply.to_string())))
+                        .unwrap();
+                }
+                if method == Method::DELETE && path == "/v1/cache/rdma/offer/t-qpr" {
+                    if query.contains("clean=1") {
+                        clean.fetch_add(1, Ordering::SeqCst);
+                    }
+                    return Response::builder().status(204).body(Full::new(Bytes::new())).unwrap();
+                }
+                Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+        let pull_hits = Arc::new(AtomicUsize::new(0));
+        let pull_hits_d = Arc::clone(&pull_hits);
+        let drifted_d = Arc::clone(&drifted);
+        let (qd_port, qd_task) = spawn_mock_backend(move |req| {
+            let pull_hits = Arc::clone(&pull_hits_d);
+            let drifted = Arc::clone(&drifted_d);
+            async move {
+                let path = req.uri().path().to_string();
+                let _ = req.into_body().collect().await;
+                if path == "/props" {
+                    let pack = if drifted.load(Ordering::SeqCst) { pack_b } else { pack_a };
+                    return props_with(Some(pack), Some(set_a));
+                }
+                if path == "/v1/cache/rdma/pull" {
+                    let n = pull_hits.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        drifted.store(true, Ordering::SeqCst);
+                        return Response::builder()
+                            .status(409)
+                            .header("Content-Type", "application/json")
+                            .body(Full::new(Bytes::from(r#"{"error":{"reason":"qp_reset"}}"#)))
+                            .unwrap();
+                    }
+                    let body = json!({"status": "imported", "bytes": 4096});
+                    return Response::builder()
+                        .status(200)
+                        .header("Content-Type", "application/json")
+                        .body(Full::new(Bytes::from(body.to_string())))
+                        .unwrap();
+                }
+                if path == "/v1/cache/rdma/accept" {
+                    let body = json!({"status": "ready", "gid": "fe80::2", "qpn": 3, "psn": 3});
+                    return Response::builder()
+                        .status(200)
+                        .header("Content-Type", "application/json")
+                        .body(Full::new(Bytes::from(body.to_string())))
+                        .unwrap();
+                }
+                Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+        let rdma_qpr = RdmaTransport::new(vec![link_s1_s2()], None, 5000);
+        let r_qpr = rdma_qpr
+            .transfer(
+                &backend_spec("S1", qs_port, "studio1"),
+                &backend_spec("S2", qd_port, "studio2"),
+                "sess-qpr-drift",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!r_qpr.ok);
+        assert_eq!(r_qpr.outcome, "mixed_build", "qp_reset drift must refuse as mixed_build: {r_qpr:?}");
+        assert!(r_qpr.terminal);
+        assert!(r_qpr.message.contains("pack_identity changed since export"));
+        assert_eq!(pull_hits.load(Ordering::SeqCst), 1, "must not issue a second pull after drift");
+        assert_eq!(clean_qpr.load(Ordering::SeqCst), 1, "must clean-unpin after drift");
+        qs_task.abort();
+        qd_task.abort();
+
+        // 5. Cold RDMA (qp_mode=accept) both src and dst reload pack_identity A->B during dst:/accept
+        //    at unchanged server_version -> terminal mixed_build (changed since export), DELETE ?clean=1, 0 pulls.
+        let cold_drifted = Arc::new(AtomicBool::new(false));
+        let clean_cold = Arc::new(AtomicUsize::new(0));
+        let cold_drifted_s = Arc::clone(&cold_drifted);
+        let clean_cold_s = Arc::clone(&clean_cold);
+        let (cs_port, cs_task) = spawn_mock_backend(move |req| {
+            let drifted = Arc::clone(&cold_drifted_s);
+            let clean = Arc::clone(&clean_cold_s);
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                let query = req.uri().query().unwrap_or("").to_string();
+                let _ = req.into_body().collect().await;
+                if path == "/props" {
+                    let pack = if drifted.load(Ordering::SeqCst) { pack_b } else { pack_a };
+                    return props_with(Some(pack), Some(set_a));
+                }
+                if method == Method::POST && path == "/v1/cache/rdma/offer" {
+                    return rdma_offer_response("t-cold", "accept");
+                }
+                if method == Method::POST && path == "/v1/cache/rdma/accept" {
+                    let body = json!({"status": "ready", "gid": "fe80::1", "qpn": 2, "psn": 2});
+                    return Response::builder()
+                        .status(200)
+                        .header("Content-Type", "application/json")
+                        .body(Full::new(Bytes::from(body.to_string())))
+                        .unwrap();
+                }
+                if method == Method::DELETE && path == "/v1/cache/rdma/offer/t-cold" {
+                    if query.contains("clean=1") {
+                        clean.fetch_add(1, Ordering::SeqCst);
+                    }
+                    return Response::builder().status(204).body(Full::new(Bytes::new())).unwrap();
+                }
+                Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+        let cold_pulls = Arc::new(AtomicUsize::new(0));
+        let cold_pulls_d = Arc::clone(&cold_pulls);
+        let cold_drifted_d = Arc::clone(&cold_drifted);
+        let (cd_port, cd_task) = spawn_mock_backend(move |req| {
+            let pulls = Arc::clone(&cold_pulls_d);
+            let drifted = Arc::clone(&cold_drifted_d);
+            async move {
+                let path = req.uri().path().to_string();
+                let _ = req.into_body().collect().await;
+                if path == "/props" {
+                    let pack = if drifted.load(Ordering::SeqCst) { pack_b } else { pack_a };
+                    return props_with(Some(pack), Some(set_a));
+                }
+                if path == "/v1/cache/rdma/accept" {
+                    drifted.store(true, Ordering::SeqCst);
+                    let body = json!({"status": "ready", "gid": "fe80::2", "qpn": 3, "psn": 3});
+                    return Response::builder()
+                        .status(200)
+                        .header("Content-Type", "application/json")
+                        .body(Full::new(Bytes::from(body.to_string())))
+                        .unwrap();
+                }
+                if path == "/v1/cache/rdma/pull" {
+                    pulls.fetch_add(1, Ordering::SeqCst);
+                    let body = json!({"status": "imported", "bytes": 4096});
+                    return Response::builder()
+                        .status(200)
+                        .header("Content-Type", "application/json")
+                        .body(Full::new(Bytes::from(body.to_string())))
+                        .unwrap();
+                }
+                Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+        let rdma_cold = RdmaTransport::new(vec![link_s1_s2()], None, 5000);
+        let r_cold = rdma_cold
+            .transfer(
+                &backend_spec("S1", cs_port, "studio1"),
+                &backend_spec("S2", cd_port, "studio2"),
+                "sess-cold-drift",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!r_cold.ok);
+        assert_eq!(r_cold.outcome, "mixed_build", "cold accept drift must refuse as mixed_build: {r_cold:?}");
+        assert!(r_cold.terminal);
+        assert!(r_cold.message.contains("pack_identity changed since export"));
+        assert_eq!(cold_pulls.load(Ordering::SeqCst), 0, "must issue 0 pulls after cold accept drift");
+        assert_eq!(clean_cold.load(Ordering::SeqCst), 1, "must clean-unpin after cold accept drift");
+        cs_task.abort();
+        cd_task.abort();
     }
 }
