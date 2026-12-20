@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_EMA_TAU_S: f64 = 3.0;
 pub const DEFAULT_LEAK_PER_S: f64 = 0.5;
 pub const MAX_BUCKET_GAIN_PER_S: f64 = 1.5;
+pub const MAX_DEMAND_SWITCHES_PER_HOUR: usize = 2;
+pub const DEMAND_SWITCH_WINDOW_S: f64 = 3_600.0;
 pub const MAX_PROBE_WALL_S: f64 = 30.0;
 pub const DEFAULT_PROBE_COOLDOWN_S: f64 = 1_800.0;
 
@@ -39,7 +41,6 @@ pub struct LeakyBucket {
     pub confirm_up_s: f64,
     pub leak_per_s: f64,
     pub adv_ema: f64,
-    pub ema_initialized: bool,
     pub bucket_down: f64,
     pub bucket_up: f64,
     pub active_target: Option<String>,
@@ -56,7 +57,6 @@ impl LeakyBucket {
             confirm_up_s,
             leak_per_s: DEFAULT_LEAK_PER_S,
             adv_ema: 0.0,
-            ema_initialized: false,
             bucket_down: 0.0,
             bucket_up: 0.0,
             active_target: None,
@@ -66,15 +66,12 @@ impl LeakyBucket {
 
     pub fn reset(&mut self) {
         self.adv_ema = 0.0;
-        self.ema_initialized = false;
         self.bucket_down = 0.0;
         self.bucket_up = 0.0;
         self.active_target = None;
         self.active_direction = SwitchDirection::Hold;
     }
 
-    /// Update EMA and leaky bucket with the best candidate advantage for this tick.
-    /// Returns `Some(direction)` when the corresponding confirm threshold is reached.
     pub fn observe(
         &mut self,
         dt_s: f64,
@@ -94,48 +91,42 @@ impl LeakyBucket {
             self.bucket_down = 0.0;
             self.bucket_up = 0.0;
             self.adv_ema = 0.0;
-            self.ema_initialized = false;
             self.active_target = target_id.map(str::to_string);
             self.active_direction = direction;
         }
 
         let alpha = 1.0 - (-dt_s / self.ema_tau_s.max(0.1)).exp();
-        if !self.ema_initialized {
-            self.adv_ema = alpha * adv;
-            self.ema_initialized = true;
-        } else {
-            self.adv_ema += alpha * (adv - self.adv_ema);
-        }
+        self.adv_ema += alpha * (adv - self.adv_ema);
 
-        match direction {
+        let leak = self.leak_per_s * dt_s;
+        let (margin, confirm_s, active, other) = match direction {
             SwitchDirection::Hold => {
-                self.bucket_down = (self.bucket_down - self.leak_per_s * dt_s).max(0.0);
-                self.bucket_up = (self.bucket_up - self.leak_per_s * dt_s).max(0.0);
-                None
+                self.bucket_down = (self.bucket_down - leak).max(0.0);
+                self.bucket_up = (self.bucket_up - leak).max(0.0);
+                return None;
             }
-            SwitchDirection::StepDown => {
-                self.bucket_up = (self.bucket_up - self.leak_per_s * dt_s).max(0.0);
-                if self.adv_ema >= self.margin_down {
-                    let gain = ((self.adv_ema - self.margin_down) / self.margin_down.max(1.0e-6))
-                        .clamp(0.0, MAX_BUCKET_GAIN_PER_S);
-                    self.bucket_down = (self.bucket_down + gain * dt_s).min(self.confirm_down_s * 2.0);
-                } else {
-                    self.bucket_down = (self.bucket_down - self.leak_per_s * dt_s).max(0.0);
-                }
-                (self.bucket_down >= self.confirm_down_s).then_some(SwitchDirection::StepDown)
-            }
-            SwitchDirection::StepUp => {
-                self.bucket_down = (self.bucket_down - self.leak_per_s * dt_s).max(0.0);
-                if self.adv_ema >= self.margin_up {
-                    let gain = ((self.adv_ema - self.margin_up) / self.margin_up.max(1.0e-6))
-                        .clamp(0.0, MAX_BUCKET_GAIN_PER_S);
-                    self.bucket_up = (self.bucket_up + gain * dt_s).min(self.confirm_up_s * 2.0);
-                } else {
-                    self.bucket_up = (self.bucket_up - self.leak_per_s * dt_s).max(0.0);
-                }
-                (self.bucket_up >= self.confirm_up_s).then_some(SwitchDirection::StepUp)
-            }
+            SwitchDirection::StepDown => (
+                self.margin_down,
+                self.confirm_down_s,
+                &mut self.bucket_down,
+                &mut self.bucket_up,
+            ),
+            SwitchDirection::StepUp => (
+                self.margin_up,
+                self.confirm_up_s,
+                &mut self.bucket_up,
+                &mut self.bucket_down,
+            ),
+        };
+        *other = (*other - leak).max(0.0);
+        if self.adv_ema >= margin {
+            let gain = ((self.adv_ema - margin) / margin.max(1.0e-6))
+                .clamp(0.0, MAX_BUCKET_GAIN_PER_S);
+            *active = (*active + gain * dt_s).min(confirm_s * 2.0);
+        } else {
+            *active = (*active - leak).max(0.0);
         }
+        (*active >= confirm_s).then_some(direction)
     }
 }
 
@@ -159,8 +150,13 @@ impl ReleaseBackoffState {
         let entry = self.timeout_counts.entry(group.to_string()).or_insert(0);
         *entry = entry.saturating_add(1);
         let exp = (*entry).min(3);
-        let delay = calm_s.max(0.0) * (1u32 << exp) as f64;
-        let retry_at = now_s + delay;
+        let retry_at = if !now_s.is_finite() || !calm_s.is_finite() || calm_s < 0.0 {
+            f64::INFINITY
+        } else {
+            let delay = calm_s * (1u32 << exp) as f64;
+            let until = now_s + delay;
+            if until.is_finite() { until } else { f64::INFINITY }
+        };
         self.release_retry_at.insert(group.to_string(), retry_at);
         retry_at
     }
@@ -171,9 +167,12 @@ impl ReleaseBackoffState {
     }
 
     pub fn is_backed_off(&self, group: &str, now_s: f64) -> bool {
+        if !now_s.is_finite() {
+            return true;
+        }
         self.release_retry_at
             .get(group)
-            .is_some_and(|&until| now_s < until)
+            .is_some_and(|&until| !until.is_finite() || now_s < until)
     }
 }
 
@@ -285,7 +284,12 @@ impl SolverAction {
         if cur_tenure != self.expected_tenure {
             return Some(StandDownReason::TenureChanged);
         }
-        if now_s - self.created_at_s > self.drain_ceiling_s {
+        if !now_s.is_finite()
+            || !self.created_at_s.is_finite()
+            || !self.drain_ceiling_s.is_finite()
+            || self.drain_ceiling_s < 0.0
+            || now_s - self.created_at_s > self.drain_ceiling_s
+        {
             return Some(StandDownReason::DrainCeilingExceeded);
         }
         let new_waiters = waiters
@@ -327,6 +331,7 @@ pub enum ProbeRejectReason {
     NearVramFloor,
     CooldownActive,
     TimeoutTooLong,
+    InvalidClock,
 }
 
 /// Tag attached to synthetic probe requests so they stay isolated from demand, stats, and regret.
@@ -386,12 +391,20 @@ impl ProbePlan {
         if !p.drain_cost_s.is_finite() || p.drain_cost_s > 0.0 {
             return Err(ProbeRejectReason::NonZeroDrainCost);
         }
-        if p.floor_mib > 0 && p.room_min_mib < p.floor_mib {
+        if !p.now_s.is_finite() || !p.cooldown_s.is_finite() || p.cooldown_s < 0.0 {
+            return Err(ProbeRejectReason::InvalidClock);
+        }
+        if p.floor_mib > 0 && p.room_min_mib <= p.floor_mib {
             return Err(ProbeRejectReason::NearVramFloor);
         }
         let cooldown = p.cooldown_s.max(DEFAULT_PROBE_COOLDOWN_S);
-        if p.last_probe_s.is_some_and(|last| p.now_s - last < cooldown) {
-            return Err(ProbeRejectReason::CooldownActive);
+        if let Some(last) = p.last_probe_s {
+            if !last.is_finite() || p.now_s < last {
+                return Err(ProbeRejectReason::InvalidClock);
+            }
+            if p.now_s - last < cooldown {
+                return Err(ProbeRejectReason::CooldownActive);
+            }
         }
         if !p.wall_timeout_s.is_finite() || p.wall_timeout_s <= 0.0 || p.wall_timeout_s > MAX_PROBE_WALL_S {
             return Err(ProbeRejectReason::TimeoutTooLong);
@@ -425,7 +438,7 @@ impl ProbePlan {
     }
 
     pub fn should_abort(&self, now_s: f64) -> bool {
-        self.cancel_requested || now_s >= self.deadline_s
+        self.cancel_requested || !now_s.is_finite() || !self.deadline_s.is_finite() || now_s >= self.deadline_s
     }
 }
 
@@ -491,6 +504,7 @@ mod tests {
             drain_ceiling_s: 90.0,
         };
         assert!(action.validate_on_accept(3, 10, 42, false).is_ok());
+        assert_eq!(action.validate_on_accept(3, 9, 42, false), Err(StandDownReason::TenureChanged));
         assert_eq!(action.validate_on_accept(4, 10, 42, false), Err(StandDownReason::ManualPreempt));
         assert_eq!(action.validate_on_accept(3, 10, 43, false), Err(StandDownReason::SolverRevChanged));
 
@@ -558,5 +572,14 @@ mod tests {
         assert!(!plan.tag.counts_toward_regret);
         plan.on_live_arrival();
         assert!(plan.should_abort(2001.0));
+        assert!(plan.should_abort(f64::NAN));
+
+        let mut nan_pre = ok_pre.clone();
+        nan_pre.now_s = f64::NAN;
+        assert_eq!(ProbePlan::validate_preconditions(&nan_pre), Err(ProbeRejectReason::InvalidClock));
+
+        let mut floor_pre = ok_pre;
+        floor_pre.room_min_mib = 100_000;
+        assert_eq!(ProbePlan::validate_preconditions(&floor_pre), Err(ProbeRejectReason::NearVramFloor));
     }
 }

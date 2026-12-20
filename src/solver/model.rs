@@ -1,12 +1,12 @@
 //! Observation validation contract, linear-space windowing, and 3-block Joseph-form EKF.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
 use crate::solver::audit::{ObsPhase, R_OBS_FLOOR, SIGMA_FLOOR};
-use crate::solver::prior::{build_prior, L_REF_TOKENS};
-use crate::solver::signature::{sanitize_node_name, UnitSignature};
+use crate::solver::prior::{build_prior, logit, L_REF_TOKENS};
+use crate::solver::signature::{sanitize_solver_node_id, UnitSignature};
 
 pub const MAX_INTERVAL_DT_S: f64 = 30.0;
 pub const MAX_RATE_TPS: f64 = 1.0e6;
@@ -123,6 +123,11 @@ pub enum ObsRejectReason {
     MissingRouterId,
     DuplicateRouterId,
     CohortChanged,
+    CohortCountMismatch,
+    WindowSpanExceeded,
+    StaleTimestamp,
+    UnknownSignature,
+    InvalidSignature,
     MissingPrefillCounter,
     CounterNonMonotonic,
     SubSecondPrefillVeto,
@@ -248,30 +253,35 @@ pub fn derive_interval_obs(
         return Err(ObsRejectReason::LowRouterIdCoverage);
     }
 
-    if let (Some(p_pre), Some(c_pre)) = (prev.prefill_tokens_total, cur.prefill_tokens_total) {
-        if !p_pre.is_finite() || !c_pre.is_finite() || p_pre < 0.0 || c_pre < 0.0 {
-            return Err(ObsRejectReason::NonFiniteOrAbsurd);
-        }
-        if c_pre < p_pre {
-            return Err(ObsRejectReason::CounterNonMonotonic);
-        }
-    }
-
     let prev_map = index_sessions(&prev.sessions)?;
     let cur_map = index_sessions(&cur.sessions)?;
     if prev_map.len() != cur_map.len() {
         return Err(ObsRejectReason::CohortChanged);
     }
-    let prev_keys: BTreeSet<&str> = prev_map.keys().copied().collect();
-    let cur_keys: BTreeSet<&str> = cur_map.keys().copied().collect();
-    if prev_keys != cur_keys {
-        return Err(ObsRejectReason::CohortChanged);
-    }
+    let mut prev_dec = 0u32;
+    let mut prev_pre = 0u32;
+    let mut cur_dec = 0u32;
+    let mut cur_pre = 0u32;
     for (rid, ps) in &prev_map {
-        let cs = cur_map[rid];
+        let Some(cs) = cur_map.get(rid) else {
+            return Err(ObsRejectReason::CohortChanged);
+        };
         if ps.phase != cs.phase {
             return Err(ObsRejectReason::CohortChanged);
         }
+        match ps.phase {
+            SessionPhase::Decode => prev_dec = prev_dec.saturating_add(1),
+            SessionPhase::Prefill => prev_pre = prev_pre.saturating_add(1),
+            SessionPhase::Other => {}
+        }
+        match cs.phase {
+            SessionPhase::Decode => cur_dec = cur_dec.saturating_add(1),
+            SessionPhase::Prefill => cur_pre = cur_pre.saturating_add(1),
+            SessionPhase::Other => {}
+        }
+    }
+    if prev_dec != prev.c_dec || prev_pre != prev.c_pre || cur_dec != cur.c_dec || cur_pre != cur.c_pre {
+        return Err(ObsRejectReason::CohortCountMismatch);
     }
 
     let ctx_mean = 0.5 * (prev.ctx_mean + cur.ctx_mean);
@@ -444,21 +454,21 @@ pub fn validate_completion_obs(obs: &CompletionObs) -> Result<(u64, f64), ObsRej
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct WindowKey {
     pub instance_id: String,
-    pub sig_hash: u64,
+    pub signature: UnitSignature,
+    pub tenure: u64,
+    pub process_start_bits: u64,
     pub is_mixed: bool,
     pub is_decode: bool,
     pub c_dec: u32,
     pub c_pre: u32,
 }
 
-/// Linear-space non-overlapping `3-5s` accumulator so 0 tok/s stalls average cleanly before `ln()`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LinearWindowBuffer {
     pub dt_s: f64,
     pub gen_tok: u64,
     pub pre_tok: u64,
     pub ctx_dt_sum: f64,
-    pub samples: u32,
     pub last_ts: f64,
     pub signature: UnitSignature,
 }
@@ -491,10 +501,17 @@ impl LinearWindowBuffer {
             gen_tok: 0,
             pre_tok: 0,
             ctx_dt_sum: 0.0,
-            samples: 0,
             last_ts: ts,
             signature,
         }
+    }
+
+    pub fn reset(&mut self, ts: f64) {
+        self.dt_s = 0.0;
+        self.gen_tok = 0;
+        self.pre_tok = 0;
+        self.ctx_dt_sum = 0.0;
+        self.last_ts = ts;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -507,17 +524,24 @@ impl LinearWindowBuffer {
         d_gen: u64,
         d_pre: u64,
         ctx_mean: f64,
-    ) -> Option<WindowedSample> {
+    ) -> Result<Option<WindowedSample>, ObsRejectReason> {
         let target = window_target_s.clamp(MIN_WINDOW_S, MAX_WINDOW_S);
+        if !dt_s.is_finite() || dt_s <= 0.0 || dt_s > MAX_WINDOW_S {
+            self.reset(ts);
+            return Err(ObsRejectReason::WindowSpanExceeded);
+        }
+        if self.dt_s + dt_s > MAX_WINDOW_S + 1.0e-9 {
+            self.reset(ts);
+            return Err(ObsRejectReason::WindowSpanExceeded);
+        }
         self.dt_s += dt_s;
         self.gen_tok = self.gen_tok.saturating_add(d_gen);
         self.pre_tok = self.pre_tok.saturating_add(d_pre);
         self.ctx_dt_sum += ctx_mean * dt_s;
-        self.samples = self.samples.saturating_add(1);
         self.last_ts = ts;
 
         if self.dt_s + 1.0e-9 < target {
-            return None;
+            return Ok(None);
         }
         let dt_total = self.dt_s;
         let ctx_avg = self.ctx_dt_sum / dt_total;
@@ -544,12 +568,8 @@ impl LinearWindowBuffer {
             dec_rate_tps,
             pre_rate_tps,
         };
-        self.dt_s = 0.0;
-        self.gen_tok = 0;
-        self.pre_tok = 0;
-        self.ctx_dt_sum = 0.0;
-        self.samples = 0;
-        Some(out)
+        self.reset(ts);
+        Ok(Some(out))
     }
 }
 
@@ -711,7 +731,7 @@ impl<const N: usize> EkfBlock<N> {
                 return false;
             }
         }
-        is_spd(&self.p) && is_spd(&self.p_prior)
+        is_spd(&self.p) && is_spd(&self.p_prior) && is_psd(&sub_mat(&self.p_prior, &self.p))
     }
 
     pub fn variance_along(&self, h: &[f64; N]) -> f64 {
@@ -736,7 +756,7 @@ impl<const N: usize> EkfBlock<N> {
             }
         }
         symmetrize(&mut blended);
-        if bound_cov_preserving_spd(&mut blended, &self.p_prior) && is_spd(&blended) {
+        if bound_cov_preserving_spd(&mut blended, &self.p_prior) {
             self.p = blended;
         }
     }
@@ -868,7 +888,7 @@ impl<const N: usize> EkfBlock<N> {
             }
         }
         symmetrize(&mut p_new);
-        if !bound_cov_preserving_spd(&mut p_new, &self.p_prior) || !is_spd(&p_new) {
+        if !bound_cov_preserving_spd(&mut p_new, &self.p_prior) {
             self.dropped_updates = self.dropped_updates.saturating_add(1);
             return (sigma_pred, z, false, false);
         }
@@ -939,9 +959,27 @@ pub fn is_spd<const N: usize>(m: &[[f64; N]; N]) -> bool {
     true
 }
 
-/// Enforce `P_MIN_DIAG <= P[i][i] <= P_prior[i][i]` while preserving strict SPD:
-/// congruence ceiling scales down rows/cols above `p_prior`, then diagonal floor raises any
-/// diagonal below `P_MIN_DIAG` (adding a PSD diagonal matrix preserves SPD).
+fn sub_mat<const N: usize>(a: &[[f64; N]; N], b: &[[f64; N]; N]) -> [[f64; N]; N] {
+    let mut out = [[0.0; N]; N];
+    for (i, row) in out.iter_mut().enumerate() {
+        for (j, cell) in row.iter_mut().enumerate() {
+            *cell = a[i][j] - b[i][j];
+        }
+    }
+    out
+}
+
+/// Positive-semidefinite check (symmetric with eigenvalues >= -1e-10) via Cholesky on `m + 1e-10 I`.
+pub fn is_psd<const N: usize>(m: &[[f64; N]; N]) -> bool {
+    let mut shifted = *m;
+    for (i, row) in shifted.iter_mut().enumerate() {
+        row[i] += 1.0e-10;
+    }
+    is_spd(&shifted)
+}
+
+/// Enforce `P_MIN_DIAG <= P[i][i] <= P_prior[i][i]`, strict SPD `P > 0`, AND full Loewner
+/// PSD bound `P_prior - P >= 0` by damping off-diagonals when needed.
 fn bound_cov_preserving_spd<const N: usize>(p: &mut [[f64; N]; N], p_prior: &[[f64; N]; N]) -> bool {
     for row in p.iter() {
         if row.iter().any(|v| !v.is_finite()) {
@@ -970,7 +1008,37 @@ fn bound_cov_preserving_spd<const N: usize>(p: &mut [[f64; N]; N], p_prior: &[[f
         }
     }
     symmetrize(p);
-    is_spd(p)
+    if !is_spd(p) {
+        return false;
+    }
+    if is_psd(&sub_mat(p_prior, p)) {
+        return true;
+    }
+    let mut lo = 0.0_f64;
+    let mut hi = 1.0_f64;
+    let mut best = [[0.0; N]; N];
+    for (i, row) in best.iter_mut().enumerate() {
+        row[i] = p[i][i].min(p_prior[i][i]);
+    }
+    for _ in 0..28 {
+        let mid = 0.5 * (lo + hi);
+        let mut cand = *p;
+        for (i, row) in cand.iter_mut().enumerate() {
+            for (j, cell) in row.iter_mut().enumerate() {
+                if i != j {
+                    *cell *= mid;
+                }
+            }
+        }
+        if is_spd(&cand) && is_psd(&sub_mat(p_prior, &cand)) {
+            best = cand;
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    *p = best;
+    is_spd(p) && is_psd(&sub_mat(p_prior, p))
 }
 
 pub fn sigmoid(x: f64) -> f64 {
@@ -1040,10 +1108,7 @@ impl UnitModel {
         phi_dp: f64,
         t_p0_s: f64,
     ) -> Self {
-        let logit = |p: f64| {
-            let c = p.clamp(MIX_MIN, MIX_MAX);
-            (c / (1.0 - c)).ln()
-        };
+        let logit_fn = logit;
         Self {
             decode: EkfBlock::from_prior(
                 [r_d0.max(0.5).ln(), sigma_eff.max(1e-4).ln(), kappa_d.max(1e-5).ln()],
@@ -1058,7 +1123,7 @@ impl UnitModel {
                 [LOG_R_P0_MAX, LOG_BETA_P_MAX],
             ),
             mixed: EkfBlock::from_prior(
-                [logit(psi_pd), logit(phi_dp)],
+                [logit_fn(psi_pd), logit_fn(phi_dp)],
                 [1.0, 1.0],
                 [LOGIT_MIX_MIN, LOGIT_MIX_MIN],
                 [LOGIT_MIX_MAX, LOGIT_MIX_MAX],
@@ -1075,6 +1140,8 @@ impl UnitModel {
         self.decode.is_valid()
             && self.prefill.is_valid()
             && self.mixed.is_valid()
+            && self.lambda.is_finite()
+            && (MIN_LAMBDA..=MAX_LAMBDA).contains(&self.lambda)
             && self.t_p0_s.is_finite()
             && (0.0..=60.0).contains(&self.t_p0_s)
             && self.delta_inst.len() <= MAX_INSTANCE_RESIDUALS
@@ -1084,6 +1151,26 @@ impl UnitModel {
                 .all(|&v| v.is_finite() && v.abs() <= DELTA_INST_BOUND)
             && self.max_trained_ctx_tokens.is_finite()
             && self.max_trained_ctx_tokens >= 0.0
+    }
+
+    /// Re-verify a deserialized model against its canonical hardware prior and box bounds.
+    pub fn validate_against_prior(&self, sig: &UnitSignature) -> bool {
+        if sig.validate().is_err() || !self.is_valid() {
+            return false;
+        }
+        let expected = Self::from_signature(sig);
+        let check_bounds = |actual_lo: &[f64], actual_hi: &[f64], exp_lo: &[f64], exp_hi: &[f64]| {
+            actual_lo == exp_lo && actual_hi == exp_hi
+        };
+        let check_prior = |a: &[f64], b: &[f64]| {
+            a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() <= 1.0e-9)
+        };
+        check_bounds(&self.decode.low, &self.decode.high, &expected.decode.low, &expected.decode.high)
+            && check_bounds(&self.prefill.low, &self.prefill.high, &expected.prefill.low, &expected.prefill.high)
+            && check_bounds(&self.mixed.low, &self.mixed.high, &expected.mixed.low, &expected.mixed.high)
+            && (0..3).all(|i| check_prior(&self.decode.p_prior[i], &expected.decode.p_prior[i]))
+            && (0..2).all(|i| check_prior(&self.prefill.p_prior[i], &expected.prefill.p_prior[i]))
+            && (0..2).all(|i| check_prior(&self.mixed.p_prior[i], &expected.mixed.p_prior[i]))
     }
 
     pub fn age_inflate(&mut self, elapsed_s: f64) {
@@ -1161,7 +1248,7 @@ impl UnitModel {
         if !residual.is_finite() {
             return;
         }
-        let clean = sanitize_node_name(instance_id);
+        let clean = sanitize_solver_node_id(instance_id);
         if !self.delta_inst.contains_key(&clean) && self.delta_inst.len() >= MAX_INSTANCE_RESIDUALS {
             if let Some(victim) = self
                 .delta_inst
@@ -1188,9 +1275,12 @@ impl UnitModel {
     ) -> PreUpdateCheck {
         let (ln_pred, h) = self.decode_ln_and_jac(c_dec);
         let y_pred = ln_pred.exp().max(R_OBS_FLOOR);
-        let y_act = if rate_tps.is_finite() {
-            rate_tps.max(R_OBS_FLOOR)
-        } else {
+        if !now_s.is_finite()
+            || !rate_tps.is_finite()
+            || !(0.0..=MAX_RATE_TPS).contains(&rate_tps)
+            || !ctx_tokens.is_finite()
+            || !(0.0..=MAX_CTX_TOKENS).contains(&ctx_tokens)
+        {
             self.decode.dropped_updates = self.decode.dropped_updates.saturating_add(1);
             return PreUpdateCheck {
                 phase: ObsPhase::PureDecode,
@@ -1202,7 +1292,8 @@ impl UnitModel {
                 committed: false,
                 drift_triggered: false,
             };
-        };
+        }
+        let y_act = rate_tps.max(R_OBS_FLOOR);
         let ln_act = y_act.ln();
         let ctx_extrap = self.is_ctx_extrapolation(ctx_tokens);
         let (sigma_pred, z, committed, drift) =
@@ -1232,7 +1323,12 @@ impl UnitModel {
     ) -> PreUpdateCheck {
         let (ln_pred, h) = self.prefill_ln_and_jac(ctx_tokens);
         let y_pred = ln_pred.exp().max(R_OBS_FLOOR);
-        if !rate_tps.is_finite() || !ctx_tokens.is_finite() || ctx_tokens < 0.0 {
+        if !now_s.is_finite()
+            || !rate_tps.is_finite()
+            || !(0.0..=MAX_RATE_TPS).contains(&rate_tps)
+            || !ctx_tokens.is_finite()
+            || !(0.0..=MAX_CTX_TOKENS).contains(&ctx_tokens)
+        {
             self.prefill.dropped_updates = self.prefill.dropped_updates.saturating_add(1);
             return PreUpdateCheck {
                 phase: ObsPhase::PurePrefill,
@@ -1280,7 +1376,8 @@ impl UnitModel {
         let (ln_d_base, _) = self.decode_ln_and_jac(c_dec);
         let psi = self.psi_pd();
         let ln_d_pred = ln_d_base + psi.ln();
-        let d_check = if dec_rate_tps.is_finite() {
+        let valid_ctx = now_s.is_finite() && ctx_tokens.is_finite() && (0.0..=MAX_CTX_TOKENS).contains(&ctx_tokens);
+        let d_check = if valid_ctx && dec_rate_tps.is_finite() && (0.0..=MAX_RATE_TPS).contains(&dec_rate_tps) {
             let h_d = [1.0 - psi, 0.0];
             let y_act = dec_rate_tps.max(R_OBS_FLOOR);
             let (sigma, z, committed, drift) = self.mixed.update_scalar(
@@ -1318,7 +1415,7 @@ impl UnitModel {
         let (ln_p_base, _) = self.prefill_ln_and_jac(ctx_tokens);
         let phi = self.phi_dp();
         let ln_p_pred = ln_p_base + phi.ln();
-        let p_check = if pre_rate_tps.is_finite() {
+        let p_check = if valid_ctx && pre_rate_tps.is_finite() && (0.0..=MAX_RATE_TPS).contains(&pre_rate_tps) {
             let h_p = [0.0, 1.0 - phi];
             let y_act = pre_rate_tps.max(R_OBS_FLOOR);
             let (sigma, z, committed, drift) = self.mixed.update_scalar(
@@ -1428,6 +1525,12 @@ mod tests {
             derive_interval_obs(&ok0, &ok1, DEFAULT_MIN_COVERAGE),
             Ok(IntervalObs::PureDecode { d_gen_tok: 50, .. })
         ));
+
+        let mut empty0 = base_poll(1.0, &sig, Some(500.0), vec![]);
+        let mut empty1 = base_poll(2.0, &sig, Some(500.0), vec![]);
+        empty0.c_dec = 1;
+        empty1.c_dec = 1;
+        assert_eq!(derive_interval_obs(&empty0, &empty1, DEFAULT_MIN_COVERAGE), Err(ObsRejectReason::CohortCountMismatch));
     }
 
     #[test]
@@ -1442,14 +1545,25 @@ mod tests {
         let p1 = base_poll(2.0, &sig, Some(100.0), vec![a1.clone()]);
         assert_eq!(derive_interval_obs(&p0, &p1, DEFAULT_MIN_COVERAGE), Err(ObsRejectReason::CohortChanged));
 
-        // Genuine 0-progress stall over unchanged cohort IS retained and averaged linearly over 4s
         let mut buf = LinearWindowBuffer::new(sig.clone(), 0.0);
-        let key = WindowKey { instance_id: "S1".into(), sig_hash: sig.sig_hash(), is_mixed: false, is_decode: true, c_dec: 1, c_pre: 0 };
-        assert!(buf.push_and_flush_if_ready(4.0, &key, 1.0, 1.0, 40, 0, 4096.0).is_none());
-        assert!(buf.push_and_flush_if_ready(4.0, &key, 2.0, 1.0, 40, 0, 4096.0).is_none());
-        assert!(buf.push_and_flush_if_ready(4.0, &key, 3.0, 1.0, 40, 0, 4096.0).is_none());
-        let win = buf.push_and_flush_if_ready(4.0, &key, 4.0, 1.0, 0, 0, 4096.0).expect("window flushed");
+        let key = WindowKey {
+            instance_id: "S1".into(),
+            signature: sig,
+            tenure: 1,
+            process_start_bits: 1000.0_f64.to_bits(),
+            is_mixed: false,
+            is_decode: true,
+            c_dec: 1,
+            c_pre: 0,
+        };
+        assert_eq!(buf.push_and_flush_if_ready(4.0, &key, 1.0, 1.0, 40, 0, 4096.0), Ok(None));
+        assert_eq!(buf.push_and_flush_if_ready(4.0, &key, 2.0, 1.0, 40, 0, 4096.0), Ok(None));
+        assert_eq!(buf.push_and_flush_if_ready(4.0, &key, 3.0, 1.0, 40, 0, 4096.0), Ok(None));
+        let win = buf.push_and_flush_if_ready(4.0, &key, 4.0, 1.0, 0, 0, 4096.0).unwrap().expect("window flushed");
         assert!((win.dec_rate_tps.unwrap() - 30.0).abs() < 1e-9);
+        assert_eq!(buf.push_and_flush_if_ready(4.0, &key, 34.0, 30.0, 100, 0, 4096.0), Err(ObsRejectReason::WindowSpanExceeded));
+        assert_eq!(buf.push_and_flush_if_ready(4.0, &key, 36.5, 2.5, 100, 0, 4096.0), Ok(None));
+        assert_eq!(buf.push_and_flush_if_ready(4.0, &key, 39.5, 3.0, 100, 0, 4096.0), Err(ObsRejectReason::WindowSpanExceeded));
     }
 
     #[test]
@@ -1522,12 +1636,31 @@ mod tests {
         let sig = sig_tp1();
         let mut model = UnitModel::from_signature(&sig);
 
-        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0e300] {
-            let _ = model.update_pure_decode(1.0, "S1", 2, 4096.0, bad);
-            let _ = model.update_pure_prefill(1.0, "S1", bad, bad);
-            let _ = model.update_mixed(1.0, 2, 4096.0, bad, bad);
+        let orig_theta = model.decode.theta;
+        let orig_p = model.decode.p;
+        let orig_cusum = model.decode.cusum.clone();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.0e300, -1.0] {
+            let ck_d = model.update_pure_decode(1.0, "S1", 2, 4096.0, bad);
+            let ck_p = model.update_pure_prefill(1.0, "S1", bad, bad);
+            let (ck_md, ck_mp) = model.update_mixed(1.0, 2, 4096.0, bad, bad);
+            assert!(!ck_d.committed && !ck_d.drift_triggered);
+            assert!(!ck_p.committed && !ck_p.drift_triggered);
+            assert!(!ck_md.committed && !ck_mp.committed);
+            assert_eq!(model.decode.theta, orig_theta);
+            assert_eq!(model.decode.p, orig_p);
+            assert_eq!(model.decode.cusum, orig_cusum);
             assert!(model.is_valid(), "model violated invariants after bad={bad}");
         }
+
+        for i in 1..=1000 {
+            let r = model.predict_decode_tps(4, false, None);
+            model.update_pure_decode(i as f64, "S1", 4, 4096.0, r);
+            assert!(is_psd(&sub_mat(&model.decode.p_prior, &model.decode.p)), "i={i} violated PSD bound");
+        }
+        assert!(model.validate_against_prior(&sig));
+        let mut tampered = model.clone();
+        tampered.decode.p_prior[0][0] = 999.0;
+        assert!(!tampered.validate_against_prior(&sig));
 
         // 10,000 correlated ticks alternating concurrency
         for step in 0..10_000u64 {

@@ -7,12 +7,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::solver::model::UnitModel;
 use crate::solver::signature::{
-    BoundedLruMap, EdgeKey, EdgeTransferModel, EdgeTransport, UnitSignature,
+    BoundedLruMap, EdgeKey, EdgeTransferModel, EdgeTransport, TopologyClass, UnitSignature,
     MAX_CANDIDATES_PER_TICK,
 };
 
 pub const B_MEM_MAX: f64 = 10.0;
 pub const MAX_FLOW_S: f64 = 600.0;
+pub const MAX_SIM_JOBS: usize = 128;
 pub const IDLE_SYNTH_PROMPT_TOKENS: f64 = 32_768.0;
 pub const IDLE_SYNTH_DECODE_TOKENS: f64 = 256.0;
 const EPS_TOK: f64 = 1.0e-6;
@@ -168,6 +169,7 @@ pub struct ScoreBreakdown {
     pub drained_jobs: usize,
     pub capped_jobs: usize,
     pub partial_timeout_simulated: bool,
+    pub hit_event_cap: bool,
 }
 
 /// Finite bounded soft memory barrier (`0.0` for `P_cur` or when `floor_mib == 0`).
@@ -205,7 +207,12 @@ pub fn generate_candidates(
 
     let usable: Vec<&GroupSpec> = available_groups
         .iter()
-        .filter(|g| g.healthy && !g.leased_or_sidecar && g.room_mib >= g.floor_mib)
+        .filter(|g| {
+            g.healthy
+                && !g.leased_or_sidecar
+                && g.room_mib >= g.floor_mib
+                && (g.width < 2 || g.signature.topology == TopologyClass::FullMesh)
+        })
         .collect();
     let target_nodes: BTreeSet<&str> = p_cur
         .groups
@@ -373,6 +380,7 @@ pub fn simulate_partition(
                 drained_jobs: normal.drained_jobs,
                 capped_jobs: normal.capped_jobs.max(partial_score.capped_jobs),
                 partial_timeout_simulated: true,
+                hit_event_cap: normal.hit_event_cap || partial_score.hit_event_cap,
             };
         }
     }
@@ -444,8 +452,12 @@ fn simulate_once(
             drained_jobs: 0,
             capped_jobs: n_jobs,
             partial_timeout_simulated: false,
+            hit_event_cap: false,
         };
     }
+
+    let max_arrival_s = arrivals.last().map(|j| j.arrival_s).unwrap_or(0.0);
+    let sim_cap = max_arrival_s + MAX_FLOW_S;
 
     let preamble_s = if is_current {
         0.0
@@ -484,6 +496,14 @@ fn simulate_once(
 
     let mut next_arr_idx = 0usize;
     let mut t = 0.0_f64;
+    let n_groups = candidate.groups.len();
+    let mut inflight_scratch = vec![0u64; n_groups];
+    let mut substantial_scratch = vec![0usize; n_groups];
+    let mut c_pre = vec![0u32; n_groups];
+    let mut c_dec = vec![0u32; n_groups];
+    let mut ctx_sum = vec![0.0; n_groups];
+    let mut r_pre_each = vec![0.0; n_groups];
+    let mut r_dec_each = vec![0.0; n_groups];
 
     let queue_push = |job: SimJob,
                           queued: &mut Vec<QueuedJob>,
@@ -533,120 +553,195 @@ fn simulate_once(
         });
     };
 
-    for _event in 0..MAX_SIM_EVENTS {
+    // Seat already-active jobs on P_cur onto their existing home groups before routing arrivals.
+    if is_current {
+        let mut deferred = Vec::new();
+        for job in arrivals.iter().filter(|j| j.arrival_s <= EPS_T && j.is_active) {
+            let home_idx = job
+                .home_group
+                .as_deref()
+                .and_then(|hn| candidate.groups.iter().position(|g| g.name == hn))
+                .filter(|&gi| admitting.contains(&gi));
+            if let Some(gi) = home_idx {
+                let occ = running.iter().filter(|r| r.group_idx == gi).count();
+                if occ < candidate.groups[gi].max_slots {
+                    routed_counts[gi] = routed_counts[gi].saturating_add(1);
+                    if let Some(sk) = &job.sticky_key {
+                        sticky_home.insert(sk.clone(), gi);
+                    }
+                    let prefill_rem = job.prefill_remaining.max(0.0);
+                    let startup_s = if prefill_rem > EPS_TOK {
+                        group_models[gi].t_p0_s.max(0.0)
+                    } else {
+                        0.0
+                    };
+                    running.push(RunningJob {
+                        group_idx: gi,
+                        arrival_s: job.arrival_s,
+                        kv_transfer_s: 0.0,
+                        startup_s,
+                        prefill_rem,
+                        decode_rem: job.decode_remaining.max(0.0),
+                        ctx_tokens: job.ctx_tokens.max(0.0),
+                        decode_acc_s: 0.0,
+                        prefill_acc_s: 0.0,
+                        queue_acc_s: 0.0,
+                        transition_acc_s: 0.0,
+                        kv_miss_acc_s: 0.0,
+                    });
+                    continue;
+                }
+            }
+            deferred.push(job.clone());
+        }
+        for job in deferred {
+            queue_push(job, &mut queued, &sticky_home);
+        }
+    }
+
+    let mut hit_event_cap = false;
+    let mut ev = 0usize;
+    while ev < MAX_SIM_EVENTS {
+        ev += 1;
         while next_arr_idx < arrivals.len() && arrivals[next_arr_idx].arrival_s <= t + EPS_T {
             let job = arrivals[next_arr_idx].clone();
             next_arr_idx += 1;
+            if is_current && job.arrival_s <= EPS_T && job.is_active {
+                continue;
+            }
             queue_push(job, &mut queued, &sticky_home);
         }
 
-        let mut still_queued = Vec::with_capacity(queued.len());
-        for qj in queued.drain(..) {
-            if qj.eligible_s > t + EPS_T {
-                still_queued.push(qj);
-                continue;
-            }
-            let Some(chosen_idx) = pick_group(
-                candidate,
-                &admitting,
-                &running,
-                &routed_counts,
-                &group_models,
-                &qj,
-                routing,
-            ) else {
-                still_queued.push(qj);
-                continue;
-            };
-            routed_counts[chosen_idx] = routed_counts[chosen_idx].saturating_add(1);
-            if let Some(sk) = &qj.job.sticky_key {
-                sticky_home.insert(sk.clone(), chosen_idx);
-            }
-            let dst = &candidate.groups[chosen_idx];
-            let home_leader = qj.old_leader.as_deref();
-            let spilled_or_moved = qj.migrated
-                || home_leader.is_some_and(|ld| !dst.members.iter().any(|m| m == ld));
-
-            let mut kv_transfer_s = 0.0;
-            let mut prefill_rem = qj.job.prefill_remaining.max(0.0);
-            if spilled_or_moved && qj.job.ctx_tokens > 0.0 {
-                if let Some(src_leader) = home_leader {
-                    let src_open = p_cur
-                        .groups
-                        .iter()
-                        .find(|g| g.leader == src_leader)
-                        .is_some_and(|g| g.transfer_open);
-                    if src_open && dst.transfer_open && qj.job.kv_bytes > 0 {
-                        let ekey = EdgeKey::new(src_leader, &dst.leader, EdgeTransport::Rdma);
-                        let emodel = edges
-                            .get(&ekey)
-                            .cloned()
-                            .unwrap_or_else(|| EdgeTransferModel::cold_prior(EdgeTransport::Rdma, t));
-                        kv_transfer_s = emodel.predict_transfer_s(qj.job.kv_bytes)
-                            + transition.kv_miss_overhead_s.max(0.0);
-                    } else if qj.job.prefill_remaining <= EPS_TOK {
-                        // Cold spill / closed transfer forces KV re-prefill once.
-                        prefill_rem = qj.job.ctx_tokens.max(prefill_rem);
+        // Retire completed and per-job MAX_FLOW_S-capped jobs before admitting queued jobs at `t`.
+        loop {
+            let before_run = running.len();
+            let mut idx = 0usize;
+            while idx < running.len() {
+                let done = running[idx].kv_transfer_s <= EPS_T
+                    && running[idx].startup_s <= EPS_T
+                    && running[idx].prefill_rem <= EPS_TOK
+                    && running[idx].decode_rem <= EPS_TOK;
+                let timed_out = t - running[idx].arrival_s >= MAX_FLOW_S - EPS_T;
+                if done || timed_out {
+                    let rj = running.swap_remove(idx);
+                    let flow = (t - rj.arrival_s).clamp(0.0, MAX_FLOW_S);
+                    finished_flows.push(flow);
+                    sum_decode += rj.decode_acc_s;
+                    sum_prefill += rj.prefill_acc_s;
+                    sum_queue += rj.queue_acc_s;
+                    sum_transition += rj.transition_acc_s;
+                    sum_kv_miss += rj.kv_miss_acc_s;
+                    if !done {
+                        capped_jobs += 1;
                     }
+                } else {
+                    idx += 1;
                 }
             }
 
-            let transition_wait = (qj.eligible_s - qj.job.arrival_s).max(0.0);
-            let queue_wait = (t - qj.eligible_s).max(0.0);
-            let startup_s = if prefill_rem > EPS_TOK {
-                group_models[chosen_idx].t_p0_s.max(0.0)
-            } else {
-                0.0
-            };
+            let mut admitted_any = false;
+            let mut qi = 0usize;
+            while qi < queued.len() {
+                if t - queued[qi].job.arrival_s >= MAX_FLOW_S - EPS_T {
+                    let qj = queued.remove(qi);
+                    let flow = MAX_FLOW_S;
+                    finished_flows.push(flow);
+                    sum_queue += (t - qj.eligible_s).max(0.0);
+                    sum_transition += (qj.eligible_s - qj.job.arrival_s).max(0.0);
+                    capped_jobs += 1;
+                    continue;
+                }
+                if queued[qi].eligible_s > t + EPS_T {
+                    qi += 1;
+                    continue;
+                }
+                let Some(chosen_idx) = pick_group(
+                    candidate,
+                    &admitting,
+                    &running,
+                    &mut inflight_scratch,
+                    &mut substantial_scratch,
+                    &routed_counts,
+                    &group_models,
+                    &queued[qi],
+                    routing,
+                ) else {
+                    qi += 1;
+                    continue;
+                };
+                let qj = queued.remove(qi);
+                admitted_any = true;
+                routed_counts[chosen_idx] = routed_counts[chosen_idx].saturating_add(1);
+                if let Some(sk) = &qj.job.sticky_key {
+                    sticky_home.insert(sk.clone(), chosen_idx);
+                }
+                let dst = &candidate.groups[chosen_idx];
+                let home_leader = qj.old_leader.as_deref();
+                let spilled_or_moved = qj.migrated
+                    || home_leader.is_some_and(|ld| !dst.members.iter().any(|m| m == ld));
 
-            running.push(RunningJob {
-                group_idx: chosen_idx,
-                arrival_s: qj.job.arrival_s,
-                kv_transfer_s,
-                startup_s,
-                prefill_rem,
-                decode_rem: qj.job.decode_remaining.max(0.0),
-                ctx_tokens: qj.job.ctx_tokens.max(0.0),
-                decode_acc_s: 0.0,
-                prefill_acc_s: 0.0,
-                queue_acc_s: queue_wait,
-                transition_acc_s: transition_wait,
-                kv_miss_acc_s: 0.0,
-            });
-        }
-        queued = still_queued;
+                let mut kv_transfer_s = 0.0;
+                let mut prefill_rem = qj.job.prefill_remaining.max(0.0);
+                if spilled_or_moved && qj.job.ctx_tokens > 0.0 {
+                    if let Some(src_leader) = home_leader {
+                        let src_open = p_cur
+                            .groups
+                            .iter()
+                            .find(|g| g.leader == src_leader)
+                            .is_some_and(|g| g.transfer_open);
+                        if src_open && dst.transfer_open && qj.job.kv_bytes > 0 {
+                            let ekey = EdgeKey::new(src_leader, &dst.leader, EdgeTransport::Rdma);
+                            let emodel = edges
+                                .get(&ekey)
+                                .cloned()
+                                .unwrap_or_else(|| EdgeTransferModel::cold_prior(EdgeTransport::Rdma, t));
+                            kv_transfer_s = emodel.predict_transfer_s(qj.job.kv_bytes)
+                                + transition.kv_miss_overhead_s.max(0.0);
+                        } else if qj.job.prefill_remaining <= EPS_TOK {
+                            // Cold spill / closed transfer forces KV re-prefill once.
+                            prefill_rem = qj.job.ctx_tokens.max(prefill_rem);
+                        }
+                    }
+                }
 
-        let mut alive = Vec::with_capacity(running.len());
-        for rj in running.drain(..) {
-            if rj.kv_transfer_s <= EPS_T
-                && rj.startup_s <= EPS_T
-                && rj.prefill_rem <= EPS_TOK
-                && rj.decode_rem <= EPS_TOK
-            {
-                let flow = (t - rj.arrival_s).clamp(0.0, MAX_FLOW_S);
-                finished_flows.push(flow);
-                sum_decode += rj.decode_acc_s;
-                sum_prefill += rj.prefill_acc_s;
-                sum_queue += rj.queue_acc_s;
-                sum_transition += rj.transition_acc_s;
-                sum_kv_miss += rj.kv_miss_acc_s;
-            } else {
-                alive.push(rj);
+                let transition_wait = (qj.eligible_s - qj.job.arrival_s).max(0.0);
+                let queue_wait = (t - qj.eligible_s).max(0.0);
+                let startup_s = if prefill_rem > EPS_TOK {
+                    group_models[chosen_idx].t_p0_s.max(0.0)
+                } else {
+                    0.0
+                };
+
+                running.push(RunningJob {
+                    group_idx: chosen_idx,
+                    arrival_s: qj.job.arrival_s,
+                    kv_transfer_s,
+                    startup_s,
+                    prefill_rem,
+                    decode_rem: qj.job.decode_remaining.max(0.0),
+                    ctx_tokens: qj.job.ctx_tokens.max(0.0),
+                    decode_acc_s: 0.0,
+                    prefill_acc_s: 0.0,
+                    queue_acc_s: queue_wait,
+                    transition_acc_s: transition_wait,
+                    kv_miss_acc_s: 0.0,
+                });
+            }
+            if !admitted_any && running.len() == before_run {
+                break;
             }
         }
-        running = alive;
 
         if next_arr_idx >= arrivals.len() && queued.is_empty() && running.is_empty() {
             break;
         }
-        if t >= MAX_FLOW_S - EPS_T {
+        if t >= sim_cap - EPS_T {
             break;
         }
 
-        let n_groups = candidate.groups.len();
-        let mut c_pre = vec![0u32; n_groups];
-        let mut c_dec = vec![0u32; n_groups];
-        let mut ctx_sum = vec![0.0; n_groups];
+        c_pre.fill(0);
+        c_dec.fill(0);
+        ctx_sum.fill(0.0);
         for rj in &running {
             if rj.kv_transfer_s > EPS_T || rj.startup_s > EPS_T {
                 continue;
@@ -659,8 +754,8 @@ fn simulate_once(
             }
         }
 
-        let mut r_pre_each = vec![0.0; n_groups];
-        let mut r_dec_each = vec![0.0; n_groups];
+        r_pre_each.fill(0.0);
+        r_dec_each.fill(0.0);
         for gi in 0..n_groups {
             let mixed = c_pre[gi] >= 1 && c_dec[gi] >= 1;
             let leader = Some(candidate.groups[gi].leader.as_str());
@@ -675,16 +770,20 @@ fn simulate_once(
             }
         }
 
-        let mut dt = MAX_FLOW_S - t;
+        let mut dt = sim_cap - t;
         if next_arr_idx < arrivals.len() {
             dt = dt.min((arrivals[next_arr_idx].arrival_s - t).max(0.0));
         }
         for qj in &queued {
+            let cap_dt = (qj.job.arrival_s + MAX_FLOW_S - t).max(0.0);
+            dt = dt.min(cap_dt);
             if qj.eligible_s > t + EPS_T {
                 dt = dt.min(qj.eligible_s - t);
             }
         }
         for rj in &running {
+            let cap_dt = (rj.arrival_s + MAX_FLOW_S - t).max(0.0);
+            dt = dt.min(cap_dt);
             let j_dt = if rj.kv_transfer_s > EPS_T {
                 rj.kv_transfer_s
             } else if rj.startup_s > EPS_T {
@@ -701,7 +800,7 @@ fn simulate_once(
         if !dt.is_finite() || dt <= 0.0 {
             dt = 1.0e-3;
         }
-        dt = dt.min(MAX_FLOW_S - t);
+        dt = dt.min(sim_cap - t);
 
         t += dt;
         for rj in &mut running {
@@ -723,9 +822,16 @@ fn simulate_once(
         }
     }
 
-    // Cap any unfinished jobs at MAX_FLOW_S (never censor completed jobs at H).
+    if ev >= MAX_SIM_EVENTS
+        && (next_arr_idx < arrivals.len() || !queued.is_empty() || !running.is_empty())
+        && t < sim_cap - EPS_T
+    {
+        hit_event_cap = true;
+    }
+
+    // Cap any unfinished jobs at MAX_FLOW_S per arrival (never censor completed jobs at H).
     for rj in running {
-        let flow = (MAX_FLOW_S - rj.arrival_s).clamp(0.0, MAX_FLOW_S);
+        let flow = (t - rj.arrival_s).clamp(0.0, MAX_FLOW_S);
         finished_flows.push(flow);
         sum_decode += rj.decode_acc_s;
         sum_prefill += rj.prefill_acc_s;
@@ -735,14 +841,14 @@ fn simulate_once(
         capped_jobs += 1;
     }
     for qj in queued {
-        let flow = (MAX_FLOW_S - qj.job.arrival_s).clamp(0.0, MAX_FLOW_S);
+        let flow = (t - qj.job.arrival_s).clamp(0.0, MAX_FLOW_S);
         finished_flows.push(flow);
-        sum_queue += (MAX_FLOW_S - qj.eligible_s).max(0.0);
+        sum_queue += (t - qj.eligible_s).max(0.0);
         sum_transition += (qj.eligible_s - qj.job.arrival_s).max(0.0);
         capped_jobs += 1;
     }
     for job in &arrivals[next_arr_idx..] {
-        let flow = (MAX_FLOW_S - job.arrival_s).clamp(0.0, MAX_FLOW_S);
+        let flow = (sim_cap - job.arrival_s).clamp(0.0, MAX_FLOW_S);
         finished_flows.push(flow);
         sum_queue += flow;
         capped_jobs += 1;
@@ -764,21 +870,24 @@ fn simulate_once(
         drained_jobs: n_jobs.saturating_sub(capped_jobs),
         capped_jobs,
         partial_timeout_simulated: false,
+        hit_event_cap,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pick_group(
     candidate: &Partition,
     admitting: &[usize],
     running: &[RunningJob],
+    inflight: &mut [u64],
+    substantial: &mut [usize],
     routed: &[u64],
     models: &[UnitModel],
     qj: &QueuedJob,
     policy: RoutingPolicy,
 ) -> Option<usize> {
-    let n = candidate.groups.len();
-    let mut inflight = vec![0u64; n];
-    let mut substantial = vec![0usize; n];
+    inflight.fill(0);
+    substantial.fill(0);
     for rj in running {
         inflight[rj.group_idx] += 1;
         if rj.prefill_rem > EPS_TOK || rj.decode_rem > EPS_TOK {
@@ -800,7 +909,6 @@ fn pick_group(
                 let width = candidate.groups[idx].width.max(1) as u32;
                 (
                     inflight[idx],
-                    substantial[idx],
                     substantial[idx],
                     Reverse(width),
                     routed[idx],
@@ -1053,14 +1161,13 @@ mod tests {
         assert!(memory_barrier_s(false, 0, 100_000) <= B_MEM_MAX);
         assert!(memory_barrier_s(false, 50_000, 100_000) > 0.0);
 
-        let (p_cur, s1) = four_tp1(50_000, 100_000); // 0.5x floor
-        let (p_alt, s1_b) = four_tp1(200_000, 100_000);
+        let (p_cur, s1) = four_tp1(50_000, 100_000);
+        let (p_alt, _) = four_tp1(200_000, 100_000);
         let p_alt = Partition::from_groups(
             p_alt.groups.into_iter().enumerate().map(|(i, mut g)| { g.name = format!("A{i}"); g }).collect(),
         );
         let mut models = BoundedLruMap::new(16, DEFAULT_TTL_S);
         models.insert(s1, UnitModel::from_params(80.0, 0.1, 0.01, 1500.0, 0.25, 0.3, 0.7, 0.05), 0.0);
-        models.insert(s1_b, UnitModel::from_params(80.0, 0.1, 0.01, 1500.0, 0.25, 0.3, 0.7, 0.05), 0.0);
         let jobs = vec![SimJob { id: 1, sticky_key: None, home_group: None, arrival_s: 0.0, prefill_remaining: 0.0, decode_remaining: 800.0, ctx_tokens: 4096.0, kv_bytes: 0, is_active: false }];
         let scores = score_candidates(&p_cur, &[p_cur.clone(), p_alt], &jobs, 30.0, &models, &BoundedLruMap::new(4, DEFAULT_TTL_S), RoutingPolicy::ActualLegacyRouter, &TransitionParams::default(), None);
         assert_eq!(scores[0].1.mem_barrier_s, 0.0);
@@ -1156,5 +1263,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn slot_refill_per_arrival_flow_cap_and_inclusive_horizon() {
+        let s = sig_for(&[("s1", "M5 Ultra", 80, 512)], 0);
+        let p = Partition::from_groups(vec![mk_group("T1", vec!["s1"], s.clone(), 1, 200_000, 100_000)]);
+        let mut models = BoundedLruMap::new(8, DEFAULT_TTL_S);
+        models.insert(s, UnitModel::from_params(100.0, 0.1, 0.01, 2000.0, 0.2, 0.4, 0.7, 0.05), 0.0);
+        let edges = BoundedLruMap::new(4, DEFAULT_TTL_S);
+
+        let jobs = vec![
+            SimJob { id: 0, sticky_key: None, home_group: None, arrival_s: 0.0, prefill_remaining: 0.0, decode_remaining: 100.0, ctx_tokens: 4096.0, kv_bytes: 0, is_active: false },
+            SimJob { id: 1, sticky_key: None, home_group: None, arrival_s: 0.0, prefill_remaining: 0.0, decode_remaining: 100.0, ctx_tokens: 4096.0, kv_bytes: 0, is_active: false },
+        ];
+        let sc = simulate_partition(&p, &p, &jobs, 30.0, &models, &edges, RoutingPolicy::ActualLegacyRouter, &TransitionParams::default(), None);
+        assert!((sc.total_s - 1.5).abs() < 1e-3, "sc={sc:?}");
+        assert!(!sc.hit_event_cap);
+
+        let late = vec![SimJob { id: 2, sticky_key: None, home_group: None, arrival_s: 30.0, prefill_remaining: 0.0, decode_remaining: 59_000.0, ctx_tokens: 4096.0, kv_bytes: 0, is_active: false }];
+        let sc_late = simulate_partition(&p, &p, &late, 30.0, &models, &edges, RoutingPolicy::ActualLegacyRouter, &TransitionParams::default(), None);
+        assert!((sc_late.total_s - 590.0).abs() < 0.5, "sc_late={sc_late:?}");
+        assert_eq!(sc_late.capped_jobs, 0);
+        assert_eq!(sc_late.drained_jobs, 1);
+    }
+
+    #[test]
+    fn active_jobs_stay_on_home_without_kv_miss_and_dst_transfer_open_gates_spill() {
+        let (p_tp1, s1) = four_tp1(200_000, 100_000);
+        let mut g2 = p_tp1.groups[..2].to_vec();
+        let p_two = Partition::from_groups(g2.clone());
+        let mut models = BoundedLruMap::new(8, DEFAULT_TTL_S);
+        models.insert(s1, UnitModel::from_params(100.0, 0.1, 0.01, 2000.0, 0.2, 0.4, 0.7, 0.05), 0.0);
+        let edges = BoundedLruMap::new(4, DEFAULT_TTL_S);
+        let active_jobs: Vec<SimJob> = (0..2)
+            .map(|i| SimJob { id: i, sticky_key: None, home_group: Some("T1".into()), arrival_s: 0.0, prefill_remaining: 0.0, decode_remaining: 200.0, ctx_tokens: 4096.0, kv_bytes: 1_000_000_000, is_active: true })
+            .collect();
+        let out = simulate_partition(&p_two, &p_two, &active_jobs, 30.0, &models, &edges, RoutingPolicy::ActualLegacyRouter, &TransitionParams::default(), None);
+        assert_eq!(out.kv_miss_s, 0.0);
+
+        g2[1].transfer_open = false;
+        let p_closed_dst = Partition::from_groups(g2);
+        let out_closed = simulate_partition(&p_closed_dst, &p_closed_dst, &active_jobs, 30.0, &models, &edges, RoutingPolicy::ActualLegacyRouter, &TransitionParams::default(), None);
+        let spill_job = vec![
+            SimJob { id: 0, sticky_key: None, home_group: Some("T1".into()), arrival_s: 0.0, prefill_remaining: 0.0, decode_remaining: 4000.0, ctx_tokens: 4096.0, kv_bytes: 1_000_000_000, is_active: true },
+            SimJob { id: 1, sticky_key: Some("k".into()), home_group: Some("T1".into()), arrival_s: 0.0, prefill_remaining: 0.0, decode_remaining: 4000.0, ctx_tokens: 4096.0, kv_bytes: 1_000_000_000, is_active: false },
+        ];
+        let out_spill_blocked = simulate_partition(&p_closed_dst, &p_closed_dst, &spill_job, 30.0, &models, &edges, RoutingPolicy::ActualLegacyRouter, &TransitionParams::default(), None);
+        let out_spill_open = simulate_partition(&p_two, &p_two, &spill_job, 30.0, &models, &edges, RoutingPolicy::ActualLegacyRouter, &TransitionParams::default(), None);
+        assert!(out_closed.total_s > 0.0);
+        assert_eq!(out_spill_blocked.kv_miss_s, 0.0, "closed dst must block spill");
+        assert!(out_spill_open.kv_miss_s > 0.0, "open dst must spill with RDMA transfer");
+        assert!(out_spill_blocked.total_s > out_spill_open.total_s, "closed dst must block spill");
+    }
+
+    #[test]
+    fn unknown_multi_node_group_excluded_from_new_candidates() {
+        let (p_cur, _) = four_tp1(200_000, 100_000);
+        let mut merged = mk_group("P12", vec!["s1", "s2"], sig_for(&[("s1", "M5 Ultra", 80, 512), ("s2", "M5 Ultra", 80, 512)], 2), 8, 200_000, 100_000);
+        merged.signature = UnitSignature::adopted_unknown("m", "b1", 0, merged.signature.member_profiles.clone()).unwrap();
+        let cands = generate_candidates(&p_cur, &[merged], true);
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].id, p_cur.id);
     }
 }

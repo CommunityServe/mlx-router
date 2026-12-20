@@ -294,9 +294,345 @@ fn non_finite_tick_timestamp_latches_permanent_fallback() {
     assert!(engine.is_fallback_latched());
     assert_eq!(engine.public_summary().mode, "legacy");
     assert!(!engine.public_summary().healthy);
-    assert!(engine.take_tombstone_pending());
+    let gen = engine.pending_tombstone_gen().expect("tombstone pending");
+    assert_eq!(engine.pending_tombstone_gen(), Some(gen));
+    engine.ack_tombstone(gen);
+    assert_eq!(engine.pending_tombstone_gen(), None);
 
-    // Remains latched on subsequent healthy ticks.
     let ok_wl = make_workload(10.0, p_cur.clone(), vec![p_cur], 1, true, false, 0.0);
     assert!(matches!(engine.tick(&ok_wl).decision, TickDecision::FallbackLegacy));
+}
+
+fn setups_4node() -> (Partition, Partition, GroupSpec, GroupSpec) {
+    let p12 = group("P12", vec!["s1", "s2"], "b1", 2, 200_000, 100_000);
+    let p34 = group("P34", vec!["s3", "s4"], "b1", 2, 200_000, 100_000);
+    let t1 = group("T1", vec!["s1"], "b1", 0, 200_000, 100_000);
+    let t2 = group("T2", vec!["s2"], "b1", 0, 200_000, 100_000);
+    let t3 = group("T3", vec!["s3"], "b1", 0, 200_000, 100_000);
+    let t4n = group("T4n", vec!["s4"], "b1", 0, 200_000, 100_000);
+    let p_tp2 = Partition::from_groups(vec![p12.clone(), p34]);
+    let p_tp1 = Partition::from_groups(vec![t1.clone(), t2, t3, t4n]);
+    (p_tp2, p_tp1, p12, t1)
+}
+
+fn seeded_engine() -> SolverEngine {
+    let (_, _, p12, t1) = setups_4node();
+    let e = SolverEngine::new(SolverConfig {
+        policy: SolverPolicy::Solver,
+        ..Default::default()
+    })
+    .unwrap();
+    for round in 0..8 {
+        let base = 1000.0 + round as f64 * 10.0;
+        feed_decode_window(&e, "s1", &t1.signature, base, 1, 120);
+        feed_decode_window(&e, "s1", &p12.signature, base + 5.0, 2, 150);
+    }
+    e
+}
+
+#[test]
+fn release_backoff_blocks_removing_group_but_allows_keeping_it() {
+    let (p_tp2, p_tp1, p12, _) = setups_4node();
+    let p_partial = Partition::from_groups(vec![
+        p12,
+        p_tp1.groups[2].clone(),
+        p_tp1.groups[3].clone(),
+    ]);
+    let e = seeded_engine();
+    let until = e.record_drain_timeout("P12", 2000.0, 120.0).unwrap();
+    assert_eq!(until, 2240.0);
+
+    for sec in 1..30 {
+        let out = e.tick(&make_workload(
+            2000.0 + sec as f64,
+            p_tp2.clone(),
+            vec![p_tp1.clone()],
+            4,
+            true,
+            false,
+            0.0,
+        ));
+        assert!(!matches!(out.decision, TickDecision::Proposed(_)), "retry before {until}");
+    }
+
+    let mut proposed_keep_p12 = false;
+    for sec in 30..60 {
+        let out = e.tick(&make_workload(
+            2000.0 + sec as f64,
+            p_tp2.clone(),
+            vec![p_partial.clone()],
+            4,
+            true,
+            false,
+            0.0,
+        ));
+        if let TickDecision::Proposed(act) = out.decision {
+            assert!(act.target_groups.contains(&"P12".to_string()));
+            proposed_keep_p12 = true;
+            break;
+        }
+    }
+    assert!(proposed_keep_p12, "keeping backed-off P12 must stay allowed");
+}
+
+#[test]
+fn calm_blocks_step_up_after_step_down_past_min_dwell() {
+    let (p_tp2, p_tp1, _, _) = setups_4node();
+    let e = seeded_engine();
+    let mut switched_down_at = None;
+    for sec in 0..30usize {
+        let out = e.tick(&make_workload(
+            2000.0 + sec as f64,
+            p_tp2.clone(),
+            vec![p_tp1.clone()],
+            4,
+            true,
+            false,
+            0.0,
+        ));
+        if matches!(out.decision, TickDecision::Proposed(_)) {
+            switched_down_at = Some(2000.0 + sec as f64);
+            break;
+        }
+    }
+    let t0 = switched_down_at.expect("step down fired");
+    for sec in 1..100usize {
+        let out = e.tick(&make_workload(
+            t0 + sec as f64,
+            p_tp1.clone(),
+            vec![p_tp2.clone()],
+            0,
+            true,
+            false,
+            0.0,
+        ));
+        assert!(!matches!(out.decision, TickDecision::Proposed(_)), "step-up violated calm at +{sec}s");
+    }
+}
+
+#[test]
+fn unknown_multi_node_blocked_on_tick_and_retained_as_p_cur() {
+    let mut merged = group("P12", vec!["s1", "s2"], "b1", 2, 200_000, 100_000);
+    merged.signature =
+        UnitSignature::adopted_unknown("test-model", "b1", 0, merged.signature.member_profiles.clone())
+            .unwrap();
+    let cur = Partition::from_groups(vec![
+        group("T1", vec!["s1"], "b1", 0, 200_000, 100_000),
+        group("T2", vec!["s2"], "b1", 0, 200_000, 100_000),
+    ]);
+    let bad_target = Partition::from_groups(vec![merged.clone()]);
+    let e = SolverEngine::new(SolverConfig {
+        policy: SolverPolicy::Solver,
+        ..Default::default()
+    })
+    .unwrap();
+    for k in 0..8 {
+        feed_decode_window(&e, "s1", &merged.signature, k as f64 * 10.0, 1, 300);
+    }
+    for sec in 100..150 {
+        let out = e.tick(&make_workload(sec as f64, cur.clone(), vec![bad_target.clone()], 1, true, false, 0.0));
+        assert!(!matches!(out.decision, TickDecision::Proposed(_)));
+    }
+    let out_as_cur = e.tick(&make_workload(160.0, bad_target, vec![], 1, true, false, 0.0));
+    assert_eq!(out_as_cur.scores.len(), 1);
+    assert_eq!(out_as_cur.scores[0].0, "P12");
+}
+
+#[test]
+fn repeated_timestamps_and_post_skew_ticks_do_not_credit_bucket() {
+    let (p_tp2, p_tp1, _, _) = setups_4node();
+    let e = seeded_engine();
+    let wl = make_workload(2000.0, p_tp2.clone(), vec![p_tp1.clone()], 4, true, false, 0.0);
+    for _ in 0..100 {
+        assert!(!matches!(e.tick(&wl).decision, TickDecision::Proposed(_)));
+    }
+
+    let e2 = seeded_engine();
+    for sec in 0..=30 {
+        let skew = if sec == 0 || sec == 30 { 0.0 } else { 1.5 };
+        let dec = if sec == 30 { 4 } else { 0 };
+        let out = e2.tick(&make_workload(
+            2000.0 + sec as f64,
+            p_tp2.clone(),
+            vec![p_tp1.clone()],
+            dec,
+            true,
+            false,
+            skew,
+        ));
+        assert!(!matches!(out.decision, TickDecision::Proposed(_)), "sec={sec}");
+    }
+}
+
+#[test]
+fn square_waves_1hz_all_periods_stay_at_most_2_switches_per_hour() {
+    let (p_tp2, p_tp1, _, _) = setups_4node();
+    for period in [5usize, 15, 120, 300] {
+        let e = seeded_engine();
+        let mut cur = p_tp2.clone();
+        let mut count = 0u64;
+        for sec in 0..3600usize {
+            let dec = if (sec / period) % 2 == 0 { 4 } else { 0 };
+            let mut wl = make_workload(
+                2000.0 + sec as f64,
+                cur.clone(),
+                vec![p_tp2.clone(), p_tp1.clone()],
+                dec,
+                true,
+                false,
+                0.0,
+            );
+            wl.current_tenure = 1 + count;
+            if let TickDecision::Proposed(a) = e.tick(&wl).decision {
+                cur = if a.target_groups.len() == 4 {
+                    p_tp1.clone()
+                } else {
+                    p_tp2.clone()
+                };
+                count += 1;
+            }
+        }
+        assert!(count <= 2, "period={period} produced {count} switches/hr");
+    }
+}
+
+#[test]
+fn stale_models_expire_on_tick_after_7d() {
+    let (p_tp2, p_tp1, _, _) = setups_4node();
+    let e = seeded_engine();
+    let wl_fresh = make_workload(2000.0, p_tp2.clone(), vec![p_tp1.clone()], 4, true, false, 0.0);
+    let _ = e.tick(&wl_fresh);
+    assert_eq!(e.snapshot().model_count, 2);
+
+    let wl_stale = make_workload(1_000_000.0, p_tp2, vec![p_tp1], 4, true, false, 0.0);
+    let a = e.tick(&wl_stale);
+    let b = SolverEngine::new(SolverConfig {
+        policy: SolverPolicy::Solver,
+        ..Default::default()
+    })
+    .unwrap()
+    .tick(&wl_stale);
+    assert_eq!(e.snapshot().model_count, 0);
+    assert!((a.scores[1].1.total_s - b.scores[1].1.total_s).abs() < 1e-9);
+}
+
+#[test]
+fn overflow_10000_jobs_returns_keep_current_and_ts_1e15_rejected() {
+    let (p_tp2, p_tp1, _, t1) = setups_4node();
+    let e = seeded_engine();
+    let mut wl = make_workload(2000.0, p_tp2.clone(), vec![p_tp1.clone()], 10_000, true, false, 0.0);
+    let out = e.tick(&wl);
+    assert!(matches!(out.decision, TickDecision::KeepCurrent));
+    assert_eq!(e.snapshot().sim_overflow_drops, 1);
+
+    let models_before = e.snapshot().model_count;
+    let dropped_before = e.snapshot().obs_dropped;
+    for i in 0..80 {
+        let novel = sig_for_nodes(&format!("novel-{i}"), &["s1"], 0);
+        feed_decode_window(&e, "s1", &novel, 2005.0 + i as f64 * 10.0, 1, 50);
+    }
+    assert_eq!(e.snapshot().model_count, models_before);
+    assert!(e.snapshot().obs_dropped > dropped_before);
+
+    let mut bad_poll = PollSample {
+        ts: 1.0e15,
+        instance_id: "s1".into(),
+        tenure: 1,
+        signature: t1.signature,
+        process_start_s: Some(1000.0),
+        prefill_tokens_total: Some(500.0),
+        c_dec: 1,
+        c_pre: 0,
+        ctx_mean: 4096.0,
+        sessions: vec![SessionPoll {
+            router_id: Some("r0".into()),
+            phase: SessionPhase::Decode,
+            generated_tokens: 1,
+            prefill_done: None,
+            context_tokens: 4096,
+        }],
+        router_id_coverage_frac: 1.0,
+        is_leader: true,
+        is_reserved: false,
+        is_draining: false,
+        is_borrowed: false,
+        is_sidecar: false,
+        boundary_straddling: false,
+    };
+    e.ingest(SolverObs::Poll(bad_poll.clone()));
+    bad_poll.ts = 2006.0;
+    wl.jobs.truncate(4);
+    wl.now_s = 2006.0;
+    assert_eq!(e.snapshot().model_count, models_before);
+    assert!(e.tick(&wl).scores.len() >= 2);
+}
+
+#[test]
+fn concurrent_ingest_snapshot_counters_never_regress() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let (_, _, _, t1) = setups_4node();
+    let e = Arc::new(SolverEngine::new(SolverConfig {
+        policy: SolverPolicy::Solver,
+        ..Default::default()
+    })
+    .unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|s| {
+        let watch = s.spawn(|| {
+            let mut prev = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                let cur = e.snapshot().obs_dropped;
+                if cur < prev {
+                    return Some((prev, cur));
+                }
+                prev = cur;
+            }
+            None
+        });
+        let b = Arc::new(Barrier::new(8));
+        let mut writers = Vec::new();
+        for i in 0..8 {
+            let e = Arc::clone(&e);
+            let b = Arc::clone(&b);
+            let sig = t1.signature.clone();
+            writers.push(s.spawn(move || {
+                let sample = PollSample {
+                    ts: 1.0,
+                    instance_id: format!("s{i}"),
+                    tenure: 1,
+                    signature: sig,
+                    process_start_s: Some(1.0),
+                    prefill_tokens_total: Some(500.0),
+                    c_dec: 1,
+                    c_pre: 0,
+                    ctx_mean: 4096.0,
+                    sessions: vec![SessionPoll {
+                        router_id: Some("r0".into()),
+                        phase: SessionPhase::Decode,
+                        generated_tokens: 1,
+                        prefill_done: None,
+                        context_tokens: 4096,
+                    }],
+                    router_id_coverage_frac: 1.0,
+                    is_leader: true,
+                    is_reserved: false,
+                    is_draining: false,
+                    is_borrowed: false,
+                    is_sidecar: false,
+                    boundary_straddling: false,
+                };
+                b.wait();
+                for _ in 0..500 {
+                    e.ingest(SolverObs::Poll(sample.clone()));
+                }
+            }));
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert_eq!(watch.join().unwrap(), None);
+    });
 }

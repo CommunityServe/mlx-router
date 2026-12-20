@@ -5,7 +5,8 @@ use std::collections::VecDeque;
 use serde::{Deserialize, Serialize};
 
 use crate::solver::signature::{
-    strip_control_chars_ascii, BoundedLruMap, DEFAULT_TTL_S, MAX_AUDIT_BUCKETS, MAX_MISS_KEYS,
+    strip_control_chars_ascii, BoundedLruMap, UnitSignature, DEFAULT_TTL_S, MAX_AUDIT_BUCKETS,
+    MAX_MISS_KEYS,
 };
 
 pub const SIGMA_FLOOR: f64 = 0.05;
@@ -24,16 +25,16 @@ pub enum ObsPhase {
     MixedPrefill,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CalibrationBucketKey {
-    pub sig_hash: u64,
+    pub signature: UnitSignature,
     pub phase: ObsPhase,
     pub c_bucket: u8,
     pub ctx_bucket: u8,
 }
 
 impl CalibrationBucketKey {
-    pub fn from_obs(sig_hash: u64, phase: ObsPhase, concurrency: u32, ctx_tokens: f64) -> Self {
+    pub fn from_obs(signature: UnitSignature, phase: ObsPhase, concurrency: u32, ctx_tokens: f64) -> Self {
         let c_bucket = match concurrency {
             0 => 0,
             1 => 1,
@@ -53,7 +54,7 @@ impl CalibrationBucketKey {
             3
         };
         Self {
-            sig_hash,
+            signature,
             phase,
             c_bucket,
             ctx_bucket,
@@ -63,7 +64,7 @@ impl CalibrationBucketKey {
     pub fn rate_limit_key(&self) -> String {
         let raw = format!(
             "{:016x}:{:?}:c{}:x{}",
-            self.sig_hash, self.phase, self.c_bucket, self.ctx_bucket
+            self.signature.sig_hash(), self.phase, self.c_bucket, self.ctx_bucket
         );
         strip_control_chars_ascii(&raw, 64)
     }
@@ -138,7 +139,6 @@ pub enum AuditReleaseReason {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SwitchAuditVerdict {
     Right,
-    Neutral,
     Wrong,
     Cancelled,
     #[serde(rename = "Inconclusive:HighUncertainty")]
@@ -171,7 +171,6 @@ pub struct AuditLedger {
     pub recent_misses: VecDeque<PredictionMissEvent>,
     pub recent_audits: VecDeque<SwitchAuditRecord>,
     pub switches_right: u64,
-    pub switches_neutral: u64,
     pub switches_wrong: u64,
     pub switches_cancelled: u64,
     pub switches_inconclusive: u64,
@@ -193,10 +192,24 @@ impl AuditLedger {
             recent_misses: VecDeque::new(),
             recent_audits: VecDeque::new(),
             switches_right: 0,
-            switches_neutral: 0,
             switches_wrong: 0,
             switches_cancelled: 0,
             switches_inconclusive: 0,
+        }
+    }
+
+    pub fn validate_and_prune(&mut self, now_s: f64) {
+        self.buckets.enforce_limits(MAX_AUDIT_BUCKETS, DEFAULT_TTL_S, now_s);
+        self.buckets.retain(|k, _| k.signature.validate().is_ok());
+        self.miss_limits.enforce_limits(MAX_MISS_KEYS, DEFAULT_TTL_S, now_s);
+        if self.last_global_miss_s.is_some_and(|t| !t.is_finite()) {
+            self.last_global_miss_s = None;
+        }
+        while self.recent_misses.len() > MAX_EVENT_HISTORY {
+            self.recent_misses.pop_front();
+        }
+        while self.recent_audits.len() > MAX_EVENT_HISTORY {
+            self.recent_audits.pop_front();
         }
     }
 
@@ -233,7 +246,7 @@ impl AuditLedger {
         let sketch = if let Some(existing) = self.buckets.get_mut(&key, now_s) {
             existing
         } else {
-            self.buckets.insert(key, CalibrationSketch::default(), now_s);
+            self.buckets.insert(key.clone(), CalibrationSketch::default(), now_s);
             self.buckets.get_mut(&key, now_s)?
         };
         sketch.count = sketch.count.saturating_add(1);
@@ -284,7 +297,7 @@ impl AuditLedger {
         let event = PredictionMissEvent {
             ts: now_s,
             key: bucket_key,
-            sig_hash: key.sig_hash,
+            sig_hash: key.signature.sig_hash(),
             phase: key.phase,
             y_pred: y_pred_eff,
             sigma_pred: sigma_eff,
@@ -336,7 +349,6 @@ impl AuditLedger {
 
         match verdict {
             SwitchAuditVerdict::Right => self.switches_right = self.switches_right.saturating_add(1),
-            SwitchAuditVerdict::Neutral => self.switches_neutral = self.switches_neutral.saturating_add(1),
             SwitchAuditVerdict::Wrong => self.switches_wrong = self.switches_wrong.saturating_add(1),
             SwitchAuditVerdict::Cancelled => {
                 self.switches_cancelled = self.switches_cancelled.saturating_add(1)
@@ -381,30 +393,37 @@ fn push_bounded<T>(q: &mut VecDeque<T>, item: T, cap: usize) {
 mod tests {
     use super::*;
 
+    use crate::solver::signature::{NodeHwProfile, TopologyClass};
+
+    fn test_sig(build: &str) -> UnitSignature {
+        let p = NodeHwProfile::from_raw("s1", Some("M5 Ultra"), Some(80), Some(512)).unwrap();
+        UnitSignature::canonicalize("m", build, 0, vec![p], TopologyClass::SingleNode, &[vec![0]]).unwrap()
+    }
+
     #[test]
     fn pre_update_z_score_strips_control_chars_and_rate_limits() {
         let mut ledger = AuditLedger::new();
-        let key = CalibrationBucketKey::from_obs(42, ObsPhase::PureDecode, 2, 16_000.0);
+        let key = CalibrationBucketKey::from_obs(test_sig("b1"), ObsPhase::PureDecode, 2, 16_000.0);
 
-        let ev = ledger.record_pre_update(10.0, key, "ok", 100.0, 0.01, 102.0, false);
+        let ev = ledger.record_pre_update(10.0, key.clone(), "ok", 100.0, 0.01, 102.0, false);
         assert!(ev.is_none());
         let sk = ledger.buckets.get(&key).unwrap();
         assert_eq!(sk.z_cov_1sig(), 1.0);
         assert_eq!(sk.z_cov_2sig(), 1.0);
 
         let ev = ledger
-            .record_pre_update(20.0, key, "bad\n\r\t\x1bkey", 100.0, 0.05, 200.0, true)
+            .record_pre_update(20.0, key.clone(), "bad\n\r\t\x1bkey", 100.0, 0.05, 200.0, true)
             .expect("miss event");
         assert!(!ev.key.chars().any(|c| c.is_control()));
         assert!(ev.ctx_extrapolation);
         assert!(ev.z_score >= 3.0);
 
         assert!(ledger
-            .record_pre_update(35.0, key, "badkey", 100.0, 0.05, 200.0, false)
+            .record_pre_update(35.0, key.clone(), "badkey", 100.0, 0.05, 200.0, false)
             .is_none());
-        let key2 = CalibrationBucketKey::from_obs(99, ObsPhase::PurePrefill, 1, 32_768.0);
+        let key2 = CalibrationBucketKey::from_obs(test_sig("b2"), ObsPhase::PurePrefill, 1, 32_768.0);
         assert!(ledger
-            .record_pre_update(25.0, key2, "other", 100.0, 0.05, 200.0, false)
+            .record_pre_update(25.0, key2.clone(), "other", 100.0, 0.05, 200.0, false)
             .is_none());
         assert!(ledger
             .record_pre_update(31.0, key2, "other", 100.0, 0.05, 200.0, false)

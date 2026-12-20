@@ -35,7 +35,7 @@ pub enum SignatureError {
     InvalidGpuCores(u32),
     InvalidMemTotalGib(u32),
     InvalidTopologyForWidth,
-    InvalidLength(&'static str),
+    EmptyField(&'static str),
     NonAsciiField(&'static str),
 }
 
@@ -51,7 +51,7 @@ impl std::fmt::Display for SignatureError {
             Self::InvalidGpuCores(c) => write!(f, "gpu_cores {c} exceeds solver cap {MAX_GPU_CORES}"),
             Self::InvalidMemTotalGib(m) => write!(f, "mem_total_gib {m} exceeds solver cap {MAX_MEM_TOTAL_GIB}"),
             Self::InvalidTopologyForWidth => write!(f, "topology class is inconsistent with unit width or edge counts"),
-            Self::InvalidLength(field) => write!(f, "{field} exceeds max length"),
+            Self::EmptyField(field) => write!(f, "{field} is empty after sanitization"),
             Self::NonAsciiField(field) => write!(f, "{field} must contain only printable ASCII"),
         }
     }
@@ -79,22 +79,42 @@ pub fn bucket_edge_k(raw_links: usize) -> u8 {
     raw_links.min(EDGE_K_BUCKET_OVERFLOW as usize) as u8
 }
 
-/// Sanitize a node name for unpooled identity tagging.
-pub fn sanitize_node_name(raw: &str) -> String {
-    let cleaned = strip_control_chars_ascii(raw, MAX_NODE_NAME_LEN);
-    if cleaned.is_empty() {
-        "unnamed".to_string()
-    } else {
-        cleaned
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
     }
+    h
 }
 
-/// Sanitize `engine_build`, mapping missing or unknown values to `unknown:<node>` so they never pool.
+/// Sanitize a node identifier into printable ASCII (`<= MAX_NODE_NAME_LEN`).
+/// Appends a deterministic hash suffix whenever stripping or truncation alters the raw bytes
+/// so distinct Unicode or overlong hosts never collide on `"unnamed"` or a shared prefix.
+pub fn sanitize_solver_node_id(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let cleaned = strip_control_chars_ascii(trimmed, MAX_NODE_NAME_LEN);
+    if !cleaned.is_empty() && cleaned.as_bytes() == trimmed.as_bytes() {
+        return cleaned;
+    }
+    let hash_suffix = format!("_{:08x}", fnv1a_32(trimmed.as_bytes()));
+    let prefix_max = MAX_NODE_NAME_LEN.saturating_sub(hash_suffix.len());
+    let prefix: String = if cleaned.is_empty() {
+        "node".chars().take(prefix_max).collect()
+    } else {
+        cleaned.chars().take(prefix_max).collect()
+    };
+    format!("{prefix}{hash_suffix}")
+}
+
+/// Sanitize `engine_build`, mapping missing, bare `"unknown"`, or `"unknown:*"` values to
+/// `unknown:<unique_node_id>` (case-insensitive) so unknown builds never pool across hosts.
 pub fn sanitize_engine_build(raw: Option<&str>, node_name: &str) -> String {
-    let node = sanitize_node_name(node_name);
+    let node = sanitize_solver_node_id(node_name);
     if let Some(s) = raw {
         let cleaned = strip_control_chars_ascii(s, MAX_ENGINE_BUILD_LEN);
-        if !cleaned.is_empty() && !cleaned.starts_with("unknown:") {
+        let lower = cleaned.to_ascii_lowercase();
+        if !cleaned.is_empty() && lower != "unknown" && !lower.starts_with("unknown:") {
             return cleaned;
         }
     }
@@ -102,10 +122,6 @@ pub fn sanitize_engine_build(raw: Option<&str>, node_name: &str) -> String {
     let rem = MAX_ENGINE_BUILD_LEN.saturating_sub(prefix.len());
     let truncated_node: String = node.chars().take(rem).collect();
     format!("{prefix}{truncated_node}")
-}
-
-pub fn is_unknown_engine_build(build: &str) -> bool {
-    build.starts_with("unknown:")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -144,7 +160,7 @@ impl NodeHwProfile {
         gpu_cores: Option<u32>,
         mem_total_gib: Option<u32>,
     ) -> Result<Self, SignatureError> {
-        let node = sanitize_node_name(node_name);
+        let node = sanitize_solver_node_id(node_name);
         if let Some(c) = gpu_cores {
             if c > MAX_GPU_CORES {
                 return Err(SignatureError::InvalidGpuCores(c));
@@ -247,34 +263,6 @@ pub fn classify_topology_snapshot(
     (class, matrix)
 }
 
-pub fn classify_from_matrix(
-    source: TopologyOrigin,
-    links_empty: bool,
-    matrix: &[Vec<u8>],
-) -> TopologyClass {
-    let n = matrix.len();
-    if n == 0 {
-        return TopologyClass::Unknown;
-    }
-    if n == 1 {
-        return TopologyClass::SingleNode;
-    }
-    if source == TopologyOrigin::Config && links_empty {
-        return TopologyClass::Unknown;
-    }
-    for (i, row) in matrix.iter().enumerate() {
-        if row.len() != n {
-            return TopologyClass::Unknown;
-        }
-        for &k in row.iter().skip(i + 1) {
-            if k == 0 {
-                return TopologyClass::Unknown;
-            }
-        }
-    }
-    TopologyClass::FullMesh
-}
-
 /// Canonical formation-bound signature identifying a unit layout for learning and lookup.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct UnitSignature {
@@ -304,7 +292,7 @@ impl UnitSignature {
         }
         let build = strip_control_chars_ascii(engine_build, MAX_ENGINE_BUILD_LEN);
         if build.is_empty() {
-            return Err(SignatureError::InvalidLength("engine_build"));
+            return Err(SignatureError::EmptyField("engine_build"));
         }
         let n = member_profiles.len();
         if n == 0 || n > u8::MAX as usize {
@@ -531,8 +519,8 @@ pub struct EdgeKey {
 impl EdgeKey {
     pub fn new(src: &str, dst: &str, transport: EdgeTransport) -> Self {
         Self {
-            src: sanitize_node_name(src),
-            dst: sanitize_node_name(dst),
+            src: sanitize_solver_node_id(src),
+            dst: sanitize_solver_node_id(dst),
             transport,
         }
     }
@@ -638,7 +626,16 @@ impl<K: Ord + Clone, V> BoundedLruMap<K, V> {
         self.entries.get(key).map(|e| &e.value)
     }
 
+    pub fn get_live(&self, key: &K, now_s: f64) -> Option<&V> {
+        let entry = self.entries.get(key)?;
+        if !now_s.is_finite() || !entry.last_used_s.is_finite() || (now_s - entry.last_used_s) > self.ttl_s {
+            return None;
+        }
+        Some(&entry.value)
+    }
+
     pub fn get_mut(&mut self, key: &K, now_s: f64) -> Option<&mut V> {
+        self.evict_expired(now_s);
         let seq = self.next_seq;
         let entry = self.entries.get_mut(key)?;
         self.next_seq = self.next_seq.saturating_add(1);
@@ -648,6 +645,9 @@ impl<K: Ord + Clone, V> BoundedLruMap<K, V> {
     }
 
     pub fn insert(&mut self, key: K, value: V, now_s: f64) {
+        if !now_s.is_finite() {
+            return;
+        }
         self.evict_expired(now_s);
         if self.cap == 0 {
             return;
@@ -672,22 +672,34 @@ impl<K: Ord + Clone, V> BoundedLruMap<K, V> {
     }
 
     pub fn evict_expired(&mut self, now_s: f64) -> usize {
-        if !now_s.is_finite() || self.ttl_s <= 0.0 {
+        if !now_s.is_finite() {
             return 0;
         }
         let ttl = self.ttl_s;
         let before = self.entries.len();
         self.entries
-            .retain(|_, e| e.last_used_s.is_finite() && (now_s - e.last_used_s) <= ttl);
+            .retain(|_, e| e.last_used_s.is_finite() && (ttl <= 0.0 || (now_s - e.last_used_s) <= ttl));
         let removed = before.saturating_sub(self.entries.len());
         self.evictions = self.evictions.saturating_add(removed as u64);
         removed
     }
 
-    pub fn evict_lru_one(&mut self) -> bool
-    where
-        K: Clone,
-    {
+    pub fn enforce_limits(&mut self, expected_cap: usize, expected_ttl_s: f64, now_s: f64) {
+        self.cap = expected_cap;
+        self.ttl_s = expected_ttl_s.max(0.0);
+        self.evict_expired(now_s);
+        while self.entries.len() > self.cap {
+            if !self.evict_lru_one() {
+                break;
+            }
+        }
+    }
+
+    pub fn retain<F: FnMut(&K, &V) -> bool>(&mut self, mut f: F) {
+        self.entries.retain(|k, e| f(k, &e.value));
+    }
+
+    pub fn evict_lru_one(&mut self) -> bool {
         let victim = self
             .entries
             .iter()
@@ -710,12 +722,12 @@ impl<K: Ord + Clone, V> BoundedLruMap<K, V> {
         self.entries.iter().map(|(k, e)| (k, &e.value))
     }
 
-    pub fn clear(&mut self) {
-        self.entries.clear();
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        self.entries.remove(key).map(|e| e.value)
     }
 
-    pub fn insert_evicting(&mut self, key: K, value: V, now_s: f64) {
-        self.insert(key, value, now_s);
+    pub fn clear(&mut self) {
+        self.entries.clear();
     }
 }
 
@@ -813,6 +825,17 @@ mod tests {
             sanitize_engine_build(None, "studio1"),
             sanitize_engine_build(None, "studio2")
         );
+        assert_ne!(
+            sanitize_engine_build(Some("unknown"), "studio1"),
+            sanitize_engine_build(Some("UNKNOWN"), "studio2")
+        );
+        assert_ne!(
+            sanitize_engine_build(Some("unknown:shared"), "studio1"),
+            sanitize_engine_build(Some("unknown:shared"), "studio2")
+        );
+        let n1 = prof("节点一", None, None, None);
+        let n2 = prof("节点二", None, None, None);
+        assert_ne!(n1, n2);
         assert!(NodeHwProfile::from_raw("s1", Some("M5"), Some(1025), Some(512)).is_err());
         assert!(NodeHwProfile::from_raw("s1", Some("M5"), Some(80), Some(16_385)).is_err());
     }
@@ -831,6 +854,9 @@ mod tests {
         assert_eq!(m.evict_expired(13.5), 1);
         assert!(m.get(&1).is_none());
         assert_eq!(m.get(&3), Some(&30));
+        assert!(m.get_live(&3, 20.0).is_none());
+        assert!(m.get_mut(&3, 20.0).is_none());
+        assert!(m.is_empty());
     }
 
     #[test]
@@ -845,8 +871,20 @@ mod tests {
         }
         m[0][1] = 2;
         m[1][0] = 2;
-        let s1 = UnitSignature::canonicalize("m", "b1", 0, profs.clone(), TopologyClass::FullMesh, &m).unwrap();
+        let perm = [3usize, 1, 5, 0, 6, 2, 4];
+        let profs2: Vec<NodeHwProfile> = perm.iter().map(|&i| profs[i].clone()).collect();
+        let mut m2 = vec![vec![0u8; 7]; 7];
+        for i in 0..7 {
+            for j in 0..7 {
+                m2[i][j] = m[perm[i]][perm[j]];
+            }
+        }
+        let leader2 = perm.iter().position(|&i| i == 0).unwrap();
+        let s1 = UnitSignature::canonicalize("m", "b1", 0, profs, TopologyClass::FullMesh, &m).unwrap();
+        let s2 = UnitSignature::canonicalize("m", "b1", leader2, profs2, TopologyClass::FullMesh, &m2).unwrap();
         assert_eq!(s1.width, 7);
         assert_eq!(s1.canonical_edge_k.len(), 21);
+        assert_eq!(s1, s2);
+        assert_eq!(s1.sig_hash(), s2.sig_hash());
     }
 }

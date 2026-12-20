@@ -9,7 +9,7 @@ pub mod prior;
 pub mod signature;
 pub mod sim;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -19,22 +19,24 @@ use crate::solver::audit::{AuditLedger, CalibrationBucketKey, ObsPhase, Predicti
 use crate::solver::model::{
     derive_interval_obs, validate_completion_obs, CompletionObs, IntervalObs, LinearWindowBuffer,
     ObsRejectReason, PollSample, UnitModel, WindowKey, WindowPhase, DEFAULT_MIN_COVERAGE,
-    DEFAULT_WINDOW_S,
+    DEFAULT_WINDOW_S, MAX_INTERVAL_DT_S,
 };
 use crate::solver::policy::{
     classify_direction, LeakyBucket, ReleaseBackoffState, SolverAction, SwitchDirection,
-    WaiterSnapshot,
+    WaiterSnapshot, DEMAND_SWITCH_WINDOW_S, MAX_DEMAND_SWITCHES_PER_HOUR,
 };
 use crate::solver::signature::{
-    BoundedLruMap, EdgeKey, EdgeTransferModel, UnitSignature, DEFAULT_TTL_S,
+    BoundedLruMap, EdgeKey, EdgeTransferModel, TopologyClass, UnitSignature, DEFAULT_TTL_S,
     MAX_CANDIDATES_PER_TICK, MAX_EDGE_MODELS, MAX_UNIT_SIGNATURES,
 };
 use crate::solver::sim::{
     score_candidates, Partition, RoutingPolicy, ScoreBreakdown, SimJob, TransitionParams,
+    MAX_SIM_JOBS,
 };
 use crate::util::lock_unpoisoned;
 
 pub const MAX_SNAPSHOT_SKEW_S: f64 = 1.0;
+pub const MAX_VALID_TS_S: f64 = 4_102_444_800.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -171,9 +173,11 @@ pub struct SolverStatsSnapshot {
     pub healthy: bool,
     pub fallback_reason: Option<String>,
     pub tombstone_pending: bool,
+    pub pending_tombstone_gen: Option<u64>,
     pub last_tick_s: Option<f64>,
     pub obs_ingested: u64,
     pub obs_dropped: u64,
+    pub sim_overflow_drops: u64,
     pub model_count: usize,
     pub edge_count: usize,
     pub drift_events: u64,
@@ -209,7 +213,6 @@ pub enum SolverObs {
     },
 }
 
-/// Captured unlocked cluster workload snapshot fed into `SolverEngine::tick`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WorkloadSnapshot {
     pub now_s: f64,
@@ -250,21 +253,26 @@ pub struct SolverState {
     pub config: SolverConfig,
     pub fallback_latched: bool,
     pub fallback_reason: Option<String>,
-    pub tombstone_pending: bool,
+    pub tombstone_gen: u64,
+    pub acked_tombstone_gen: u64,
     pub solver_rev: u64,
     pub next_action_id: u64,
+    pub engine_clock_s: Option<f64>,
     pub last_tick_s: Option<f64>,
     pub last_switch_s: Option<f64>,
-    pub calm_until_s: f64,
+    pub calm_until_s: Option<f64>,
+    pub demand_switch_times: VecDeque<f64>,
+    pub allowed_signatures: BTreeSet<UnitSignature>,
     pub models: BoundedLruMap<UnitSignature, UnitModel>,
     pub edges: BoundedLruMap<EdgeKey, EdgeTransferModel>,
     pub last_polls: BoundedLruMap<String, PollSample>,
-    pub windows: BoundedLruMap<WindowKey, LinearWindowBuffer>,
+    pub windows: BoundedLruMap<String, (WindowKey, LinearWindowBuffer)>,
     pub bucket: LeakyBucket,
     pub backoff: ReleaseBackoffState,
     pub audit: AuditLedger,
     pub obs_ingested: u64,
     pub obs_dropped: u64,
+    pub sim_overflow_drops: u64,
     pub drift_events: u64,
     pub reject_counts: BTreeMap<ObsRejectReason, u64>,
     pub last_candidates: Vec<CandidateScoreSummary>,
@@ -284,12 +292,16 @@ impl SolverState {
             config,
             fallback_latched: false,
             fallback_reason: None,
-            tombstone_pending: false,
+            tombstone_gen: 0,
+            acked_tombstone_gen: 0,
             solver_rev: 0,
             next_action_id: 1,
+            engine_clock_s: None,
             last_tick_s: None,
             last_switch_s: None,
-            calm_until_s: f64::NEG_INFINITY,
+            calm_until_s: None,
+            demand_switch_times: VecDeque::new(),
+            allowed_signatures: BTreeSet::new(),
             models: BoundedLruMap::new(MAX_UNIT_SIGNATURES, DEFAULT_TTL_S),
             edges: BoundedLruMap::new(MAX_EDGE_MODELS, DEFAULT_TTL_S),
             last_polls: BoundedLruMap::new(MAX_UNIT_SIGNATURES, 60.0),
@@ -299,6 +311,7 @@ impl SolverState {
             audit: AuditLedger::new(),
             obs_ingested: 0,
             obs_dropped: 0,
+            sim_overflow_drops: 0,
             drift_events: 0,
             reject_counts: BTreeMap::new(),
             last_candidates: Vec::new(),
@@ -306,11 +319,44 @@ impl SolverState {
         })
     }
 
+    pub fn validate_restored(&mut self, now_s: f64) -> Result<(), String> {
+        self.config.validate()?;
+        if !now_s.is_finite() || !(0.0..=MAX_VALID_TS_S).contains(&now_s) {
+            return Err("invalid restore timestamp".to_string());
+        }
+        self.models.enforce_limits(MAX_UNIT_SIGNATURES, DEFAULT_TTL_S, now_s);
+        let bad_model = self
+            .models
+            .iter()
+            .any(|(sig, m)| !m.validate_against_prior(sig));
+        if bad_model {
+            return Err("restored model failed prior/bounds validation".to_string());
+        }
+        self.edges.enforce_limits(MAX_EDGE_MODELS, DEFAULT_TTL_S, now_s);
+        self.last_polls.enforce_limits(MAX_UNIT_SIGNATURES, 60.0, now_s);
+        self.windows.enforce_limits(MAX_UNIT_SIGNATURES, 60.0, now_s);
+        self.audit.validate_and_prune(now_s);
+        if self.last_switch_s.is_some_and(|t| !t.is_finite())
+            || self.calm_until_s.is_some_and(|t| !t.is_finite())
+        {
+            return Err("non-finite timer state in restored solver".to_string());
+        }
+        Ok(())
+    }
+
+    pub fn pending_tombstone_gen(&self) -> Option<u64> {
+        (self.tombstone_gen > self.acked_tombstone_gen).then_some(self.tombstone_gen)
+    }
+
+    pub fn tombstone_pending(&self) -> bool {
+        self.tombstone_gen > self.acked_tombstone_gen
+    }
+
     pub fn latch_fallback(&mut self, reason: String) {
         if !self.fallback_latched {
             self.fallback_latched = true;
             self.fallback_reason = Some(reason);
-            self.tombstone_pending = true;
+            self.tombstone_gen = self.tombstone_gen.saturating_add(1);
             self.solver_rev = self.solver_rev.saturating_add(1);
             self.bucket.reset();
         }
@@ -330,12 +376,49 @@ impl SolverState {
         *c = c.saturating_add(1);
     }
 
-    fn model_for_mut(&mut self, sig: &UnitSignature, now_s: f64) -> &mut UnitModel {
-        if self.models.get(sig).is_none() {
+    fn prune_expired(&mut self, now_s: f64) {
+        if !now_s.is_finite() {
+            return;
+        }
+        self.models.evict_expired(now_s);
+        self.edges.evict_expired(now_s);
+        self.last_polls.evict_expired(now_s);
+        self.windows.evict_expired(now_s);
+        self.audit.buckets.evict_expired(now_s);
+        self.audit.miss_limits.evict_expired(now_s);
+    }
+
+    fn check_obs_timestamp(&self, ts: f64) -> Result<(), ObsRejectReason> {
+        if !ts.is_finite() || !(0.0..=MAX_VALID_TS_S).contains(&ts) {
+            return Err(ObsRejectReason::StaleTimestamp);
+        }
+        if let Some(clk) = self.engine_clock_s {
+            if ts < clk - MAX_INTERVAL_DT_S || ts > clk + MAX_INTERVAL_DT_S {
+                return Err(ObsRejectReason::StaleTimestamp);
+            }
+        }
+        Ok(())
+    }
+
+    fn advance_obs_clock(&mut self, ts: f64) {
+        if self.engine_clock_s.is_none_or(|clk| ts > clk) {
+            self.engine_clock_s = Some(ts);
+        }
+    }
+
+    fn signature_allowed(&self, sig: &UnitSignature) -> bool {
+        self.allowed_signatures.is_empty() || self.allowed_signatures.contains(sig)
+    }
+
+    fn model_for_mut(&mut self, sig: &UnitSignature, now_s: f64) -> Option<&mut UnitModel> {
+        if !self.signature_allowed(sig) {
+            return None;
+        }
+        if self.models.get_live(sig, now_s).is_none() {
             let fresh = UnitModel::from_signature(sig);
             self.models.insert(sig.clone(), fresh, now_s);
         }
-        self.models.get_mut(sig, now_s).expect("model just inserted")
+        self.models.get_mut(sig, now_s)
     }
 
     pub fn ingest(&mut self, obs: SolverObs) {
@@ -351,11 +434,12 @@ impl SolverState {
                 duration_s,
                 now_s,
             } => {
-                if !now_s.is_finite() {
-                    self.obs_dropped = self.obs_dropped.saturating_add(1);
+                if let Err(reason) = self.check_obs_timestamp(now_s) {
+                    self.record_reject(reason);
                     return;
                 }
-                if self.edges.get(&key).is_none() {
+                self.prune_expired(now_s);
+                if self.edges.get_live(&key, now_s).is_none() {
                     self.edges.insert(
                         key.clone(),
                         EdgeTransferModel::cold_prior(key.transport, now_s),
@@ -367,6 +451,7 @@ impl SolverState {
                     .get_mut(&key, now_s)
                     .is_some_and(|m| m.update(bytes, duration_s, now_s));
                 if updated {
+                    self.advance_obs_clock(now_s);
                     self.obs_ingested = self.obs_ingested.saturating_add(1);
                 } else {
                     self.obs_dropped = self.obs_dropped.saturating_add(1);
@@ -376,21 +461,68 @@ impl SolverState {
     }
 
     fn ingest_poll(&mut self, cur: PollSample) {
-        let now_s = cur.ts;
-        let id = cur.instance_id.clone();
-        let prev = self.last_polls.get(&id).cloned();
-        self.last_polls.insert(id, cur.clone(), now_s);
+        if let Err(reason) = self.check_obs_timestamp(cur.ts) {
+            self.record_reject(reason);
+            return;
+        }
+        if cur.signature.validate().is_err() {
+            self.record_reject(ObsRejectReason::InvalidSignature);
+            return;
+        }
+        if !self.signature_allowed(&cur.signature) {
+            self.record_reject(ObsRejectReason::UnknownSignature);
+            return;
+        }
+        if !cur.is_leader {
+            self.record_reject(ObsRejectReason::NotLeader);
+            return;
+        }
+        if cur.is_reserved
+            || cur.is_draining
+            || cur.is_borrowed
+            || cur.is_sidecar
+            || cur.boundary_straddling
+        {
+            self.windows.remove(&cur.instance_id);
+            self.record_reject(ObsRejectReason::AttributionUnsafe);
+            return;
+        }
 
-        let Some(prev) = prev else {
+        let now_s = cur.ts;
+        self.prune_expired(now_s);
+        let id = cur.instance_id.clone();
+        let Some(prev) = self.last_polls.get_live(&id, now_s).cloned() else {
+            self.advance_obs_clock(now_s);
+            self.last_polls.insert(id, cur, now_s);
             return;
         };
+
+        if cur.ts <= prev.ts {
+            self.record_reject(ObsRejectReason::StaleTimestamp);
+            return;
+        }
+
         let interval = match derive_interval_obs(&prev, &cur, DEFAULT_MIN_COVERAGE) {
             Ok(iv) => iv,
             Err(reason) => {
+                self.windows.remove(&id);
+                if matches!(
+                    reason,
+                    ObsRejectReason::TenureChanged
+                        | ObsRejectReason::ProcessRestart
+                        | ObsRejectReason::SignatureChanged
+                ) {
+                    self.advance_obs_clock(now_s);
+                    self.last_polls.insert(id, cur, now_s);
+                }
                 self.record_reject(reason);
                 return;
             }
         };
+
+        self.advance_obs_clock(now_s);
+        self.last_polls.insert(id.clone(), cur.clone(), now_s);
+        let process_start_bits = cur.process_start_s.unwrap_or(0.0).to_bits();
 
         let (key, ts, dt_s, d_gen, d_pre, ctx_mean, sig) = match interval {
             IntervalObs::PureDecode {
@@ -404,7 +536,9 @@ impl SolverState {
             } => (
                 WindowKey {
                     instance_id,
-                    sig_hash: signature.sig_hash(),
+                    signature: signature.clone(),
+                    tenure: cur.tenure,
+                    process_start_bits,
                     is_mixed: false,
                     is_decode: true,
                     c_dec,
@@ -428,7 +562,9 @@ impl SolverState {
             } => (
                 WindowKey {
                     instance_id,
-                    sig_hash: signature.sig_hash(),
+                    signature: signature.clone(),
+                    tenure: cur.tenure,
+                    process_start_bits,
                     is_mixed: false,
                     is_decode: false,
                     c_dec: 0,
@@ -454,7 +590,9 @@ impl SolverState {
             } => (
                 WindowKey {
                     instance_id,
-                    sig_hash: signature.sig_hash(),
+                    signature: signature.clone(),
+                    tenure: cur.tenure,
+                    process_start_bits,
                     is_mixed: true,
                     is_decode: true,
                     c_dec,
@@ -469,26 +607,40 @@ impl SolverState {
             ),
         };
 
-        if self.windows.get(&key).is_none() {
-            self.windows
-                .insert(key.clone(), LinearWindowBuffer::new(sig, ts), ts);
-        }
-        let flushed = self
+        let reset_needed = self
             .windows
-            .get_mut(&key, ts)
-            .and_then(|buf| buf.push_and_flush_if_ready(DEFAULT_WINDOW_S, &key, ts, dt_s, d_gen, d_pre, ctx_mean));
-        self.obs_ingested = self.obs_ingested.saturating_add(1);
-
-        let Some(win) = flushed else {
-            return;
-        };
-        self.apply_windowed_sample(win);
+            .get_live(&id, ts)
+            .is_none_or(|(existing_key, _)| existing_key != &key);
+        if reset_needed {
+            self.windows
+                .insert(id.clone(), (key.clone(), LinearWindowBuffer::new(sig, ts)), ts);
+        }
+        let flush_res = self
+            .windows
+            .get_mut(&id, ts)
+            .map(|(_, buf)| buf.push_and_flush_if_ready(DEFAULT_WINDOW_S, &key, ts, dt_s, d_gen, d_pre, ctx_mean));
+        match flush_res {
+            Some(Ok(Some(win))) => {
+                self.obs_ingested = self.obs_ingested.saturating_add(1);
+                self.apply_windowed_sample(win);
+            }
+            Some(Ok(None)) => {
+                self.obs_ingested = self.obs_ingested.saturating_add(1);
+            }
+            Some(Err(reason)) => {
+                self.windows.remove(&id);
+                self.record_reject(reason);
+            }
+            None => {}
+        }
     }
 
     fn apply_windowed_sample(&mut self, win: model::WindowedSample) {
-        let sig_hash = win.signature.sig_hash();
         let (checks, valid) = {
-            let model = self.model_for_mut(&win.signature, win.ts);
+            let Some(model) = self.model_for_mut(&win.signature, win.ts) else {
+                self.record_reject(ObsRejectReason::UnknownSignature);
+                return;
+            };
             let mut out = Vec::with_capacity(2);
             match win.phase {
                 WindowPhase::PureDecode => {
@@ -528,6 +680,9 @@ impl SolverState {
             return;
         }
         for chk in checks {
+            if !chk.committed {
+                continue;
+            }
             if chk.drift_triggered {
                 self.drift_events = self.drift_events.saturating_add(1);
             }
@@ -535,7 +690,7 @@ impl SolverState {
                 ObsPhase::PureDecode | ObsPhase::MixedDecode => win.c_dec,
                 ObsPhase::PurePrefill | ObsPhase::MixedPrefill => win.c_pre,
             };
-            let bkey = CalibrationBucketKey::from_obs(sig_hash, chk.phase, c, win.ctx_mean);
+            let bkey = CalibrationBucketKey::from_obs(win.signature.clone(), chk.phase, c, win.ctx_mean);
             self.audit.record_pre_update(
                 win.ts,
                 bkey,
@@ -549,6 +704,19 @@ impl SolverState {
     }
 
     fn ingest_completion(&mut self, comp: CompletionObs) {
+        if let Err(reason) = self.check_obs_timestamp(comp.ts) {
+            self.record_reject(reason);
+            return;
+        }
+        if comp.signature.validate().is_err() {
+            self.record_reject(ObsRejectReason::InvalidSignature);
+            return;
+        }
+        if !self.signature_allowed(&comp.signature) {
+            self.record_reject(ObsRejectReason::UnknownSignature);
+            return;
+        }
+        self.prune_expired(comp.ts);
         let (uncached, t_pre_obs_s) = match validate_completion_obs(&comp) {
             Ok(v) => v,
             Err(reason) => {
@@ -556,12 +724,15 @@ impl SolverState {
                 return;
             }
         };
-        let (updated, valid) = {
-            let model = self.model_for_mut(&comp.signature, comp.ts);
-            let ok = model.update_t_p0(uncached, t_pre_obs_s, comp.ctx_tokens);
-            (ok, model.is_valid())
+        let Some((updated, valid)) = self
+            .model_for_mut(&comp.signature, comp.ts)
+            .map(|m| (m.update_t_p0(uncached, t_pre_obs_s, comp.ctx_tokens), m.is_valid()))
+        else {
+            self.record_reject(ObsRejectReason::UnknownSignature);
+            return;
         };
         if updated {
+            self.advance_obs_clock(comp.ts);
             self.obs_ingested = self.obs_ingested.saturating_add(1);
         } else {
             self.obs_dropped = self.obs_dropped.saturating_add(1);
@@ -571,28 +742,75 @@ impl SolverState {
         }
     }
 
+    fn register_partition_signatures(&mut self, current: &Partition, candidates: &[Partition]) {
+        self.allowed_signatures.clear();
+        for part in std::iter::once(current).chain(candidates.iter().take(MAX_CANDIDATES_PER_TICK)) {
+            for g in &part.groups {
+                if self.allowed_signatures.len() >= MAX_UNIT_SIGNATURES {
+                    return;
+                }
+                if g.signature.validate().is_ok() {
+                    self.allowed_signatures.insert(g.signature.clone());
+                }
+            }
+        }
+    }
+
+    pub fn set_allowed_signatures(&mut self, sigs: impl IntoIterator<Item = UnitSignature>) {
+        self.allowed_signatures.clear();
+        for sig in sigs {
+            if self.allowed_signatures.len() >= MAX_UNIT_SIGNATURES {
+                break;
+            }
+            if sig.validate().is_ok() {
+                self.allowed_signatures.insert(sig);
+            }
+        }
+    }
+
+    fn prune_switch_history(&mut self, now_s: f64) {
+        while let Some(&oldest) = self.demand_switch_times.front() {
+            if !oldest.is_finite() || now_s - oldest >= DEMAND_SWITCH_WINDOW_S {
+                self.demand_switch_times.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
     pub fn tick(&mut self, workload: &WorkloadSnapshot) -> TickOutcome {
         if self.fallback_latched {
             return TickOutcome {
                 decision: TickDecision::FallbackLegacy,
                 scores: Vec::new(),
-                tombstone_required: self.tombstone_pending,
+                tombstone_required: self.tombstone_pending(),
             };
         }
-        if !workload.now_s.is_finite() || !workload.snapshot_skew_s.is_finite() {
-            self.latch_fallback("non-finite tick timestamp or skew".to_string());
+        if !workload.now_s.is_finite()
+            || !workload.snapshot_skew_s.is_finite()
+            || !workload.calm_s.is_finite()
+            || !workload.down_drain_s.is_finite()
+            || !workload.hold_s.is_finite()
+            || workload.calm_s < 0.0
+            || workload.down_drain_s < 0.0
+            || workload.hold_s < 0.0
+            || !(0.0..=MAX_VALID_TS_S).contains(&workload.now_s)
+        {
+            self.latch_fallback("non-finite or invalid tick timing/config".to_string());
             return TickOutcome {
                 decision: TickDecision::FallbackLegacy,
                 scores: Vec::new(),
-                tombstone_required: self.tombstone_pending,
+                tombstone_required: self.tombstone_pending(),
             };
         }
-        // Transient skew > 1.0 s skips the tick cleanly without latching fallback.
+
         if workload.snapshot_skew_s < 0.0 || workload.snapshot_skew_s > MAX_SNAPSHOT_SKEW_S {
+            self.last_tick_s = None;
+            self.bucket.reset();
             return TickOutcome {
                 decision: TickDecision::NoOp,
                 scores: Vec::new(),
-                tombstone_required: self.tombstone_pending,
+                tombstone_required: self.tombstone_pending(),
             };
         }
         if self.config.policy == SolverPolicy::Legacy
@@ -604,28 +822,73 @@ impl SolverState {
             return TickOutcome {
                 decision: TickDecision::NoOp,
                 scores: Vec::new(),
-                tombstone_required: self.tombstone_pending,
+                tombstone_required: self.tombstone_pending(),
             };
         }
 
-        let dt_s = self
-            .last_tick_s
-            .map(|prev| (workload.now_s - prev).clamp(0.1, 30.0))
-            .unwrap_or(1.0);
+        if self
+            .engine_clock_s
+            .is_some_and(|clk| workload.now_s < clk)
+        {
+            return TickOutcome {
+                decision: TickDecision::KeepCurrent,
+                scores: Vec::new(),
+                tombstone_required: self.tombstone_pending(),
+            };
+        }
+        self.engine_clock_s = Some(workload.now_s);
+        self.prune_expired(workload.now_s);
+        self.prune_switch_history(workload.now_s);
+
+        if workload.jobs.len() > MAX_SIM_JOBS {
+            self.register_partition_signatures(&workload.current_partition, &workload.candidates);
+            self.sim_overflow_drops = self.sim_overflow_drops.saturating_add(1);
+            self.obs_dropped = self.obs_dropped.saturating_add(1);
+            return TickOutcome {
+                decision: TickDecision::KeepCurrent,
+                scores: Vec::new(),
+                tombstone_required: self.tombstone_pending(),
+            };
+        }
+
+        // Duplicate or non-advancing timestamps never credit the leaky bucket.
+        let dt_s = match self.last_tick_s {
+            Some(prev) if workload.now_s <= prev => {
+                return TickOutcome {
+                    decision: TickDecision::KeepCurrent,
+                    scores: Vec::new(),
+                    tombstone_required: self.tombstone_pending(),
+                };
+            }
+            Some(prev) => (workload.now_s - prev).clamp(0.1, 30.0),
+            None => 1.0,
+        };
         self.last_tick_s = Some(workload.now_s);
 
         let mut candidates: Vec<Partition> = Vec::with_capacity(
-            workload.candidates.len().saturating_add(1).min(MAX_CANDIDATES_PER_TICK),
+            workload
+                .candidates
+                .len()
+                .saturating_add(1)
+                .min(MAX_CANDIDATES_PER_TICK),
         );
         candidates.push(workload.current_partition.clone());
         for cand in &workload.candidates {
             if candidates.len() >= MAX_CANDIDATES_PER_TICK {
                 break;
             }
-            if cand.id != workload.current_partition.id {
+            if cand.id == workload.current_partition.id {
+                continue;
+            }
+            let topo_ok = cand
+                .groups
+                .iter()
+                .all(|g| g.width < 2 || g.signature.topology == TopologyClass::FullMesh);
+            if topo_ok {
                 candidates.push(cand.clone());
             }
         }
+        self.register_partition_signatures(&workload.current_partition, &candidates);
 
         let scored = score_candidates(
             &workload.current_partition,
@@ -645,7 +908,14 @@ impl SolverState {
                 return TickOutcome {
                     decision: TickDecision::FallbackLegacy,
                     scores: Vec::new(),
-                    tombstone_required: self.tombstone_pending,
+                    tombstone_required: self.tombstone_pending(),
+                };
+            }
+            if sc.hit_event_cap {
+                return TickOutcome {
+                    decision: TickDecision::KeepCurrent,
+                    scores: Vec::new(),
+                    tombstone_required: self.tombstone_pending(),
                 };
             }
         }
@@ -667,7 +937,7 @@ impl SolverState {
             return TickOutcome {
                 decision: TickDecision::KeepCurrent,
                 scores: out_scores,
-                tombstone_required: self.tombstone_pending,
+                tombstone_required: self.tombstone_pending(),
             };
         }
 
@@ -675,16 +945,22 @@ impl SolverState {
         let best = scored
             .iter()
             .filter(|(p, _)| {
-                p.id == workload.current_partition.id
-                    || !p
-                        .groups
-                        .iter()
-                        .any(|g| self.backoff.is_backed_off(&g.name, workload.now_s))
+                if p.id == workload.current_partition.id {
+                    return true;
+                }
+                // Check drain_timeout backoff strictly against CURRENT groups being removed.
+                !workload.current_partition.groups.iter().any(|cur_g| {
+                    let removed = !p.groups.iter().any(|cg| cg.name == cur_g.name);
+                    removed && self.backoff.is_backed_off(&cur_g.name, workload.now_s)
+                })
             })
             .min_by(|a, b| {
                 a.1.total_s
                     .total_cmp(&b.1.total_s)
-                    .then_with(|| (a.0.id != workload.current_partition.id).cmp(&(b.0.id != workload.current_partition.id)))
+                    .then_with(|| {
+                        (a.0.id != workload.current_partition.id)
+                            .cmp(&(b.0.id != workload.current_partition.id))
+                    })
                     .then_with(|| a.0.id.cmp(&b.0.id))
             });
 
@@ -692,7 +968,7 @@ impl SolverState {
             return TickOutcome {
                 decision: TickDecision::KeepCurrent,
                 scores: out_scores,
-                tombstone_required: self.tombstone_pending,
+                tombstone_required: self.tombstone_pending(),
             };
         };
 
@@ -706,14 +982,18 @@ impl SolverState {
 
         let dwell_ok = self
             .last_switch_s
-            .is_none_or(|last| workload.now_s - last >= self.config.min_dwell_s);
-        let calm_ok = dir != SwitchDirection::StepUp || workload.now_s >= self.calm_until_s;
+            .is_none_or(|last| last.is_finite() && workload.now_s - last >= self.config.min_dwell_s);
+        let calm_ok = dir != SwitchDirection::StepUp
+            || self
+                .calm_until_s
+                .is_none_or(|until| until.is_finite() && workload.now_s >= until);
+        let rate_ok = self.demand_switch_times.len() < MAX_DEMAND_SWITCHES_PER_HOUR;
 
-        let Some(confirmed_dir) = confirmed.filter(|_| dwell_ok && calm_ok) else {
+        let Some(confirmed_dir) = confirmed.filter(|_| dwell_ok && calm_ok && rate_ok) else {
             return TickOutcome {
                 decision: TickDecision::KeepCurrent,
                 scores: out_scores,
-                tombstone_required: self.tombstone_pending,
+                tombstone_required: self.tombstone_pending(),
             };
         };
 
@@ -721,8 +1001,10 @@ impl SolverState {
         self.next_action_id = self.next_action_id.saturating_add(1);
         self.solver_rev = self.solver_rev.saturating_add(1);
         self.last_switch_s = Some(workload.now_s);
+        self.demand_switch_times.push_back(workload.now_s);
         if confirmed_dir == SwitchDirection::StepDown {
-            self.calm_until_s = workload.now_s + workload.calm_s.max(0.0);
+            let until = workload.now_s + workload.calm_s;
+            self.calm_until_s = Some(if until.is_finite() { until } else { f64::INFINITY });
         }
         self.bucket.reset();
 
@@ -735,14 +1017,14 @@ impl SolverState {
             base_jobs: workload.jobs.len(),
             solver_rev: self.solver_rev,
             created_at_s: workload.now_s,
-            drain_ceiling_s: workload.down_drain_s.max(0.0) + workload.hold_s.max(0.0),
+            drain_ceiling_s: workload.down_drain_s + workload.hold_s,
         };
         self.last_action = Some(action.clone());
 
         TickOutcome {
             decision: TickDecision::Proposed(action),
             scores: out_scores,
-            tombstone_required: self.tombstone_pending,
+            tombstone_required: self.tombstone_pending(),
         }
     }
 
@@ -764,10 +1046,12 @@ impl SolverState {
             mode: self.effective_mode().to_string(),
             healthy: !self.fallback_latched,
             fallback_reason: self.fallback_reason.clone(),
-            tombstone_pending: self.tombstone_pending,
+            tombstone_pending: self.tombstone_pending(),
+            pending_tombstone_gen: self.pending_tombstone_gen(),
             last_tick_s: self.last_tick_s,
             obs_ingested: self.obs_ingested,
             obs_dropped: self.obs_dropped,
+            sim_overflow_drops: self.sim_overflow_drops,
             model_count: self.models.len(),
             edge_count: self.edges.len(),
             drift_events: self.drift_events,
@@ -799,7 +1083,9 @@ impl SolverEngine {
         })
     }
 
-    fn publish_snapshot(&self, snap: SolverStatsSnapshot) {
+    /// Strict lock order: `state (Mutex)` -> `snapshot (RwLock write)`.
+    /// Publishing while `state` is held prevents stale snapshots from overwriting newer ones.
+    fn publish_snapshot_locked(&self, snap: SolverStatsSnapshot) {
         let arc = Arc::new(snap);
         match self.snapshot.write() {
             Ok(mut guard) => *guard = arc,
@@ -815,19 +1101,16 @@ impl SolverEngine {
             let mut state = lock_unpoisoned(&self.state);
             let out = f(&mut state);
             let snap = state.build_snapshot();
-            (out, snap)
+            self.publish_snapshot_locked(snap);
+            out
         }));
         match res {
-            Ok((out, snap)) => {
-                self.publish_snapshot(snap);
-                Ok(out)
-            }
+            Ok(out) => Ok(out),
             Err(_) => {
                 let mut state = lock_unpoisoned(&self.state);
                 state.latch_fallback(format!("panic inside SolverEngine::{op}"));
                 let snap = state.build_snapshot();
-                drop(state);
-                self.publish_snapshot(snap);
+                self.publish_snapshot_locked(snap);
                 Err(())
             }
         }
@@ -846,6 +1129,12 @@ impl SolverEngine {
             })
     }
 
+    pub fn set_allowed_signatures(&self, sigs: impl IntoIterator<Item = UnitSignature>) {
+        let _ = self.run_guarded("set_allowed_signatures", |state| {
+            state.set_allowed_signatures(sigs);
+        });
+    }
+
     pub fn record_drain_timeout(&self, group: &str, now_s: f64, calm_s: f64) -> Option<f64> {
         self.run_guarded("record_drain_timeout", |state| {
             state
@@ -861,15 +1150,19 @@ impl SolverEngine {
         });
     }
 
-    /// Consume the pending tombstone flag when an ordered DB delete has been queued.
-    pub fn take_tombstone_pending(&self) -> bool {
+    /// Return the pending tombstone generation if a delete still needs durable ack.
+    pub fn pending_tombstone_gen(&self) -> Option<u64> {
+        lock_unpoisoned(&self.state).pending_tombstone_gen()
+    }
+
+    /// Acknowledge durable persistence of tombstone deletes up to `acked_gen`.
+    pub fn ack_tombstone(&self, acked_gen: u64) {
         let mut state = lock_unpoisoned(&self.state);
-        let pending = state.tombstone_pending;
-        state.tombstone_pending = false;
+        state.acked_tombstone_gen = state
+            .acked_tombstone_gen
+            .max(acked_gen.min(state.tombstone_gen));
         let snap = state.build_snapshot();
-        drop(state);
-        self.publish_snapshot(snap);
-        pending
+        self.publish_snapshot_locked(snap);
     }
 
     pub fn is_fallback_latched(&self) -> bool {
@@ -910,7 +1203,7 @@ mod tests {
     }
 
     #[test]
-    fn catch_unwind_latches_permanent_fallback_and_tombstone() {
+    fn catch_unwind_latches_permanent_fallback_and_gen_acked_tombstone() {
         let engine = SolverEngine::new(SolverConfig {
             policy: SolverPolicy::Solver,
             ..Default::default()
@@ -927,8 +1220,10 @@ mod tests {
         let pub_sum = engine.public_summary();
         assert_eq!(pub_sum.mode, "legacy");
         assert!(!pub_sum.healthy);
-        assert!(engine.take_tombstone_pending());
-        assert!(!engine.take_tombstone_pending());
+        let gen = engine.pending_tombstone_gen().expect("tombstone gen pending");
+        assert_eq!(engine.pending_tombstone_gen(), Some(gen));
+        engine.ack_tombstone(gen);
+        assert_eq!(engine.pending_tombstone_gen(), None);
     }
 
     #[test]

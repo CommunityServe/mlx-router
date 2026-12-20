@@ -20,7 +20,7 @@ pub struct HardwarePrior {
     pub t_p0_s: f64,
 }
 
-fn logit(p: f64) -> f64 {
+pub(crate) fn logit(p: f64) -> f64 {
     let clamped = p.clamp(0.01, 0.999);
     (clamped / (1.0 - clamped)).ln()
 }
