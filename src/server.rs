@@ -1311,7 +1311,9 @@ fn obs_matches_attribution(
     if tenure != live.tenure {
         return Err(ObsRejectReason::TenureChanged);
     }
-    if sig.width != live.signature.width
+    if sig.model_id != live.signature.model_id
+        || sig.engine_build != live.signature.engine_build
+        || sig.width != live.signature.width
         || sig.topology != live.signature.topology
         || sig.member_profiles != live.signature.member_profiles
         || sig.canonical_edge_k != live.signature.canonical_edge_k
@@ -4622,6 +4624,69 @@ mod tests {
             engine.snapshot().last_action.as_ref().map(|a| a.id),
             Some(act1.id),
             "accept_solver_action Err must restore prior non-None last_action"
+        );
+    }
+
+    #[test]
+    fn obs_matches_attribution_rejects_model_id_and_engine_build_mismatch() {
+        let (_dir, rt, _cfg) = test_solver_runtime(&["S1"], true);
+        let mut meta = BackendMetaCache::new();
+        meta.insert(
+            "S1".to_string(),
+            BackendRuntimeMeta {
+                model: Some("ModelA".to_string()),
+                build: Some("v1".to_string()),
+                ..Default::default()
+            },
+        );
+        let sw_snap = clean_sw_snap(&["S1"]);
+        let live = backend_attribution(&rt, &sw_snap, &meta, "S1").unwrap();
+        let mk_obs = |sig: UnitSignature| {
+            SolverObs::Poll(PollSample {
+                ts: 1.0,
+                instance_id: "S1".to_string(),
+                tenure: live.tenure,
+                signature: sig,
+                process_start_s: None,
+                prefill_tokens_total: None,
+                c_dec: 0,
+                c_pre: 0,
+                ctx_mean: 0.0,
+                sessions: Vec::new(),
+                router_id_coverage_frac: 1.0,
+                is_leader: true,
+                is_reserved: false,
+                is_draining: false,
+                is_borrowed: false,
+                is_sidecar: false,
+                boundary_straddling: false,
+            })
+        };
+
+        assert_eq!(
+            obs_matches_attribution(&rt, &sw_snap, &meta, &mk_obs(live.signature.clone())),
+            Ok(())
+        );
+
+        let mut wrong_model = live.signature.clone();
+        wrong_model.model_id = "ModelB".to_string();
+        assert_eq!(
+            obs_matches_attribution(&rt, &sw_snap, &meta, &mk_obs(wrong_model)),
+            Err(ObsRejectReason::SignatureChanged)
+        );
+
+        let mut wrong_build = live.signature.clone();
+        wrong_build.engine_build = "v2".to_string();
+        assert_eq!(
+            obs_matches_attribution(&rt, &sw_snap, &meta, &mk_obs(wrong_build)),
+            Err(ObsRejectReason::SignatureChanged)
+        );
+
+        let mut unknown_build = live.signature.clone();
+        unknown_build.engine_build = "unknown:S1".to_string();
+        assert_eq!(
+            obs_matches_attribution(&rt, &sw_snap, &meta, &mk_obs(unknown_build)),
+            Err(ObsRejectReason::SignatureChanged)
         );
     }
 }
