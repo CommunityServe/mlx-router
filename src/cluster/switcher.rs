@@ -1883,8 +1883,8 @@ impl SwitchController {
     }
 
     /// Whether the targets could form `group` on their latest reports: floor, support,
-    /// memory and clock skew. `verified_tp1` adds the check that each one is open TP1 now;
-    /// without it the same test runs while the targets still serve another layout.
+    /// `build_id` consistency, memory and clock skew. `verified_tp1` adds the check that each one
+    /// is open TP1 now; without it the same test runs while the targets still serve another layout.
     fn fit_to_form(
         &self,
         inner: &SwitchInner,
@@ -1912,6 +1912,23 @@ impl SwitchController {
                 .is_none_or(|room| room < floor_mib)
         }) {
             return refuse("memory");
+        }
+        let mut first_build: Option<Option<&str>> = None;
+        let mut builds_map = serde_json::Map::new();
+        let mut build_mismatch = false;
+        for b in &targets {
+            let bid = inner
+                .report(&b.name)
+                .and_then(|r| r.build_id.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            builds_map.insert(self.box_of(b), json!(bid));
+            if *first_build.get_or_insert(bid) != bid {
+                build_mismatch = true;
+            }
+        }
+        if build_mismatch {
+            return Err(("mixed_build".to_string(), json!({"builds": builds_map})));
         }
         let mut offsets_map = serde_json::Map::new();
         let mut vals = Vec::with_capacity(targets.len());

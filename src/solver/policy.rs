@@ -212,6 +212,7 @@ pub enum StandDownReason {
     SolverRevChanged,
     DrainCeilingExceeded,
     SupersededDemand,
+    TargetUnfit,
 }
 
 impl StandDownReason {
@@ -223,6 +224,7 @@ impl StandDownReason {
             Self::ActionIdMismatch => "superseded:action",
             Self::SolverRevChanged => "superseded:rev",
             Self::DrainCeilingExceeded => "timeout:drain_ceiling",
+            Self::TargetUnfit => "unfit:target",
         }
     }
 }

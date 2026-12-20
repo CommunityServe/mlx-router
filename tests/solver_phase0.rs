@@ -1235,3 +1235,85 @@ fn rejected_candidate_signatures_do_not_authorize_learning() {
     );
     assert_eq!(e_cap.snapshot().model_count, 0);
 }
+
+#[test]
+fn rollback_rejected_action_restores_switch_budget_and_dwell() {
+    let p_tp2 = Partition::from_groups(vec![
+        group("P12", vec!["s1", "s2"], "b1", 2, 200_000, 100_000),
+        group("P34", vec!["s3", "s4"], "b1", 2, 200_000, 100_000),
+    ]);
+    let p_tp1 = Partition::from_groups(vec![
+        group("S1", vec!["s1"], "b1", 0, 200_000, 100_000),
+        group("S2", vec!["s2"], "b1", 0, 200_000, 100_000),
+        group("S3", vec!["s3"], "b1", 0, 200_000, 100_000),
+        group("S4", vec!["s4"], "b1", 0, 200_000, 100_000),
+    ]);
+    let engine = seeded_engine();
+
+    let mut ts = 1000.0;
+    let mut rejected = 0usize;
+    while rejected < 3 && ts < 1200.0 {
+        let wl = make_workload(ts, p_tp2.clone(), vec![p_tp1.clone()], 4, true, false, 0.0);
+        if let TickDecision::Proposed(act) = engine.tick(&wl).decision {
+            assert!(engine.rollback_rejected_action(act.id));
+            assert!(!engine.rollback_rejected_action(act.id), "second rollback must be a no-op");
+            rejected += 1;
+        }
+        ts += 1.0;
+    }
+    assert_eq!(rejected, 3, "must still propose after 2 rejected proposals (2/hr cap not burned)");
+
+    // Wrong-ID rollback must be a no-op; rolling back a real StepDown restores last_action,
+    // min_dwell_s, and calm_until_s so a subsequent StepUp fires before calm_s elapses.
+    let mut last_stepdown_ts = None;
+    let mut next_act = None;
+    let mut step_ts = ts;
+    for _ in 0..30 {
+        let wl = make_workload(step_ts, p_tp2.clone(), vec![p_tp1.clone()], 4, true, false, 0.0);
+        if let TickDecision::Proposed(act) = engine.tick(&wl).decision {
+            last_stepdown_ts = Some(step_ts);
+            next_act = Some(act);
+            break;
+        }
+        step_ts += 1.0;
+    }
+    let act4 = next_act.expect("expected 4th proposal after 3 rollbacks");
+    assert!(!engine.rollback_rejected_action(act4.id + 999), "wrong ID must not rollback");
+    assert_eq!(engine.snapshot().last_action.as_ref().map(|a| a.id), Some(act4.id));
+    assert!(engine.rollback_rejected_action(act4.id));
+    assert!(engine.snapshot().last_action.is_none(), "last_action must restore to None");
+
+    // Flip workload to prefer StepUp (p_tp2 -> p_t4, 2 -> 1 leaders); must fire strictly
+    // before min_dwell_s (30 s) and calm_s (120 s) after the rolled-back StepDown.
+    let p_t4 = Partition::from_groups(vec![group(
+        "T4",
+        vec!["s1", "s2", "s3", "s4"],
+        "b1",
+        4,
+        200_000,
+        100_000,
+    )]);
+    let rolled_ts = last_stepdown_ts.unwrap();
+    let mut step_up_before_calm = false;
+    for delta in 1..25 {
+        let wl = make_workload(
+            rolled_ts + delta as f64,
+            p_tp2.clone(),
+            vec![p_t4.clone()],
+            0,
+            true,
+            false,
+            0.0,
+        );
+        if let TickDecision::Proposed(act) = engine.tick(&wl).decision {
+            assert_eq!(act.target_groups, vec!["T4".to_string()]);
+            assert_eq!(engine.snapshot().last_action.as_ref().map(|a| a.id), Some(act.id));
+            step_up_before_calm = true;
+            break;
+        }
+    }
+    assert!(
+        step_up_before_calm,
+        "expected StepUp strictly before min_dwell_s (30 s) and calm_s (120 s) after rolled-back StepDown"
+    );
+}

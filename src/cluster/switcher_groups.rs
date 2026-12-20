@@ -1627,22 +1627,60 @@ impl SwitchController {
         std::mem::take(&mut inner.solver_release_outcomes)
     }
 
+    fn check_solver_targets_locked(
+        &self,
+        inner: &SwitchInner,
+        targets: &[String],
+    ) -> Result<(), Vec<Unfit>> {
+        let mut unfit = Vec::new();
+        let mut ok = true;
+        for name in targets {
+            let g = self.group(name).expect("validated by solver_target_groups");
+            if self.width_cap(g.size()).is_none()
+                || self.group_pinned(inner, &g.name)
+                || !g.members.iter().all(|m| self.member_healthy(inner, m))
+            {
+                ok = false;
+                break;
+            }
+            if !inner.formed().contains_key(&g.name) {
+                if let Err((reason, extra)) = self.fit_to_form(inner, Some(g), false) {
+                    unfit.push((g.clone(), reason, extra));
+                    ok = false;
+                }
+            }
+        }
+        if ok { Ok(()) } else { Err(unfit) }
+    }
+
     pub fn accept_solver_action(
         &self,
         action: SolverAction,
         cur_solver_rev: u64,
     ) -> Result<(), StandDownReason> {
+        let targets = self.solver_target_groups(&action)?;
+        let borrows = read_all_borrows(&self.layout_dir);
+        if targets.iter().any(|name| {
+            let g = self.group(name).expect("validated by solver_target_groups");
+            self.targets(Some(g))
+                .iter()
+                .any(|b| self.box_blocked(b, &borrows))
+        }) {
+            return Err(StandDownReason::TargetUnfit);
+        }
         let mut inner = self.lock();
         if inner.control.pinned().is_some() {
             return Err(StandDownReason::ManualPreempt);
         }
-        self.solver_target_groups(&action)?;
         action.validate_on_accept(
             inner.epoch.current,
             inner.layout_rev,
             cur_solver_rev,
             inner.solver_fallback_legacy,
         )?;
+        if self.check_solver_targets_locked(&inner, &targets).is_err() {
+            return Err(StandDownReason::TargetUnfit);
+        }
         inner.active_solver_action = Some(action);
         Ok(())
     }
@@ -1681,29 +1719,13 @@ impl SwitchController {
                         (cur, Vec::new(), inner.epoch.current, None)
                     }
                     Some(Ok((action_id, target))) => {
-                        let mut unfit = Vec::new();
-                        let mut ok = true;
-                        for name in &target {
-                            let g = self.group(name).expect("validated by solver_target_groups");
-                            if self.group_pinned(&inner, &g.name)
-                                || !g.members.iter().all(|m| self.member_healthy(&inner, m))
-                            {
-                                ok = false;
-                                break;
+                        match self.check_solver_targets_locked(&inner, &target) {
+                            Ok(()) => (target, Vec::new(), inner.epoch.current, Some(action_id)),
+                            Err(unfit) => {
+                                inner.active_solver_action = None;
+                                let cur = self.safe_formed_names_locked(&inner);
+                                (cur, unfit, inner.epoch.current, None)
                             }
-                            if !inner.formed().contains_key(&g.name) {
-                                if let Err((reason, extra)) = self.fit_to_form(&inner, Some(g), false) {
-                                    unfit.push((g.clone(), reason, extra));
-                                    ok = false;
-                                }
-                            }
-                        }
-                        if ok {
-                            (target, unfit, inner.epoch.current, Some(action_id))
-                        } else {
-                            inner.active_solver_action = None;
-                            let cur = self.safe_formed_names_locked(&inner);
-                            (cur, unfit, inner.epoch.current, None)
                         }
                     }
                 };
@@ -1715,8 +1737,9 @@ impl SwitchController {
             if owned_action_id.is_some() {
                 let blocked = target.iter().any(|name| {
                     let g = self.group(name).expect("validated by solver_target_groups");
-                    self.width_cap(g.size()).is_none()
-                        || self.targets(Some(g)).iter().any(|b| self.box_blocked(b, borrows))
+                    self.targets(Some(g))
+                        .iter()
+                        .any(|b| self.box_blocked(b, borrows))
                 });
                 if blocked {
                     let mut inner = self.lock();

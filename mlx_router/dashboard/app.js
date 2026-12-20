@@ -70,7 +70,16 @@
   let leaseFormNode = null;
   let leaseOwnerDraft = "";
   let leaseDurationDraft = "3600";
+  function leaseKey(lay) {
+    return {
+      holder: lay && lay.holder != null ? lay.holder : null,
+      start: lay && lay.start != null ? lay.start : null,
+      cmd: lay && lay.cmd != null ? lay.cmd : null,
+    };
+  }
+
   const pendingLeaseNodes = new Map();
+  const returningLeaseNodes = new Map();
   const leaseErrors = new Map();
 
   const openTails = new Map();
@@ -2647,6 +2656,17 @@
         + (tpInfo ? " is-tp-member" : "")
         + (isTpFollower ? " is-tp-follower" : "");
       const pendingLeaseAct = pendingLeaseNodes.get(name) || null;
+      const retEntry = returningLeaseNodes.get(name) || null;
+      const curKey = leaseKey(lay);
+      const isReturning = Boolean(
+        retEntry
+        && isBorrowed
+        && Date.now() - retEntry.since <= 180000
+        && retEntry.holder === curKey.holder
+        && retEntry.start === curKey.start
+        && retEntry.cmd === curKey.cmd
+      );
+      if (retEntry && !isReturning) returningLeaseNodes.delete(name);
       const leaseErrMsg = leaseErrors.get(name) || null;
       const leaseBarChildren = [];
       if (leaseEnabled) {
@@ -2655,23 +2675,31 @@
           const ph = lay && lay.phase ? String(lay.phase) : "leased";
           const statusText = pendingLeaseAct === "release"
             ? "releasing…"
-            : !isUiLease
-              ? "CLI lease (" + ph + ")"
-              : ph === "stopped"
-                ? "unloaded · RAM free"
-                : ph === "drain"
-                  ? "draining…"
-                  : ph === "hold"
-                    ? "holding Latch…"
-                    : "leased";
+            : isReturning
+              ? "returning to service…"
+              : !isUiLease
+                ? "CLI lease (" + ph + ")"
+                : ph === "stopped"
+                  ? "unloaded · RAM free"
+                  : ph === "drain"
+                    ? "draining…"
+                    : ph === "hold"
+                      ? "holding Latch…"
+                      : "leased";
           const relBtn = isUiLease ? el("button", {
             type: "button",
             className: "node-lease-btn is-release",
-            disabled: pendingLeaseAct !== null,
-            textContent: pendingLeaseAct === "release" ? "Releasing…" : "Release",
-            title: "Release Latch lease and return " + name + " to service",
+            disabled: pendingLeaseAct !== null || isReturning,
+            textContent: pendingLeaseAct === "release"
+              ? "Releasing…"
+              : isReturning
+                ? "Returning…"
+                : "Release",
+            title: isReturning
+              ? "Reloading model and returning " + name + " to service"
+              : "Release Latch lease and return " + name + " to service",
           }) : null;
-          if (relBtn) relBtn.addEventListener("click", () => { releaseNodeLease(name); });
+          if (relBtn) relBtn.addEventListener("click", () => { releaseNodeLease(name, lay); });
           leaseBarChildren.push(el("div", { className: "node-lease-row" }, [
             el("span", { className: "node-lease-state mono", textContent: statusText }),
             relBtn,
@@ -5872,7 +5900,7 @@
     }
   }
 
-  async function postClusterLease(node, action, body, failPrefix) {
+  async function postClusterLease(node, action, body, failPrefix, releaseMeta) {
     if (pendingLeaseNodes.has(node)) return;
     pendingLeaseNodes.set(node, action);
     leaseErrors.delete(node);
@@ -5904,6 +5932,13 @@
           return;
         }
         leaseFormNode = null;
+      } else if (action === "release") {
+        const parsed = typeof res.json === "function" ? await res.json().catch(() => null) : null;
+        if (!parsed || parsed.already_released !== true) {
+          returningLeaseNodes.set(node, Object.assign({ since: Date.now() }, leaseKey(releaseMeta)));
+        } else {
+          returningLeaseNodes.delete(node);
+        }
       }
       leaseErrors.delete(node);
       await pollStats();
@@ -5931,8 +5966,8 @@
     await postClusterLease(node, "acquire", payload, "Lease rejected");
   }
 
-  async function releaseNodeLease(node) {
-    await postClusterLease(node, "release", { action: "release", node }, "Release failed");
+  async function releaseNodeLease(node, lay) {
+    await postClusterLease(node, "release", { action: "release", node }, "Release failed", lay);
   }
 
   async function setClusterMode(mode) {

@@ -284,6 +284,15 @@ pub struct TickOutcome {
 }
 
 #[derive(Debug, Clone)]
+struct PendingProposalPrev {
+    action_id: u64,
+    pushed_ts: f64,
+    prev_last_switch_s: Option<f64>,
+    prev_calm_until_s: Option<f64>,
+    prev_last_action: Option<SolverAction>,
+}
+
+#[derive(Debug, Clone)]
 pub struct SolverState {
     pub config: SolverConfig,
     pub fallback_latched: bool,
@@ -314,6 +323,7 @@ pub struct SolverState {
     pub reject_counts: BTreeMap<ObsRejectReason, u64>,
     pub last_candidates: Vec<CandidateScoreSummary>,
     pub last_action: Option<SolverAction>,
+    pending_proposal_prev: Option<PendingProposalPrev>,
 }
 
 impl SolverState {
@@ -355,6 +365,7 @@ impl SolverState {
             reject_counts: BTreeMap::new(),
             last_candidates: Vec::new(),
             last_action: None,
+            pending_proposal_prev: None,
         })
     }
 
@@ -1283,6 +1294,9 @@ impl SolverState {
         let id = self.next_action_id;
         self.next_action_id = self.next_action_id.saturating_add(1);
         self.solver_rev = self.solver_rev.saturating_add(1);
+        let prev_last_switch_s = self.last_switch_s;
+        let prev_calm_until_s = self.calm_until_s;
+        let prev_last_action = self.last_action.clone();
         self.last_switch_s = Some(workload.now_s);
         self.demand_switch_times.push_back(workload.now_s);
         if confirmed_dir == SwitchDirection::StepDown {
@@ -1302,12 +1316,36 @@ impl SolverState {
             drain_ceiling_s: workload.down_drain_s + workload.hold_s,
         };
         self.last_action = Some(action.clone());
+        self.pending_proposal_prev = Some(PendingProposalPrev {
+            action_id: id,
+            pushed_ts: workload.now_s,
+            prev_last_switch_s,
+            prev_calm_until_s,
+            prev_last_action,
+        });
 
         TickOutcome {
             decision: TickDecision::Proposed(action),
             scores: out_scores,
             tombstone_required: self.tombstone_pending(),
         }
+    }
+
+    pub fn rollback_rejected_action(&mut self, action_id: u64) -> bool {
+        let Some(prev) = self.pending_proposal_prev.take() else {
+            return false;
+        };
+        if prev.action_id != action_id {
+            self.pending_proposal_prev = Some(prev);
+            return false;
+        }
+        if self.demand_switch_times.back() == Some(&prev.pushed_ts) {
+            self.demand_switch_times.pop_back();
+        }
+        self.last_switch_s = prev.prev_last_switch_s;
+        self.calm_until_s = prev.prev_calm_until_s;
+        self.last_action = prev.prev_last_action;
+        true
     }
 
     pub fn build_snapshot(&self) -> SolverStatsSnapshot {
@@ -1446,6 +1484,13 @@ impl SolverEngine {
 
     pub fn ingest(&self, obs: SolverObs) {
         let _ = self.run_guarded("ingest", |state| state.ingest(obs));
+    }
+
+    pub fn rollback_rejected_action(&self, action_id: u64) -> bool {
+        self.run_guarded("rollback_rejected_action", |state| {
+            state.rollback_rejected_action(action_id)
+        })
+        .unwrap_or(false)
     }
 
     pub fn tick(&self, workload: &WorkloadSnapshot) -> TickOutcome {
