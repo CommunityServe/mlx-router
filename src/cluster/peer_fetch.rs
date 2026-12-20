@@ -4915,6 +4915,33 @@ mod tests {
         s1_task.abort();
         s2_task.abort();
 
+        // 1b. Equal server_version + equal pack_identity + one-sided missing settings_key -> terminal mixed_build.
+        let (sk1_port, sk1_task) = spawn_mock_backend(move |req| async move {
+            let _ = req.into_body().collect().await;
+            props_with(Some(pack_a), Some(set_a))
+        })
+        .await;
+        let (sk2_port, sk2_task) = spawn_mock_backend(move |req| async move {
+            let _ = req.into_body().collect().await;
+            props_with(Some(pack_a), None)
+        })
+        .await;
+        let r_one_sided_settings = rdma
+            .transfer(
+                &backend_spec("S1", sk1_port, "studio1"),
+                &backend_spec("S2", sk2_port, "studio2"),
+                "sess-1b",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!r_one_sided_settings.ok);
+        assert_eq!(r_one_sided_settings.outcome, "mixed_build");
+        assert!(r_one_sided_settings.terminal);
+        assert!(r_one_sided_settings.message.contains("settings_key"));
+        sk1_task.abort();
+        sk2_task.abort();
+
         // 2. RDMA A->B pack_identity reload at unchanged server_version between offer and pull
         //    -> terminal mixed_build, DELETE ?clean=1, and zero relay retry.
         let polls = Arc::new(AtomicUsize::new(0));
@@ -5156,12 +5183,14 @@ mod tests {
         qs_task.abort();
         qd_task.abort();
 
-        // 5. Cold RDMA (qp_mode=accept) dst reloads pack_identity A->B during dst:/accept
-        //    at unchanged server_version -> terminal mixed_build, DELETE ?clean=1, and 0 pulls.
+        // 5. Cold RDMA (qp_mode=accept) both src and dst reload pack_identity A->B during dst:/accept
+        //    at unchanged server_version -> terminal mixed_build (changed since export), DELETE ?clean=1, 0 pulls.
         let cold_drifted = Arc::new(AtomicBool::new(false));
         let clean_cold = Arc::new(AtomicUsize::new(0));
+        let cold_drifted_s = Arc::clone(&cold_drifted);
         let clean_cold_s = Arc::clone(&clean_cold);
         let (cs_port, cs_task) = spawn_mock_backend(move |req| {
+            let drifted = Arc::clone(&cold_drifted_s);
             let clean = Arc::clone(&clean_cold_s);
             async move {
                 let method = req.method().clone();
@@ -5169,7 +5198,8 @@ mod tests {
                 let query = req.uri().query().unwrap_or("").to_string();
                 let _ = req.into_body().collect().await;
                 if path == "/props" {
-                    return props_with(Some(pack_a), Some(set_a));
+                    let pack = if drifted.load(Ordering::SeqCst) { pack_b } else { pack_a };
+                    return props_with(Some(pack), Some(set_a));
                 }
                 if method == Method::POST && path == "/v1/cache/rdma/offer" {
                     return rdma_offer_response("t-cold", "accept");
@@ -5240,7 +5270,7 @@ mod tests {
         assert!(!r_cold.ok);
         assert_eq!(r_cold.outcome, "mixed_build", "cold accept drift must refuse as mixed_build: {r_cold:?}");
         assert!(r_cold.terminal);
-        assert!(r_cold.message.contains("pack_identity mismatch"));
+        assert!(r_cold.message.contains("pack_identity changed since export"));
         assert_eq!(cold_pulls.load(Ordering::SeqCst), 0, "must issue 0 pulls after cold accept drift");
         assert_eq!(clean_cold.load(Ordering::SeqCst), 1, "must clean-unpin after cold accept drift");
         cs_task.abort();

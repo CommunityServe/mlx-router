@@ -4750,10 +4750,10 @@ mod tests {
             }),
         });
         // Simulate a concurrent reload to ModelB/v2 and enqueueing its completion at the exact
-        // instant `prepare_and_drain_solver_obs_with_meta_fn` snapshots metadata.
-        // If `drain_queued_solver_obs` ran after `read_meta()`, the new ModelB/v2 completion
-        // would be drained on this tick (ingested 1 instead of 0).
-        let _wl = prepare_and_drain_solver_obs_with_meta_fn(
+        // instant `prepare_and_drain_solver_obs_with_meta_fn` snapshots metadata, then publish
+        // ModelC/v3 live before returning m2 so any extra `rt.meta_snapshot()` call inside
+        // `build_workload_snapshot_with_meta` leaks ModelC into `wl`.
+        let wl = prepare_and_drain_solver_obs_with_meta_fn(
             &rt,
             &cfg,
             &topo,
@@ -4783,8 +4783,13 @@ mod tests {
                         ctx_tokens: 1000.0,
                     }),
                 });
+                let _m3 = rt.record_backend_meta(&mk_raw("ModelC", "v3", 10.8));
                 m2
             },
+        );
+        assert_eq!(
+            wl.current_partition.groups[0].signature.model_id, "ModelB",
+            "workload construction must reuse the single snapshotted meta_map, not re-read live ModelC"
         );
         let snap = rt.engine.snapshot();
         assert_eq!(snap.obs_ingested, 0, "stale Qwen3/v1 completion must not train live ModelB/v2 and new completion must wait");
@@ -4792,10 +4797,14 @@ mod tests {
             snap.reject_counts.get(&ObsRejectReason::SignatureChanged).copied(),
             Some(1)
         );
-        // Next tick drains the queued ModelB/v2 completion against ModelB/v2 meta and accepts it.
+        // Next tick sees live ModelC/v3, so the queued ModelB/v2 completion is rejected instead of training ModelC.
         let _wl2 = prepare_and_drain_solver_obs(&rt, &cfg, &topo, &r_snap, &sw_snap, Some(12.0));
         let snap2 = rt.engine.snapshot();
-        assert_eq!(snap2.obs_ingested, 1);
+        assert_eq!(snap2.obs_ingested, 0);
+        assert_eq!(
+            snap2.reject_counts.get(&ObsRejectReason::SignatureChanged).copied(),
+            Some(2)
+        );
     }
 
     #[test]
