@@ -4639,35 +4639,43 @@ async fn fit_to_form_refuses_mismatched_build_id_and_allows_absent() {
     });
     rig.tick().await;
 
-    let inner = rig.ctl.lock();
-    let g = rig
-        .ctl
-        .groups
-        .iter()
-        .find(|g| g.name == "P12")
-        .expect("P12 group");
-    let mut inner = inner;
-    if let Some(p) = inner.polls.get_mut("S1") {
-        if let Some(r) = p.report.as_mut() {
-            r.build_id = Some("build-alpha".to_string());
-        }
-    }
-    if let Some(p) = inner.polls.get_mut("S2") {
-        if let Some(r) = p.report.as_mut() {
-            r.build_id = Some("build-beta".to_string());
-        }
-    }
-    let err = rig
-        .ctl
-        .fit_to_form(&inner, Some(g), false)
-        .expect_err("mismatched build_id must fail");
-    assert_eq!(err.0, "mixed_build");
+    {
+        let mut inner = rig.ctl.lock();
+        let g = rig.ctl.groups.iter().find(|g| g.name == "P12").unwrap();
+        inner.polls.get_mut("S1").unwrap().report.as_mut().unwrap().build_id =
+            Some("build-alpha".to_string());
+        inner.polls.get_mut("S2").unwrap().report.as_mut().unwrap().build_id =
+            Some("build-beta".to_string());
+        let err = rig
+            .ctl
+            .fit_to_form(&inner, Some(g), false)
+            .expect_err("mismatched build_id must fail");
+        assert_eq!(err.0, "mixed_build");
 
-    // Absent/empty build_id stays permissive for rolling upgrades.
-    if let Some(p) = inner.polls.get_mut("S2") {
-        if let Some(r) = p.report.as_mut() {
-            r.build_id = None;
-        }
+        // One-sided absent build_id must also refuse formation.
+        inner.polls.get_mut("S2").unwrap().report.as_mut().unwrap().build_id = None;
+        let err = rig
+            .ctl
+            .fit_to_form(&inner, Some(g), false)
+            .expect_err("one-sided absent build_id must fail");
+        assert_eq!(err.0, "mixed_build");
     }
+
+    // accept_solver_action rejects unfit mixed-build target before setting active_solver_action.
+    let bad_act = solver_action(&rig, 1, &["P12", "P34"], 2, 1);
+    assert_eq!(
+        rig.ctl.accept_solver_action(bad_act, 1),
+        Err(StandDownReason::TargetUnfit)
+    );
+    assert!(!rig.ctl.has_active_solver_action());
+
+    // Both absent or both whitespace-empty stay permissive for older builds.
+    let mut inner = rig.ctl.lock();
+    let g = rig.ctl.groups.iter().find(|g| g.name == "P12").unwrap();
+    inner.polls.get_mut("S1").unwrap().report.as_mut().unwrap().build_id = None;
+    inner.polls.get_mut("S2").unwrap().report.as_mut().unwrap().build_id = None;
+    assert!(rig.ctl.fit_to_form(&inner, Some(g), false).is_ok());
+    inner.polls.get_mut("S1").unwrap().report.as_mut().unwrap().build_id = Some(String::new());
+    inner.polls.get_mut("S2").unwrap().report.as_mut().unwrap().build_id = Some("   ".to_string());
     assert!(rig.ctl.fit_to_form(&inner, Some(g), false).is_ok());
 }

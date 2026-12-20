@@ -1636,13 +1636,23 @@ impl SwitchController {
         if inner.control.pinned().is_some() {
             return Err(StandDownReason::ManualPreempt);
         }
-        self.solver_target_groups(&action)?;
+        let targets = self.solver_target_groups(&action)?;
         action.validate_on_accept(
             inner.epoch.current,
             inner.layout_rev,
             cur_solver_rev,
             inner.solver_fallback_legacy,
         )?;
+        for name in &targets {
+            let g = self.group(name).expect("validated by solver_target_groups");
+            if !inner.formed().contains_key(&g.name)
+                && (self.group_pinned(&inner, &g.name)
+                    || !g.members.iter().all(|m| self.member_healthy(&inner, m))
+                    || self.fit_to_form(&inner, Some(g), false).is_err())
+            {
+                return Err(StandDownReason::TargetUnfit);
+            }
+        }
         inner.active_solver_action = Some(action);
         Ok(())
     }

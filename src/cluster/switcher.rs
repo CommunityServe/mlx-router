@@ -1916,22 +1916,29 @@ impl SwitchController {
         let mut first_build: Option<&str> = None;
         let mut builds_map = serde_json::Map::new();
         let mut build_mismatch = false;
+        let mut saw_missing = false;
         for b in &targets {
-            if let Some(bid) = inner
+            match inner
                 .report(&b.name)
                 .and_then(|r| r.build_id.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                builds_map.insert(self.box_of(b), json!(bid));
-                match first_build {
-                    None => first_build = Some(bid),
-                    Some(prev) if prev != bid => build_mismatch = true,
-                    Some(_) => {}
+                Some(bid) => {
+                    builds_map.insert(self.box_of(b), json!(bid));
+                    match first_build {
+                        None => first_build = Some(bid),
+                        Some(prev) if prev != bid => build_mismatch = true,
+                        Some(_) => {}
+                    }
+                }
+                None => {
+                    saw_missing = true;
+                    builds_map.insert(self.box_of(b), Value::Null);
                 }
             }
         }
-        if build_mismatch {
+        if build_mismatch || (first_build.is_some() && saw_missing) {
             return Err(("mixed_build".to_string(), json!({"builds": builds_map})));
         }
         let mut offsets_map = serde_json::Map::new();

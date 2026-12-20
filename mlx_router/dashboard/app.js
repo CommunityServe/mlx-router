@@ -2649,10 +2649,8 @@
         + (isTpFollower ? " is-tp-follower" : "");
       const pendingLeaseAct = pendingLeaseNodes.get(name) || null;
       const returningSince = returningLeaseNodes.get(name) || 0;
-      if (returningSince && (!isBorrowed || Date.now() - returningSince > 180000)) {
-        returningLeaseNodes.delete(name);
-      }
-      const isReturning = returningLeaseNodes.has(name) && isBorrowed;
+      const isReturning = returningSince > 0 && isBorrowed && Date.now() - returningSince <= 180000;
+      if (returningSince && !isReturning) returningLeaseNodes.delete(name);
       const leaseErrMsg = leaseErrors.get(name) || null;
       const leaseBarChildren = [];
       if (leaseEnabled) {
