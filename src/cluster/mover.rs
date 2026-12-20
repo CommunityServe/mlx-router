@@ -494,10 +494,13 @@ impl PreimportCancelGuard<'_> {
                 .iter()
                 .filter(|k| {
                     key_set.contains(k.as_str())
-                        && state
-                            .active
-                            .get(*k)
-                            .is_some_and(|mv| mv.phase == KeyMovePhase::Queued)
+                        && state.active.get(*k).is_some_and(|mv| {
+                            mv.phase == KeyMovePhase::Queued
+                                && mv
+                                    .cancel
+                                    .as_ref()
+                                    .is_some_and(|c| Arc::ptr_eq(c, &self.cancel))
+                        })
                 })
                 .cloned()
                 .collect();
@@ -1227,12 +1230,17 @@ impl Mover {
             self.wake.notify_one();
         }
 
-        self.wait_for_pending(&ordered_keys, budget).await;
+        self.wait_for_pending(&ordered_keys, budget, Some(&cancel_guard.cancel))
+            .await;
         cancel_guard.cancel_now();
         // Wait briefly for any in-flight move woken by `cancel_now()` to drop its slot guard.
         if !enqueued.is_empty() {
-            self.wait_for_pending(&enqueued, Duration::from_millis(250))
-                .await;
+            self.wait_for_pending(
+                &enqueued,
+                Duration::from_millis(250),
+                Some(&cancel_guard.cancel),
+            )
+            .await;
         }
 
         let moved = ordered_keys
@@ -1278,7 +1286,7 @@ impl Mover {
         }
         self.wake.notify_one();
 
-        self.wait_for_pending(&active_keys, budget).await;
+        self.wait_for_pending(&active_keys, budget, None).await;
 
         active_keys
             .iter()
@@ -1287,7 +1295,12 @@ impl Mover {
     }
 
     /// Wait until none of `keys` is pending, or `budget` elapses.
-    async fn wait_for_pending(&self, keys: &[String], budget: Duration) {
+    async fn wait_for_pending(
+        &self,
+        keys: &[String],
+        budget: Duration,
+        cancel: Option<&Arc<MoveCancel>>,
+    ) {
         let deadline = tokio::time::Instant::now() + budget;
         loop {
             // Register for pending_done BEFORE inspecting state.active so notify_waiters()
@@ -1298,7 +1311,12 @@ impl Mover {
 
             let any_pending = {
                 let state = self.state.lock().expect("mover mutex poisoned");
-                keys.iter().any(|k| state.active.contains_key(k))
+                keys.iter().any(|k| {
+                    state.active.get(k).is_some_and(|mv| match cancel {
+                        Some(c) => mv.cancel.as_ref().is_some_and(|mc| Arc::ptr_eq(mc, c)),
+                        None => true,
+                    })
+                })
             };
             if !any_pending || tokio::time::Instant::now() >= deadline {
                 break;
@@ -1840,22 +1858,26 @@ impl Mover {
 
         while !*shutdown.borrow() {
             while spawned.try_join_next().is_some() {}
-            if let Some(mv) = self.pop_queued() {
+            let has_queued = {
+                let state = self.state.lock().expect("mover mutex poisoned");
+                !state.queue.is_empty()
+            };
+            if has_queued {
+                // Keep queued moves cancelable (`KeyMovePhase::Queued`) while awaiting a permit.
                 let permit = tokio::select! {
                     biased;
-                    _ = shutdown.changed() => None,
-                    p = Arc::clone(&sem).acquire_owned() => p.ok(),
-                };
-                let Some(permit) = permit else {
-                    let mut state = self.state.lock().expect("mover mutex poisoned");
-                    state.requeue(&mv.key, KeyMovePhase::Running);
-                    break;
+                    _ = shutdown.changed() => break,
+                    p = Arc::clone(&sem).acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
                 };
                 if *shutdown.borrow() {
-                    let mut state = self.state.lock().expect("mover mutex poisoned");
-                    state.requeue(&mv.key, KeyMovePhase::Running);
                     break;
                 }
+                let Some(mv) = self.pop_queued() else {
+                    continue;
+                };
                 let me = Arc::clone(&self);
                 let task = async move {
                     let _permit = permit;
@@ -2896,5 +2918,170 @@ mod tests {
             "key recently moved by proxy route_move must stay in cooldown"
         );
         assert_eq!(host.table_home("hot").as_deref(), Some("S2"));
+    }
+
+    #[tokio::test]
+    async fn chaos_aba_preserves_replacement_evacuation() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("fetch.on"), "").unwrap();
+        let host = Arc::new(MockHost::new(dir.path().to_path_buf(), &["S1", "S3", "S4"]));
+        host.table.lock().unwrap().insert("k".into(), "S1".into());
+        host.sids.lock().unwrap().insert("k".into(), "sid-k".into());
+        host.active_keys
+            .lock()
+            .unwrap()
+            .insert("k".into(), (100.0, "S1".into()));
+
+        let mover = Arc::new(Mover::new(
+            MoverConfig {
+                enabled: true,
+                interval_s: 0.1,
+                max_concurrent: 1,
+            },
+            Arc::clone(&host) as Arc<dyn MoverHost>,
+            Arc::new(ScriptedExecutor::new(|_k, _src, _dst| ok_res())),
+        ));
+        let old_cancel = Arc::new(MoveCancel::new(Instant::now() + Duration::from_millis(80)));
+        let enqueued = vec!["k".to_string()];
+        {
+            let mut state = mover.state.lock().unwrap();
+            assert!(Mover::enqueue_locked(
+                &mut state,
+                mover.host.as_ref(),
+                "k",
+                "S1",
+                MoveSpec::Preimport {
+                    leader: "S3".to_string(),
+                },
+                false,
+                Some(Arc::clone(&old_cancel)),
+            ));
+        }
+        // Complete the preimport, then enqueue an unrelated evacuation on the same key from S3.
+        assert!(mover.process_next().await);
+        assert_eq!(host.table_home("k").as_deref(), Some("S3"));
+        {
+            let mut state = mover.state.lock().unwrap();
+            assert!(Mover::enqueue_locked(
+                &mut state,
+                mover.host.as_ref(),
+                "k",
+                "S3",
+                MoveSpec::Evacuate,
+                true,
+                None,
+            ));
+        }
+        assert_eq!(host.inflight_of("S3"), 1);
+
+        // Expiring the old preimport guard must leave the replacement evacuation untouched.
+        let mut guard = PreimportCancelGuard {
+            mover: &mover,
+            keys: &enqueued,
+            cancel: old_cancel,
+            done: false,
+        };
+        guard.cancel_now();
+        mover
+            .wait_for_pending(&enqueued, Duration::from_millis(80), Some(&guard.cancel))
+            .await;
+        assert_eq!(host.inflight_of("S3"), 1, "replacement evacuation inflight must remain 1");
+        assert!(
+            mover.state.lock().unwrap().active.contains_key("k"),
+            "replacement evacuation must remain queued"
+        );
+    }
+
+    #[tokio::test]
+    async fn chaos_permit_cancel_releases_queued_move_while_permits_busy() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("fetch.on"), "").unwrap();
+        let host = Arc::new(MockHost::new(dir.path().to_path_buf(), &["A1", "A2", "B1", "B2", "S1", "S3"]));
+        for (k, src) in [("a1", "A1"), ("a2", "A2"), ("k1", "S1")] {
+            host.table.lock().unwrap().insert(k.into(), src.into());
+            host.sids.lock().unwrap().insert(k.into(), k.into());
+            host.active_keys
+                .lock()
+                .unwrap()
+                .insert(k.into(), (100.0, src.into()));
+        }
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let started_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        struct BlockingExec {
+            entered: Arc<tokio::sync::Notify>,
+            started: Arc<std::sync::atomic::AtomicUsize>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        #[async_trait]
+        impl MoveTransferExecutor for BlockingExec {
+            async fn execute_move(
+                &self,
+                _key: &str,
+                _sid: &str,
+                _src: &BackendSpec,
+                _dst: &BackendSpec,
+                _auth: &HeaderMap,
+                _timeout: Duration,
+            ) -> PeerFetchResult {
+                self.started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.entered.notify_waiters();
+                self.release.notified().await;
+                ok_res()
+            }
+        }
+        let exec = Arc::new(BlockingExec {
+            entered: Arc::clone(&entered),
+            started: Arc::clone(&started_count),
+            release: Arc::clone(&release),
+        });
+        let mover = Arc::new(Mover::new(
+            MoverConfig {
+                enabled: true,
+                interval_s: 0.5,
+                max_concurrent: 2,
+            },
+            Arc::clone(&host) as Arc<dyn MoverHost>,
+            exec,
+        ));
+        {
+            let mut state = mover.state.lock().unwrap();
+            assert!(Mover::enqueue_locked(
+                &mut state,
+                mover.host.as_ref(),
+                "a1",
+                "A1",
+                MoveSpec::Preimport { leader: "B1".into() },
+                false,
+                None,
+            ));
+            assert!(Mover::enqueue_locked(
+                &mut state,
+                mover.host.as_ref(),
+                "a2",
+                "A2",
+                MoveSpec::Preimport { leader: "B2".into() },
+                false,
+                None,
+            ));
+        }
+        let (tx_stop, rx_stop) = watch::channel(false);
+        let loop_task = tokio::spawn(Arc::clone(&mover).run(rx_stop));
+        mover.wake.notify_one();
+        while started_count.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            entered.notified().await;
+        }
+        // Both permits are now occupied by A1->B1 and A2->B2.
+        let rep = mover
+            .preimport_from_fraction("S3", Some(&["S1".to_string()]), Duration::from_millis(50), 1.0)
+            .await;
+        assert_eq!(rep.cold, 1);
+        assert_eq!(rep.moved, 0);
+        assert_eq!(host.inflight_of("S1"), 0, "S1 slot must not leak on permit-wait cancel");
+        assert_eq!(host.inflight_of("S3"), 0, "S3 slot must not leak on permit-wait cancel");
+
+        release.notify_waiters();
+        let _ = tx_stop.send(true);
+        let _ = loop_task.await;
     }
 }

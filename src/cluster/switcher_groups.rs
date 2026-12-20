@@ -1545,7 +1545,19 @@ impl SwitchController {
             if let Some(ref h) = form_drain_hold {
                 active_handoffs.push((h.group.clone(), h.key));
             }
-            if self.form_blocker_with_handoff(g, &active_handoffs).is_some() {
+            if let Some(blocker) = self.form_blocker_with_handoff(g, &active_handoffs) {
+                if blocker == Blocker::Busy
+                    && split_rebalance_inputs
+                        .iter()
+                        .any(|(released, _)| released.overlaps(g))
+                {
+                    self.host.log_event(json!({
+                        "ts": unix_now_s(),
+                        "event": "switch_deferred",
+                        "group": g.name,
+                        "reason": "split_cleanup_pending",
+                    }));
+                }
                 continue;
             }
             let shared = held_legs
@@ -2287,6 +2299,22 @@ impl SwitchController {
                 };
                 log_split(Some(&dst_leader.name), moved, elapsed_ms(t0), skipped_reason);
             }
+            // Wait boundedly (up to 250ms within spare budget) for any canceled pull's detached
+            // RDMA cleanup pin to clear, preserving the safety hold and formation budget if stuck.
+            let cleanup_deadline =
+                Instant::now() + budget.spare(form_reserve).min(Duration::from_millis(250));
+            while self.host.inflight_of(&released.members) > 0 {
+                if self.lock().epoch.current != plan_epoch {
+                    return;
+                }
+                let wait_left = cleanup_deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(budget.spare(form_reserve));
+                if wait_left.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(wait_left.min(Duration::from_millis(10))).await;
+            }
         }
     }
 
@@ -2649,6 +2677,17 @@ impl SwitchController {
             .backends
             .iter()
             .map(|b| {
+                let transfer_open = if !grouped {
+                    true
+                } else {
+                    self.member_ready_allowing(&inner, &b.name, |_| false)
+                };
+                let healthy = if !self.config.enabled || !grouped {
+                    true
+                } else {
+                    self.member_healthy(&inner, &b.name)
+                };
+                let room_mib = inner.report(&b.name).and_then(|r| r.room_mib);
                 (
                     b.name.clone(),
                     BackendSolverSnapshot {
@@ -2656,6 +2695,9 @@ impl SwitchController {
                         unresolved: self.config.enabled && self.unresolved(&inner, &b.name),
                         reserved: inner.reserved.contains_key(&b.name),
                         leased_or_sidecar: parked_set.contains(&b.name),
+                        healthy,
+                        transfer_open,
+                        room_mib,
                     },
                 )
             })

@@ -1007,6 +1007,46 @@ impl SolverState {
         self.set_allowed_signatures_vec(sigs);
     }
 
+    fn union_partition_signatures(&mut self, eligible: &[Partition]) {
+        let mut next: BTreeSet<UnitSignature> = BTreeSet::new();
+        for sig in eligible
+            .iter()
+            .flat_map(|part| part.groups.iter().map(|g| g.signature.clone()))
+            .take(MAX_UNIT_SIGNATURES * 4)
+        {
+            if next.len() >= MAX_UNIT_SIGNATURES {
+                break;
+            }
+            if sig.validate().is_ok() {
+                next.insert(sig);
+            }
+        }
+        let prev = std::mem::take(&mut self.allowed_signatures);
+        for sig in prev {
+            if next.len() >= MAX_UNIT_SIGNATURES {
+                break;
+            }
+            next.insert(sig);
+        }
+        self.allowed_signatures = next;
+    }
+
+    pub fn prepare_drain(&mut self, workload: &WorkloadSnapshot) {
+        if self.fallback_latched {
+            return;
+        }
+        if !workload.now_s.is_finite() || !(0.0..=MAX_VALID_TS_S).contains(&workload.now_s) {
+            return;
+        }
+        if self.engine_clock_s.is_some_and(|clk| workload.now_s < clk) {
+            return;
+        }
+        self.engine_clock_s = Some(workload.now_s);
+        self.prune_expired(workload.now_s);
+        let candidates = Self::eligible_candidates(&workload.current_partition, &workload.candidates);
+        self.union_partition_signatures(&candidates);
+    }
+
     fn prune_switch_history(&mut self, now_s: f64) {
         while let Some(&oldest) = self.demand_switch_times.front() {
             if !oldest.is_finite() || now_s - oldest >= DEMAND_SWITCH_WINDOW_S {
@@ -1339,6 +1379,14 @@ impl SolverEngine {
 
     pub fn note_obs_dropped(&self) {
         self.external_obs_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn note_reject(&self, reason: ObsRejectReason) {
+        let _ = self.run_guarded("note_reject", |state| state.record_reject(reason));
+    }
+
+    pub fn prepare_drain(&self, workload: &WorkloadSnapshot) {
+        let _ = self.run_guarded("prepare_drain", |state| state.prepare_drain(workload));
     }
 
     pub fn export_posterior_json(&self, max_bytes: usize) -> Option<(u64, String)> {

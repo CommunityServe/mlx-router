@@ -88,11 +88,20 @@ fn json_opt_i64(val: Option<&Value>) -> Option<i64> {
 
 fn json_opt_strict_i64(val: Option<&Value>) -> Option<i64> {
     val.and_then(|v| {
-        v.as_i64().or_else(|| {
-            v.as_f64()
-                .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64)
-                .map(|f| f as i64)
-        })
+        if let Some(i) = v.as_i64() {
+            return Some(i);
+        }
+        if v.is_u64() {
+            return None;
+        }
+        v.as_f64()
+            .filter(|f| {
+                f.is_finite()
+                    && f.fract() == 0.0
+                    && *f >= i64::MIN as f64
+                    && *f < 9_223_372_036_854_775_808.0
+            })
+            .map(|f| f as i64)
     })
 }
 
@@ -2657,5 +2666,46 @@ mod tests {
         assert_eq!(snap["backends"]["S1"]["fetched_at"], json!(10.0));
         assert_eq!(snap["backends"]["S1"]["sessions"], json!([]));
         assert!(sampler.raw_progress("S1").is_none());
+    }
+
+    #[test]
+    fn huge_counter_probe_rejects_u64_above_i64_max() {
+        assert_eq!(json_opt_strict_i64(Some(&json!(i64::MAX))), Some(i64::MAX));
+        assert_eq!(json_opt_strict_i64(Some(&json!(9_223_372_036_854_775_808u64))), None);
+        assert_eq!(json_opt_strict_i64(Some(&json!(u64::MAX))), None);
+        assert_eq!(json_opt_strict_i64(Some(&json!(9_223_372_036_854_775_808.0))), None);
+        assert_eq!(json_opt_strict_i64(Some(&json!(i64::MIN))), Some(i64::MIN));
+
+        let seen = Arc::new(Mutex::new(Vec::<Option<i64>>::new()));
+        let seen_hook = Arc::clone(&seen);
+        let sampler = BackendSampler::new_with_hooks(
+            vec![spec("S1", "127.0.0.1", 11311, "studio1", Some(256.0))],
+            None,
+            1.0,
+            10,
+            Arc::new(|_b, _k| Box::pin(async { (false, None, String::new()) })),
+            Arc::new(|| 1000.0),
+        );
+        sampler.set_solver_poll_hook(Arc::new(move |raw| {
+            seen_hook
+                .lock()
+                .unwrap()
+                .push(raw.sessions.first().and_then(|s| s.generated_tokens));
+        }));
+        sampler.ingest_sample(
+            "S1",
+            Some(json!({
+                "model": "Qwen3",
+                "build_id": "b1",
+                "gauges": {"requests_running": 1, "process_start_time_seconds": 100.0},
+                "counters": {"prefill_tokens_total": 0.0},
+                "sessions": [
+                    {"router_id": "r1", "phase": "decode", "generated_tokens": 9_223_372_036_854_775_808u64, "context_tokens": 2048}
+                ]
+            })),
+            String::new(),
+            1000.0,
+        );
+        assert_eq!(*seen.lock().unwrap(), vec![None]);
     }
 }

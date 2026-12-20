@@ -3856,3 +3856,253 @@ async fn split_rebalance_passes_real_fraction_to_mover() {
     let _ = tx_stop.send(true);
     let _ = task.await;
 }
+
+#[tokio::test]
+async fn chaos_rdma_split_preserves_safety_hold_and_retries_after_unpin() {
+    use crate::cluster::peer_fetch::{
+        AutoTransport, InflightTracker, PeerFetchCoordinator, RdmaTransport, RelayTransport,
+    };
+    use crate::types::{RdmaLinkConfig, TransportMode};
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Bytes;
+    use hyper::server::conn::http1 as server_http1;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response};
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+    use tokio::net::TcpListener;
+
+    struct HostInflightTracker(Arc<GroupHost>);
+    impl InflightTracker for HostInflightTracker {
+        fn acquire(&self, backend_name: &str) {
+            *self.0.inflight.lock().unwrap().entry(backend_name.into()).or_insert(0) += 1;
+        }
+        fn release(&self, backend_name: &str) {
+            let mut m = self.0.inflight.lock().unwrap();
+            let e = m.entry(backend_name.into()).or_insert(0);
+            *e = e.saturating_sub(1);
+        }
+    }
+
+    async fn spawn_stub<F, Fut>(handler: F) -> (u16, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Response<Full<Bytes>>> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req| {
+                        let h = Arc::clone(&handler);
+                        async move { Ok::<_, Infallible>(h(req).await) }
+                    });
+                    let _ = server_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    let props_ok = || {
+        Response::builder()
+            .status(200)
+            .body(Full::new(Bytes::from_static(
+                br#"{"server_version":"b1","cache_transfer":{"enabled":true,"http":true,"rdma":true}}"#,
+            )))
+            .unwrap()
+    };
+
+    let delete_entered = Arc::new(tokio::sync::Notify::new());
+    let delete_seen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release_delete = Arc::new(tokio::sync::Notify::new());
+
+    let del_entered_h = Arc::clone(&delete_entered);
+    let del_seen_h = Arc::clone(&delete_seen);
+    let rel_del_h = Arc::clone(&release_delete);
+    let (s1_port, s1_task) = spawn_stub(move |req| {
+        let del_entered = Arc::clone(&del_entered_h);
+        let del_seen = Arc::clone(&del_seen_h);
+        let rel_del = Arc::clone(&rel_del_h);
+        async move {
+            let path = req.uri().path().to_string();
+            let method = req.method().clone();
+            let _ = req.into_body().collect().await;
+            if path == "/props" {
+                return props_ok();
+            }
+            if method == hyper::Method::POST && path == "/v1/cache/rdma/offer" {
+                let body = json!({
+                    "transfer_id": "tx-1",
+                    "server_version": "b1",
+                    "byte_len": 4096,
+                    "import_peak": 5120,
+                    "token_count": 128,
+                    "rdma_dev": "rdma_en2",
+                    "qp_mode": "persistent",
+                    "regions": [{"addr": 4096, "rkey": 99, "len": 4096}],
+                    "expires_ms": 20000
+                });
+                return Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                    .unwrap();
+            }
+            if method == hyper::Method::DELETE && path == "/v1/cache/rdma/offer/tx-1" {
+                del_seen.store(true, std::sync::atomic::Ordering::SeqCst);
+                del_entered.notify_waiters();
+                rel_del.notified().await;
+                return Response::builder()
+                    .status(200)
+                    .body(Full::new(Bytes::from_static(br#"{"unpinned":true}"#)))
+                    .unwrap();
+            }
+            Response::builder()
+                .status(404)
+                .body(Full::new(Bytes::from_static(b"{}")))
+                .unwrap()
+        }
+    })
+    .await;
+
+    let (s3_port, s3_task) = spawn_stub(move |req| async move {
+        let path = req.uri().path().to_string();
+        let _ = req.into_body().collect().await;
+        if path == "/props" {
+            return props_ok();
+        }
+        if path == "/v1/cache/rdma/pull" {
+            // Delay pull past the split rebalance leg budget so Mover cancels mid-pull.
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            return Response::builder()
+                .status(200)
+                .body(Full::new(Bytes::from_static(
+                    br#"{"status":"imported","bytes":4096,"rdma_ms":1.0,"attach_ms":0.2}"#,
+                )))
+                .unwrap();
+        }
+        Response::builder()
+            .status(404)
+            .body(Full::new(Bytes::from_static(b"{}")))
+            .unwrap()
+    })
+    .await;
+
+    let rig = Rig::new();
+    std::fs::write(rig.dir.path().join("fetch.on"), "").unwrap();
+    rig.settle(1).await;
+    assert_eq!(rig.formed(), only("T4", 1));
+
+    let specs = backends_on([s1_port, 1, s3_port, 1]);
+    let bridge = Arc::new(RealMoverBridge {
+        layout_dir: rig.dir.path().to_path_buf(),
+        host: Arc::clone(&rig.host),
+        ctl: Arc::clone(&rig.ctl),
+        specs,
+        table: Mutex::new(HashMap::new()),
+        sids: Mutex::new(HashMap::new()),
+    });
+    for key in ["k1", "k2"] {
+        bridge.table.lock().unwrap().insert(key.into(), "S1".into());
+        bridge.sids.lock().unwrap().insert(key.into(), key.into());
+    }
+    let links = vec![RdmaLinkConfig {
+        a: "studio1".into(),
+        a_dev: "rdma_en2".into(),
+        a_ip: "10.0.0.1".into(),
+        b: "studio3".into(),
+        b_dev: "rdma_en2".into(),
+        b_ip: "10.0.0.3".into(),
+        preferred: true,
+    }];
+    let auto = Arc::new(AutoTransport::new(
+        TransportMode::Rdma,
+        RdmaTransport::new(links, None, 5000),
+        RelayTransport::new(None, 50_000_000),
+    ));
+    let coord = Arc::new(
+        PeerFetchCoordinator::new(auto, 5.0)
+            .with_inflight_tracker(Arc::new(HostInflightTracker(Arc::clone(&rig.host)))),
+    );
+    let exec = Arc::new(crate::cluster::mover::CoordinatorMoveExecutor::new(coord));
+    let mover = Arc::new(crate::cluster::mover::Mover::new(
+        crate::types::MoverConfig {
+            enabled: true,
+            interval_s: 0.05,
+            max_concurrent: 1,
+        },
+        Arc::clone(&bridge) as Arc<dyn crate::cluster::mover::MoverHost>,
+        exec,
+    ));
+    *rig.host.mover.lock().unwrap() = Some(Arc::clone(&mover));
+    let (tx_stop, rx_stop) = tokio::sync::watch::channel(false);
+    let mover_task = tokio::spawn(Arc::clone(&mover).run(rx_stop));
+
+    // Trigger T4 -> P12 + P34 split while DELETE ?clean=0 stays paused.
+    rig.settle(3).await;
+
+    // Wait for the detached DELETE ?clean=0 from OfferPinGuard::drop to arrive (if not already).
+    if !delete_seen.load(std::sync::atomic::Ordering::SeqCst) {
+        let _ = tokio::time::timeout(Duration::from_secs(2), delete_entered.notified()).await;
+    }
+    assert!(
+        delete_seen.load(std::sync::atomic::Ordering::SeqCst),
+        "expected detached DELETE ?clean=0 after canceled pull"
+    );
+    assert_eq!(
+        *rig.host.inflight.lock().unwrap().get("S1").unwrap_or(&0),
+        1,
+        "S1 safety hold must remain pinned while DELETE ?clean=0 is paused"
+    );
+    assert!(
+        rig.formed().iter().any(|(name, _)| name == "P34"),
+        "P34 should form immediately"
+    );
+    assert!(
+        !rig.formed().iter().any(|(name, _)| name == "P12"),
+        "P12 must defer while S1 safety hold is pinned"
+    );
+    let events = rig.host.events.lock().unwrap().clone();
+    assert!(
+        events.iter().any(|e| {
+            e.get("event").and_then(Value::as_str) == Some("switch_deferred")
+                && e.get("group").and_then(Value::as_str) == Some("P12")
+                && e.get("reason").and_then(Value::as_str) == Some("split_cleanup_pending")
+        }),
+        "expected switch_deferred split_cleanup_pending event for P12, got {events:?}"
+    );
+
+    // Release the paused DELETE so S1 unpins, then retry on the next tick.
+    release_delete.notify_waiters();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while *rig.host.inflight.lock().unwrap().get("S1").unwrap_or(&0) > 0
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        *rig.host.inflight.lock().unwrap().get("S1").unwrap_or(&0),
+        0,
+        "S1 inflight must return to 0 after DELETE ?clean=0 completes"
+    );
+
+    rig.tick().await;
+    assert_eq!(
+        rig.formed(),
+        pairs(3, 2),
+        "P12 must retry and form once S1 unpins"
+    );
+
+    let _ = tx_stop.send(true);
+    let _ = mover_task.await;
+    s1_task.abort();
+    s3_task.abort();
+}

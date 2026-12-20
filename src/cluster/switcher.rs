@@ -74,6 +74,9 @@ pub struct BackendSolverSnapshot {
     pub unresolved: bool,
     pub reserved: bool,
     pub leased_or_sidecar: bool,
+    pub healthy: bool,
+    pub transfer_open: bool,
+    pub room_mib: Option<u64>,
 }
 
 /// Per-group read-only snapshot exported to the solver without holding `SwitchInner`.

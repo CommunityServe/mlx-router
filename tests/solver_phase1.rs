@@ -518,9 +518,24 @@ async fn shadow_mode_never_mutates_live_layout_under_four_active_decodes() {
             now_s + step as f64,
         );
     }
-    // Tick once more to register updated build/model, then queue a completion and flush on shutdown.
+    // Tick once to register updated build/model and drain the clean 9-poll PureDecode window.
     wired.solver_tick_once();
-    let t_comp = wired.solver_engine().snapshot().last_tick_s.unwrap();
+    let snap_before_comp = wired.solver_engine().snapshot();
+    assert!(
+        snap_before_comp.obs_ingested > 0,
+        "clean 9-poll PureDecode window must ingest before any completion: rejects={:?}",
+        snap_before_comp.reject_counts
+    );
+    assert!(
+        snap_before_comp
+            .buckets
+            .iter()
+            .any(|b| b.key.contains("PureDecode") && b.count > 0),
+        "PureDecode bucket coverage must be non-empty before completion: {:?}",
+        snap_before_comp.buckets
+    );
+    let t_comp = snap_before_comp.last_tick_s.unwrap();
+    let ingested_before_comp = snap_before_comp.obs_ingested;
     wired.completion_hook()(mlx_router::proxy::SolverCompletionReport {
         ts: t_comp,
         backend_name: "S1".to_string(),
@@ -540,7 +555,10 @@ async fn shadow_mode_never_mutates_live_layout_under_four_active_decodes() {
     assert_eq!(snap.policy, SolverPolicy::Shadow);
     assert_eq!(snap.mode, "shadow");
     assert!(snap.healthy);
-    assert!(snap.obs_ingested >= 1, "queued completion must be drained and trained");
+    assert!(
+        snap.obs_ingested > ingested_before_comp,
+        "queued completion must be drained and trained after poll window"
+    );
     assert!(
         store.read_meta_blocking(MetaKey::SolverPosteriorV1).is_some(),
         "shutdown flush must persist drained completion checkpoint to SQLite"

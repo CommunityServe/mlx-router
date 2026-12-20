@@ -470,7 +470,8 @@ pub struct RouterSolverSnapshot {
     pub now_s: f64,
     pub active_generations: usize,
     pub backend_inflight: BTreeMap<String, u64>,
-    /// Active sticky keys `(key, home_backend, approx_tokens, last_ts)`.
+    pub backend_healthy: BTreeMap<String, bool>,
+    /// Live in-flight sticky requests `(key, backend, approx_tokens, last_ts)`.
     pub sticky_sessions: Vec<(String, String, Option<u64>, f64)>,
 }
 
@@ -1196,22 +1197,26 @@ impl Router {
             .iter()
             .map(|b| (b.spec.name.clone(), b.inflight))
             .collect();
-        let sticky_sessions = core
-            .table
-            .homes
+        let backend_healthy = core
+            .backends
             .iter()
-            .filter_map(|(k, home)| {
-                let meta = core.key_meta.get(k)?;
-                if now - meta.last > ACTIVE_S {
-                    return None;
-                }
-                Some((k.clone(), home.clone(), meta.tokens, meta.last))
-            })
+            .map(|b| (b.spec.name.clone(), !b.is_down(now)))
             .collect();
+        let mut sticky_sessions = Vec::new();
+        for (k, branches) in &core.inflight_branches {
+            let tokens = core.key_meta.get(k).and_then(|m| m.tokens);
+            let last = core.key_meta.get(k).map_or(now, |m| m.last);
+            for entry in branches.values() {
+                for _ in 0..entry.count.get() {
+                    sticky_sessions.push((k.clone(), entry.backend.clone(), tokens, last));
+                }
+            }
+        }
         RouterSolverSnapshot {
             now_s: now,
             active_generations,
             backend_inflight,
+            backend_healthy,
             sticky_sessions,
         }
     }
