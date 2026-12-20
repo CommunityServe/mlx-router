@@ -850,6 +850,7 @@ async fn switcher_async_preimport_on_current_thread_and_tp1_only_never_lands_on_
                 hold_s: 30.0,
                 tp2_floor_mib: 16384,
                 groups: None,
+                solver: mlx_router::solver::SolverConfig::default(),
             },
             BTreeMap::new(),
             internal.clone(),

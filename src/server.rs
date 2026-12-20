@@ -1453,6 +1453,7 @@ mod tests {
                     hold_s: 30.0,
                     tp2_floor_mib: 16384,
                     groups: None,
+                    solver: crate::solver::SolverConfig::default(),
                 },
                 watchdog: WatchdogConfig {
                     enabled: true,
