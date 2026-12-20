@@ -289,7 +289,6 @@ struct PendingProposalPrev {
     pushed_ts: f64,
     prev_last_switch_s: Option<f64>,
     prev_calm_until_s: Option<f64>,
-    new_calm_until_s: Option<f64>,
     prev_last_action: Option<SolverAction>,
 }
 
@@ -1300,13 +1299,9 @@ impl SolverState {
         let prev_last_action = self.last_action.clone();
         self.last_switch_s = Some(workload.now_s);
         self.demand_switch_times.push_back(workload.now_s);
-        let new_calm_until_s = if confirmed_dir == SwitchDirection::StepDown {
-            let until = workload.now_s + workload.calm_s;
-            self.calm_until_s = Some(until);
-            Some(until)
-        } else {
-            None
-        };
+        if confirmed_dir == SwitchDirection::StepDown {
+            self.calm_until_s = Some(workload.now_s + workload.calm_s);
+        }
         self.bucket.reset();
 
         let action = SolverAction {
@@ -1326,7 +1321,6 @@ impl SolverState {
             pushed_ts: workload.now_s,
             prev_last_switch_s,
             prev_calm_until_s,
-            new_calm_until_s,
             prev_last_action,
         });
 
@@ -1345,22 +1339,12 @@ impl SolverState {
             self.pending_proposal_prev = Some(prev);
             return false;
         }
-        if let Some(pos) = self
-            .demand_switch_times
-            .iter()
-            .rposition(|&t| t == prev.pushed_ts)
-        {
-            self.demand_switch_times.remove(pos);
+        if self.demand_switch_times.back() == Some(&prev.pushed_ts) {
+            self.demand_switch_times.pop_back();
         }
-        if self.last_switch_s == Some(prev.pushed_ts) {
-            self.last_switch_s = prev.prev_last_switch_s;
-        }
-        if prev.new_calm_until_s.is_some() && self.calm_until_s == prev.new_calm_until_s {
-            self.calm_until_s = prev.prev_calm_until_s;
-        }
-        if self.last_action.as_ref().is_some_and(|a| a.id == action_id) {
-            self.last_action = prev.prev_last_action;
-        }
+        self.last_switch_s = prev.prev_last_switch_s;
+        self.calm_until_s = prev.prev_calm_until_s;
+        self.last_action = prev.prev_last_action;
         true
     }
 

@@ -1360,43 +1360,12 @@ fn drain_solver_obs(
     }
 }
 
-fn run_solver_tick(
-    router: &Router,
+fn apply_solver_decision(
     switcher: &SwitchController,
-    rdma_topology: &RdmaTopologyStore,
-    sampler: Option<&dyn SamplerApi>,
     rt: &SolverRuntime,
-    cfg: &ClusterConfig,
+    decision: TickDecision,
 ) {
-    if cfg.switcher.solver.policy == SolverPolicy::Legacy {
-        return;
-    }
-    for outcome in switcher.take_solver_release_outcomes() {
-        match outcome {
-            SolverReleaseOutcome::DrainTimeout { group, now_s } => {
-                rt.engine
-                    .record_drain_timeout(&group, now_s, cfg.switcher.calm_s);
-            }
-            SolverReleaseOutcome::ReleaseOk { group } => {
-                rt.engine.record_release_success(&group);
-            }
-        }
-    }
-    let r_snap = router.solver_router_snapshot();
-    let sw_snap = Arc::new(switcher.solver_switch_snapshot());
-    if let Ok(mut guard) = rt.switch_cache.write() {
-        *guard = Some(Arc::clone(&sw_snap));
-    }
-    let meta_map = rt.meta_snapshot();
-    let sampler_now = sampler.and_then(|s| s.snapshot().get("now").and_then(Value::as_f64));
-    let wl = build_workload_snapshot(rt, cfg, rdma_topology, &r_snap, &sw_snap, sampler_now);
-    rt.engine.prepare_drain(&wl);
-    drain_solver_obs(rt, &sw_snap, &meta_map);
-    let outcome = rt.engine.tick(&wl);
-    if cfg.switcher.solver.policy != SolverPolicy::Solver {
-        return;
-    }
-    match outcome.decision {
+    match decision {
         TickDecision::FallbackLegacy => {
             switcher.set_solver_fallback_legacy(true);
             emit_structured_log(&json!({
@@ -1433,6 +1402,45 @@ fn run_solver_tick(
         }
         TickDecision::KeepCurrent | TickDecision::NoOp => {}
     }
+}
+
+fn run_solver_tick(
+    router: &Router,
+    switcher: &SwitchController,
+    rdma_topology: &RdmaTopologyStore,
+    sampler: Option<&dyn SamplerApi>,
+    rt: &SolverRuntime,
+    cfg: &ClusterConfig,
+) {
+    if cfg.switcher.solver.policy == SolverPolicy::Legacy {
+        return;
+    }
+    for outcome in switcher.take_solver_release_outcomes() {
+        match outcome {
+            SolverReleaseOutcome::DrainTimeout { group, now_s } => {
+                rt.engine
+                    .record_drain_timeout(&group, now_s, cfg.switcher.calm_s);
+            }
+            SolverReleaseOutcome::ReleaseOk { group } => {
+                rt.engine.record_release_success(&group);
+            }
+        }
+    }
+    let r_snap = router.solver_router_snapshot();
+    let sw_snap = Arc::new(switcher.solver_switch_snapshot());
+    if let Ok(mut guard) = rt.switch_cache.write() {
+        *guard = Some(Arc::clone(&sw_snap));
+    }
+    let meta_map = rt.meta_snapshot();
+    let sampler_now = sampler.and_then(|s| s.snapshot().get("now").and_then(Value::as_f64));
+    let wl = build_workload_snapshot(rt, cfg, rdma_topology, &r_snap, &sw_snap, sampler_now);
+    rt.engine.prepare_drain(&wl);
+    drain_solver_obs(rt, &sw_snap, &meta_map);
+    let outcome = rt.engine.tick(&wl);
+    if cfg.switcher.solver.policy != SolverPolicy::Solver {
+        return;
+    }
+    apply_solver_decision(switcher, rt, outcome.decision);
 }
 
 /// Production `ClusterApi` integrating `Layout` / `WindowProber`, `InternalClient`,
@@ -4391,5 +4399,224 @@ mod tests {
                 "fill={fill_count} emitted extra AttributionUnsafe after reset"
             );
         }
+    }
+
+    #[test]
+    fn apply_solver_decision_rolls_back_both_rejection_paths() {
+        use crate::solver::policy::WaiterSnapshot;
+        use crate::solver::signature::{NodeHwProfile, TopologyClass, UnitSignature};
+        use crate::solver::sim::{
+            GroupSpec, Partition, RoutingPolicy, SimJob, TransitionParams,
+        };
+        use crate::solver::WorkloadSnapshot;
+
+        struct EmptySwitchHost;
+        impl SwitchHost for EmptySwitchHost {}
+
+        let (dir, rt_base, mut cfg) = test_solver_runtime(&["S1", "S2", "S3", "S4"], true);
+        let mut groups = BTreeMap::new();
+        groups.insert(
+            "P12".to_string(),
+            crate::types::SwitchGroupConfig {
+                members: vec!["S1".into(), "S2".into()],
+                coordinator: "127.0.0.1:29512".into(),
+            },
+        );
+        groups.insert(
+            "P34".to_string(),
+            crate::types::SwitchGroupConfig {
+                members: vec!["S3".into(), "S4".into()],
+                coordinator: "127.0.0.1:29534".into(),
+            },
+        );
+        cfg.switcher.groups = Some(groups);
+        cfg.switcher.solver.policy = SolverPolicy::Solver;
+        let engine = Arc::new(
+            SolverEngine::new(SolverConfig {
+                policy: SolverPolicy::Solver,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let rt = SolverRuntime::new(
+            Arc::clone(&engine),
+            None,
+            rt_base.specs.clone(),
+            None,
+            dir.path().to_path_buf(),
+        );
+        let mk_sig = |nodes: &[&str]| {
+            let profs: Vec<NodeHwProfile> = nodes
+                .iter()
+                .map(|n| NodeHwProfile::from_raw(n, Some("M5 Ultra"), Some(64), Some(256)).unwrap())
+                .collect();
+            let n = profs.len();
+            let mut mat = vec![vec![0u8; n]; n];
+            for (i, row) in mat.iter_mut().enumerate() {
+                for (j, cell) in row.iter_mut().enumerate() {
+                    if i != j {
+                        *cell = 2;
+                    }
+                }
+            }
+            let topo = if n == 1 {
+                TopologyClass::SingleNode
+            } else {
+                TopologyClass::FullMesh
+            };
+            UnitSignature::canonicalize("m", "b1", 0, profs, topo, &mat).unwrap()
+        };
+        let mk_group = |name: &str, members: &[&str]| GroupSpec {
+            name: name.into(),
+            members: members.iter().map(|s| s.to_string()).collect(),
+            leader: members[0].into(),
+            signature: mk_sig(members),
+            width: members.len() as u8,
+            max_slots: 8,
+            room_mib: 100_000,
+            floor_mib: 16_384,
+            transfer_open: true,
+            healthy: true,
+            leased_or_sidecar: false,
+        };
+        let p_tp2 = Partition::from_groups(vec![
+            mk_group("P12", &["S1", "S2"]),
+            mk_group("P34", &["S3", "S4"]),
+        ]);
+        let p_tp1 = Partition::from_groups(vec![
+            mk_group("S1", &["S1"]),
+            mk_group("S2", &["S2"]),
+            mk_group("S3", &["S3"]),
+            mk_group("S4", &["S4"]),
+        ]);
+        engine.set_allowed_signatures(
+            p_tp2
+                .groups
+                .iter()
+                .chain(p_tp1.groups.iter())
+                .map(|g| g.signature.clone()),
+        );
+        let mk_wl = |ts: f64, n_jobs: usize| WorkloadSnapshot {
+            now_s: ts,
+            snapshot_skew_s: 0.0,
+            current_partition: p_tp2.clone(),
+            candidates: vec![p_tp1.clone()],
+            jobs: (0..n_jobs)
+                .map(|i| SimJob {
+                    id: i as u64,
+                    sticky_key: None,
+                    home_group: None,
+                    arrival_s: 0.0,
+                    prefill_remaining: 0.0,
+                    decode_remaining: 4_000.0,
+                    ctx_tokens: 4_096.0,
+                    kv_bytes: 0,
+                    is_active: false,
+                })
+                .collect(),
+            transition: TransitionParams::default(),
+            partial_timeout_partition: None,
+            manual_mode_auto: true,
+            manual_epoch: 0,
+            current_tenure: 0,
+            calm_s: 120.0,
+            down_drain_s: 60.0,
+            hold_s: 30.0,
+            waiters: WaiterSnapshot {
+                total_waiters: 0,
+                own_action_hold_waiters: 0,
+            },
+            has_active_lease_or_sidecar: false,
+            routing_policy: RoutingPolicy::ActualLegacyRouter,
+        };
+        let feed_win = |sig: &UnitSignature, start_ts: f64, c_dec: u32, tok_per_sec: u64| {
+            let mut gen = 0i64;
+            for sec in 0..=4u64 {
+                let sessions: Vec<crate::solver::model::SessionPoll> = (0..c_dec)
+                    .map(|i| crate::solver::model::SessionPoll {
+                        router_id: Some(format!("r{i}")),
+                        phase: crate::solver::model::SessionPhase::Decode,
+                        generated_tokens: gen / c_dec.max(1) as i64,
+                        prefill_done: None,
+                        context_tokens: 4096,
+                    })
+                    .collect();
+                engine.ingest(SolverObs::Poll(crate::solver::model::PollSample {
+                    ts: start_ts + sec as f64,
+                    instance_id: "S1".into(),
+                    tenure: 0,
+                    signature: sig.clone(),
+                    process_start_s: Some(1000.0),
+                    prefill_tokens_total: Some(500.0),
+                    c_dec,
+                    c_pre: 0,
+                    ctx_mean: 4096.0,
+                    sessions,
+                    router_id_coverage_frac: 1.0,
+                    is_leader: true,
+                    is_reserved: false,
+                    is_draining: false,
+                    is_borrowed: false,
+                    is_sidecar: false,
+                    boundary_straddling: false,
+                }));
+                gen += tok_per_sec as i64;
+            }
+        };
+        for round in 0..8 {
+            let base = 1000.0 + round as f64 * 10.0;
+            let _ = engine.tick(&mk_wl(base, 0));
+            feed_win(&p_tp1.groups[0].signature, base, 1, 120);
+            let _ = engine.tick(&mk_wl(base + 5.0, 0));
+            feed_win(&p_tp2.groups[0].signature, base + 5.0, 2, 150);
+        }
+        let next_proposal = |start_ts: f64| {
+            let mut ts = start_ts;
+            while ts < start_ts + 120.0 {
+                if let TickDecision::Proposed(act) = engine.tick(&mk_wl(ts, 4)).decision {
+                    return (ts, act);
+                }
+                ts += 1.0;
+            }
+            panic!("expected proposal from {start_ts}");
+        };
+        let (ts1, act1) = next_proposal(1100.0);
+        let admission = Arc::new(AdmissionQueue::from_config(&cfg.switcher).unwrap());
+        let internal = Arc::new(InternalClient::new(None));
+        let switcher = SwitchController::new(
+            rt_base.specs.clone(),
+            dir.path().to_path_buf(),
+            cfg.switcher.clone(),
+            BTreeMap::new(),
+            internal,
+            admission,
+            Arc::new(EmptySwitchHost),
+        );
+        // Accept act1 cleanly (all standalone TP1 groups).
+        apply_solver_decision(&switcher, &rt, TickDecision::Proposed(act1.clone()));
+        assert!(switcher.has_active_solver_action());
+        assert_eq!(
+            engine.snapshot().last_action.as_ref().map(|a| a.id),
+            Some(act1.id)
+        );
+
+        // Path 1: while switcher has active_solver_action, a new proposal rolls back to act1.
+        let (ts2, act2) = next_proposal(ts1 + 40.0);
+        apply_solver_decision(&switcher, &rt, TickDecision::Proposed(act2));
+        assert_eq!(
+            engine.snapshot().last_action.as_ref().map(|a| a.id),
+            Some(act1.id),
+            "active-action early return must restore prior non-None last_action"
+        );
+
+        // Path 2: accept_solver_action Err (stale manual_epoch) rolls back to act1.
+        switcher.set_manual_mode("tp1").unwrap();
+        let (_ts3, act3) = next_proposal(ts2 + 40.0);
+        apply_solver_decision(&switcher, &rt, TickDecision::Proposed(act3));
+        assert_eq!(
+            engine.snapshot().last_action.as_ref().map(|a| a.id),
+            Some(act1.id),
+            "accept_solver_action Err must restore prior non-None last_action"
+        );
     }
 }

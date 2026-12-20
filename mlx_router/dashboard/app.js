@@ -5967,7 +5967,7 @@
   }
 
   async function releaseNodeLease(node, lay) {
-    await postClusterLease(node, "release", { action: "release", node }, "Release failed", leaseKey(lay));
+    await postClusterLease(node, "release", { action: "release", node }, "Release failed", lay);
   }
 
   async function setClusterMode(mode) {

@@ -4669,7 +4669,7 @@ async fn fit_to_form_refuses_mismatched_build_id_and_allows_absent() {
     );
     assert!(!rig.ctl.has_active_solver_action());
 
-    // Intact P12 with mixed P34 (S3 absent, S4 present) must fail accept_solver_action (C3).
+    // Intact P12 with mixed P34 (S3 absent, S4 present) must fail accept_solver_action.
     {
         let mut inner = rig.ctl.lock();
         inner.polls.get_mut("S1").unwrap().report.as_mut().unwrap().build_id =
@@ -4687,7 +4687,7 @@ async fn fit_to_form_refuses_mismatched_build_id_and_allows_absent() {
     );
     assert!(!rig.ctl.has_active_solver_action());
 
-    // Retained pinned P12 must fail accept_solver_action even when already formed (C1).
+    // Retained pinned P12 must fail accept_solver_action even when already formed.
     let rig_pin = Rig::build(solver_group_cfg(), [1; 4], |dir, boxes| {
         std::fs::write(dir.join("switch_n"), "100\n").unwrap();
         boxes.insert("S1".into(), FakeBox::formed("P12", 2, 100, "leader"));
@@ -4704,7 +4704,7 @@ async fn fit_to_form_refuses_mismatched_build_id_and_allows_absent() {
     );
     assert!(!rig_pin.ctl.has_active_solver_action());
 
-    // Garbage tp2.max_prompt_tokens must fail accept_solver_action via width_cap (C1).
+    // Garbage tp2.max_prompt_tokens must fail accept_solver_action via width_cap.
     let rig_cap = Rig::build(solver_group_cfg(), [1; 4], |dir, boxes| {
         std::fs::write(dir.join("tp2.max_prompt_tokens"), "not-a-number\n").unwrap();
         boxes.insert("S1".into(), FakeBox::tp1());
@@ -4719,6 +4719,22 @@ async fn fit_to_form_refuses_mismatched_build_id_and_allows_absent() {
         Err(StandDownReason::TargetUnfit)
     );
     assert!(!rig_cap.ctl.has_active_solver_action());
+
+    // Active restart marker on a target box must fail accept_solver_action outside the lock.
+    let rig_rst = Rig::build(solver_group_cfg(), [1; 4], |dir, boxes| {
+        std::fs::write(dir.join("restart.studio1"), "1\n").unwrap();
+        boxes.insert("S1".into(), FakeBox::tp1());
+        boxes.insert("S2".into(), FakeBox::tp1());
+        boxes.insert("S3".into(), FakeBox::tp1());
+        boxes.insert("S4".into(), FakeBox::tp1());
+    });
+    rig_rst.tick().await;
+    let rst_act = solver_action(&rig_rst, 5, &["P12", "P34"], 2, 5);
+    assert_eq!(
+        rig_rst.ctl.accept_solver_action(rst_act, 5),
+        Err(StandDownReason::TargetUnfit)
+    );
+    assert!(!rig_rst.ctl.has_active_solver_action());
 
     // Both absent or both whitespace-empty stay permissive for older builds.
     let mut inner = rig.ctl.lock();

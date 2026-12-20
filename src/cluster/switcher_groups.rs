@@ -1658,11 +1658,20 @@ impl SwitchController {
         action: SolverAction,
         cur_solver_rev: u64,
     ) -> Result<(), StandDownReason> {
+        let targets = self.solver_target_groups(&action)?;
+        let borrows = read_all_borrows(&self.layout_dir);
+        if targets.iter().any(|name| {
+            let g = self.group(name).expect("validated by solver_target_groups");
+            self.targets(Some(g))
+                .iter()
+                .any(|b| self.box_blocked(b, &borrows))
+        }) {
+            return Err(StandDownReason::TargetUnfit);
+        }
         let mut inner = self.lock();
         if inner.control.pinned().is_some() {
             return Err(StandDownReason::ManualPreempt);
         }
-        let targets = self.solver_target_groups(&action)?;
         action.validate_on_accept(
             inner.epoch.current,
             inner.layout_rev,
@@ -1728,8 +1737,9 @@ impl SwitchController {
             if owned_action_id.is_some() {
                 let blocked = target.iter().any(|name| {
                     let g = self.group(name).expect("validated by solver_target_groups");
-                    self.width_cap(g.size()).is_none()
-                        || self.targets(Some(g)).iter().any(|b| self.box_blocked(b, borrows))
+                    self.targets(Some(g))
+                        .iter()
+                        .any(|b| self.box_blocked(b, borrows))
                 });
                 if blocked {
                     let mut inner = self.lock();
