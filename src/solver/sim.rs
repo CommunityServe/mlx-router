@@ -74,7 +74,7 @@ impl Partition {
     pub fn leader_count(&self) -> usize {
         self.groups
             .iter()
-            .filter(|g| g.healthy && !g.leased_or_sidecar)
+            .filter(|g| g.healthy && !g.leased_or_sidecar && g.max_slots > 0)
             .count()
     }
 
@@ -193,6 +193,16 @@ pub fn signed_advantage(t_cur: f64, t_cand: f64) -> f64 {
     }
 }
 
+/// Return whether a group spec is structurally and topologically valid for a **new** candidate.
+pub fn is_valid_new_group(g: &GroupSpec) -> bool {
+    g.healthy
+        && !g.leased_or_sidecar
+        && g.max_slots > 0
+        && g.members.len() == g.width as usize
+        && g.signature.width == g.width
+        && (g.width < 2 || g.signature.topology == TopologyClass::FullMesh)
+}
+
 /// Generate up to `MAX_CANDIDATES_PER_TICK` valid non-overlapping candidate partitions.
 /// `p_cur` is always included and exempt from the forming `room_mib >= floor_mib` requirement.
 pub fn generate_candidates(
@@ -207,12 +217,7 @@ pub fn generate_candidates(
 
     let usable: Vec<&GroupSpec> = available_groups
         .iter()
-        .filter(|g| {
-            g.healthy
-                && !g.leased_or_sidecar
-                && g.room_mib >= g.floor_mib
-                && (g.width < 2 || g.signature.topology == TopologyClass::FullMesh)
-        })
+        .filter(|g| g.room_mib >= g.floor_mib && is_valid_new_group(g))
         .collect();
     let target_nodes: BTreeSet<&str> = p_cur
         .groups
@@ -368,6 +373,8 @@ pub fn simulate_partition(
                 normal.total_s - normal.mem_barrier_s,
                 partial_score.total_s - partial_score.mem_barrier_s,
             );
+            let capped = normal.capped_jobs.max(partial_score.capped_jobs).min(normal.drained_jobs + normal.capped_jobs);
+            let total_jobs = normal.drained_jobs + normal.capped_jobs;
             return ScoreBreakdown {
                 decode_s: blend(normal.decode_s, partial_score.decode_s),
                 prefill_s: blend(normal.prefill_s, partial_score.prefill_s),
@@ -377,8 +384,8 @@ pub fn simulate_partition(
                 mem_barrier_s: mem_barrier,
                 total_s: mean_flow + mem_barrier,
                 adv: 0.0,
-                drained_jobs: normal.drained_jobs,
-                capped_jobs: normal.capped_jobs.max(partial_score.capped_jobs),
+                drained_jobs: total_jobs.saturating_sub(capped),
+                capped_jobs: capped,
                 partial_timeout_simulated: true,
                 hit_event_cap: normal.hit_event_cap || partial_score.hit_event_cap,
             };
@@ -419,11 +426,38 @@ fn simulate_once(
     let h = horizon_s.clamp(10.0, 120.0);
     let mut arrivals: Vec<SimJob> = effective_jobs
         .iter()
-        .filter(|j| j.arrival_s.is_finite() && j.arrival_s >= 0.0 && j.arrival_s <= h)
-        .cloned()
+        .filter_map(|j| {
+            if !j.arrival_s.is_finite() || j.arrival_s > h {
+                return None;
+            }
+            if j.arrival_s < 0.0 {
+                if j.is_active {
+                    let mut active = j.clone();
+                    active.arrival_s = 0.0;
+                    return Some(active);
+                }
+                return None;
+            }
+            Some(j.clone())
+        })
         .collect();
     if arrivals.is_empty() {
-        arrivals.push(synth_idle[0].clone());
+        let (room_min, floor_mib) = candidate.room_min_and_floor();
+        let mem_barrier = memory_barrier_s(is_current, room_min, floor_mib);
+        return ScoreBreakdown {
+            decode_s: 0.0,
+            prefill_s: 0.0,
+            queue_s: 0.0,
+            transition_s: 0.0,
+            kv_miss_s: 0.0,
+            mem_barrier_s: mem_barrier,
+            total_s: mem_barrier,
+            adv: 0.0,
+            drained_jobs: 0,
+            capped_jobs: 0,
+            partial_timeout_simulated: false,
+            hit_event_cap: false,
+        };
     }
     arrivals.sort_by(|a, b| a.arrival_s.total_cmp(&b.arrival_s).then_with(|| a.id.cmp(&b.id)));
 
@@ -1313,6 +1347,7 @@ mod tests {
         let out_spill_open = simulate_partition(&p_two, &p_two, &spill_job, 30.0, &models, &edges, RoutingPolicy::ActualLegacyRouter, &TransitionParams::default(), None);
         assert!(out_closed.total_s > 0.0);
         assert_eq!(out_spill_blocked.kv_miss_s, 0.0, "closed dst must block spill");
+        assert_eq!(out_spill_blocked.prefill_s, 0.0, "closed dst must not trigger cold re-prefill");
         assert!(out_spill_open.kv_miss_s > 0.0, "open dst must spill with RDMA transfer");
         assert!(out_spill_blocked.total_s > out_spill_open.total_s, "closed dst must block spill");
     }
@@ -1320,10 +1355,37 @@ mod tests {
     #[test]
     fn unknown_multi_node_group_excluded_from_new_candidates() {
         let (p_cur, _) = four_tp1(200_000, 100_000);
-        let mut merged = mk_group("P12", vec!["s1", "s2"], sig_for(&[("s1", "M5 Ultra", 80, 512), ("s2", "M5 Ultra", 80, 512)], 2), 8, 200_000, 100_000);
-        merged.signature = UnitSignature::adopted_unknown("m", "b1", 0, merged.signature.member_profiles.clone()).unwrap();
-        let cands = generate_candidates(&p_cur, &[merged], true);
+        let s2 = sig_for(&[("s1", "M5 Ultra", 80, 512), ("s2", "M5 Ultra", 80, 512)], 2);
+        let mut merged_unknown = mk_group("P12", vec!["s1", "s2"], s2.clone(), 8, 200_000, 100_000);
+        merged_unknown.signature = UnitSignature::adopted_unknown("m", "b1", 0, merged_unknown.signature.member_profiles.clone()).unwrap();
+        let valid_p34 = mk_group("P34", vec!["s3", "s4"], s2.clone(), 8, 200_000, 100_000);
+        let mut mismatched_width = mk_group("P12m", vec!["s1", "s2"], s2, 8, 200_000, 100_000);
+        mismatched_width.width = 1;
+        let cands = generate_candidates(&p_cur, &[merged_unknown, mismatched_width, valid_p34], true);
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].id, p_cur.id);
+
+        let mut zero_slot = mk_group("Z1", vec!["s1"], s_z(), 0, 200_000, 100_000);
+        let p_zero = Partition::from_groups(vec![zero_slot.clone()]);
+        assert_eq!(p_zero.leader_count(), 0);
+        zero_slot.max_slots = 1;
+        assert_eq!(Partition::from_groups(vec![zero_slot]).leader_count(), 1);
+
+        let models = BoundedLruMap::new(4, DEFAULT_TTL_S);
+        let edges = BoundedLruMap::new(4, DEFAULT_TTL_S);
+        let late_only = vec![SimJob { id: 9, sticky_key: None, home_group: None, arrival_s: 45.0, prefill_remaining: 100.0, decode_remaining: 100.0, ctx_tokens: 1024.0, kv_bytes: 0, is_active: false }];
+        let sc_empty = simulate_partition(&p_cur, &p_cur, &late_only, 30.0, &models, &edges, RoutingPolicy::ActualLegacyRouter, &TransitionParams::default(), None);
+        assert_eq!(sc_empty.total_s, 0.0);
+        assert_eq!(sc_empty.drained_jobs, 0);
+        assert_eq!(sc_empty.capped_jobs, 0);
+
+        let neg_active = vec![SimJob { id: 10, sticky_key: None, home_group: Some("T1".into()), arrival_s: -5.0, prefill_remaining: 0.0, decode_remaining: 100.0, ctx_tokens: 1024.0, kv_bytes: 0, is_active: true }];
+        let sc_neg = simulate_partition(&p_cur, &p_cur, &neg_active, 30.0, &models, &edges, RoutingPolicy::ActualLegacyRouter, &TransitionParams::default(), None);
+        assert_eq!(sc_neg.drained_jobs, 1);
+        assert!(sc_neg.total_s > 0.0);
+    }
+
+    fn s_z() -> UnitSignature {
+        sig_for(&[("s1", "M5 Ultra", 80, 512)], 0)
     }
 }

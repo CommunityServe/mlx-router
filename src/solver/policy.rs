@@ -72,6 +72,26 @@ impl LeakyBucket {
         self.active_direction = SwitchDirection::Hold;
     }
 
+    pub fn is_valid(&self) -> bool {
+        self.ema_tau_s.is_finite()
+            && self.ema_tau_s > 0.0
+            && self.margin_down.is_finite()
+            && self.margin_down >= 0.0
+            && self.confirm_down_s.is_finite()
+            && self.confirm_down_s >= 0.0
+            && self.margin_up.is_finite()
+            && self.margin_up >= 0.0
+            && self.confirm_up_s.is_finite()
+            && self.confirm_up_s >= 0.0
+            && self.leak_per_s.is_finite()
+            && self.leak_per_s >= 0.0
+            && self.adv_ema.is_finite()
+            && self.bucket_down.is_finite()
+            && self.bucket_down >= 0.0
+            && self.bucket_up.is_finite()
+            && self.bucket_up >= 0.0
+    }
+
     pub fn observe(
         &mut self,
         dt_s: f64,
@@ -570,9 +590,9 @@ mod tests {
         assert!(!plan.tag.counts_toward_demand);
         assert!(!plan.tag.counts_toward_user_stats);
         assert!(!plan.tag.counts_toward_regret);
+        assert!(plan.should_abort(f64::NAN));
         plan.on_live_arrival();
         assert!(plan.should_abort(2001.0));
-        assert!(plan.should_abort(f64::NAN));
 
         let mut nan_pre = ok_pre.clone();
         nan_pre.now_s = f64::NAN;

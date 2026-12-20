@@ -201,6 +201,40 @@ fn index_sessions(sessions: &[SessionPoll]) -> Result<BTreeMap<&str, &SessionPol
     Ok(map)
 }
 
+/// Validate a single poll's attribution, finiteness, coverage, `router_id`s, and phase counts.
+pub fn validate_single_poll(s: &PollSample, min_coverage: f64) -> Result<(), ObsRejectReason> {
+    attribution_clean(s)?;
+    if !s.ts.is_finite()
+        || !s.ctx_mean.is_finite()
+        || !(0.0..=MAX_CTX_TOKENS).contains(&s.ctx_mean)
+        || !s.router_id_coverage_frac.is_finite()
+    {
+        return Err(ObsRejectReason::NonFiniteOrAbsurd);
+    }
+    if s.router_id_coverage_frac < min_coverage {
+        return Err(ObsRejectReason::LowRouterIdCoverage);
+    }
+    if let Some(p_pre) = s.prefill_tokens_total {
+        if !p_pre.is_finite() || p_pre < 0.0 {
+            return Err(ObsRejectReason::NonFiniteOrAbsurd);
+        }
+    }
+    let map = index_sessions(&s.sessions)?;
+    let mut dec_cnt = 0u32;
+    let mut pre_cnt = 0u32;
+    for sp in map.values() {
+        match sp.phase {
+            SessionPhase::Decode => dec_cnt = dec_cnt.saturating_add(1),
+            SessionPhase::Prefill => pre_cnt = pre_cnt.saturating_add(1),
+            SessionPhase::Other => {}
+        }
+    }
+    if dec_cnt != s.c_dec || pre_cnt != s.c_pre {
+        return Err(ObsRejectReason::CohortCountMismatch);
+    }
+    Ok(())
+}
+
 /// Derive a validated interval observation from two consecutive polls.
 ///
 /// Enforces:
@@ -280,7 +314,7 @@ pub fn derive_interval_obs(
             SessionPhase::Other => {}
         }
     }
-    if prev_dec != prev.c_dec || prev_pre != prev.c_pre || cur_dec != cur.c_dec || cur_pre != cur.c_pre {
+    if prev_dec != prev.c_dec || prev_pre != prev.c_pre || prev.c_dec != cur.c_dec || prev.c_pre != cur.c_pre {
         return Err(ObsRejectReason::CohortCountMismatch);
     }
 
@@ -504,6 +538,15 @@ impl LinearWindowBuffer {
             last_ts: ts,
             signature,
         }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.dt_s.is_finite()
+            && (0.0..=MAX_WINDOW_S).contains(&self.dt_s)
+            && self.ctx_dt_sum.is_finite()
+            && self.ctx_dt_sum >= 0.0
+            && self.last_ts.is_finite()
+            && self.signature.validate().is_ok()
     }
 
     pub fn reset(&mut self, ts: f64) {
@@ -1108,7 +1151,6 @@ impl UnitModel {
         phi_dp: f64,
         t_p0_s: f64,
     ) -> Self {
-        let logit_fn = logit;
         Self {
             decode: EkfBlock::from_prior(
                 [r_d0.max(0.5).ln(), sigma_eff.max(1e-4).ln(), kappa_d.max(1e-5).ln()],
@@ -1123,7 +1165,7 @@ impl UnitModel {
                 [LOG_R_P0_MAX, LOG_BETA_P_MAX],
             ),
             mixed: EkfBlock::from_prior(
-                [logit_fn(psi_pd), logit_fn(phi_dp)],
+                [logit(psi_pd), logit(phi_dp)],
                 [1.0, 1.0],
                 [LOGIT_MIX_MIN, LOGIT_MIX_MIN],
                 [LOGIT_MIX_MAX, LOGIT_MIX_MAX],
@@ -1276,6 +1318,7 @@ impl UnitModel {
         let (ln_pred, h) = self.decode_ln_and_jac(c_dec);
         let y_pred = ln_pred.exp().max(R_OBS_FLOOR);
         if !now_s.is_finite()
+            || c_dec == 0
             || !rate_tps.is_finite()
             || !(0.0..=MAX_RATE_TPS).contains(&rate_tps)
             || !ctx_tokens.is_finite()

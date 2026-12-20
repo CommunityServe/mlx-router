@@ -229,6 +229,9 @@ impl AuditLedger {
             || !sigma_pred.is_finite()
             || !y_actual.is_finite()
             || y_pred <= 0.0
+            || y_actual < 0.0
+            || y_pred > crate::solver::model::MAX_RATE_TPS
+            || y_actual > crate::solver::model::MAX_RATE_TPS
         {
             return None;
         }

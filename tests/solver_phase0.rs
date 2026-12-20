@@ -2,8 +2,11 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::{mpsc::sync_channel, Arc, Barrier};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use mlx_router::solver::model::{CompletionObs, PollSample, SessionPhase, SessionPoll};
+use mlx_router::solver::model::{CompletionObs, ObsRejectReason, PollSample, SessionPhase, SessionPoll};
 use mlx_router::solver::policy::WaiterSnapshot;
 use mlx_router::solver::signature::{NodeHwProfile, TopologyClass, UnitSignature};
 use mlx_router::solver::sim::{
@@ -153,6 +156,63 @@ fn feed_decode_window(engine: &SolverEngine, instance: &str, sig: &UnitSignature
     }
 }
 
+fn setups_4node() -> (Partition, Partition, GroupSpec, GroupSpec) {
+    let p12 = group("P12", vec!["s1", "s2"], "b1", 2, 200_000, 100_000);
+    let p34 = group("P34", vec!["s3", "s4"], "b1", 2, 200_000, 100_000);
+    let t1 = group("T1", vec!["s1"], "b1", 0, 200_000, 100_000);
+    let t2 = group("T2", vec!["s2"], "b1", 0, 200_000, 100_000);
+    let t3 = group("T3", vec!["s3"], "b1", 0, 200_000, 100_000);
+    let t4n = group("T4n", vec!["s4"], "b1", 0, 200_000, 100_000);
+    let p_tp2 = Partition::from_groups(vec![p12.clone(), p34]);
+    let p_tp1 = Partition::from_groups(vec![t1.clone(), t2, t3, t4n]);
+    (p_tp2, p_tp1, p12, t1)
+}
+
+fn seeded_engine() -> SolverEngine {
+    let (p_tp2, p_tp1, p12, t1) = setups_4node();
+    let e = SolverEngine::new(SolverConfig {
+        policy: SolverPolicy::Solver,
+        ..Default::default()
+    })
+    .unwrap();
+    for round in 0..8 {
+        let base = 1000.0 + round as f64 * 10.0;
+        let _ = e.tick(&make_workload(base, p_tp2.clone(), vec![p_tp1.clone()], 0, true, false, 0.0));
+        feed_decode_window(&e, "s1", &t1.signature, base, 1, 120);
+        let _ = e.tick(&make_workload(base + 5.0, p_tp2.clone(), vec![p_tp1.clone()], 0, true, false, 0.0));
+        feed_decode_window(&e, "s1", &p12.signature, base + 5.0, 2, 150);
+    }
+    e
+}
+
+fn simple_poll(t: f64, tenure: u64, gen: i64, sig: &UnitSignature) -> PollSample {
+    PollSample {
+        ts: t,
+        instance_id: "s1".into(),
+        tenure,
+        signature: sig.clone(),
+        process_start_s: Some(tenure as f64),
+        prefill_tokens_total: Some(500.0),
+        c_dec: 1,
+        c_pre: 0,
+        ctx_mean: 4096.0,
+        sessions: vec![SessionPoll {
+            router_id: Some(format!("id{tenure}")),
+            phase: SessionPhase::Decode,
+            generated_tokens: gen,
+            prefill_done: None,
+            context_tokens: 4096,
+        }],
+        router_id_coverage_frac: 1.0,
+        is_leader: true,
+        is_reserved: false,
+        is_draining: false,
+        is_borrowed: false,
+        is_sidecar: false,
+        boundary_straddling: false,
+    }
+}
+
 #[test]
 fn replay_sanitized_control_law_fixture() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/solver_control_replay.json");
@@ -182,20 +242,21 @@ fn replay_sanitized_control_law_fixture() {
     let p_tp2 = Partition::from_groups(tp2_groups.clone());
     let p_tp4 = Partition::from_groups(tp4_groups.clone());
 
-    // Seed empirical rates via live poll windows so 4xTP1 clearly dominates 4 concurrent decodes.
-    for round in 0..8 {
-        let base = 1000.0 + round as f64 * 10.0;
-        feed_decode_window(&engine, "s1", &tp1_groups[0].signature, base, 1, 120);
-        feed_decode_window(&engine, "s1", &tp2_groups[0].signature, base + 5.0, 2, 150);
-    }
-
-    let mut all_groups = tp1_groups;
-    all_groups.extend(tp2_groups);
+    let mut all_groups = tp1_groups.clone();
+    all_groups.extend(tp2_groups.clone());
     all_groups.extend(tp4_groups);
     let cands = generate_candidates(&p_tp2, &all_groups, false);
     assert!(cands.iter().any(|p| p.id == p_tp1.id));
     assert!(cands.iter().any(|p| p.id == p_tp2.id));
     assert!(cands.iter().any(|p| p.id == p_tp4.id));
+
+    for round in 0..8 {
+        let base = 1000.0 + round as f64 * 10.0;
+        let _ = engine.tick(&make_workload(base, p_tp2.clone(), cands.clone(), 0, false, false, 0.0));
+        feed_decode_window(&engine, "s1", &tp1_groups[0].signature, base, 1, 120);
+        let _ = engine.tick(&make_workload(base + 5.0, p_tp2.clone(), cands.clone(), 0, false, false, 0.0));
+        feed_decode_window(&engine, "s1", &tp2_groups[0].signature, base + 5.0, 2, 150);
+    }
 
     let mut proposed_count = 0usize;
     for step in fixture.steps {
@@ -225,7 +286,6 @@ fn replay_sanitized_control_law_fixture() {
     }
     assert_eq!(proposed_count, 1, "sustained 4-stream surge must propose 4xTP1 exactly once");
 
-    // Auth boundary check: public_summary() emits strictly {policy, mode, healthy}.
     let pub_json = serde_json::to_value(engine.public_summary()).expect("serialize public summary");
     let obj = pub_json.as_object().expect("json object");
     assert_eq!(obj.len(), 3);
@@ -244,15 +304,19 @@ fn engine_build_change_starts_fresh_prior_and_shadow_never_proposes() {
 
     let s_old = sig_for_nodes("build-old", &["s1"], 0);
     let s_new = sig_for_nodes("build-new", &["s1"], 0);
+    let p_old = Partition::from_groups(vec![group("T1", vec!["s1"], "build-old", 0, 200_000, 100_000)]);
+    let p_new = Partition::from_groups(vec![group("T1n", vec!["s1"], "build-new", 0, 50_000, 100_000)]);
+
+    let _ = engine.tick(&make_workload(100.0, p_old.clone(), vec![p_new.clone()], 0, true, false, 0.0));
     feed_decode_window(&engine, "s1", &s_old, 100.0, 1, 200);
+    let _ = engine.tick(&make_workload(110.0, p_old, vec![p_new.clone()], 0, true, false, 0.0));
     feed_decode_window(&engine, "s1", &s_new, 110.0, 1, 50);
 
-    // Completion with inverted cached_tokens is dropped and counted.
     engine.ingest(SolverObs::Completion(CompletionObs {
         ts: 120.0,
         instance_id: "s1".into(),
         tenure: 1,
-        signature: s_new.clone(),
+        signature: s_new,
         prompt_tokens: 512,
         cached_tokens: 600,
         prompt_tokens_incomplete: false,
@@ -268,14 +332,10 @@ fn engine_build_change_starts_fresh_prior_and_shadow_never_proposes() {
     assert_eq!(snap.model_count, 2, "distinct engine_build must never pool");
     assert!(snap.obs_dropped >= 1);
 
-    // Shadow mode evaluates candidates but never proposes a switch.
-    let p_cur = Partition::from_groups(vec![group("T1", vec!["s1"], "build-new", 0, 50_000, 100_000)]);
-    let cands = generate_candidates(&p_cur, &[], false);
+    let cands = generate_candidates(&p_new, &[], false);
     assert_eq!(cands.len(), 1);
-    assert_eq!(cands[0].id, p_cur.id, "P_cur always included even below floor");
-
-    let wl = make_workload(200.0, p_cur, cands, 1, true, false, 0.0);
-    let out = engine.tick(&wl);
+    assert_eq!(cands[0].id, p_new.id);
+    let out = engine.tick(&make_workload(200.0, p_new, cands, 1, true, false, 0.0));
     assert!(matches!(out.decision, TickDecision::KeepCurrent));
 }
 
@@ -303,31 +363,176 @@ fn non_finite_tick_timestamp_latches_permanent_fallback() {
     assert!(matches!(engine.tick(&ok_wl).decision, TickDecision::FallbackLegacy));
 }
 
-fn setups_4node() -> (Partition, Partition, GroupSpec, GroupSpec) {
-    let p12 = group("P12", vec!["s1", "s2"], "b1", 2, 200_000, 100_000);
-    let p34 = group("P34", vec!["s3", "s4"], "b1", 2, 200_000, 100_000);
-    let t1 = group("T1", vec!["s1"], "b1", 0, 200_000, 100_000);
-    let t2 = group("T2", vec!["s2"], "b1", 0, 200_000, 100_000);
-    let t3 = group("T3", vec!["s3"], "b1", 0, 200_000, 100_000);
-    let t4n = group("T4n", vec!["s4"], "b1", 0, 200_000, 100_000);
-    let p_tp2 = Partition::from_groups(vec![p12.clone(), p34]);
-    let p_tp1 = Partition::from_groups(vec![t1.clone(), t2, t3, t4n]);
-    (p_tp2, p_tp1, p12, t1)
+#[test]
+fn clock_authority_and_no_obs_advancement() {
+    let (p_tp2, p_tp1, _, t1) = setups_4node();
+
+    let e1 = SolverEngine::new(SolverConfig { policy: SolverPolicy::Solver, ..Default::default() }).unwrap();
+    assert!(!e1.tick(&make_workload(100.0, p_tp2.clone(), vec![p_tp1.clone()], 4, true, false, 0.0)).scores.is_empty());
+    e1.ingest(SolverObs::Poll(simple_poll(130.0, 1, 10, &t1.signature)));
+    assert!(!e1.tick(&make_workload(101.0, p_tp2.clone(), vec![p_tp1.clone()], 4, true, false, 0.0)).scores.is_empty());
+
+    let e2 = SolverEngine::new(SolverConfig { policy: SolverPolicy::Solver, ..Default::default() }).unwrap();
+    e2.ingest(SolverObs::Poll(simple_poll(4.0e9, 1, 10, &t1.signature)));
+    assert!(!e2.tick(&make_workload(1.8e9, p_tp2.clone(), vec![p_tp1.clone()], 4, true, false, 0.0)).scores.is_empty());
+
+    let e3 = seeded_engine();
+    let models_before = e3.snapshot().model_count;
+    for hop in 1..=20_160u64 {
+        e3.ingest(SolverObs::Poll(simple_poll(1075.0 + hop as f64 * 30.0, 1, hop as i64 * 100, &t1.signature)));
+    }
+    assert_eq!(e3.snapshot().model_count, models_before);
+
+    let e4 = SolverEngine::new(SolverConfig { policy: SolverPolicy::Solver, ..Default::default() }).unwrap();
+    let _ = e4.tick(&make_workload(1999.0, p_tp2.clone(), vec![p_tp1.clone()], 4, true, false, 0.01));
+    let mut scored = 0usize;
+    for i in 0..60 {
+        let now = 2000.0 + i as f64;
+        e4.ingest(SolverObs::Poll(simple_poll(now + 0.01, 1, i * 100, &t1.signature)));
+        if !e4.tick(&make_workload(now, p_tp2.clone(), vec![p_tp1.clone()], 4, true, false, 0.01)).scores.is_empty() {
+            scored += 1;
+        }
+    }
+    assert_eq!(scored, 60);
+
+    let e5 = SolverEngine::new(SolverConfig { policy: SolverPolicy::Solver, ..Default::default() }).unwrap();
+    let mut bad = simple_poll(4_102_444_800.0, 1, 1, &t1.signature);
+    bad.sessions.clear();
+    e5.ingest(SolverObs::Poll(bad));
+    assert!(!e5.tick(&make_workload(2000.0, p_tp2, vec![p_tp1], 4, true, false, 0.0)).scores.is_empty());
 }
 
-fn seeded_engine() -> SolverEngine {
-    let (_, _, p12, t1) = setups_4node();
+#[test]
+fn allowed_signatures_fails_closed_even_in_legacy_mode() {
+    let (p_tp2, p_tp1, _, t1) = setups_4node();
     let e = SolverEngine::new(SolverConfig {
-        policy: SolverPolicy::Solver,
+        policy: SolverPolicy::Legacy,
         ..Default::default()
     })
     .unwrap();
-    for round in 0..8 {
-        let base = 1000.0 + round as f64 * 10.0;
-        feed_decode_window(&e, "s1", &t1.signature, base, 1, 120);
-        feed_decode_window(&e, "s1", &p12.signature, base + 5.0, 2, 150);
+    let _ = e.tick(&make_workload(1000.0, p_tp2, vec![p_tp1], 0, true, false, 0.0));
+    let mk_comp = |sig: UnitSignature| {
+        SolverObs::Completion(CompletionObs {
+            ts: 1001.0,
+            instance_id: "s1".into(),
+            tenure: 1,
+            signature: sig,
+            prompt_tokens: 1024,
+            cached_tokens: 0,
+            prompt_tokens_incomplete: false,
+            finish_ok: true,
+            client_gone: false,
+            ttft_ms: 500.0,
+            fetch_ms: 10.0,
+            admission_hold_ms: 0.0,
+            ctx_tokens: 1024.0,
+        })
+    };
+    e.ingest(mk_comp(t1.signature.clone()));
+    for i in 0..70 {
+        let novel = sig_for_nodes(&format!("novel-{i}"), &["s1"], 0);
+        e.ingest(mk_comp(novel));
     }
-    e
+    let snap = e.snapshot();
+    assert_eq!(snap.model_count, 1);
+    assert_eq!(snap.reject_counts.get(&ObsRejectReason::UnknownSignature).copied(), Some(70));
+
+    let e2 = SolverEngine::new(SolverConfig { policy: SolverPolicy::Solver, ..Default::default() }).unwrap();
+    let _ = e2.tick(&make_workload(1000.0, Partition::from_groups(vec![t1.clone()]), vec![], 0, true, false, 0.0));
+    e2.set_allowed_signatures(std::iter::empty());
+    let novel = sig_for_nodes("novel-only", &["s1"], 0);
+    e2.ingest(mk_comp(novel));
+    assert_eq!(e2.snapshot().model_count, 0);
+}
+
+#[test]
+fn interrupted_poll_bridge_and_spike_recovery() {
+    let (_, _, _, t1) = setups_4node();
+    let p_cur = Partition::from_groups(vec![t1.clone()]);
+
+    for mode in ["reserved", "follower", "coverage", "cohort"] {
+        let e = SolverEngine::new(SolverConfig { policy: SolverPolicy::Solver, ..Default::default() }).unwrap();
+        for t in [0, 2, 4] {
+            let _ = e.tick(&make_workload(t as f64, p_cur.clone(), vec![], 1, true, false, 0.0));
+            let mut x = simple_poll(t as f64, 1, 100 * t, &t1.signature);
+            if t == 2 {
+                match mode {
+                    "reserved" => x.is_reserved = true,
+                    "follower" => x.is_leader = false,
+                    "coverage" => x.router_id_coverage_frac = 0.0,
+                    "cohort" => x.sessions[0].router_id = Some("different".into()),
+                    _ => {}
+                }
+            }
+            e.ingest(SolverObs::Poll(x));
+        }
+        assert_eq!(e.snapshot().model_count, 0, "mode={mode} bridged interrupted poll");
+    }
+
+    let e = SolverEngine::new(SolverConfig { policy: SolverPolicy::Solver, ..Default::default() }).unwrap();
+    for i in 0..=60 {
+        let _ = e.tick(&make_workload(i as f64, p_cur.clone(), vec![], 1, true, false, 0.0));
+        let mut x = simple_poll(i as f64, 1, i * 100, &t1.signature);
+        if i >= 2 {
+            x.prefill_tokens_total = Some(700.0);
+        }
+        e.ingest(SolverObs::Poll(x));
+    }
+    assert_eq!(e.snapshot().model_count, 1, "clean pure decode after one prefill spike must recover");
+}
+
+#[test]
+fn gap_overflow_and_1ms_ticks_never_fast_fire() {
+    let (p_tp2, p_tp1, _, _) = setups_4node();
+
+    let e1 = seeded_engine();
+    for sec in 0..=30 {
+        let jobs = if sec == 0 { 0 } else if sec == 30 { 4 } else { 129 };
+        let out = e1.tick(&make_workload(2000.0 + sec as f64, p_tp2.clone(), vec![p_tp1.clone()], jobs, true, false, 0.0));
+        assert!(!matches!(out.decision, TickDecision::Proposed(_)), "post-overflow sec={sec}");
+    }
+
+    let e2 = seeded_engine();
+    for sec in [0, 30] {
+        let jobs = if sec == 0 { 0 } else { 4 };
+        let out = e2.tick(&make_workload(2000.0 + sec as f64, p_tp2.clone(), vec![p_tp1.clone()], jobs, true, false, 0.0));
+        assert!(!matches!(out.decision, TickDecision::Proposed(_)), "post-gap sec={sec}");
+    }
+
+    let e3 = seeded_engine();
+    for i in 0..100 {
+        let out = e3.tick(&make_workload(2000.0 + i as f64 * 0.001, p_tp2.clone(), vec![p_tp1.clone()], 4, true, false, 0.0));
+        assert!(!matches!(out.decision, TickDecision::Proposed(_)), "1ms tick {i}");
+    }
+}
+
+#[test]
+fn reentrant_set_allowed_signatures_and_sum_overflow_latch() {
+    let (p_tp2, p_tp1, _, t1) = setups_4node();
+    let e = Arc::new(SolverEngine::new(SolverConfig { policy: SolverPolicy::Solver, ..Default::default() }).unwrap());
+    let e_bg = Arc::clone(&e);
+    let sig = t1.signature;
+    let (tx, rx) = sync_channel(2);
+    std::thread::spawn(move || {
+        e_bg.set_allowed_signatures(std::iter::once_with(|| {
+            tx.send("entered").unwrap();
+            let _ = e_bg.is_fallback_latched();
+            sig
+        }));
+        tx.send("returned").unwrap();
+    });
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok("entered"));
+    assert_eq!(rx.recv_timeout(Duration::from_secs(2)), Ok("returned"));
+
+    let e_ov = seeded_engine();
+    let rev_before = e_ov.snapshot().solver_rev;
+    let mut wl = make_workload(2000.0, p_tp2, vec![p_tp1], 4, true, false, 0.0);
+    wl.down_drain_s = f64::MAX;
+    wl.hold_s = f64::MAX;
+    assert!(matches!(e_ov.tick(&wl).decision, TickDecision::FallbackLegacy));
+    assert!(e_ov.is_fallback_latched());
+    assert_eq!(e_ov.snapshot().solver_rev, rev_before + 1);
+    assert!(e_ov.snapshot().last_action.is_none());
 }
 
 #[test]
@@ -427,6 +632,7 @@ fn unknown_multi_node_blocked_on_tick_and_retained_as_p_cur() {
     })
     .unwrap();
     for k in 0..8 {
+        let _ = e.tick(&make_workload(k as f64 * 10.0, cur.clone(), vec![bad_target.clone()], 0, true, false, 0.0));
         feed_decode_window(&e, "s1", &merged.signature, k as f64 * 10.0, 1, 300);
     }
     for sec in 100..150 {
@@ -534,33 +740,9 @@ fn overflow_10000_jobs_returns_keep_current_and_ts_1e15_rejected() {
     assert_eq!(e.snapshot().model_count, models_before);
     assert!(e.snapshot().obs_dropped > dropped_before);
 
-    let mut bad_poll = PollSample {
-        ts: 1.0e15,
-        instance_id: "s1".into(),
-        tenure: 1,
-        signature: t1.signature,
-        process_start_s: Some(1000.0),
-        prefill_tokens_total: Some(500.0),
-        c_dec: 1,
-        c_pre: 0,
-        ctx_mean: 4096.0,
-        sessions: vec![SessionPoll {
-            router_id: Some("r0".into()),
-            phase: SessionPhase::Decode,
-            generated_tokens: 1,
-            prefill_done: None,
-            context_tokens: 4096,
-        }],
-        router_id_coverage_frac: 1.0,
-        is_leader: true,
-        is_reserved: false,
-        is_draining: false,
-        is_borrowed: false,
-        is_sidecar: false,
-        boundary_straddling: false,
-    };
-    e.ingest(SolverObs::Poll(bad_poll.clone()));
-    bad_poll.ts = 2006.0;
+    let dropped_pre_ts = e.snapshot().obs_dropped;
+    e.ingest(SolverObs::Poll(simple_poll(1.0e15, 1, 1, &t1.signature)));
+    assert_eq!(e.snapshot().obs_dropped, dropped_pre_ts + 1);
     wl.jobs.truncate(4);
     wl.now_s = 2006.0;
     assert_eq!(e.snapshot().model_count, models_before);
@@ -569,15 +751,13 @@ fn overflow_10000_jobs_returns_keep_current_and_ts_1e15_rejected() {
 
 #[test]
 fn concurrent_ingest_snapshot_counters_never_regress() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Barrier};
-
-    let (_, _, _, t1) = setups_4node();
+    let (p_tp2, p_tp1, _, t1) = setups_4node();
     let e = Arc::new(SolverEngine::new(SolverConfig {
         policy: SolverPolicy::Solver,
         ..Default::default()
     })
     .unwrap());
+    let _ = e.tick(&make_workload(1.0, p_tp2, vec![p_tp1], 0, true, false, 0.0));
     let stop = Arc::new(AtomicBool::new(false));
     std::thread::scope(|s| {
         let watch = s.spawn(|| {
@@ -598,31 +778,8 @@ fn concurrent_ingest_snapshot_counters_never_regress() {
             let b = Arc::clone(&b);
             let sig = t1.signature.clone();
             writers.push(s.spawn(move || {
-                let sample = PollSample {
-                    ts: 1.0,
-                    instance_id: format!("s{i}"),
-                    tenure: 1,
-                    signature: sig,
-                    process_start_s: Some(1.0),
-                    prefill_tokens_total: Some(500.0),
-                    c_dec: 1,
-                    c_pre: 0,
-                    ctx_mean: 4096.0,
-                    sessions: vec![SessionPoll {
-                        router_id: Some("r0".into()),
-                        phase: SessionPhase::Decode,
-                        generated_tokens: 1,
-                        prefill_done: None,
-                        context_tokens: 4096,
-                    }],
-                    router_id_coverage_frac: 1.0,
-                    is_leader: true,
-                    is_reserved: false,
-                    is_draining: false,
-                    is_borrowed: false,
-                    is_sidecar: false,
-                    boundary_straddling: false,
-                };
+                let mut sample = simple_poll(1.0, 1, 1, &sig);
+                sample.instance_id = format!("s{i}");
                 b.wait();
                 for _ in 0..500 {
                     e.ingest(SolverObs::Poll(sample.clone()));

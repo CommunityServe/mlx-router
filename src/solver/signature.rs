@@ -37,6 +37,7 @@ pub enum SignatureError {
     InvalidTopologyForWidth,
     EmptyField(&'static str),
     NonAsciiField(&'static str),
+    UnknownBuildTag,
 }
 
 impl std::fmt::Display for SignatureError {
@@ -53,6 +54,7 @@ impl std::fmt::Display for SignatureError {
             Self::InvalidTopologyForWidth => write!(f, "topology class is inconsistent with unit width or edge counts"),
             Self::EmptyField(field) => write!(f, "{field} is empty after sanitization"),
             Self::NonAsciiField(field) => write!(f, "{field} must contain only printable ASCII"),
+            Self::UnknownBuildTag => write!(f, "engine_build must not be an unqualified unknown tag"),
         }
     }
 }
@@ -107,14 +109,23 @@ pub fn sanitize_solver_node_id(raw: &str) -> String {
     format!("{prefix}{hash_suffix}")
 }
 
+fn is_unknown_tag(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower == "unknown" || lower.starts_with("unknown:")
+}
+
+fn is_unqualified_unknown_build(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower == "unknown" || (lower.starts_with("unknown:") && s[8..].trim().is_empty())
+}
+
 /// Sanitize `engine_build`, mapping missing, bare `"unknown"`, or `"unknown:*"` values to
 /// `unknown:<unique_node_id>` (case-insensitive) so unknown builds never pool across hosts.
 pub fn sanitize_engine_build(raw: Option<&str>, node_name: &str) -> String {
     let node = sanitize_solver_node_id(node_name);
     if let Some(s) = raw {
         let cleaned = strip_control_chars_ascii(s, MAX_ENGINE_BUILD_LEN);
-        let lower = cleaned.to_ascii_lowercase();
-        if !cleaned.is_empty() && lower != "unknown" && !lower.starts_with("unknown:") {
+        if !cleaned.is_empty() && !is_unknown_tag(&cleaned) {
             return cleaned;
         }
     }
@@ -172,7 +183,7 @@ impl NodeHwProfile {
         }
 
         let chip_id = match chip.map(|c| strip_control_chars_ascii(c, MAX_CHIP_LEN)) {
-            Some(c) if !c.is_empty() && !c.eq_ignore_ascii_case("unknown") && !c.starts_with("unknown:") => {
+            Some(c) if !c.is_empty() && !is_unknown_tag(&c) => {
                 ChipId::Known(c)
             }
             _ => ChipId::Unknown(node.clone()),
@@ -361,6 +372,9 @@ impl UnitSignature {
             || !is_clean_printable_ascii(&self.engine_build, MAX_ENGINE_BUILD_LEN)
         {
             return Err(SignatureError::NonAsciiField("engine_build"));
+        }
+        if is_unqualified_unknown_build(&self.engine_build) {
+            return Err(SignatureError::UnknownBuildTag);
         }
         let n = self.width as usize;
         if n == 0 || self.member_profiles.len() != n {
@@ -635,6 +649,9 @@ impl<K: Ord + Clone, V> BoundedLruMap<K, V> {
     }
 
     pub fn get_mut(&mut self, key: &K, now_s: f64) -> Option<&mut V> {
+        if !now_s.is_finite() {
+            return None;
+        }
         self.evict_expired(now_s);
         let seq = self.next_seq;
         let entry = self.entries.get_mut(key)?;
@@ -836,6 +853,16 @@ mod tests {
         let n1 = prof("节点一", None, None, None);
         let n2 = prof("节点二", None, None, None);
         assert_ne!(n1, n2);
+        let unk_chip = prof("studio1", Some("UNKNOWN:foo"), Some(80), Some(512));
+        assert!(unk_chip.chip.is_unknown());
+        assert_eq!(
+            UnitSignature::canonicalize("m", "UNKNOWN", 0, vec![n1.clone()], TopologyClass::SingleNode, &[vec![0]]),
+            Err(SignatureError::UnknownBuildTag)
+        );
+        assert_eq!(
+            UnitSignature::canonicalize("m", "unknown:", 0, vec![n1], TopologyClass::SingleNode, &[vec![0]]),
+            Err(SignatureError::UnknownBuildTag)
+        );
         assert!(NodeHwProfile::from_raw("s1", Some("M5"), Some(1025), Some(512)).is_err());
         assert!(NodeHwProfile::from_raw("s1", Some("M5"), Some(80), Some(16_385)).is_err());
     }
