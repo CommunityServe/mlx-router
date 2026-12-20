@@ -102,6 +102,7 @@ pub struct GroupSolverSnapshot {
 pub struct SwitchSolverSnapshot {
     pub manual_mode_auto: bool,
     pub manual_epoch: u64,
+    pub layout_rev: u64,
     pub has_active_lease_or_sidecar: bool,
     pub member_waiters: usize,
     pub backend_states: BTreeMap<String, BackendSolverSnapshot>,
@@ -533,6 +534,8 @@ struct SwitchInner {
     /// Counts the role changes of each box: reserved, formed, adopted, released or fallen.
     /// Something observed on a box holds only while this number stays the same.
     tenure: HashMap<String, u64>,
+    /// Monotonic revision bumped on every tenure transition so sibling faults are never masked by max().
+    layout_rev: u64,
     /// Authoritative formation-bound RDMA snapshot for each currently formed group.
     /// Absent for adopted groups so callers treat them as `TopologyClass::Unknown`.
     formed_matrices: HashMap<String, FormedTopology>,
@@ -644,6 +647,7 @@ impl SwitchInner {
     }
 
     fn new_tenure(&mut self, members: &[String]) {
+        self.layout_rev = self.layout_rev.saturating_add(1);
         for member in members {
             *self.tenure.entry(member.clone()).or_insert(0) += 1;
         }

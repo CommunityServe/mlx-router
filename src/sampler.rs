@@ -603,6 +603,18 @@ impl SessionSummary {
     }
 }
 
+fn clean_raw_fallback_id(val: Option<&Value>) -> Option<String> {
+    match val? {
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty() && t.len() <= 256 && !t.chars().any(char::is_control))
+                .then(|| format!("req:{t}"))
+        }
+        Value::Number(n) => Some(format!("req:{n}")),
+        _ => None,
+    }
+}
+
 /// Raw single-session fields captured during a `/metrics.json` poll for solver ingestion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawSessionPoll {
@@ -957,7 +969,7 @@ impl BackendState {
                     router_id: s
                         .router_id
                         .clone()
-                        .or_else(|| s.id.as_deref().map(|id| format!("req:{id}"))),
+                        .or_else(|| clean_raw_fallback_id(first_of(sobj, &["id", "request_id"]))),
                     phase: s.phase.clone(),
                     generated_tokens: json_opt_strict_i64(sobj.get("generated_tokens")),
                     prefill_done: s.prefill_done,
@@ -2774,5 +2786,40 @@ mod tests {
         assert_eq!(polls[3].process_start_s, Some(1004.0));
         // Dashboard SessionSummary.router_id stays None (only RawSessionPoll uses req:<id>).
         assert!(sampler.snapshot()["backends"]["S1"]["sessions"][0].get("router_id").is_none());
+    }
+
+    #[test]
+    fn raw_poll_fallback_request_id_never_truncates_colliding_long_ids() {
+        let seen = Arc::new(Mutex::new(Vec::<RawBackendPoll>::new()));
+        let seen_hook = Arc::clone(&seen);
+        let sampler = BackendSampler::new_with_hooks(
+            vec![spec("S1", "127.0.0.1", 11311, "studio1", Some(256.0))],
+            None,
+            1.0,
+            10,
+            Arc::new(|_b, _k| Box::pin(async { (false, None, String::new()) })),
+            Arc::new(|| 1000.0),
+        );
+        sampler.set_solver_poll_hook(Arc::new(move |raw| {
+            seen_hook.lock().unwrap().push(raw);
+        }));
+        let id_a = format!("{}A", "x".repeat(64));
+        let id_b = format!("{}B", "x".repeat(64));
+        let id_too_long = "y".repeat(257);
+        let payload = |id: &str| {
+            json!({
+                "gauges": {"requests_running": 1, "process_start_time_seconds": 10.0},
+                "counters": {"prefill_tokens_total": 1.0},
+                "sessions": [{"request_id": id, "phase": "decode", "generated_tokens": 10, "context_tokens": 100}]
+            })
+        };
+        sampler.ingest_sample("S1", Some(payload(&id_a)), String::new(), 1000.0);
+        sampler.ingest_sample("S1", Some(payload(&id_b)), String::new(), 1001.0);
+        sampler.ingest_sample("S1", Some(payload(&id_too_long)), String::new(), 1002.0);
+        let polls = seen.lock().unwrap();
+        assert_eq!(polls[0].sessions[0].router_id.as_deref(), Some(format!("req:{id_a}").as_str()));
+        assert_eq!(polls[1].sessions[0].router_id.as_deref(), Some(format!("req:{id_b}").as_str()));
+        assert_ne!(polls[0].sessions[0].router_id, polls[1].sessions[0].router_id);
+        assert_eq!(polls[2].sessions[0].router_id, None);
     }
 }

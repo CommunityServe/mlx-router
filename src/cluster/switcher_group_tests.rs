@@ -3608,9 +3608,9 @@ async fn tenure_history_records_transitions_and_caps_at_64() {
     let g = rig.ctl.groups.iter().find(|g| g.name == "P12").unwrap().clone();
     for i in 0..40u64 {
         rig.advance(1.0);
-        assert!(rig.ctl.try_commit_group(&g, 100 + i, None, None));
+        assert!(rig.ctl.try_commit_group(&g, 100 + i, None, None, None));
         rig.advance(1.0);
-        rig.ctl.forget_group(&g, &[], &format!("cycle_{i}"));
+        rig.ctl.forget_group(&g, &[], &format!("cycle_{i}"), None);
     }
     let capped = rig.ctl.solver_switch_snapshot();
     assert_eq!(capped.tenure_history.len(), TENURE_HISTORY_CAP);
@@ -4366,13 +4366,7 @@ fn solver_action(
     solver_rev: u64,
 ) -> crate::solver::policy::SolverAction {
     let snap = rig.ctl.solver_switch_snapshot();
-    let base_tenure = snap
-        .groups
-        .iter()
-        .filter(|g| g.formed)
-        .filter_map(|g| snap.backend_states.get(&g.leader).map(|s| s.tenure))
-        .max()
-        .unwrap_or(0);
+    let base_tenure = snap.layout_rev;
     crate::solver::policy::SolverAction {
         id,
         target_groups: targets.iter().map(|s| s.to_string()).collect(),
@@ -4489,4 +4483,126 @@ async fn solver_action_rejects_stale_inputs_and_fallback_returns_to_legacy() {
         rig.ctl.accept_solver_action(preempted, 6),
         Err(crate::solver::policy::StandDownReason::ManualPreempt)
     );
+}
+
+#[tokio::test]
+async fn solver_mode_releases_pinned_or_dead_formed_group() {
+    // P1a: breaker pin file releases formed T4 under policy == "solver".
+    let rig_pin = Rig::build(solver_group_cfg(), [1; 4], |dir, boxes| {
+        std::fs::write(dir.join("switch_n"), "100\n").unwrap();
+        boxes.insert("S1".into(), FakeBox::formed("T4", 4, 100, "leader"));
+        for m in ["S2", "S3", "S4"] {
+            boxes.insert(m.into(), FakeBox::formed("T4", 4, 100, "follower"));
+        }
+    });
+    rig_pin.tick().await;
+    assert_eq!(rig_pin.formed(), only("T4", 100));
+    std::fs::write(rig_pin.dir.path().join("switch.pinned.T4"), "breaker\n").unwrap();
+    rig_pin.tick().await;
+    rig_pin.advance(HOLD_S + 1.0);
+    rig_pin.tick().await;
+    assert!(
+        !rig_pin.formed().iter().any(|(name, _)| name == "T4"),
+        "pinned T4 must be released under solver policy, got {:?}",
+        rig_pin.formed()
+    );
+
+    // P1b: dead member releases formed T4 under policy == "solver".
+    let rig_down = Rig::build(solver_group_cfg(), [1; 4], |dir, boxes| {
+        std::fs::write(dir.join("switch_n"), "100\n").unwrap();
+        boxes.insert("S1".into(), FakeBox::formed("T4", 4, 100, "leader"));
+        for m in ["S2", "S3", "S4"] {
+            boxes.insert(m.into(), FakeBox::formed("T4", 4, 100, "follower"));
+        }
+    });
+    rig_down.tick().await;
+    assert_eq!(rig_down.formed(), only("T4", 100));
+    rig_down.host.down.lock().unwrap().insert("S2".to_string());
+    rig_down.tick().await;
+    rig_down.advance(HOLD_S + 1.0);
+    rig_down.tick().await;
+    assert!(
+        !rig_down.formed().iter().any(|(name, _)| name == "T4"),
+        "T4 with dead S2 must be released under solver policy, got {:?}",
+        rig_down.formed()
+    );
+}
+
+#[tokio::test]
+async fn chaos_c1_c2_c3_c7_solver_action_invariants() {
+    // C1: sibling fault before acceptance must never be masked by surviving leader's tenure.
+    let rig_c1 = Rig::build(solver_group_cfg(), [1; 4], |dir, boxes| {
+        std::fs::write(dir.join("switch_n"), "7\n").unwrap();
+        boxes.insert("S1".into(), FakeBox::formed("P12", 2, 5, "leader"));
+        boxes.insert("S2".into(), FakeBox::formed("P12", 2, 5, "follower"));
+        boxes.insert("S3".into(), FakeBox::formed("P34", 2, 7, "leader"));
+        boxes.insert("S4".into(), FakeBox::formed("P34", 2, 7, "follower"));
+    });
+    rig_c1.tick().await;
+    assert_eq!(rig_c1.formed(), pairs(5, 7));
+    let stale_action = solver_action(&rig_c1, 10, &["S1", "S2", "S3", "S4"], 2, 10);
+    assert!(rig_c1.ctl.fall_group_owned("P12", 5, "fault").await);
+    assert_eq!(
+        rig_c1.ctl.accept_solver_action(stale_action, 10),
+        Err(crate::solver::policy::StandDownReason::TenureChanged)
+    );
+    rig_c1.tick().await;
+    assert_eq!(rig_c1.formed(), only("P34", 7));
+
+    // C2: DrainTimeout on first pair must cancel remaining planned pair releases in same tick.
+    let rig_c2 = Rig::build(solver_group_cfg(), [1; 4], |dir, boxes| {
+        std::fs::write(dir.join("switch_n"), "100\n").unwrap();
+        boxes.insert("S1".into(), FakeBox::formed("P12", 2, 100, "leader"));
+        boxes.insert("S2".into(), FakeBox::formed("P12", 2, 100, "follower"));
+        boxes.insert("S3".into(), FakeBox::formed("P34", 2, 100, "leader"));
+        boxes.insert("S4".into(), FakeBox::formed("P34", 2, 100, "follower"));
+    });
+    rig_c2.tick().await;
+    rig_c2.host.inflight.lock().unwrap().insert("S1".to_string(), 1);
+    rig_c2.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    let act_c2 = solver_action(&rig_c2, 11, &["S1", "S2", "S3", "S4"], 2, 11);
+    rig_c2.ctl.accept_solver_action(act_c2, 11).unwrap();
+    rig_c2.tick().await;
+    assert_eq!(rig_c2.formed(), pairs(100, 100));
+    rig_c2.host.inflight.lock().unwrap().remove("S3");
+    rig_c2.advance(61.0);
+    rig_c2.tick().await;
+    assert_eq!(rig_c2.formed(), pairs(100, 100), "P34 must not release after P12 times out");
+    assert!(!rig_c2.ctl.has_active_solver_action());
+    assert_eq!(rig_c2.ctl.take_solver_release_outcomes().len(), 1);
+
+    // C3: hold_s=0 ceiling race must still emit DrainTimeout once down_drain_s expires.
+    let mut cfg_c3 = solver_group_cfg();
+    cfg_c3.hold_s = 0.0;
+    let rig_c3 = Rig::build(cfg_c3, [1; 4], |dir, boxes| {
+        std::fs::write(dir.join("switch_n"), "100\n").unwrap();
+        boxes.insert("S1".into(), FakeBox::formed("T4", 4, 100, "leader"));
+        for m in ["S2", "S3", "S4"] {
+            boxes.insert(m.into(), FakeBox::formed("T4", 4, 100, "follower"));
+        }
+    });
+    rig_c3.tick().await;
+    rig_c3.host.inflight.lock().unwrap().insert("S1".to_string(), 1);
+    let mut act_c3 = solver_action(&rig_c3, 12, &["S1", "S2", "S3", "S4"], 1, 12);
+    act_c3.drain_ceiling_s = 60.0;
+    rig_c3.ctl.accept_solver_action(act_c3, 12).unwrap();
+    rig_c3.tick().await;
+    rig_c3.advance(60.1);
+    rig_c3.tick().await;
+    let outcomes_c3 = rig_c3.ctl.take_solver_release_outcomes();
+    assert!(
+        matches!(
+            outcomes_c3.as_slice(),
+            [crate::cluster::switcher::SolverReleaseOutcome::DrainTimeout { group, .. }]
+                if group == "T4"
+        ),
+        "expected DrainTimeout even when hold_s=0 hits drain ceiling first, got {outcomes_c3:?}"
+    );
+
+    // C7: Legacy mode must never accumulate solver_release_outcomes.
+    let rig_c7 = Rig::with_pairs().await;
+    rig_c7.ctl.set_manual_mode("tp1").unwrap();
+    rig_c7.tick().await;
+    assert_eq!(rig_c7.formed(), vec![]);
+    assert!(rig_c7.ctl.take_solver_release_outcomes().is_empty());
 }

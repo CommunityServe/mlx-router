@@ -526,9 +526,8 @@ mod tests {
         assert_eq!(err.0, 409);
         assert!(err.1.contains("BORROW-REFUSED"), "got: {}", err.1);
 
-        let delayed_ok = base.path().join("delayed_ok.sh");
-        fs::write(
-            &delayed_ok,
+        let delayed_ok = write_fake_script(
+            base.path(),
             r#"#!/bin/bash
 set -euo pipefail
 LAYOUT="$(dirname "$0")/layout"
@@ -542,11 +541,7 @@ if [ "$cmd" = "borrow" ]; then
   "$@"
 fi
 "#,
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&delayed_ok).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&delayed_ok, perms).unwrap();
+        );
 
         let res = acquire_lease(&layout, &delayed_ok, "studio4", "S4", Some("sam"), Some(900))
             .expect("delayed claim must succeed");

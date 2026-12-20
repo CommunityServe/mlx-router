@@ -160,6 +160,7 @@ ROUTES = {
     "/ingest": ("POST",),
     "/cluster/mode": ("POST",),
     "/cluster/lease": ("POST",),
+    "/requests/cancel": ("POST",),
 }
 
 DISPLAY_PATHS = (

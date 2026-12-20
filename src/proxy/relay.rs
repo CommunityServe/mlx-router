@@ -804,7 +804,54 @@ impl Body for RelayBody {
 /// The returned `ProxyBody` yields `Err(RelayCutError)` if upstream fails or truncates before
 /// `expected_len`, and invokes `on_finish` before releasing upstream resources.
 #[allow(clippy::too_many_arguments)]
+async fn wait_force_cancel(rx: &mut Option<tokio::sync::watch::Receiver<bool>>) {
+    let Some(rx) = rx.as_mut() else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn start_streaming_relay_with_progress(
+    router: Arc<Router>,
+    backend: BackendSpec,
+    upstream_headers: &HeaderMap,
+    upstream_body: Incoming,
+    upstream_conn: Option<tokio::task::JoinHandle<()>>,
+    read_timeout: Duration,
+    t0: f64,
+    status: StatusCode,
+    is_head: bool,
+    on_progress: Option<RelayProgressFn>,
+    on_finish: RelayFinalizeFn,
+) -> http::Response<ProxyBody> {
+    start_streaming_relay_cancellable(
+        router,
+        backend,
+        upstream_headers,
+        upstream_body,
+        upstream_conn,
+        read_timeout,
+        t0,
+        status,
+        is_head,
+        on_progress,
+        None,
+        on_finish,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn start_streaming_relay_cancellable(
     router: Arc<Router>,
     backend: BackendSpec,
     upstream_headers: &HeaderMap,
@@ -815,6 +862,7 @@ pub fn start_streaming_relay_with_progress(
     status: StatusCode,
     is_head: bool,
     mut on_progress: Option<RelayProgressFn>,
+    mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
     on_finish: RelayFinalizeFn,
 ) -> http::Response<ProxyBody> {
     let expected_len = content_length(upstream_headers);
@@ -868,10 +916,15 @@ pub fn start_streaming_relay_with_progress(
         let mut last_progress_at: f64 = 0.0;
         let mut last_progress_phase: Option<RelayPhase> = None;
 
+        let mut forced_cancel = false;
         let end = loop {
             let next_frame = tokio::select! {
                 res = tokio::time::timeout(read_timeout, upstream_body.frame()) => res,
                 _ = tx.closed() => break RelayEnd::ClientGone,
+                _ = wait_force_cancel(&mut cancel_rx) => {
+                    forced_cancel = true;
+                    break RelayEnd::ClientGone;
+                }
             };
 
             match next_frame {
@@ -942,8 +995,12 @@ pub fn start_streaming_relay_with_progress(
         };
 
         // Set before on_finish and drop(tx) so a client that resumes late never reads a clean EOF.
-        if end.truncates() {
+        if end.truncates() || forced_cancel {
             cut_flag_c.store(true, Ordering::Release);
+        }
+        if forced_cancel {
+            let cut_send_wait = read_timeout.min(Duration::from_secs(1));
+            let _ = tokio::time::timeout(cut_send_wait, tx.send(Err(RelayCutError))).await;
         }
         if end == RelayEnd::UpstreamCut {
             router.cut(&backend.name);

@@ -115,6 +115,7 @@ impl RequestLog {
 struct RequestFeedState {
     recent: VecDeque<Value>,
     inflight: HashMap<String, Map<String, Value>>,
+    cancels: HashMap<String, tokio::sync::watch::Sender<bool>>,
     seeded: usize,
 }
 
@@ -164,6 +165,37 @@ impl RequestFeed {
             .insert(rid.as_ref().to_string(), row);
     }
 
+    /// Register a per-request force-cancel watch receiver removed automatically on `finish`/`end`.
+    pub fn register_cancel(&self, rid: impl AsRef<str>) -> tokio::sync::watch::Receiver<bool> {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        lock(&self.state)
+            .cancels
+            .insert(rid.as_ref().to_string(), tx);
+        rx
+    }
+
+    /// Signal a single live request to abort immediately. Returns `true` if the request was active.
+    pub fn cancel_request(&self, rid: &str) -> bool {
+        let st = lock(&self.state);
+        if let Some(tx) = st.cancels.get(rid) {
+            let _ = tx.send(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Signal every live request to abort immediately. Returns the number of signalled requests.
+    pub fn cancel_all(&self) -> usize {
+        let st = lock(&self.state);
+        let mut count = 0usize;
+        for tx in st.cancels.values() {
+            let _ = tx.send(true);
+            count += 1;
+        }
+        count
+    }
+
     /// Merge fields from `fields` (when it is a JSON object) into an active in-flight row.
     pub fn update(&self, rid: impl AsRef<str>, fields: Value) {
         let Value::Object(updates) = fields else {
@@ -188,12 +220,15 @@ impl RequestFeed {
     pub fn finish(&self, rid: impl AsRef<str>, entry: Value) {
         let mut st = lock(&self.state);
         st.inflight.remove(rid.as_ref());
+        st.cancels.remove(rid.as_ref());
         self.push_recent(&mut st, entry);
     }
 
     /// Remove an in-flight request row without appending to `recent`.
     pub fn end(&self, rid: impl AsRef<str>) {
-        lock(&self.state).inflight.remove(rid.as_ref());
+        let mut st = lock(&self.state);
+        st.inflight.remove(rid.as_ref());
+        st.cancels.remove(rid.as_ref());
     }
 
     /// Read up to the last `FEED_SEED_BYTES` (1 MiB) of `path`, dropping any truncated first line.
@@ -609,5 +644,34 @@ mod tests {
         assert!(fs::metadata(&rot_path).unwrap().len() > 0);
         assert_eq!(rot_log.stats()["lines"], 25);
         assert_eq!(rot_log.stats()["errors"], 0);
+    }
+
+    #[test]
+    fn request_feed_cancel_single_all_and_cleanup() {
+        let feed = RequestFeed::new(10);
+        feed.begin("r1", json!({"id": "r1"}));
+        feed.begin("r2", json!({"id": "r2"}));
+        let rx1 = feed.register_cancel("r1");
+        let rx2 = feed.register_cancel("r2");
+        assert!(!*rx1.borrow());
+        assert!(!*rx2.borrow());
+
+        assert!(feed.cancel_request("r1"));
+        assert!(*rx1.borrow());
+        assert!(!*rx2.borrow());
+        assert!(!feed.cancel_request("missing"));
+
+        feed.finish("r1", json!({"id": "r1", "status": 499}));
+        assert!(!feed.cancel_request("r1"), "finished request must be removed from cancels");
+
+        let rx3 = feed.register_cancel("r3");
+        feed.begin("r3", json!({"id": "r3"}));
+        assert_eq!(feed.cancel_all(), 2);
+        assert!(*rx2.borrow());
+        assert!(*rx3.borrow());
+
+        feed.end("r2");
+        feed.end("r3");
+        assert_eq!(feed.cancel_all(), 0);
     }
 }
