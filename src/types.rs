@@ -281,6 +281,8 @@ pub struct SwitcherConfig {
     /// Fixed TP groups. `None` keeps the 2-state `4xTP1 <-> TP4` controller.
     #[serde(default)]
     pub groups: Option<BTreeMap<String, SwitchGroupConfig>>,
+    #[serde(default)]
+    pub solver: crate::solver::SolverConfig,
 }
 
 pub fn default_hold_s() -> f64 {
@@ -587,6 +589,12 @@ pub trait ClusterApi: Send + Sync {
     /// Cluster summary `{mode, N, boxes, switch, mover, peer_fetch}` for `/stats.json["cluster"]`.
     fn cluster_stats(&self) -> Value {
         Value::Null
+    }
+
+    /// Full solver diagnostics for authenticated `/stats.json` only; never part of
+    /// `cluster_stats()`, which feeds the unauthenticated `/router.json`.
+    fn cluster_solver_detail(&self) -> Option<Value> {
+        None
     }
 
     /// Wait for admission during a TP1 <-> TP4 switch (returns `held_ms` or error reason).

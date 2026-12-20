@@ -94,6 +94,22 @@ async fn requests_report(feed: &dyn FeedApi, limit: usize) -> Value {
     })
 }
 
+/// Filtered, non-blocking completion report forwarded to the solver `t_p0` estimator.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolverCompletionReport {
+    pub ts: f64,
+    pub backend_name: String,
+    pub model: Option<String>,
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub ttft_ms: f64,
+    pub fetch_ms: f64,
+    pub admission_hold_ms: f64,
+}
+
+/// Non-blocking callback invoked on clean POST completion for solver `t_p0` estimation.
+pub type SolverCompletionHook = Arc<dyn Fn(SolverCompletionReport) + Send + Sync>;
+
 /// Shared state held by the Hyper HTTP/1.1 proxy server.
 pub struct ProxyState {
     pub router: Arc<Router>,
@@ -103,6 +119,7 @@ pub struct ProxyState {
     pub feed: Arc<dyn FeedApi>,
     pub stats_store: Option<Arc<StatsStore>>,
     pub sidecar: Option<Arc<SidecarPool>>,
+    pub solver_completion: Option<SolverCompletionHook>,
     pub read_timeout: Duration,
     pub prompt_tail_chars: usize,
 }
@@ -117,9 +134,15 @@ impl ProxyState {
             feed: Arc::new(RequestFeed::default()),
             stats_store: None,
             sidecar: None,
+            solver_completion: None,
             read_timeout: Duration::from_secs(3600),
             prompt_tail_chars: PROMPT_TAIL_CHARS,
         }
+    }
+
+    pub fn with_solver_completion(mut self, hook: SolverCompletionHook) -> Self {
+        self.solver_completion = Some(hook);
+        self
     }
 
     pub fn with_sidecar(mut self, sidecar: Arc<SidecarPool>) -> Self {
@@ -586,10 +609,19 @@ async fn handle_local_get(
             }
             json_reply(StatusCode::OK, &report)
         }
-        "/stats.json" => json_reply(
-            StatusCode::OK,
-            &state.router.stats(state.cluster.as_ref()).await,
-        ),
+        "/stats.json" => {
+            let mut report = state.router.stats(state.cluster.as_ref()).await;
+            if allowed() {
+                if let Some(detail) = state.cluster.cluster_solver_detail() {
+                    if let Some(cluster_obj) =
+                        report.get_mut("cluster").and_then(Value::as_object_mut)
+                    {
+                        cluster_obj.insert("solver".to_string(), detail);
+                    }
+                }
+            }
+            json_reply(StatusCode::OK, &report)
+        }
         "/stats/history.json" | "/requests.json" if !allowed() => need_key(),
         "/stats/history.json" => history_report(query, state).await,
         "/requests.json" => {
@@ -976,6 +1008,7 @@ struct RequestLogCtx {
     router: Arc<Router>,
     feed: Arc<dyn FeedApi>,
     stats_store: Option<Arc<StatsStore>>,
+    solver_completion: Option<SolverCompletionHook>,
     rid: String,
     method: Method,
     path: String,
@@ -1142,6 +1175,50 @@ impl<'a> Finish<'a> {
     }
 }
 
+fn build_solver_completion_report(
+    method: &Method,
+    ts_end: f64,
+    end: &Finish<'_>,
+    trail: &Trail,
+    normalized: Option<(Option<u64>, Option<u64>, Option<u64>)>,
+    prompt_tokens_incomplete: bool,
+    model: Option<String>,
+) -> Option<SolverCompletionReport> {
+    if *method != Method::POST {
+        return None;
+    }
+    let finish_ok = !end.kind.is_error(end.status)
+        && !end.kind.refused()
+        && end.status.is_some_and(|s| (200..300).contains(&s));
+    let client_gone = end.kind.client_gone();
+    if !finish_ok || client_gone || prompt_tokens_incomplete {
+        return None;
+    }
+    let backend_name = end.group?.to_string();
+    let ttft_ms = end.ttft_ms.filter(|t| t.is_finite() && *t >= 0.0)?;
+    let (Some(prompt_tokens), Some(cached_tokens), _) = normalized? else {
+        return None;
+    };
+    let uncached = prompt_tokens.checked_sub(cached_tokens)?;
+    if uncached < crate::solver::model::MIN_TP0_UNCACHED_TOKENS {
+        return None;
+    }
+    let fetch_ms = trail.fetch.ms().unwrap_or(0.0);
+    if !fetch_ms.is_finite() || fetch_ms < 0.0 || ttft_ms < fetch_ms {
+        return None;
+    }
+    Some(SolverCompletionReport {
+        ts: ts_end,
+        backend_name,
+        model,
+        prompt_tokens,
+        cached_tokens,
+        ttft_ms,
+        fetch_ms,
+        admission_hold_ms: trail.held_ms as f64,
+    })
+}
+
 impl RequestLogCtx {
     fn update_feed(&self, patch: Value) {
         self.feed.rows().update(&self.rid, patch);
@@ -1232,6 +1309,28 @@ impl RequestLogCtx {
         let creation = end.usage.and_then(|u| u.get("cache_creation_input_tokens"));
         if let Some(creation) = creation.and_then(Value::as_u64) {
             entry["cache_creation_tokens"] = creation.into();
+        }
+        if let Some(ref hook) = self.solver_completion {
+            let prompt_incomplete = self.path == "/v1/messages"
+                && entry
+                    .get("stats_prompt_tokens")
+                    .and_then(Value::as_u64)
+                    .is_none()
+                && entry
+                    .get("cache_creation_tokens")
+                    .and_then(Value::as_u64)
+                    .is_none();
+            if let Some(report) = build_solver_completion_report(
+                &self.method,
+                ts_end,
+                &end,
+                trail,
+                normalized,
+                prompt_incomplete,
+                meta.model.clone(),
+            ) {
+                hook(report);
+            }
         }
         self.feed.rows().finish(&self.rid, entry.clone());
         if self.method != Method::POST {
@@ -1737,6 +1836,7 @@ async fn proxy_request(
         router: Arc::clone(&state.router),
         feed: Arc::clone(&state.feed),
         stats_store: state.stats_store.clone(),
+        solver_completion: state.solver_completion.clone(),
         rid: next_request_id(),
         method: method.clone(),
         path,
@@ -5199,5 +5299,213 @@ mod tests {
         assert_eq!(*probe.held_at_key_release.lock().unwrap(), vec![(0, 0)]);
         let _ = tx.send(true);
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn solver_auth_boundary_matrix_on_router_and_stats_json() {
+        use http_body_util::BodyExt;
+
+        struct SolverCluster {
+            engine: Arc<crate::solver::SolverEngine>,
+        }
+        #[async_trait]
+        impl ClusterApi for SolverCluster {
+            fn cluster_stats(&self) -> Value {
+                json!({
+                    "enabled": true,
+                    "mode": "tp1",
+                    "solver": serde_json::to_value(self.engine.public_summary()).unwrap(),
+                })
+            }
+            fn cluster_solver_detail(&self) -> Option<Value> {
+                Some(serde_json::to_value(&*self.engine.snapshot()).unwrap())
+            }
+        }
+
+        let engine = Arc::new(
+            crate::solver::SolverEngine::new(crate::solver::SolverConfig {
+                policy: crate::solver::SolverPolicy::Shadow,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let router = Router::builder(vec![make_spec("S1", 11301, "studio1")])
+            .api_key(Some("secret-key".to_string()))
+            .prober(StaticProber::new(&[("S1", true)]))
+            .build();
+        let state = ProxyState::new(router).with_cluster(Arc::new(SolverCluster { engine }));
+
+        let remote_ip: IpAddr = "10.0.0.5".parse().unwrap();
+        let loopback_ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let unauth_hdrs = HeaderMap::new();
+        let mut auth_hdrs = HeaderMap::new();
+        auth_hdrs.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer secret-key"),
+        );
+
+        let assert_public_only = |v: &Value, label: &str| {
+            let obj = v.as_object().unwrap_or_else(|| panic!("{label}: solver must be object"));
+            assert_eq!(obj.len(), 3, "{label}: expected strictly 3 keys, got {obj:?}");
+            assert!(obj.contains_key("policy"), "{label}: missing policy");
+            assert!(obj.contains_key("mode"), "{label}: missing mode");
+            assert!(obj.contains_key("healthy"), "{label}: missing healthy");
+            assert!(!obj.contains_key("model_count"), "{label}: leaked model_count");
+            assert!(!obj.contains_key("obs_ingested"), "{label}: leaked obs_ingested");
+            assert!(!obj.contains_key("buckets"), "{label}: leaked buckets");
+        };
+        let assert_full_detail = |v: &Value, label: &str| {
+            let obj = v.as_object().unwrap_or_else(|| panic!("{label}: solver must be object"));
+            assert!(obj.contains_key("policy"), "{label}: missing policy");
+            assert!(obj.contains_key("mode"), "{label}: missing mode");
+            assert!(obj.contains_key("healthy"), "{label}: missing healthy");
+            assert!(obj.contains_key("model_count"), "{label}: missing model_count");
+            assert!(obj.contains_key("obs_ingested"), "{label}: missing obs_ingested");
+            assert!(obj.contains_key("buckets"), "{label}: missing buckets");
+        };
+
+        async fn get_solver(state: &ProxyState, path: &str, ip: IpAddr, hdrs: &HeaderMap) -> Value {
+            let resp = handle_local_get(hdrs, path, "", ip, state)
+                .await
+                .expect("local GET route");
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let val: Value = serde_json::from_slice(&bytes).unwrap();
+            val["cluster"]["solver"].clone()
+        }
+
+        // 1-3: /router.json always exposes ONLY {policy, mode, healthy}
+        assert_public_only(
+            &get_solver(&state, "/router.json", remote_ip, &unauth_hdrs).await,
+            "router.json unauth remote",
+        );
+        assert_public_only(
+            &get_solver(&state, "/router.json", remote_ip, &auth_hdrs).await,
+            "router.json valid remote key",
+        );
+        assert_public_only(
+            &get_solver(&state, "/router.json", loopback_ip, &unauth_hdrs).await,
+            "router.json loopback",
+        );
+
+        // 4-6: /stats.json exposes public summary to unauth remote, full detail when allowed
+        assert_public_only(
+            &get_solver(&state, "/stats.json", remote_ip, &unauth_hdrs).await,
+            "stats.json unauth remote",
+        );
+        assert_full_detail(
+            &get_solver(&state, "/stats.json", remote_ip, &auth_hdrs).await,
+            "stats.json valid remote key",
+        );
+        assert_full_detail(
+            &get_solver(&state, "/stats.json", loopback_ip, &unauth_hdrs).await,
+            "stats.json loopback",
+        );
+    }
+
+    #[test]
+    fn completion_obs_filter_drops_invalid_and_subtracts_fetch_ms() {
+        let ok_end = Finish {
+            ttft_ms: Some(150.0),
+            ..Finish::new(
+                FinishKind::Relayed {
+                    end: RelayEnd::Complete,
+                    refused: false,
+                },
+                Some(200),
+                Some("S1"),
+            )
+        };
+        let trail_with_fetch = Trail {
+            t0: 0.0,
+            held_ms: 42,
+            moved_from: Some("S2".into()),
+            fetch: FetchNote::Imported { ms: 30.0 },
+        };
+        let trail_no_fetch = Trail {
+            t0: 0.0,
+            held_ms: 0,
+            moved_from: None,
+            fetch: FetchNote::None,
+        };
+
+        // ClientGone dropped
+        let cg = Finish {
+            ttft_ms: Some(150.0),
+            ..Finish::client_gone("S1")
+        };
+        assert!(build_solver_completion_report(
+            &Method::POST,
+            100.0,
+            &cg,
+            &trail_no_fetch,
+            Some((Some(512), Some(0), Some(10))),
+            false,
+            Some("m".into()),
+        )
+        .is_none());
+
+        // HTTP error dropped
+        let err_end = Finish {
+            ttft_ms: Some(150.0),
+            ..Finish::new(
+                FinishKind::Relayed {
+                    end: RelayEnd::Complete,
+                    refused: false,
+                },
+                Some(500),
+                Some("S1"),
+            )
+        };
+        assert!(build_solver_completion_report(
+            &Method::POST,
+            100.0,
+            &err_end,
+            &trail_no_fetch,
+            Some((Some(512), Some(0), Some(10))),
+            false,
+            Some("m".into()),
+        )
+        .is_none());
+
+        // cached_tokens > prompt_tokens dropped via checked_sub
+        assert!(build_solver_completion_report(
+            &Method::POST,
+            100.0,
+            &ok_end,
+            &trail_no_fetch,
+            Some((Some(300), Some(301), Some(10))),
+            false,
+            Some("m".into()),
+        )
+        .is_none());
+
+        // uncached_tokens < 256 dropped
+        assert!(build_solver_completion_report(
+            &Method::POST,
+            100.0,
+            &ok_end,
+            &trail_no_fetch,
+            Some((Some(500), Some(245), Some(10))),
+            false,
+            Some("m".into()),
+        )
+        .is_none());
+
+        // Clean completion emits report with ttft_ms - fetch_ms = 120.0 ms
+        let rep = build_solver_completion_report(
+            &Method::POST,
+            100.0,
+            &ok_end,
+            &trail_with_fetch,
+            Some((Some(512), Some(128), Some(10))),
+            false,
+            Some("m".into()),
+        )
+        .expect("clean completion report");
+        assert_eq!(rep.prompt_tokens, 512);
+        assert_eq!(rep.cached_tokens, 128);
+        assert!((rep.ttft_ms - rep.fetch_ms - 120.0).abs() < 1.0e-9);
+        assert_eq!(rep.admission_hold_ms, 42.0);
     }
 }

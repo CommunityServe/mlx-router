@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Map, Value};
 
 use crate::display::board::Dimmer;
+use crate::solver::SolverConfig;
 use crate::display::ha_dim::{build_template, parse_ws_url, DEFAULT_STALE_S};
 use crate::types::{
     AppConfig, BackendConfig, BackendSpec, ClusterConfig, DisplayConfig, FeedConfig, HaDimConfig,
@@ -224,6 +225,7 @@ pub fn default_config() -> AppConfig {
                 hold_s: 30.0,
                 tp2_floor_mib: 16384,
                 groups: None,
+                solver: SolverConfig::default(),
             },
             watchdog: WatchdogConfig {
                 enabled: true,
@@ -736,6 +738,7 @@ fn validate_cluster(
             hold_s: non_negative,
             tp2_floor_mib: uint,
             groups: |v, _| validate_switch_groups(v, backends),
+            solver: validate_solver,
         });
         subsection!(s, cluster, watchdog, {
             enabled: flag,
@@ -750,6 +753,13 @@ fn validate_cluster(
     }
 
     let switcher = &mut cluster.switcher;
+    if switcher.solver.policy != crate::solver::SolverPolicy::Legacy
+        && (!switcher.enabled || switcher.groups.is_none())
+    {
+        return Err(err(
+            "cluster.switcher.solver requires grouped switcher mode (cluster.switcher.enabled and cluster.switcher.groups)",
+        ));
+    }
     if switcher.recover_hold_s > 0.0 && switcher.recover_hold_s < switcher.hold_max_s {
         return Err(err(format!(
             "cluster.switcher.recover_hold_s ({}) must be <= 0 or >= cluster.switcher.hold_max_s ({})",
@@ -943,6 +953,27 @@ fn validate_switch_group(
         members,
         coordinator,
     })
+}
+
+/// `cluster.switcher.solver`: unknown keys fail with their dotted path, then `validate()`
+/// rejects non-finite and out-of-range values.
+fn validate_solver(val: &Value, path: &str) -> Result<SolverConfig, ConfigError> {
+    let obj = object(val, path)?;
+    let known = serde_json::to_value(SolverConfig::default()).unwrap_or_default();
+    if let Some(key) = obj.keys().find(|k| known.get(k.as_str()).is_none()) {
+        return Err(err(format!("unknown config key: {path}.{key}")));
+    }
+    let solver: SolverConfig = serde_json::from_value(val.clone())
+        .map_err(|e| err(format!("{path} is invalid: {e}")))?;
+    solver
+        .validate()
+        .map_err(|e| err(format!("{path}: {e}")))?;
+    if solver.probe_enabled {
+        return Err(err(format!(
+            "{path}.probe_enabled: idle probe runner is not yet wired in Phase 1"
+        )));
+    }
+    Ok(solver)
 }
 
 /// Fixed TP groups: each member a configured backend, sizes 2 or 4, pairs disjoint, one size-4 group at most.
@@ -1448,6 +1479,111 @@ mod tests {
             "cluster": {"switcher": {"leader": null}}
         }))
         .is_ok());
+    }
+
+    #[test]
+    fn test_solver_config_section() {
+        let cfg = validate_config_value(&json!({})).unwrap();
+        let sv = &cfg.cluster.switcher.solver;
+        assert_eq!(sv.policy, crate::solver::SolverPolicy::Legacy);
+        assert!(!sv.probe_enabled);
+        assert_eq!(*sv, SolverConfig::default());
+
+        let err_ungrouped = validate_config_value(&json!({"cluster": {"switcher": {"solver": {
+            "policy": "shadow",
+        }}}}))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_ungrouped.contains("cluster.switcher.solver requires grouped switcher mode"),
+            "{err_ungrouped}"
+        );
+
+        let err_groups_disabled = validate_config_value(&json!({
+            "backends": [
+                {"name": "S1", "url": "http://127.0.0.1:11311"},
+                {"name": "S2", "url": "http://127.0.0.1:11312"}
+            ],
+            "cluster": {
+                "switcher": {
+                    "enabled": false,
+                    "groups": {
+                        "P12": {"members": ["S1", "S2"], "coordinator": "127.0.0.1:11442"}
+                    },
+                    "solver": {"policy": "shadow"}
+                }
+            }
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_groups_disabled.contains("cluster.switcher.solver requires grouped switcher mode"),
+            "{err_groups_disabled}"
+        );
+
+        let cfg = validate_config_value(&json!({
+            "backends": [
+                {"name": "S1", "url": "http://127.0.0.1:11311"},
+                {"name": "S2", "url": "http://127.0.0.1:11312"}
+            ],
+            "cluster": {
+                "switcher": {
+                    "enabled": true,
+                    "groups": {
+                        "P12": {"members": ["S1", "S2"], "coordinator": "127.0.0.1:11442"}
+                    },
+                    "solver": {
+                        "policy": "shadow", "horizon_s": 45.0, "margin_down": 0.1, "margin_up": 0.3,
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let sv = &cfg.cluster.switcher.solver;
+        assert_eq!(sv.policy, crate::solver::SolverPolicy::Shadow);
+        assert_eq!(sv.horizon_s, 45.0);
+        assert!(!sv.probe_enabled);
+        assert_eq!(sv.min_dwell_s, SolverConfig::default().min_dwell_s);
+
+        let err_probe = validate_config_value(&json!({"cluster": {"switcher": {"solver": {
+            "probe_enabled": true,
+        }}}}))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_probe.contains("probe_enabled") && err_probe.contains("not yet wired"),
+            "{err_probe}"
+        );
+
+        let cases = [
+            (
+                json!({"bogus": 1}),
+                "unknown config key: cluster.switcher.solver.bogus",
+            ),
+            (
+                json!({"margin_down": 0.3, "margin_up": 0.1}),
+                "margin_up",
+            ),
+            (json!({"horizon_s": 1.0}), "horizon_s"),
+            (json!({"horizon_s": "fast"}), "cluster.switcher.solver"),
+            (json!({"policy": "bogus"}), "cluster.switcher.solver"),
+        ];
+        for (solver, want) in cases {
+            let e = validate_config_value(&json!({"cluster": {"switcher": {"solver": solver}}}))
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(want), "{solver}: {e}");
+        }
+        assert!(validate_config_value(
+            &json!({"cluster": {"switcher": {"solver": null}}})
+        )
+        .is_err());
+
+        let bad = SolverConfig {
+            margin_up: f64::NAN,
+            ..SolverConfig::default()
+        };
+        assert!(bad.validate().is_err());
     }
 
     fn four_backends() -> Value {

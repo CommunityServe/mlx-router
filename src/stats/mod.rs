@@ -283,6 +283,41 @@ struct LivePowerState {
     inflight: HashMap<String, InflightEnergy>,
 }
 
+/// Closed set of keys the solver may persist in the stats `meta` table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetaKey {
+    SolverPosteriorV1,
+}
+
+impl MetaKey {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SolverPosteriorV1 => "solver_posterior_v1",
+        }
+    }
+}
+
+/// Largest value `ReadMeta` returns and `upsert_meta_*` accepts.
+pub const MAX_META_VALUE_BYTES: usize = 65_536;
+
+type MetaAck = mpsc::SyncSender<Result<u64, ()>>;
+
+/// One queued meta write. `value: None` is an ordered tombstone (`DELETE`).
+struct MetaOp {
+    key: MetaKey,
+    value: Option<String>,
+    generation: u64,
+    ack: Option<MetaAck>,
+}
+
+impl MetaOp {
+    fn ack(&self, ok: bool) {
+        if let Some(ack) = &self.ack {
+            let _ = ack.try_send(if ok { Ok(self.generation) } else { Err(()) });
+        }
+    }
+}
+
 enum DbMsg {
     InsertRequest(Box<RequestStatsRow>),
     UpsertPower(
@@ -292,6 +327,11 @@ enum DbMsg {
     ),
     BackfillJsonl(PathBuf),
     Query(Box<PendingQuery>),
+    UpsertMeta(MetaOp),
+    ReadMeta {
+        key: MetaKey,
+        reply: mpsc::SyncSender<Option<String>>,
+    },
 }
 
 struct PendingQuery {
@@ -696,6 +736,115 @@ impl StatsStore {
             // Never perform blocking stderr I/O on the Tokio proxy hot path; only count it.
             self.telemetry
                 .record_dropped_batch(1, 0, queue_err_reason(&err));
+        }
+    }
+
+    /// Read `key` after every earlier queued write has committed. `None` when the key is unset,
+    /// its stored value exceeds [`MAX_META_VALUE_BYTES`], or the store is shutting down.
+    pub fn read_meta_blocking(&self, key: MetaKey) -> Option<String> {
+        if self.shutting_down.load(Ordering::Acquire) {
+            return None;
+        }
+        let tx = self.running_tx()?;
+        let (reply, reply_rx) = mpsc::sync_channel(1);
+        let mut msg = DbMsg::ReadMeta { key, reply };
+        let deadline = std::time::Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+        loop {
+            match tx.try_send(msg) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return None,
+                Err(TrySendError::Full(m)) => {
+                    if std::time::Instant::now() >= deadline
+                        || self.shutting_down.load(Ordering::Acquire)
+                    {
+                        return None;
+                    }
+                    msg = m;
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        drop(tx);
+        reply_rx.recv().ok().flatten()
+    }
+
+    /// Queue a meta upsert (`Some`) or tombstone (`None`) without ever blocking. Returns `false`
+    /// when it was not queued (full, closed, shutting down, oversized) so the caller keeps its
+    /// dirty flag. `ack` later receives `Ok(generation)` after the SQLite commit, or `Err(())`.
+    pub fn upsert_meta_try(
+        &self,
+        key: MetaKey,
+        value: Option<String>,
+        generation: u64,
+        ack: Option<MetaAck>,
+    ) -> bool {
+        if self.shutting_down.load(Ordering::Acquire)
+            || value.as_ref().is_some_and(|v| v.len() > MAX_META_VALUE_BYTES)
+        {
+            return false;
+        }
+        let Some(tx) = self.running_tx() else {
+            return false;
+        };
+        tx.try_send(DbMsg::UpsertMeta(MetaOp {
+            key,
+            value,
+            generation,
+            ack,
+        }))
+        .is_ok()
+    }
+
+    /// Queue a meta upsert or tombstone and wait for its commit (shutdown flush; call before
+    /// `shutdown_checked`). `Ok(generation)` once committed, `Err(())` otherwise.
+    #[allow(clippy::result_unit_err)]
+    pub fn upsert_meta_blocking(
+        &self,
+        key: MetaKey,
+        value: Option<String>,
+        generation: u64,
+    ) -> Result<u64, ()> {
+        if self.shutting_down.load(Ordering::Acquire)
+            || value.as_ref().is_some_and(|v| v.len() > MAX_META_VALUE_BYTES)
+        {
+            return Err(());
+        }
+        let tx = self.running_tx().ok_or(())?;
+        let (ack, ack_rx) = mpsc::sync_channel(1);
+        let mut msg = DbMsg::UpsertMeta(MetaOp {
+            key,
+            value,
+            generation,
+            ack: Some(ack),
+        });
+        let deadline = std::time::Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+        loop {
+            match tx.try_send(msg) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return Err(()),
+                Err(TrySendError::Full(m)) => {
+                    if std::time::Instant::now() >= deadline
+                        || self.shutting_down.load(Ordering::Acquire)
+                    {
+                        return Err(());
+                    }
+                    msg = m;
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        drop(tx);
+        ack_rx
+            .recv_timeout(SHUTDOWN_JOIN_TIMEOUT)
+            .unwrap_or(Err(()))
+    }
+
+    /// Clone of the actor sender, taken and released under the worker lock so callers never
+    /// hold it across a send.
+    fn running_tx(&self) -> Option<SyncSender<DbMsg>> {
+        match &*lock_unpoisoned(&self.worker) {
+            WorkerState::Running(worker) => Some(worker.tx.clone()),
+            WorkerState::ShuttingDown(_) | WorkerState::Stopped(_) => None,
         }
     }
 
@@ -1161,6 +1310,43 @@ fn merge_coverage_delta(pending_coverage: &mut HashMap<i64, f64>, c: CoverageMin
     *slot = (*slot + c.measured_s).min(60.0);
 }
 
+/// `value` for `key`, or `None` when unset or longer than `MAX_META_VALUE_BYTES`; the size check
+/// runs in SQLite so an oversized value never reaches Rust memory.
+fn read_meta_bounded(conn: &Connection, key: MetaKey) -> Option<String> {
+    conn.query_row(
+        "SELECT CASE WHEN LENGTH(CAST(value AS BLOB)) <= ?2 THEN value ELSE NULL END \
+         FROM meta WHERE key = ?1",
+        params![key.as_str(), MAX_META_VALUE_BYTES as i64],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .ok()
+    .flatten()
+    .flatten()
+}
+
+/// Apply queued meta ops inside `tx`. Only the last op per key matters, so earlier ones are
+/// skipped and a later tombstone is never overwritten by an earlier upsert.
+fn write_meta_ops_tx(tx: &rusqlite::Transaction<'_>, ops: &[MetaOp]) -> rusqlite::Result<()> {
+    for (i, op) in ops.iter().enumerate() {
+        if ops[i + 1..].iter().any(|later| later.key == op.key) {
+            continue;
+        }
+        match &op.value {
+            Some(v) => tx.execute(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![op.key.as_str(), v],
+            )?,
+            None => tx.execute(
+                "DELETE FROM meta WHERE key = ?1",
+                params![op.key.as_str()],
+            )?,
+        };
+    }
+    Ok(())
+}
+
 fn read_meta(conn: &Connection, key: &str) -> Result<Option<String>, String> {
     conn.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
         r.get(0)
@@ -1278,6 +1464,8 @@ fn run_db_actor(
         let mut cov_map: HashMap<i64, f64> = HashMap::new();
         let mut b10_map: HashMap<i64, Power10sDelta> = HashMap::new();
         let mut query_opt: Option<PendingQuery> = None;
+        let mut meta_ops: Vec<MetaOp> = Vec::new();
+        let mut read_meta_opt: Option<(MetaKey, mpsc::SyncSender<Option<String>>)> = None;
         let mut batch_msgs = 0usize;
 
         if let Some(mut msg) = first_msg {
@@ -1303,8 +1491,13 @@ fn run_db_actor(
                         }
                     }
                     DbMsg::Query(q) => query_opt = Some(*q),
+                    DbMsg::UpsertMeta(op) => meta_ops.push(op),
+                    DbMsg::ReadMeta { key, reply } => read_meta_opt = Some((key, reply)),
                 }
-                if query_opt.is_some() || batch_msgs >= MAX_TX_BATCH_MSGS {
+                if query_opt.is_some()
+                    || read_meta_opt.is_some()
+                    || batch_msgs >= MAX_TX_BATCH_MSGS
+                {
                     break;
                 }
                 match rx.try_recv() {
@@ -1333,6 +1526,9 @@ fn run_db_actor(
             if !reqs.is_empty() || power_delta_count > 0 {
                 telemetry.record_dropped_batch(reqs.len() as u64, power_delta_count, err_msg);
             }
+            for op in &meta_ops {
+                op.ack(false);
+            }
             if let Some(pq) = query_opt {
                 let _ = pq
                     .reply
@@ -1341,7 +1537,12 @@ fn run_db_actor(
             continue;
         }
 
-        if !reqs.is_empty() || !power_map.is_empty() || !cov_map.is_empty() || !b10_map.is_empty() {
+        if !reqs.is_empty()
+            || !power_map.is_empty()
+            || !cov_map.is_empty()
+            || !b10_map.is_empty()
+            || !meta_ops.is_empty()
+        {
             let power_slice: Vec<PowerMinuteDelta> = power_map.into_values().collect();
             let cov_slice = coverage_deltas(cov_map);
             let b10_slice: Vec<Power10sDelta> = b10_map.into_values().collect();
@@ -1352,14 +1553,21 @@ fn run_db_actor(
                 &power_slice,
                 &cov_slice,
                 &b10_slice,
+                &meta_ops,
                 &gaps,
             ) {
                 Ok(()) => {
+                    for op in &meta_ops {
+                        op.ack(true);
+                    }
                     telemetry.mark_persisted(&gaps);
                     logged_gap_reqs = logged_gap_reqs.saturating_sub(gaps.requests);
                     logged_gap_pwr = logged_gap_pwr.saturating_sub(gaps.power_deltas);
                 }
                 Err(err) => {
+                    for op in &meta_ops {
+                        op.ack(false);
+                    }
                     let err_s = err.to_string();
                     telemetry.record_dropped_batch(reqs.len() as u64, power_delta_count, &err_s);
                     emit_structured_log(&json!({
@@ -1432,6 +1640,10 @@ fn run_db_actor(
             let res =
                 execute_history_query(&conn, &pq.query, pq.electricity_usd_per_kwh, &telemetry);
             let _ = pq.reply.send(res);
+        }
+
+        if let Some((key, reply)) = read_meta_opt {
+            let _ = reply.send(read_meta_bounded(&conn, key));
         }
     }
 
@@ -1545,10 +1757,12 @@ fn commit_write_batch(
     power: &[PowerMinuteDelta],
     coverage: &[CoverageMinuteDelta],
     power_10s: &[Power10sDelta],
+    meta: &[MetaOp],
     gaps: &UnpersistedGaps,
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
     write_batch_in_tx(&tx, reqs, power, coverage, power_10s)?;
+    write_meta_ops_tx(&tx, meta)?;
     write_gap_meta_tx(
         &tx,
         gaps.requests,
@@ -4205,5 +4419,142 @@ mod tests {
         assert_eq!(inc, 0);
         assert_eq!(prov, "live");
         assert!((wh - 0.09).abs() < 1e-6);
+    }
+
+    fn upsert_msg(value: Option<&str>, generation: u64) -> (DbMsg, mpsc::Receiver<Result<u64, ()>>) {
+        let (ack, ack_rx) = mpsc::sync_channel(1);
+        let msg = DbMsg::UpsertMeta(MetaOp {
+            key: MetaKey::SolverPosteriorV1,
+            value: value.map(str::to_string),
+            generation,
+            ack: Some(ack),
+        });
+        (msg, ack_rx)
+    }
+
+    /// Run the actor over `msgs` queued before it starts, so they land in one batch.
+    fn run_queued_actor(
+        conn: Connection,
+        msgs: Vec<DbMsg>,
+        shutting_down: bool,
+    ) -> Result<(), String> {
+        let (tx, rx) = mpsc::sync_channel(DB_CHANNEL_CAP);
+        for m in msgs {
+            assert!(tx.try_send(m).is_ok());
+        }
+        drop(tx);
+        run_db_actor(
+            conn,
+            rx,
+            Arc::new(GapTelemetry::default()),
+            Arc::new(AtomicBool::new(shutting_down)),
+        )
+    }
+
+    #[test]
+    fn meta_round_trips_with_zero_request_rows() {
+        let store = StatsStore::open(None, 0.15).unwrap();
+        let key = MetaKey::SolverPosteriorV1;
+        assert_eq!(key.as_str(), "solver_posterior_v1");
+        assert_eq!(store.read_meta_blocking(key), None);
+
+        let (ack, ack_rx) = mpsc::sync_channel(1);
+        assert!(store.upsert_meta_try(key, Some("v1".into()), 7, Some(ack)));
+        assert_eq!(ack_rx.recv().unwrap(), Ok(7));
+        assert_eq!(store.read_meta_blocking(key).as_deref(), Some("v1"));
+
+        assert_eq!(store.upsert_meta_blocking(key, Some("v2".into()), 8), Ok(8));
+        assert_eq!(store.read_meta_blocking(key).as_deref(), Some("v2"));
+        assert_eq!(store.upsert_meta_blocking(key, None, 9), Ok(9));
+        assert_eq!(store.read_meta_blocking(key), None);
+        store.shutdown_checked().unwrap();
+    }
+
+    #[test]
+    fn meta_tombstone_is_ordered_within_one_batch() {
+        let conn = open_and_init_db(None).unwrap();
+        let (m1, a1) = upsert_msg(Some("v1"), 1);
+        let (m2, a2) = upsert_msg(None, 2);
+        let (read, read_rx) = mpsc::sync_channel(1);
+        let read_msg = DbMsg::ReadMeta {
+            key: MetaKey::SolverPosteriorV1,
+            reply: read,
+        };
+        run_queued_actor(conn, vec![m1, m2, read_msg], false).unwrap();
+        assert_eq!(read_rx.recv().unwrap(), None);
+        assert_eq!(a1.recv().unwrap(), Ok(1));
+        assert_eq!(a2.recv().unwrap(), Ok(2));
+
+        let conn = open_and_init_db(None).unwrap();
+        let (m1, _a1) = upsert_msg(Some("v1"), 1);
+        let (m2, _a2) = upsert_msg(None, 2);
+        let (m3, _a3) = upsert_msg(Some("v3"), 3);
+        let (read, read_rx) = mpsc::sync_channel(1);
+        let read_msg = DbMsg::ReadMeta {
+            key: MetaKey::SolverPosteriorV1,
+            reply: read,
+        };
+        run_queued_actor(conn, vec![m1, m2, m3, read_msg], false).unwrap();
+        assert_eq!(read_rx.recv().unwrap().as_deref(), Some("v3"));
+    }
+
+    #[test]
+    fn meta_read_enforces_byte_limit_in_sql() {
+        let tmp = TempDir::new().unwrap();
+        let db_path = tmp.path().join("stats.db");
+        let store = StatsStore::open(Some(&db_path), 0.15).unwrap();
+        let key = MetaKey::SolverPosteriorV1;
+        let side = Connection::open(&db_path).unwrap();
+        side.busy_timeout(Duration::from_secs(5)).unwrap();
+        let put = |v: &str| {
+            side.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?1, ?2)",
+                params![key.as_str(), v],
+            )
+            .unwrap();
+        };
+        put(&"x".repeat(MAX_META_VALUE_BYTES));
+        assert_eq!(
+            store.read_meta_blocking(key).map(|v| v.len()),
+            Some(MAX_META_VALUE_BYTES)
+        );
+        put(&"x".repeat(70_000));
+        assert_eq!(store.read_meta_blocking(key), None);
+
+        let oversized = "x".repeat(MAX_META_VALUE_BYTES + 1);
+        assert!(!store.upsert_meta_try(key, Some(oversized.clone()), 1, None));
+        assert_eq!(store.upsert_meta_blocking(key, Some(oversized), 1), Err(()));
+        store.shutdown_checked().unwrap();
+    }
+
+    #[test]
+    fn meta_acks_fail_when_closed_or_commit_fails() {
+        let store = StatsStore::open(None, 0.15).unwrap();
+        let key = MetaKey::SolverPosteriorV1;
+        store.shutdown_checked().unwrap();
+        let (ack, ack_rx) = mpsc::sync_channel(1);
+        assert!(!store.upsert_meta_try(key, Some("v".into()), 1, Some(ack)));
+        assert!(ack_rx.try_recv().is_err());
+        assert_eq!(store.upsert_meta_blocking(key, Some("v".into()), 2), Err(()));
+        assert_eq!(store.read_meta_blocking(key), None);
+
+        for shutting_down in [false, true] {
+            let conn = open_and_init_db(None).unwrap();
+            conn.execute_batch("PRAGMA query_only = ON").unwrap();
+            let (m1, a1) = upsert_msg(Some("v1"), 1);
+            let (m2, a2) = upsert_msg(None, 2);
+            let (read, read_rx) = mpsc::sync_channel(1);
+            let read_msg = DbMsg::ReadMeta { key, reply: read };
+            let res = run_queued_actor(conn, vec![m1, m2, read_msg], shutting_down);
+            assert_eq!(res.is_err(), shutting_down);
+            assert_eq!(a1.recv().unwrap(), Err(()));
+            assert_eq!(a2.recv().unwrap(), Err(()));
+            let read = read_rx.recv();
+            if shutting_down {
+                assert!(read.is_err(), "draining actor must drop the read reply");
+            } else {
+                assert_eq!(read.unwrap(), None);
+            }
+        }
     }
 }
