@@ -24,10 +24,80 @@ use crate::cluster::layout::{
     pin_on_disk, read_switch_n, read_width_max_prompt_tokens, remove_switch_on,
     resolve_switch_groups, SwitchGroup,
 };
-use crate::cluster::rdma_topology::RdmaTopologyStore;
+use crate::cluster::rdma_topology::{RdmaTopologySnapshot, RdmaTopologyStore};
+use crate::solver::signature::{classify_topology_snapshot, TopologyClass};
 use crate::types::{
     unix_now_s, BackendSpec, InternalApi, ModeReport, RdmaLinkConfig, SwitcherConfig,
 };
+
+/// Maximum number of group tenure records retained in `SwitchInner::tenure_history`.
+pub const TENURE_HISTORY_CAP: usize = 64;
+
+/// Authoritative RDMA topology snapshot captured once when sending a group's `form`/`join` payloads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormedTopology {
+    pub snapshot: RdmaTopologySnapshot,
+    pub class: TopologyClass,
+    pub edge_matrix: Vec<Vec<u8>>,
+    pub boxes: Vec<String>,
+}
+
+impl FormedTopology {
+    pub fn from_snapshot(snapshot: RdmaTopologySnapshot, boxes: Vec<String>) -> Self {
+        let (class, edge_matrix) = classify_topology_snapshot(&snapshot, &boxes);
+        Self {
+            snapshot,
+            class,
+            edge_matrix,
+            boxes,
+        }
+    }
+}
+
+/// One recorded group tenure transition (adoption, formation, release, or fault).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TenureRecord {
+    pub tenure: u64,
+    pub group: String,
+    pub leader: String,
+    pub members: Vec<String>,
+    pub formed_topology: Option<FormedTopology>,
+    pub start_ts: f64,
+    pub end_ts: Option<f64>,
+    pub reason: String,
+}
+
+/// Per-group read-only snapshot exported to the solver without holding `SwitchInner`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupSolverSnapshot {
+    pub name: String,
+    pub members: Vec<String>,
+    pub leader: String,
+    pub formed: bool,
+    pub formed_topology: Option<FormedTopology>,
+    pub room_mib: Option<u64>,
+    pub max_slots: Option<usize>,
+    pub transfer_open: bool,
+    pub healthy: bool,
+    pub leased_or_sidecar: bool,
+}
+
+/// Read-only snapshot of `SwitchController` state for solver decisions.
+///
+/// Always obtained under a single brief `SwitchInner` lock that is dropped before returning.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SwitchSolverSnapshot {
+    pub manual_mode_auto: bool,
+    pub manual_epoch: u64,
+    pub has_active_lease_or_sidecar: bool,
+    pub member_waiters: usize,
+    /// Currently `0` until Phase 2 `SolverAction` holds separate solver-owned waiters.
+    pub own_action_hold_waiters: usize,
+    pub prompt_homes: Vec<Option<String>>,
+    pub groups: Vec<GroupSolverSnapshot>,
+    pub tenure_history: Vec<TenureRecord>,
+    pub release_retry_at: BTreeMap<String, f64>,
+}
 
 /// Default `tp4.floor_mib` when `layout_dir/tp4.floor_mib` is absent.
 pub const TP4_DEFAULT_FLOOR_MIB: u64 = 16384;
@@ -127,6 +197,18 @@ pub trait SwitchHost: Send + Sync {
     /// `preimport` for a group that covers only some boxes: move sessions homed on `sources`.
     async fn preimport_from(&self, _leader: &BackendSpec, _sources: &[String], _budget_s: f64) -> Value {
         json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0})
+    }
+
+    /// `preimport_from` capped to `fraction` (in `0.0..=1.0`) of active sessions on `sources`.
+    /// Defaults to `preimport_from` until a host wires `Mover::preimport_from_fraction`.
+    async fn preimport_from_fraction(
+        &self,
+        leader: &BackendSpec,
+        sources: &[String],
+        budget_s: f64,
+        _fraction: f64,
+    ) -> Value {
+        self.preimport_from(leader, sources, budget_s).await
     }
 
     fn log_event(&self, event: Value) {
@@ -441,6 +523,11 @@ struct SwitchInner {
     /// Counts the role changes of each box: reserved, formed, adopted, released or fallen.
     /// Something observed on a box holds only while this number stays the same.
     tenure: HashMap<String, u64>,
+    /// Authoritative formation-bound RDMA snapshot for each currently formed group.
+    /// Absent for adopted groups so callers treat them as `TopologyClass::Unknown`.
+    formed_matrices: HashMap<String, FormedTopology>,
+    /// Bounded ring (capped at `TENURE_HISTORY_CAP`) of group tenure transitions.
+    tenure_history: VecDeque<TenureRecord>,
     /// Last logged grouped policy-state signature so `policy_state` logs on every meaningful change without spam.
     last_policy_sig: Option<String>,
 }
@@ -535,6 +622,24 @@ impl SwitchInner {
         for member in members {
             *self.tenure.entry(member.clone()).or_insert(0) += 1;
         }
+    }
+
+    fn close_open_tenure(&mut self, group: &str, end_ts: f64) {
+        if let Some(rec) = self
+            .tenure_history
+            .iter_mut()
+            .rev()
+            .find(|r| r.group == group && r.end_ts.is_none())
+        {
+            rec.end_ts = Some(end_ts);
+        }
+    }
+
+    fn push_tenure_record(&mut self, rec: TenureRecord) {
+        while self.tenure_history.len() >= TENURE_HISTORY_CAP {
+            self.tenure_history.pop_front();
+        }
+        self.tenure_history.push_back(rec);
     }
 
     fn floor(&self) -> u64 {
@@ -1888,7 +1993,7 @@ impl SwitchController {
         } else {
             self.form_group(n, None, None, &mut t1, &mut per_box).await
         };
-        let formed = formed.and_then(|()| {
+        let formed = formed.and_then(|_| {
             self.commit_tp4_if_allowed(n, start_gen).map_err(String::from)
         });
         let why = formed.err().unwrap_or_else(|| "ok".to_string());
@@ -1929,7 +2034,7 @@ impl SwitchController {
         budget: Option<&HoldBudget>,
         t1: &mut Option<f64>,
         per_box: &mut serde_json::Map<String, Value>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<FormedTopology>, String> {
         let targets = self.targets(group);
         let verb = if group.is_some() { "form" } else { "tp4" };
         let need = self.formation_need();
@@ -2008,9 +2113,14 @@ impl SwitchController {
         else {
             return Err("empty".to_string());
         };
-        let payload_for = |rank: usize| match group {
-            Some(g) => self.form_payload(g, n, rank, epoch_ms),
-            None => json!({"n": n, "deadline_ms": epoch_ms}),
+        let formed_topology = group.map(|g| {
+            let boxes: Vec<String> = g.members.iter().map(|m| self.box_name(m)).collect();
+            let snap = self.rdma_topology.snapshot();
+            FormedTopology::from_snapshot(snap, boxes)
+        });
+        let payload_for = |rank: usize| match (group, formed_topology.as_ref()) {
+            (Some(g), Some(ft)) => self.form_payload(g, n, rank, epoch_ms, &ft.snapshot),
+            _ => json!({"n": n, "deadline_ms": epoch_ms}),
         };
         let mut timed = |name: &str, key: String, ms: f64| {
             if let Some(entry) = per_box.get_mut(name).and_then(|v| v.as_object_mut()) {
@@ -2059,7 +2169,7 @@ impl SwitchController {
                     None => self.tp4_fault_inner(&inner, n),
                 };
                 if fault.is_none() {
-                    return Ok(());
+                    return Ok(formed_topology);
                 }
             }
             if Instant::now() >= poll_deadline {
