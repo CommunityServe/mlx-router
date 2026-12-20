@@ -86,25 +86,16 @@ pub struct PeerIdentity {
     pub settings_key: Option<String>,
 }
 
-/// Shared optional-identity comparator: both absent is permissive (legacy),
-/// both present must match exactly, and one-sided absent refuses as mismatch.
-pub(crate) fn check_optional_id_match(a: Option<&str>, b: Option<&str>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => x == y,
-        _ => false,
-    }
-}
-
-/// Compare two `PeerIdentity` tuples, returning the first mismatched field name.
+/// Compare two `PeerIdentity` tuples (both absent is permissive for legacy peers;
+/// one-sided absent refuses as mismatch), returning the first mismatched field name.
 pub fn compare_peer_identity(a: &PeerIdentity, b: &PeerIdentity) -> Result<(), &'static str> {
     if a.server_version != b.server_version {
         return Err("server_version");
     }
-    if !check_optional_id_match(a.pack_identity.as_deref(), b.pack_identity.as_deref()) {
+    if a.pack_identity != b.pack_identity {
         return Err("pack_identity");
     }
-    if !check_optional_id_match(a.settings_key.as_deref(), b.settings_key.as_deref()) {
+    if a.settings_key != b.settings_key {
         return Err("settings_key");
     }
     Ok(())
@@ -1093,7 +1084,6 @@ impl RdmaTransport {
             return Err(ctx.err_fallback("offer", "rdma_unsupported", msg));
         }
         let expected_id = src_caps.identity();
-        let version = expected_id.server_version.clone();
 
         ctx.remaining("offer")?;
         // Serialize cold (offer + accept) per directed (src_box, dst_box) pair so two concurrent
@@ -1150,10 +1140,10 @@ impl RdmaTransport {
             INFLIGHT_HOLD.try_with(Arc::clone).ok(),
         );
 
-        if offer.server_version != version {
+        if offer.server_version != expected_id.server_version {
             let msg = format!(
-                "offer server_version {} != expected {version}",
-                offer.server_version
+                "offer server_version {} != expected {}",
+                offer.server_version, expected_id.server_version
             );
             let res = ctx.err("offer", "mixed_build", msg);
             return Err(pin_guard.fail(PinRelease::Clean, res, ctx.t0).await);
@@ -1207,6 +1197,11 @@ impl RdmaTransport {
                 return Err(res);
             }
             drop(reset_guard);
+            if let Err(res) =
+                gate_props(ctx, Gate::RdmaPull, auth_headers, api_key, Some(&expected_id)).await
+            {
+                return Err(pin.fail(PinRelease::Clean, res, ctx.t0).await);
+            }
             (status, bytes) =
                 pull_once(ctx, pin, &offer, session_key, dst_dev, bearer_key).await?;
         }
@@ -2223,7 +2218,7 @@ mod tests {
         assert_eq!(seen.map(|r| r.outcome).as_deref(), Some("pull_500"));
     }
     use std::convert::Infallible;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use http::HeaderValue;
     use hyper::server::conn::http1 as server_http1;
     use hyper::service::service_fn;
@@ -4788,7 +4783,20 @@ mod tests {
         assert_eq!(parsed_full.pack_identity.as_deref(), Some(valid_hex));
         assert_eq!(parsed_full.settings_key.as_deref(), Some(valid_hex));
 
-        // Malformed values fail closed (return None).
+        // Malformed values fail closed (return None) for both pack_identity and settings_key,
+        // including exact boundary lengths MAX_IDENTITY_LEN (80) accepted and 81 rejected.
+        let max_valid = "a".repeat(MAX_IDENTITY_LEN);
+        let max_ok = json!({
+            "server_version": "v1",
+            "pack_identity": max_valid,
+            "settings_key": max_valid,
+            "cache_transfer": { "enabled": true }
+        });
+        let parsed_max = parse_props_report(&max_ok).unwrap();
+        assert_eq!(parsed_max.pack_identity.as_deref(), Some(max_valid.as_str()));
+        assert_eq!(parsed_max.settings_key.as_deref(), Some(max_valid.as_str()));
+
+        let over_max = "a".repeat(MAX_IDENTITY_LEN + 1);
         for bad in [
             json!(1234),
             json!(true),
@@ -4798,16 +4806,27 @@ mod tests {
             json!(" abc "),
             json!("abc\n"),
             json!("é"),
-            json!("a".repeat(MAX_IDENTITY_LEN + 1)),
+            json!(over_max),
         ] {
-            let v = json!({
+            let v_pack = json!({
                 "server_version": "v1",
-                "pack_identity": bad,
+                "pack_identity": bad.clone(),
+                "settings_key": valid_hex,
                 "cache_transfer": { "enabled": true }
             });
             assert!(
-                parse_props_report(&v).is_none(),
+                parse_props_report(&v_pack).is_none(),
                 "malformed pack_identity must fail closed: {bad}"
+            );
+            let v_settings = json!({
+                "server_version": "v1",
+                "pack_identity": valid_hex,
+                "settings_key": bad.clone(),
+                "cache_transfer": { "enabled": true }
+            });
+            assert!(
+                parse_props_report(&v_settings).is_none(),
+                "malformed settings_key must fail closed: {bad}"
             );
         }
     }
@@ -4868,7 +4887,6 @@ mod tests {
 
         // 2. RDMA A->B pack_identity reload at unchanged server_version between offer and pull
         //    -> terminal mixed_build, DELETE ?clean=1, and zero relay retry.
-        use std::sync::atomic::AtomicUsize;
         let polls = Arc::new(AtomicUsize::new(0));
         let clean_unpins = Arc::new(AtomicUsize::new(0));
         let export_hits = Arc::new(AtomicUsize::new(0));
@@ -5015,5 +5033,122 @@ mod tests {
         assert!(r_relay_reload.message.contains("settings_key changed since export"));
         es_task.abort();
         ed_task.abort();
+
+        // 4. RDMA dst pack_identity reload during 409 qp_reset recovery at unchanged server_version
+        //    -> terminal mixed_build, DELETE ?clean=1, and NO second pull.
+        let drifted = Arc::new(AtomicBool::new(false));
+        let clean_qpr = Arc::new(AtomicUsize::new(0));
+        let drifted_s = Arc::clone(&drifted);
+        let clean_qpr_s = Arc::clone(&clean_qpr);
+        let (qs_port, qs_task) = spawn_mock_backend(move |req| {
+            let _d = Arc::clone(&drifted_s);
+            let clean = Arc::clone(&clean_qpr_s);
+            async move {
+                let method = req.method().clone();
+                let path = req.uri().path().to_string();
+                let query = req.uri().query().unwrap_or("").to_string();
+                let req_body = req.into_body().collect().await.unwrap().to_bytes();
+                if path == "/props" {
+                    return props_with(Some(pack_a), Some(set_a));
+                }
+                if method == Method::POST && path == "/v1/cache/rdma/offer" {
+                    let body = json!({
+                        "transfer_id": "t-qpr",
+                        "server_version": "v1",
+                        "byte_len": 1024,
+                        "rdma_dev": "rdma_en2",
+                        "qp_mode": "persistent",
+                        "regions": [],
+                        "expires_ms": 5000
+                    });
+                    return Response::builder()
+                        .status(200)
+                        .header("Content-Type", "application/json")
+                        .body(Full::new(Bytes::from(body.to_string())))
+                        .unwrap();
+                }
+                if method == Method::POST && path == "/v1/cache/rdma/accept" {
+                    let v: Value = serde_json::from_slice(&req_body).unwrap_or(Value::Null);
+                    let reply = if v.get("reset").and_then(Value::as_bool) == Some(true) {
+                        json!({"status": "init", "gid": "fe80::1", "qpn": 2, "psn": 2})
+                    } else {
+                        json!({"status": "ready", "gid": "fe80::1", "qpn": 2, "psn": 2})
+                    };
+                    return Response::builder()
+                        .status(200)
+                        .header("Content-Type", "application/json")
+                        .body(Full::new(Bytes::from(reply.to_string())))
+                        .unwrap();
+                }
+                if method == Method::DELETE && path == "/v1/cache/rdma/offer/t-qpr" {
+                    if query.contains("clean=1") {
+                        clean.fetch_add(1, Ordering::SeqCst);
+                    }
+                    return Response::builder().status(204).body(Full::new(Bytes::new())).unwrap();
+                }
+                Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+        let pull_hits = Arc::new(AtomicUsize::new(0));
+        let pull_hits_d = Arc::clone(&pull_hits);
+        let drifted_d = Arc::clone(&drifted);
+        let (qd_port, qd_task) = spawn_mock_backend(move |req| {
+            let pull_hits = Arc::clone(&pull_hits_d);
+            let drifted = Arc::clone(&drifted_d);
+            async move {
+                let path = req.uri().path().to_string();
+                let _ = req.into_body().collect().await;
+                if path == "/props" {
+                    let pack = if drifted.load(Ordering::SeqCst) { pack_b } else { pack_a };
+                    return props_with(Some(pack), Some(set_a));
+                }
+                if path == "/v1/cache/rdma/pull" {
+                    let n = pull_hits.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        drifted.store(true, Ordering::SeqCst);
+                        return Response::builder()
+                            .status(409)
+                            .header("Content-Type", "application/json")
+                            .body(Full::new(Bytes::from(r#"{"error":{"reason":"qp_reset"}}"#)))
+                            .unwrap();
+                    }
+                    let body = json!({"status": "imported", "bytes": 4096});
+                    return Response::builder()
+                        .status(200)
+                        .header("Content-Type", "application/json")
+                        .body(Full::new(Bytes::from(body.to_string())))
+                        .unwrap();
+                }
+                if path == "/v1/cache/rdma/accept" {
+                    let body = json!({"status": "ready", "gid": "fe80::2", "qpn": 3, "psn": 3});
+                    return Response::builder()
+                        .status(200)
+                        .header("Content-Type", "application/json")
+                        .body(Full::new(Bytes::from(body.to_string())))
+                        .unwrap();
+                }
+                Response::builder().status(404).body(Full::new(Bytes::new())).unwrap()
+            }
+        })
+        .await;
+        let rdma_qpr = RdmaTransport::new(vec![link_s1_s2()], None, 5000);
+        let r_qpr = rdma_qpr
+            .transfer(
+                &backend_spec("S1", qs_port, "studio1"),
+                &backend_spec("S2", qd_port, "studio2"),
+                "sess-qpr-drift",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        assert!(!r_qpr.ok);
+        assert_eq!(r_qpr.outcome, "mixed_build", "qp_reset drift must refuse as mixed_build: {r_qpr:?}");
+        assert!(r_qpr.terminal);
+        assert!(r_qpr.message.contains("pack_identity mismatch"));
+        assert_eq!(pull_hits.load(Ordering::SeqCst), 1, "must not issue a second pull after drift");
+        assert_eq!(clean_qpr.load(Ordering::SeqCst), 1, "must clean-unpin after drift");
+        qs_task.abort();
+        qd_task.abort();
     }
 }

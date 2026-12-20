@@ -1923,12 +1923,8 @@ impl SwitchController {
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             builds_map.insert(self.box_of(b), json!(bid));
-            match first_build {
-                None => first_build = Some(bid),
-                Some(first) if !super::peer_fetch::check_optional_id_match(first, bid) => {
-                    build_mismatch = true;
-                }
-                Some(_) => {}
+            if *first_build.get_or_insert(bid) != bid {
+                build_mismatch = true;
             }
         }
         if build_mismatch {
