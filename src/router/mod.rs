@@ -770,17 +770,15 @@ impl RouterCore {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn pick_locked_with_claim(
         &mut self,
         key: Option<&str>,
         live_indices: &[usize],
         serving_widths: &[u32],
-        transfer_open: &[bool],
+        spill_open: Option<&[bool]>,
         now: f64,
         demand: SessionDemand,
-        allow_rebalance_spill: bool,
-    ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>) {
+    ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, Option<String>) {
         let prev_name = key.and_then(|k| self.table.get(k).cloned());
         let prev = prev_name
             .as_deref()
@@ -788,7 +786,7 @@ impl RouterCore {
             .map(|b| b.spec.clone());
 
         if live_indices.is_empty() {
-            return (None, prev, None);
+            return (None, prev, None, None);
         }
 
         let prev_live_idx = prev_name.as_deref().and_then(|pn| {
@@ -798,11 +796,9 @@ impl RouterCore {
                 .find(|&i| self.backends[i].spec.name == pn)
         });
 
-        let chosen_idx = match prev_live_idx {
-            Some(home_idx)
-                if allow_rebalance_spill
-                    && live_indices.len() > 1
-                    && transfer_open.get(home_idx).copied().unwrap_or(false) =>
+        let (chosen_idx, spill_from) = match (prev_live_idx, spill_open) {
+            (Some(home_idx), Some(open))
+                if live_indices.len() > 1 && open.get(home_idx).copied().unwrap_or(false) =>
             {
                 let counts = self.session_counts_locked(now);
                 let substantial = &counts.1;
@@ -814,7 +810,7 @@ impl RouterCore {
                 let best_other = live_indices
                     .iter()
                     .copied()
-                    .filter(|&i| i != home_idx && transfer_open.get(i).copied().unwrap_or(false))
+                    .filter(|&i| i != home_idx && open.get(i).copied().unwrap_or(false))
                     .min_by_key(|&i| self.backend_load_key(i, &counts, serving_widths));
                 let spill = best_other.filter(|&other_idx| {
                     let other_inf = self.backends[other_idx].inflight;
@@ -828,11 +824,14 @@ impl RouterCore {
                             && home_inf > other_inf
                             && home_act >= other_act + 2)
                 });
-                Some(spill.unwrap_or(home_idx))
+                match spill {
+                    Some(other_idx) => (Some(other_idx), Some(self.backends[home_idx].spec.name.clone())),
+                    None => (Some(home_idx), None),
+                }
             }
-            Some(home_idx) => Some(home_idx),
-            None => {
-                if key.is_some() {
+            (Some(home_idx), _) => (Some(home_idx), None),
+            (None, _) => {
+                let idx = if key.is_some() {
                     self.lightest_with_widths_locked(live_indices, serving_widths, now)
                 } else {
                     live_indices.iter().copied().min_by_key(|&i| {
@@ -843,12 +842,13 @@ impl RouterCore {
                             self.backends[i].routed,
                         )
                     })
-                }
+                };
+                (idx, None)
             }
         };
 
         let Some(idx) = chosen_idx else {
-            return (None, prev, None);
+            return (None, prev, None, None);
         };
 
         let chosen_name = self.backends[idx].spec.name.clone();
@@ -876,7 +876,7 @@ impl RouterCore {
             claim = Some(RouteClaim { gen });
         }
         self.backends[idx].inflight += 1;
-        (Some(self.backends[idx].spec.clone()), prev, claim)
+        (Some(self.backends[idx].spec.clone()), prev, claim, spill_from)
     }
 
     pub fn mark_down_locked(&mut self, name: &str, now: f64) -> bool {
@@ -1338,8 +1338,8 @@ impl Router {
             &HashSet::new(),
             now,
         );
-        let (chosen, prev, _) =
-            core.pick_locked_with_claim(key, &live, &[], &[], now, SessionDemand::Single, false);
+        let (chosen, prev, _, _) =
+            core.pick_locked_with_claim(key, &live, &[], None, now, SessionDemand::Single);
         if chosen.is_some() {
             if let Some(rec) = key.and_then(|k| core.sessions.get_mut(k)) {
                 rec.confirm();
@@ -1389,14 +1389,29 @@ impl Router {
             SessionDemand::Single
         };
         let mut prev = None;
-        for _ in 0..=self.backend_specs().len() {
+        let max_attempts = self.backend_specs().len();
+        for attempt in 0..=max_attempts {
+            let allow_spill = attempt < max_attempts;
             let avoid: HashSet<String> = skip.iter().cloned().chain(barred()).collect();
-            let (chosen, before, claim) =
-                self.pick_from_snapshot(key, &avoid, strict_live, pin_group, cluster, demand);
+            let (chosen, before, claim, spill_from) = self.pick_from_snapshot(
+                key,
+                &avoid,
+                strict_live,
+                pin_group,
+                cluster,
+                demand,
+                allow_spill,
+            );
             prev = before;
-            let lost = chosen
-                .as_ref()
-                .filter(|b| !cluster.admits(&b.name) || barred().contains(&b.name));
+            let spill_closed = spill_from
+                .as_deref()
+                .zip(chosen.as_ref())
+                .is_some_and(|(src, dst)| {
+                    !cluster.transfer_open(src) || !cluster.transfer_open(&dst.name)
+                });
+            let lost = chosen.as_ref().filter(|b| {
+                !cluster.admits(&b.name) || barred().contains(&b.name) || spill_closed
+            });
             let Some(backend) = lost else {
                 return (chosen, prev, claim);
             };
@@ -1406,6 +1421,7 @@ impl Router {
         (None, prev, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pick_from_snapshot(
         &self,
         key: Option<&str>,
@@ -1414,16 +1430,19 @@ impl Router {
         pin_group: Option<&str>,
         cluster: &dyn ClusterApi,
         demand: SessionDemand,
-    ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>) {
+        allow_spill: bool,
+    ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, Option<String>) {
         let names = self.backend_names_vec();
         let drained: HashSet<String> = names.iter().filter(|n| cluster.is_drained(n)).cloned().collect();
         let non_admitting: HashSet<String> = names.iter().filter(|n| !cluster.admits(n)).cloned().collect();
         let serving_widths: Vec<u32> = names.iter().map(|n| cluster.serving_width(n).max(1)).collect();
-        let transfer_open: Vec<bool> = names.iter().map(|n| cluster.transfer_open(n)).collect();
         let strict = strict_live || cluster.switcher_active();
-        let allow_rebalance_spill = demand == SessionDemand::ChatBranches
+        let allow_rebalance_spill = allow_spill
+            && demand == SessionDemand::ChatBranches
             && pin_group.is_none()
             && cluster.fetch_enabled();
+        let spill_open = allow_rebalance_spill
+            .then(|| names.iter().map(|n| cluster.transfer_open(n)).collect::<Vec<_>>());
         let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
         let live = core.candidates_with_admits_locked(
@@ -1438,10 +1457,9 @@ impl Router {
             key,
             &live,
             &serving_widths,
-            &transfer_open,
+            spill_open.as_deref(),
             now,
             demand,
-            allow_rebalance_spill,
         )
     }
 
@@ -4335,11 +4353,25 @@ mod tests {
             }
         }
         let cluster = FetchEnabledCluster;
-        let (active_a, _, claim_a) =
-            r.pick_from_snapshot(Some("coding-a"), &skip, false, None, &cluster, SessionDemand::ChatBranches);
+        let (active_a, _, claim_a, _) = r.pick_from_snapshot(
+            Some("coding-a"),
+            &skip,
+            false,
+            None,
+            &cluster,
+            SessionDemand::ChatBranches,
+            true,
+        );
         assert_eq!(active_a.unwrap().name, "S3");
-        let (spilled_c, _, claim_c) =
-            r.pick_from_snapshot(Some("coding-c"), &skip, false, None, &cluster, SessionDemand::ChatBranches);
+        let (spilled_c, _, claim_c, _) = r.pick_from_snapshot(
+            Some("coding-c"),
+            &skip,
+            false,
+            None,
+            &cluster,
+            SessionDemand::ChatBranches,
+            true,
+        );
         assert_eq!(
             spilled_c.unwrap().name,
             "S1",
@@ -4518,16 +4550,22 @@ mod tests {
         drop(_h1);
         drop(_h2);
 
-        // Case 2: open home S3 with closed S1 (idle) and open S4 (idle) -> spills to S4, skipping S1.
+        // Case 2: open home S3 (inflight=2) with closed S1 (0 inflight, strictly lightest)
+        // and open S4 (1 inflight) -> must skip lightest closed peer S1 and spill to S4.
+        // Moving the peer filter after min_by_key would pick S1 then fail the filter and stay on S3.
         seed("s3-k", "S3", &c1);
-        let _h3 = r.inflight_guard("S3");
+        let _h3a = r.inflight_guard("S3");
+        let _h3b = r.inflight_guard("S3");
+        let _h4 = r.inflight_guard("S4");
         let (chosen, prev, claim) =
             r.pick_route_for_request(Some("s3-k"), &skip, false, None, &c1, &no_barred, true);
-        assert_eq!(chosen.unwrap().name, "S4", "open home must skip closed peer and spill to open peer");
+        assert_eq!(chosen.unwrap().name, "S4", "open home must skip closed lightest peer and spill to open peer");
         assert_eq!(prev.unwrap().name, "S3");
         r.release_inflight("S4");
         r.revert_route_claim(Some("s3-k"), claim);
-        drop(_h3);
+        drop(_h4);
+        drop(_h3b);
+        drop(_h3a);
 
         // Case 3: open home S3 with only closed peer S1 available -> stays sticky on S3.
         let c3 = PairCluster {
@@ -4552,5 +4590,81 @@ mod tests {
             r.pick_route_for_request(Some("s3-k"), &skip, false, None, &c4, &no_barred, true);
         assert_eq!(chosen.unwrap().name, "S1", "compulsory reroute must ignore transfer_open");
         r.release_inflight("S1");
+    }
+
+    #[test]
+    fn voluntary_spill_rechecks_transfer_open_under_slot_after_snapshot_race() {
+        // Simulates S1 or S4 closing transfer_open AFTER pick_from_snapshot read open=true
+        // but BEFORE the post-slot recheck runs (while admits remains true).
+        struct FlappingCluster {
+            calls: std::sync::atomic::AtomicUsize,
+            close_target: &'static str,
+        }
+        impl ClusterApi for FlappingCluster {
+            fn fetch_enabled(&self) -> bool {
+                true
+            }
+            fn transfer_open(&self, backend_name: &str) -> bool {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                // First snapshot pass (n < 2) sees both open; post-slot recheck (n >= 2) sees close_target closed.
+                !(n >= 2 && backend_name == self.close_target)
+            }
+        }
+
+        for close_target in ["S1", "S2"] {
+            let r = Router::builder(vec![
+                make_spec("S1", 11311, "studio1"),
+                make_spec("S2", 11312, "studio2"),
+            ])
+            .build();
+            let skip = HashSet::new();
+            let no_barred = || Vec::new();
+            let msgs = vec![serde_json::json!({"role": "user", "content": "hi"})];
+            let open_all = FlappingCluster {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                close_target: "NONE",
+            };
+            let (chosen, _, _) = r.pick_route_for_request(
+                Some("k"),
+                &skip,
+                false,
+                Some("S1"),
+                &open_all,
+                &no_barred,
+                true,
+            );
+            assert_eq!(chosen.unwrap().name, "S1");
+            let (sid, g) = r.claim_branch_for_backend("k", &msgs, None, "S1");
+            let _ = r.commit_session_branch("k", &sid, &msgs, None, "S1");
+            r.confirm_route_claim(Some("k"), "S1");
+            drop(g);
+            r.release_inflight("S1");
+
+            let _h1 = r.inflight_guard("S1");
+            let _h2 = r.inflight_guard("S1");
+            let racing = FlappingCluster {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                close_target,
+            };
+            let (chosen, _, claim) = r.pick_route_for_request(
+                Some("k"),
+                &skip,
+                false,
+                None,
+                &racing,
+                &no_barred,
+                true,
+            );
+            assert_eq!(
+                chosen.unwrap().name,
+                "S1",
+                "race closing {close_target} must roll back voluntary spill and stay on S1"
+            );
+            assert_eq!(r.inflight_of(&["S2".to_string()]), 0, "rolled-back spill must release S2 slot");
+            r.release_inflight("S1");
+            r.revert_route_claim(Some("k"), claim);
+            drop(_h1);
+            drop(_h2);
+        }
     }
 }
