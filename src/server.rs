@@ -979,7 +979,7 @@ fn build_poll_sample_from_raw(rt: &SolverRuntime, raw: &RawBackendPoll) -> Optio
         is_draining,
         is_borrowed: attr.leased_or_sidecar,
         is_sidecar,
-        boundary_straddling: false,
+        boundary_straddling: raw.restarted,
     })
 }
 
@@ -3794,6 +3794,175 @@ mod tests {
             snap.reject_counts.get(&ObsRejectReason::TenureChanged).copied(),
             Some(1),
             "expected TenureChanged reject, got {:?}",
+            snap.reject_counts
+        );
+    }
+
+    #[test]
+    fn last_backend_and_same_backend_branch_counts() {
+        let (_dir, rt, cfg) = test_solver_runtime(&["S1", "S2"], true);
+        let router = Arc::new(Router::builder(rt.specs.clone()).build());
+        let sw = clean_sw_snap(&["S1", "S2"]);
+        let topo = full_mesh_4();
+
+        // last_backend: keep one claim on S1 and one on S2; taking+dropping a 2nd claim on S2
+        // must preserve S2 as the representative (active_sessions must not flip S2 -> S1).
+        assert!(router.acquire_inflight("S1"));
+        assert!(router.acquire_inflight("S2"));
+        let g1 = router.acquire_inflight_branch("shared_k", "shared_sid", "S1");
+        let g2 = router.acquire_inflight_branch("shared_k", "shared_sid", "S2");
+        let g2b = router.acquire_inflight_branch("shared_k", "shared_sid", "S2");
+
+        // Same backend must emit 2 rows for S2 and 1 for S1 = 3 total.
+        let r_mid = router.solver_router_snapshot();
+        let s2_rows = r_mid
+            .sticky_sessions
+            .iter()
+            .filter(|(_, b, _, _)| b == "S2")
+            .count();
+        assert_eq!(s2_rows, 2, "must emit one sticky row per simultaneous claim");
+        assert_eq!(r_mid.sticky_sessions.len(), 3);
+
+        drop(g2b);
+        let r_after = router.solver_router_snapshot();
+        let wl = build_workload_snapshot(&rt, &cfg, &topo, &r_after, &sw, Some(r_after.now_s));
+        assert_eq!(wl.jobs.len(), 2);
+        let (pick_s1, _) = router.pick_route(Some("unrelated_key"), &HashSet::new(), false, None, &[]);
+        assert_eq!(
+            pick_s1.map(|p| p.name),
+            Some("S1".to_string()),
+            "releasing 2->1 on S2 must keep S2 representative so unrelated key still picks S1"
+        );
+        router.release_inflight("S1");
+        drop(g2);
+        drop(g1);
+        router.release_inflight("S1");
+        router.release_inflight("S2");
+    }
+
+    #[test]
+    fn mover_host_and_source_guard_use_transfer_inflight() {
+        struct EmptySwitchHost;
+        impl SwitchHost for EmptySwitchHost {}
+
+        let (dir, rt, cfg) = test_solver_runtime(&["S1", "S2"], true);
+        let router = Arc::new(Router::builder(rt.specs.clone()).build());
+        let admission = Arc::new(AdmissionQueue::from_config(&cfg.switcher).unwrap());
+        let internal = Arc::new(InternalClient::new(None));
+        let switcher = Arc::new(SwitchController::new(
+            rt.specs.clone(),
+            dir.path().to_path_buf(),
+            cfg.switcher.clone(),
+            BTreeMap::new(),
+            internal,
+            admission,
+            Arc::new(EmptySwitchHost),
+        ));
+        let host = ClusterMoverHost {
+            router: Arc::clone(&router),
+            layout_dir: dir.path().to_path_buf(),
+            cfg: cfg.clone(),
+            switcher,
+            api_key: None,
+            sidecar: None,
+        };
+        host.acquire_inflight("S1");
+        let (guard, ()) = source_slot_then(&router, "S2", || ());
+        assert!(guard.is_some());
+        assert_eq!(router.inflight_of(&["S1".to_string()]), 1);
+        assert_eq!(router.inflight_of(&["S2".to_string()]), 1);
+        let r_snap = router.solver_router_snapshot();
+        assert_eq!(r_snap.backend_inflight.get("S1").copied(), Some(0));
+        assert_eq!(r_snap.backend_inflight.get("S2").copied(), Some(0));
+        drop(guard);
+        host.release_inflight("S1");
+        assert_eq!(router.inflight_of(&["S1".to_string()]), 0);
+        assert_eq!(router.inflight_of(&["S2".to_string()]), 0);
+    }
+
+    #[test]
+    fn chaos_actual_restart_resets_window_even_with_same_build() {
+        let (_dir, rt, cfg) = test_solver_runtime(&["S1"], true);
+        let topo = full_mesh_4();
+        let sw = clean_sw_snap(&["S1"]);
+        let r_snap = RouterSolverSnapshot {
+            now_s: 1000.0,
+            active_generations: 0,
+            backend_inflight: BTreeMap::new(),
+            backend_healthy: [("S1".to_string(), true)].into_iter().collect(),
+            sticky_sessions: vec![],
+        };
+        let mk_poll = |ts: f64, gen_tok: i64, restarted: bool| RawBackendPoll {
+            backend_name: "S1".to_string(),
+            ts,
+            process_start_s: Some(100.0),
+            restarted,
+            prefill_tokens_total: Some(0.0),
+            engine_build: Some("b1".to_string()),
+            model: Some("Qwen3".to_string()),
+            chip: Some("M5 Ultra".to_string()),
+            gpu_cores: Some(80),
+            mem_total_gb: Some(256.0),
+            sessions: vec![crate::sampler::RawSessionPoll {
+                router_id: Some("rid-1".to_string()),
+                phase: "decode".to_string(),
+                generated_tokens: Some(gen_tok),
+                prefill_done: None,
+                context_tokens: 4096,
+            }],
+        };
+
+        // Prime switch cache & tick 0.
+        if let Ok(mut g) = rt.switch_cache.write() {
+            *g = Some(Arc::new(sw.clone()));
+        }
+        let first_raw = mk_poll(1000.0, 10, false);
+        let meta = rt.record_backend_meta(&first_raw);
+        let wl0 = build_workload_snapshot(&rt, &cfg, &topo, &r_snap, &sw, Some(1000.0));
+        rt.engine.prepare_drain(&wl0);
+        let _ = rt.engine.tick(&wl0);
+
+        // Five 1s samples with rollback at t=1002 and same build "b1" reported on every sample:
+        // neither side of the reset spans 3s, so zero PureDecode windows may train.
+        for (ts, gen_tok, restarted) in [
+            (1000.0, 10, false),
+            (1001.0, 60, false),
+            (1002.0, 110, true),
+            (1003.0, 160, false),
+            (1004.0, 210, false),
+        ] {
+            let raw = mk_poll(ts, gen_tok, restarted);
+            let poll = build_poll_sample_from_raw(&rt, &raw).unwrap();
+            assert_eq!(poll.boundary_straddling, restarted);
+            rt.try_send_obs(SolverObs::Poll(poll));
+        }
+        let wl1 = build_workload_snapshot(
+            &rt,
+            &cfg,
+            &topo,
+            &RouterSolverSnapshot {
+                now_s: 1005.0,
+                ..r_snap
+            },
+            &sw,
+            Some(1005.0),
+        );
+        rt.engine.prepare_drain(&wl1);
+        drain_solver_obs(&rt, &sw, &meta);
+        let _ = rt.engine.tick(&wl1);
+
+        let snap = rt.engine.snapshot();
+        assert_eq!(
+            snap.model_count, 0,
+            "counter rollback with same build must reset window before 3s completes"
+        );
+        assert!(
+            snap.reject_counts
+                .get(&ObsRejectReason::AttributionUnsafe)
+                .copied()
+                .unwrap_or(0)
+                >= 1,
+            "restarted poll must be rejected with AttributionUnsafe: {:?}",
             snap.reject_counts
         );
     }

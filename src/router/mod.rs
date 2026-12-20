@@ -614,7 +614,7 @@ impl RouterCore {
             }
             if entry.backends.is_empty() {
                 branches.remove(sid);
-            } else if entry.backend == backend {
+            } else if entry.backend == backend && !entry.backends.contains_key(backend) {
                 if let Some(next_backend) = entry.backends.keys().next().cloned() {
                     entry.backend = next_backend;
                 }
