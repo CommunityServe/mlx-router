@@ -4927,7 +4927,9 @@ mod tests {
                 true,
             )
         });
-        entered_rx.recv().unwrap();
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("thread A must pause at S2 post-slot recheck");
         // Close S2 and confirm Thread B sees home S1 while Thread A holds S2's unchecked slot.
         cluster.s2_open.store(false, Ordering::SeqCst);
         let (b_chosen, b_prev, _) = r.pick_route_for_request(
@@ -4951,5 +4953,112 @@ mod tests {
         r.release_inflight("S1");
         drop(_h1);
         drop(_h2);
+    }
+
+    #[test]
+    fn concurrent_rehome_aborts_stale_spill_commit_and_releases_slot() {
+        // Keep S2 open while Thread A pauses at S2's post-slot recheck; meanwhile Thread B
+        // confirms k onto idle S3 and releases its slot. On commit, Thread A must notice
+        // table["k"] != "S1", release S2's slot, and retry against S3 (returns (S3, S3, S2=0)).
+        struct RehomePauseCluster {
+            router: Arc<Router>,
+            entered: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
+            resume: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            pause_once: std::sync::atomic::AtomicBool,
+        }
+        impl ClusterApi for RehomePauseCluster {
+            fn fetch_enabled(&self) -> bool {
+                true
+            }
+            fn transfer_open(&self, backend_name: &str) -> bool {
+                if backend_name == "S2"
+                    && self.router.inflight_of(&["S2".to_string()]) > 0
+                    && self.pause_once.swap(false, Ordering::SeqCst)
+                {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.resume.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                }
+                true
+            }
+        }
+
+        let r = Arc::new(
+            Router::builder(vec![
+                make_spec("S1", 11311, "studio1"),
+                make_spec("S2", 11312, "studio2"),
+                make_spec("S3", 11313, "studio3"),
+            ])
+            .build(),
+        );
+        {
+            let mut core = r.core.lock().unwrap();
+            core.set_home("k", "S1");
+        }
+        let _h1 = r.inflight_guard("S1");
+        let _h2 = r.inflight_guard("S1");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let cluster = Arc::new(RehomePauseCluster {
+            router: Arc::clone(&r),
+            entered: std::sync::Mutex::new(Some(entered_tx)),
+            resume: std::sync::Mutex::new(Some(resume_rx)),
+            pause_once: std::sync::atomic::AtomicBool::new(true),
+        });
+        let r_a = Arc::clone(&r);
+        let c_a = Arc::clone(&cluster);
+        let th_a = std::thread::spawn(move || {
+            r_a.pick_route_for_request(
+                Some("k"),
+                &HashSet::new(),
+                false,
+                None,
+                c_a.as_ref(),
+                &|| Vec::new(),
+                true,
+            )
+        });
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("thread A must pause at S2 post-slot recheck");
+
+        // Confirm k onto S3 while Thread A still holds S2's unvalidated slot.
+        let (b_chosen, _, _) = r.pick_route_for_request(
+            Some("k"),
+            &HashSet::new(),
+            false,
+            Some("S3"),
+            cluster.as_ref(),
+            &|| Vec::new(),
+            true,
+        );
+        assert_eq!(b_chosen.unwrap().name, "S3");
+        r.confirm_route_claim(Some("k"), "S3");
+        r.release_inflight("S3");
+
+        resume_tx.send(()).unwrap();
+        let (a_chosen, a_prev, _) = th_a.join().unwrap();
+        assert_eq!(
+            a_chosen.unwrap().name,
+            "S3",
+            "stale spill commit must abort and retry onto new home S3"
+        );
+        assert_eq!(
+            a_prev.as_ref().map(|b| b.name.as_str()),
+            Some("S3"),
+            "retry after concurrent rehome must report S3 as prev"
+        );
+        assert_eq!(
+            r.inflight_of(&["S2".to_string()]),
+            0,
+            "aborted stale spill commit must release S2 slot"
+        );
+        r.release_inflight("S3");
+        drop(_h2);
+        drop(_h1);
     }
 }
