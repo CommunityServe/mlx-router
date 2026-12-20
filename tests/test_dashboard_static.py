@@ -1969,7 +1969,8 @@ sandbox.window.document = sandbox.document;
   };
   intervalCb();
   await new Promise(r => setTimeout(r, 30));
-  assert(byId.get("overview-nodes").querySelector(".is-release").textContent === "Release", "changed holder alone must clear Returning…");
+  const afterHolderChange = byId.get("overview-nodes").querySelector(".is-release");
+  assert(afterHolderChange && afterHolderChange.textContent === "Release" && afterHolderChange.getAttribute("disabled") === null, "changed holder alone must clear Returning… and re-enable Release");
 
   // Stay Returning… at 180000 ms, then clear at 180001 ms.
   const origNow = Date.now;
@@ -1986,14 +1987,16 @@ sandbox.window.document = sandbox.document;
   intervalCb();
   await new Promise(r => setTimeout(r, 30));
   Date.now = origNow;
-  assert(byId.get("overview-nodes").querySelector(".is-release").textContent === "Release", "Returning… must expire at 180001 ms");
+  const afterExpiry = byId.get("overview-nodes").querySelector(".is-release");
+  assert(afterExpiry && afterExpiry.textContent === "Release" && afterExpiry.getAttribute("disabled") === null, "Returning… must expire at 180001 ms and re-enable Release");
 
   // already_released: true against stale borrowed stats must NOT stick on Returning….
   leaseAlreadyReleased = true;
   await byId.get("overview-nodes").querySelector(".is-release").trigger("click");
   await new Promise(r => setTimeout(r, 30));
   leaseAlreadyReleased = false;
-  assert(byId.get("overview-nodes").querySelector(".is-release").textContent === "Release", "already_released must leave Release enabled");
+  const afterAlready = byId.get("overview-nodes").querySelector(".is-release");
+  assert(afterAlready && afterAlready.textContent === "Release" && afterAlready.getAttribute("disabled") === null, "already_released must leave Release enabled");
   delete clusterPayload.lease_enabled;
   delete clusterPayload.layout;
 })();

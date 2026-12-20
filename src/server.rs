@@ -4610,9 +4610,14 @@ mod tests {
         );
 
         // Path 2: accept_solver_action Err (stale manual_epoch) rolls back to act1.
+        // Clear active_solver_action first so we hit the Err branch instead of the early return.
+        switcher.set_solver_fallback_legacy(true);
+        switcher.set_solver_fallback_legacy(false);
+        assert!(!switcher.has_active_solver_action());
         switcher.set_manual_mode("tp1").unwrap();
         let (_ts3, act3) = next_proposal(ts2 + 40.0);
         apply_solver_decision(&switcher, &rt, TickDecision::Proposed(act3));
+        assert!(!switcher.has_active_solver_action());
         assert_eq!(
             engine.snapshot().last_action.as_ref().map(|a| a.id),
             Some(act1.id),
