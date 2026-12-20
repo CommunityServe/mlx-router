@@ -1,0 +1,20 @@
+{
+  "description": "Sanitized synthetic replay of mlx-router control-law demand phases (4s-18s dips, sustained 4-stream surge, manual override, lease hold, and idle return).",
+  "policy": "solver",
+  "horizon_s": 30.0,
+  "steps": [
+    { "ts": 0.0, "label": "idle_tp4", "active_decodes": 0, "manual_auto": true, "lease_active": false, "skew_s": 0.1, "expected_decision": "keep" },
+    { "ts": 1.0, "label": "brief_dip_1", "active_decodes": 4, "manual_auto": true, "lease_active": false, "skew_s": 0.1, "expected_decision": "keep" },
+    { "ts": 4.0, "label": "brief_dip_4", "active_decodes": 4, "manual_auto": true, "lease_active": false, "skew_s": 0.1, "expected_decision": "keep" },
+    { "ts": 5.0, "label": "dip_recovered", "active_decodes": 0, "manual_auto": true, "lease_active": false, "skew_s": 0.1, "expected_decision": "keep" },
+    { "ts": 10.0, "label": "skewed_snapshot", "active_decodes": 4, "manual_auto": true, "lease_active": false, "skew_s": 1.5, "expected_decision": "noop" },
+    { "ts": 12.0, "label": "manual_pin", "active_decodes": 4, "manual_auto": false, "lease_active": false, "skew_s": 0.1, "expected_decision": "noop" },
+    { "ts": 14.0, "label": "sidecar_lease", "active_decodes": 4, "manual_auto": true, "lease_active": true, "skew_s": 0.1, "expected_decision": "noop" },
+    { "ts": 20.0, "label": "surge_start", "active_decodes": 4, "manual_auto": true, "lease_active": false, "skew_s": 0.1, "expected_decision": "keep" },
+    { "ts": 23.0, "label": "surge_3s", "active_decodes": 4, "manual_auto": true, "lease_active": false, "skew_s": 0.1, "expected_decision": "keep" },
+    { "ts": 26.0, "label": "surge_6s", "active_decodes": 4, "manual_auto": true, "lease_active": false, "skew_s": 0.1, "expected_decision": "any" },
+    { "ts": 29.0, "label": "surge_9s", "active_decodes": 4, "manual_auto": true, "lease_active": false, "skew_s": 0.1, "expected_decision": "any" },
+    { "ts": 32.0, "label": "surge_12s", "active_decodes": 4, "manual_auto": true, "lease_active": false, "skew_s": 0.1, "expected_decision": "any" },
+    { "ts": 35.0, "label": "surge_15s", "active_decodes": 4, "manual_auto": true, "lease_active": false, "skew_s": 0.1, "expected_decision": "any" }
+  ]
+}
