@@ -557,6 +557,11 @@ pub trait ClusterApi: Send + Sync {
         1
     }
 
+    /// True if peer KV transfer is currently open for `backend_name`.
+    fn transfer_open(&self, _backend_name: &str) -> bool {
+        true
+    }
+
     /// Admitting backends this one request must still not reach: leaders of formed groups
     /// whose prompt cap it exceeds. Applies to every pick, so a retry cannot bypass the cap.
     fn barred_backends(

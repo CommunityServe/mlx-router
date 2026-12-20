@@ -770,11 +770,13 @@ impl RouterCore {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn pick_locked_with_claim(
         &mut self,
         key: Option<&str>,
         live_indices: &[usize],
         serving_widths: &[u32],
+        transfer_open: &[bool],
         now: f64,
         demand: SessionDemand,
         allow_rebalance_spill: bool,
@@ -797,7 +799,11 @@ impl RouterCore {
         });
 
         let chosen_idx = match prev_live_idx {
-            Some(home_idx) if allow_rebalance_spill && live_indices.len() > 1 => {
+            Some(home_idx)
+                if allow_rebalance_spill
+                    && live_indices.len() > 1
+                    && transfer_open.get(home_idx).copied().unwrap_or(false) =>
+            {
                 let counts = self.session_counts_locked(now);
                 let substantial = &counts.1;
                 let home_inf = self.backends[home_idx].inflight;
@@ -808,7 +814,7 @@ impl RouterCore {
                 let best_other = live_indices
                     .iter()
                     .copied()
-                    .filter(|&i| i != home_idx)
+                    .filter(|&i| i != home_idx && transfer_open.get(i).copied().unwrap_or(false))
                     .min_by_key(|&i| self.backend_load_key(i, &counts, serving_widths));
                 let spill = best_other.filter(|&other_idx| {
                     let other_inf = self.backends[other_idx].inflight;
@@ -1333,7 +1339,7 @@ impl Router {
             now,
         );
         let (chosen, prev, _) =
-            core.pick_locked_with_claim(key, &live, &[], now, SessionDemand::Single, false);
+            core.pick_locked_with_claim(key, &live, &[], &[], now, SessionDemand::Single, false);
         if chosen.is_some() {
             if let Some(rec) = key.and_then(|k| core.sessions.get_mut(k)) {
                 rec.confirm();
@@ -1413,6 +1419,7 @@ impl Router {
         let drained: HashSet<String> = names.iter().filter(|n| cluster.is_drained(n)).cloned().collect();
         let non_admitting: HashSet<String> = names.iter().filter(|n| !cluster.admits(n)).cloned().collect();
         let serving_widths: Vec<u32> = names.iter().map(|n| cluster.serving_width(n).max(1)).collect();
+        let transfer_open: Vec<bool> = names.iter().map(|n| cluster.transfer_open(n)).collect();
         let strict = strict_live || cluster.switcher_active();
         let allow_rebalance_spill = demand == SessionDemand::ChatBranches
             && pin_group.is_none()
@@ -1431,6 +1438,7 @@ impl Router {
             key,
             &live,
             &serving_widths,
+            &transfer_open,
             now,
             demand,
             allow_rebalance_spill,
@@ -4441,5 +4449,108 @@ mod tests {
         assert_eq!(se.tips.len(), m3.len() + 1, "slow earlier turn must not regress tips");
         assert_eq!(se.committed_at, 20.0, "committed_at should refresh");
         assert_eq!(se.backend, "S2", "backend should refresh");
+    }
+
+    #[test]
+    fn sticky_spillover_respects_transfer_open_per_pair() {
+        struct PairCluster {
+            router: Arc<Router>,
+            open: HashSet<String>,
+            drained: HashSet<String>,
+        }
+        impl ClusterApi for PairCluster {
+            fn fetch_enabled(&self) -> bool {
+                true
+            }
+            fn transfer_open(&self, backend_name: &str) -> bool {
+                // Calling report() verifies self.core is NOT held across transfer_open().
+                let _ = self.router.report(&crate::types::NoopCluster);
+                self.open.contains(backend_name)
+            }
+            fn is_drained(&self, backend_name: &str) -> bool {
+                self.drained.contains(backend_name)
+            }
+        }
+
+        let r = Arc::new(
+            Router::builder(vec![
+                make_spec("S1", 11311, "studio1"),
+                make_spec("S3", 11313, "studio3"),
+                make_spec("S4", 11314, "studio4"),
+            ])
+            .build(),
+        );
+        let skip = HashSet::new();
+        let no_barred = || Vec::new();
+        let msgs = vec![serde_json::json!({"role": "user", "content": "hi"})];
+
+        let seed = |key: &str, home: &str, cluster: &PairCluster| {
+            let (chosen, _, _) = r.pick_route_for_request(
+                Some(key),
+                &skip,
+                false,
+                Some(home),
+                cluster,
+                &no_barred,
+                true,
+            );
+            assert_eq!(chosen.unwrap().name, home);
+            let (sid, g) = r.claim_branch_for_backend(key, &msgs, None, home);
+            let _ = r.commit_session_branch(key, &sid, &msgs, None, home);
+            r.confirm_route_claim(Some(key), home);
+            drop(g);
+            r.release_inflight(home);
+        };
+
+        // Case 1: home S1 is closed (formed TP2 leader) -> stays sticky even with inflight=2 vs idle S3/S4.
+        let c1 = PairCluster {
+            router: Arc::clone(&r),
+            open: ["S3", "S4"].into_iter().map(str::to_string).collect(),
+            drained: HashSet::new(),
+        };
+        seed("s1-k", "S1", &c1);
+        let _h1 = r.inflight_guard("S1");
+        let _h2 = r.inflight_guard("S1");
+        let (chosen, _, _) =
+            r.pick_route_for_request(Some("s1-k"), &skip, false, None, &c1, &no_barred, true);
+        assert_eq!(chosen.unwrap().name, "S1", "closed home must not spill");
+        r.release_inflight("S1");
+        drop(_h1);
+        drop(_h2);
+
+        // Case 2: open home S3 with closed S1 (idle) and open S4 (idle) -> spills to S4, skipping S1.
+        seed("s3-k", "S3", &c1);
+        let _h3 = r.inflight_guard("S3");
+        let (chosen, prev, claim) =
+            r.pick_route_for_request(Some("s3-k"), &skip, false, None, &c1, &no_barred, true);
+        assert_eq!(chosen.unwrap().name, "S4", "open home must skip closed peer and spill to open peer");
+        assert_eq!(prev.unwrap().name, "S3");
+        r.release_inflight("S4");
+        r.revert_route_claim(Some("s3-k"), claim);
+        drop(_h3);
+
+        // Case 3: open home S3 with only closed peer S1 available -> stays sticky on S3.
+        let c3 = PairCluster {
+            router: Arc::clone(&r),
+            open: ["S3"].into_iter().map(str::to_string).collect(),
+            drained: HashSet::new(),
+        };
+        let _h3b = r.inflight_guard("S3");
+        let (chosen, _, _) =
+            r.pick_route_for_request(Some("s3-k"), &skip, false, None, &c3, &no_barred, true);
+        assert_eq!(chosen.unwrap().name, "S3", "open home with no open peers must stay sticky");
+        r.release_inflight("S3");
+        drop(_h3b);
+
+        // Case 4: drained home (compulsory reroute) still picks live closed S1 when others drained.
+        let c4 = PairCluster {
+            router: Arc::clone(&r),
+            open: HashSet::new(),
+            drained: ["S3", "S4"].into_iter().map(str::to_string).collect(),
+        };
+        let (chosen, _, _) =
+            r.pick_route_for_request(Some("s3-k"), &skip, false, None, &c4, &no_barred, true);
+        assert_eq!(chosen.unwrap().name, "S1", "compulsory reroute must ignore transfer_open");
+        r.release_inflight("S1");
     }
 }

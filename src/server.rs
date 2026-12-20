@@ -846,6 +846,10 @@ impl ClusterApi for WiredCluster {
         }
     }
 
+    fn transfer_open(&self, backend_name: &str) -> bool {
+        !self.cfg.switcher.enabled || self.switcher.transfer_open(backend_name)
+    }
+
     fn barred_backends(
         &self,
         home: Option<&str>,
