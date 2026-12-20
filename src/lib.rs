@@ -11,6 +11,7 @@ pub mod router;
 pub mod sampler;
 pub mod server;
 pub mod sidecar;
+pub mod solver;
 pub mod stats;
 pub mod types;
 pub mod util;
