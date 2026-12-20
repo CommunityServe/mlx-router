@@ -788,14 +788,26 @@ impl SolverState {
         }
     }
 
-    fn register_partition_signatures(&mut self, current: &Partition, candidates: &[Partition]) {
-        let sigs: Vec<UnitSignature> = std::iter::once(current)
-            .chain(
-                candidates
-                    .iter()
-                    .take(MAX_CANDIDATES_PER_TICK)
-                    .filter(|cand| cand.id != current.id && is_valid_new_partition(current, cand)),
-            )
+    fn eligible_candidates(current: &Partition, raw: &[Partition]) -> Vec<Partition> {
+        let mut out = Vec::with_capacity(raw.len().saturating_add(1).min(MAX_CANDIDATES_PER_TICK));
+        out.push(current.clone());
+        for cand in raw {
+            if out.len() >= MAX_CANDIDATES_PER_TICK {
+                break;
+            }
+            if cand.id == current.id {
+                continue;
+            }
+            if is_valid_new_partition(current, cand) {
+                out.push(cand.clone());
+            }
+        }
+        out
+    }
+
+    fn register_partition_signatures(&mut self, eligible: &[Partition]) {
+        let sigs: Vec<UnitSignature> = eligible
+            .iter()
             .flat_map(|part| part.groups.iter().map(|g| g.signature.clone()))
             .take(MAX_UNIT_SIGNATURES * 4)
             .collect();
@@ -853,7 +865,8 @@ impl SolverState {
         self.engine_clock_s = Some(workload.now_s);
         self.prune_expired(workload.now_s);
         self.prune_switch_history(workload.now_s);
-        self.register_partition_signatures(&workload.current_partition, &workload.candidates);
+        let candidates = Self::eligible_candidates(&workload.current_partition, &workload.candidates);
+        self.register_partition_signatures(&candidates);
 
         if workload.snapshot_skew_s < 0.0 || workload.snapshot_skew_s > MAX_SNAPSHOT_SKEW_S {
             self.reset_tick_accumulator();
@@ -906,26 +919,6 @@ impl SolverState {
             None => 1.0_f64.min(MAX_SINGLE_TICK_CREDIT_S),
         };
         self.last_tick_s = Some(workload.now_s);
-
-        let mut candidates: Vec<Partition> = Vec::with_capacity(
-            workload
-                .candidates
-                .len()
-                .saturating_add(1)
-                .min(MAX_CANDIDATES_PER_TICK),
-        );
-        candidates.push(workload.current_partition.clone());
-        for cand in &workload.candidates {
-            if candidates.len() >= MAX_CANDIDATES_PER_TICK {
-                break;
-            }
-            if cand.id == workload.current_partition.id {
-                continue;
-            }
-            if is_valid_new_partition(&workload.current_partition, cand) {
-                candidates.push(cand.clone());
-            }
-        }
 
         let partial_timeout = match workload.partial_timeout_partition.as_ref() {
             Some(partial) if workload.transition.p_timeout.clamp(0.0, 1.0) > 0.0 => {

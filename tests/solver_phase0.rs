@@ -987,18 +987,41 @@ fn partial_timeout_outcome_validates_against_current_and_blocks_conflicts() {
     );
     assert!(valid_sc.partial_timeout_simulated);
 
-    let bad_sc = simulate_partition(
-        &p_tp2,
-        &p_tp1,
-        &jobs,
-        30.0,
-        &models,
-        &edges,
-        RoutingPolicy::ActualLegacyRouter,
-        &transition,
-        Some(&bad_partial),
-    );
-    assert!(!bad_sc.partial_timeout_simulated);
+    let mut renamed_p12 = p_tp2.groups[0].clone();
+    renamed_p12.name = "another_name".to_string();
+    renamed_p12.signature.canonical_edge_k[0] = 4;
+    let renamed_partial = Partition::from_groups(vec![
+        renamed_p12,
+        p_tp1.groups[2].clone(),
+        p_tp1.groups[3].clone(),
+    ]);
+    let unrelated_t4 = Partition::from_groups(vec![group(
+        "T4",
+        vec!["s1", "s2", "s3", "s4"],
+        "b1",
+        2,
+        200_000,
+        100_000,
+    )]);
+
+    for (label, partial) in [
+        ("conflict", bad_partial.clone()),
+        ("renamed", renamed_partial.clone()),
+        ("unrelated_t4", unrelated_t4.clone()),
+    ] {
+        let sc = simulate_partition(
+            &p_tp2,
+            &p_tp1,
+            &jobs,
+            30.0,
+            &models,
+            &edges,
+            RoutingPolicy::ActualLegacyRouter,
+            &transition,
+            Some(&partial),
+        );
+        assert!(!sc.partial_timeout_simulated, "label={label}");
+    }
 
     let cross_sc = simulate_partition(
         &tp1_cur,
@@ -1017,6 +1040,8 @@ fn partial_timeout_outcome_validates_against_current_and_blocks_conflicts() {
         ("valid_0.9", valid_partial, 0.9, true),
         ("conflict_0.9", bad_partial.clone(), 0.9, false),
         ("conflict_1.0", bad_partial, 1.0, false),
+        ("renamed_0.9", renamed_partial, 0.9, false),
+        ("unrelated_t4_0.9", unrelated_t4, 0.9, false),
     ] {
         let engine = seeded_engine();
         for sec in 2001..=2030 {
@@ -1044,6 +1069,25 @@ fn partial_timeout_outcome_validates_against_current_and_blocks_conflicts() {
                 assert!(out.scores.is_empty(), "label={label}");
             }
         }
+    }
+
+    // Tick-level target conflict: p_cur is four singles, target is P12+P34, partial has P34 edge 4.
+    let engine = seeded_engine();
+    for sec in 2001..=2030 {
+        let mut wl = make_workload(
+            sec as f64,
+            tp1_cur.clone(),
+            vec![tp2_cand.clone()],
+            0,
+            true,
+            false,
+            0.0,
+        );
+        wl.transition.p_timeout = 0.9;
+        wl.partial_timeout_partition = Some(cross_conflict_partial.clone());
+        let out = engine.tick(&wl);
+        assert!(matches!(out.decision, TickDecision::KeepCurrent), "sec={sec}");
+        assert!(out.scores.is_empty(), "sec={sec}");
     }
 }
 
@@ -1094,7 +1138,7 @@ fn rejected_candidate_signatures_do_not_authorize_learning() {
     let out_mixed = e_mixed.tick(&make_workload(
         1.0,
         p_tp2.clone(),
-        vec![rejected_cand, p_tp1],
+        vec![rejected_cand.clone(), p_tp1.clone()],
         1,
         true,
         false,
@@ -1118,4 +1162,76 @@ fn rejected_candidate_signatures_do_not_authorize_learning() {
     feed_decode_window(&e_mixed, "s1", &current_sig, 10.0, 1, 200);
     feed_decode_window(&e_mixed, "s1", &t1.signature, 20.0, 1, 120);
     assert_eq!(e_mixed.snapshot().model_count, 2);
+
+    // 64 invalid copies prepended before valid p_tp1: both score and t1 is registered.
+    let mut padded = vec![rejected_cand; 64];
+    padded.push(p_tp1.clone());
+    let e_padded = SolverEngine::new(SolverConfig {
+        policy: SolverPolicy::Solver,
+        ..Default::default()
+    })
+    .unwrap();
+    let out_padded = e_padded.tick(&make_workload(
+        1.0,
+        p_tp2.clone(),
+        padded,
+        1,
+        true,
+        false,
+        0.0,
+    ));
+    assert_eq!(out_padded.scores.len(), 2);
+    feed_decode_window(&e_padded, "s1", &t1.signature, 2.0, 1, 120);
+    assert_eq!(e_padded.snapshot().model_count, 1);
+
+    // 63 valid alternatives plus a 64th distinct build: the 64th is excluded from both scoring and learning.
+    let mut valid_cands: Vec<Partition> = (0..63)
+        .map(|i| {
+            let mut g0 = p_tp1.groups[0].clone();
+            g0.name = format!("A{i}");
+            Partition::from_groups(vec![
+                g0,
+                p_tp1.groups[1].clone(),
+                p_tp1.groups[2].clone(),
+                p_tp1.groups[3].clone(),
+            ])
+        })
+        .collect();
+    let mut extra_g0 = group("E64", vec!["s1"], "b_extra", 0, 200_000, 100_000);
+    extra_g0.signature.engine_build = "b_extra".to_string();
+    let extra_sig = extra_g0.signature.clone();
+    valid_cands.push(Partition::from_groups(vec![
+        extra_g0,
+        p_tp1.groups[1].clone(),
+        p_tp1.groups[2].clone(),
+        p_tp1.groups[3].clone(),
+    ]));
+    let e_cap = SolverEngine::new(SolverConfig {
+        policy: SolverPolicy::Solver,
+        ..Default::default()
+    })
+    .unwrap();
+    let out_cap = e_cap.tick(&make_workload(
+        1.0,
+        p_tp2,
+        valid_cands,
+        1,
+        true,
+        false,
+        0.0,
+    ));
+    assert_eq!(out_cap.scores.len(), 64);
+    assert!(!out_cap.scores.iter().any(|(id, _)| id.contains("E64")));
+    for ts in 1..=5 {
+        e_cap.ingest(SolverObs::Poll(simple_poll(ts as f64, 1, 1, &extra_sig)));
+    }
+    assert_eq!(
+        e_cap
+            .snapshot()
+            .reject_counts
+            .get(&ObsRejectReason::UnknownSignature)
+            .copied(),
+        Some(5)
+    );
+    assert_eq!(e_cap.snapshot().model_count, 0);
 }
