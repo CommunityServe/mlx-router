@@ -544,18 +544,26 @@ struct BackendRuntimeMeta {
     chip: Option<String>,
     gpu_cores: Option<u32>,
     mem_total_gb: Option<f64>,
+    restart_gen: u64,
+}
+
+struct QueuedSolverObs {
+    obs: SolverObs,
+    restart_gen: u64,
 }
 
 type BackendMetaCache = BTreeMap<String, BackendRuntimeMeta>;
 
 struct SolverRuntime {
     engine: Arc<SolverEngine>,
-    obs_tx: mpsc::SyncSender<SolverObs>,
-    obs_rx: Mutex<mpsc::Receiver<SolverObs>>,
+    obs_tx: mpsc::SyncSender<QueuedSolverObs>,
+    obs_rx: Mutex<mpsc::Receiver<QueuedSolverObs>>,
     stats_store: Option<Arc<StatsStore>>,
     switch_cache: RwLock<Option<Arc<SwitchSolverSnapshot>>>,
     /// Latest sampler-reported model, build, process start, and hardware per backend.
     backend_meta: RwLock<BackendMetaCache>,
+    /// Last restart generation seen by `drain_solver_obs` per backend.
+    seen_restart_gen: Mutex<BTreeMap<String, u64>>,
     specs: Vec<BackendSpec>,
     sidecar: Option<Arc<SidecarPool>>,
     layout_dir: PathBuf,
@@ -577,14 +585,28 @@ impl SolverRuntime {
             stats_store,
             switch_cache: RwLock::new(None),
             backend_meta: RwLock::new(BTreeMap::new()),
+            seen_restart_gen: Mutex::new(BTreeMap::new()),
             specs,
             sidecar,
             layout_dir,
         }
     }
 
+    fn restart_gen_for(&self, backend_name: &str) -> u64 {
+        self.backend_meta
+            .read()
+            .ok()
+            .and_then(|m| m.get(backend_name).map(|e| e.restart_gen))
+            .unwrap_or(0)
+    }
+
     fn try_send_obs(&self, obs: SolverObs) {
-        if let Err(TrySendError::Full(_)) = self.obs_tx.try_send(obs) {
+        let restart_gen = match &obs {
+            SolverObs::Poll(p) => self.restart_gen_for(&p.instance_id),
+            SolverObs::Completion(c) => self.restart_gen_for(&c.instance_id),
+            _ => 0,
+        };
+        if let Err(TrySendError::Full(_)) = self.obs_tx.try_send(QueuedSolverObs { obs, restart_gen }) {
             self.engine.note_obs_dropped();
         }
     }
@@ -619,6 +641,7 @@ impl SolverRuntime {
         };
         if start_changed || raw.restarted {
             entry.build = None;
+            entry.restart_gen = entry.restart_gen.wrapping_add(1);
             if raw.model.is_none() {
                 entry.model = None;
             }
@@ -649,6 +672,7 @@ impl SolverRuntime {
         if let Some(entry) = map.get_mut(backend_name) {
             entry.build = None;
             entry.process_start_s = None;
+            entry.restart_gen = entry.restart_gen.wrapping_add(1);
         }
     }
 }
@@ -1299,15 +1323,35 @@ fn drain_solver_obs(
     meta_map: &BackendMetaCache,
 ) {
     if let Ok(rx) = rt.obs_rx.lock() {
-        while let Ok(obs) = rx.try_recv() {
-            if let Err(reason) = obs_matches_attribution(rt, sw_snap, meta_map, &obs) {
-                match obs {
+        while let Ok(item) = rx.try_recv() {
+            if let SolverObs::Poll(ref p) = item.obs {
+                let mut seen_reset = false;
+                if let Ok(mut seen) = rt.seen_restart_gen.lock() {
+                    match seen.get_mut(&p.instance_id) {
+                        Some(prev) if *prev != item.restart_gen => {
+                            *prev = item.restart_gen;
+                            seen_reset = true;
+                        }
+                        None => {
+                            seen.insert(p.instance_id.clone(), item.restart_gen);
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if seen_reset {
+                    rt.engine
+                        .reject_poll(&p.instance_id, ObsRejectReason::AttributionUnsafe);
+                    continue;
+                }
+            }
+            if let Err(reason) = obs_matches_attribution(rt, sw_snap, meta_map, &item.obs) {
+                match item.obs {
                     SolverObs::Poll(p) => rt.engine.reject_poll(&p.instance_id, reason),
                     _ => rt.engine.note_reject(reason),
                 }
                 continue;
             }
-            rt.engine.ingest(obs);
+            rt.engine.ingest(item.obs);
         }
     }
 }
@@ -3965,5 +4009,198 @@ mod tests {
             "restarted poll must be rejected with AttributionUnsafe: {:?}",
             snap.reject_counts
         );
+    }
+
+    #[test]
+    fn chaos_restart_loss_unattributed_and_saturated() {
+        let mk_poll = |backend: &str, ts: f64, gen_tok: i64, model: &str, restarted: bool| {
+            RawBackendPoll {
+                backend_name: backend.to_string(),
+                ts,
+                process_start_s: Some(100.0),
+                restarted,
+                prefill_tokens_total: Some(0.0),
+                engine_build: Some("b1".to_string()),
+                model: Some(model.to_string()),
+                chip: Some("M5 Ultra".to_string()),
+                gpu_cores: Some(80),
+                mem_total_gb: Some(256.0),
+                sessions: vec![crate::sampler::RawSessionPoll {
+                    router_id: Some("r1".to_string()),
+                    phase: "decode".to_string(),
+                    generated_tokens: Some(gen_tok),
+                    prefill_done: None,
+                    context_tokens: 4096,
+                }],
+            }
+        };
+
+        // Case (a): unattributed restart poll (non-ASCII model "模型") must still clear window.
+        for tick_each in [false, true] {
+            let (_dir, rt, cfg) = test_solver_runtime(&["S1"], true);
+            let topo = full_mesh_4();
+            let sw = clean_sw_snap(&["S1"]);
+            let r_snap = RouterSolverSnapshot {
+                now_s: 1000.0,
+                active_generations: 0,
+                backend_inflight: BTreeMap::new(),
+                backend_healthy: [("S1".to_string(), true)].into_iter().collect(),
+                sticky_sessions: vec![],
+            };
+            if let Ok(mut g) = rt.switch_cache.write() {
+                *g = Some(Arc::new(sw.clone()));
+            }
+            let init_meta = rt.record_backend_meta(&mk_poll("S1", 1000.0, 10, "Qwen3", false));
+            let wl0 = build_workload_snapshot(&rt, &cfg, &topo, &r_snap, &sw, Some(1000.0));
+            rt.engine.prepare_drain(&wl0);
+            let _ = rt.engine.tick(&wl0);
+
+            for (ts, gen_tok, model, restarted) in [
+                (1000.0, 10, "Qwen3", false),
+                (1001.0, 30, "Qwen3", false),
+                (1002.0, 50, "模型", true),
+                (1003.0, 70, "Qwen3", false),
+                (1004.0, 90, "Qwen3", false),
+            ] {
+                let raw = mk_poll("S1", ts, gen_tok, model, restarted);
+                if let Some(poll) = build_poll_sample_from_raw(&rt, &raw) {
+                    rt.try_send_obs(SolverObs::Poll(poll));
+                }
+                if tick_each {
+                    let meta = rt.meta_snapshot();
+                    let wl = build_workload_snapshot(
+                        &rt,
+                        &cfg,
+                        &topo,
+                        &RouterSolverSnapshot {
+                            now_s: ts + 0.5,
+                            ..r_snap.clone()
+                        },
+                        &sw,
+                        Some(ts + 0.5),
+                    );
+                    rt.engine.prepare_drain(&wl);
+                    drain_solver_obs(&rt, &sw, &meta);
+                    let _ = rt.engine.tick(&wl);
+                }
+            }
+            if !tick_each {
+                let wl1 = build_workload_snapshot(
+                    &rt,
+                    &cfg,
+                    &topo,
+                    &RouterSolverSnapshot {
+                        now_s: 1005.0,
+                        ..r_snap
+                    },
+                    &sw,
+                    Some(1005.0),
+                );
+                rt.engine.prepare_drain(&wl1);
+                drain_solver_obs(&rt, &sw, &init_meta);
+                let _ = rt.engine.tick(&wl1);
+            }
+            let snap = rt.engine.snapshot();
+            assert_eq!(snap.model_count, 0, "tick_each={tick_each} trained across unattributed restart");
+            assert!(
+                snap.reject_counts
+                    .get(&ObsRejectReason::AttributionUnsafe)
+                    .copied()
+                    .unwrap_or(0)
+                    >= 1,
+                "tick_each={tick_each} missing AttributionUnsafe: {:?}",
+                snap.reject_counts
+            );
+        }
+
+        // Case (b): saturated obs channel (512 S2 completions) dropping the restart poll,
+        // and control (511 S2 completions) keeping it.
+        for fill_count in [511usize, 512] {
+            let (_dir, rt, cfg) = test_solver_runtime(&["S1", "S2"], true);
+            let topo = full_mesh_4();
+            let sw = clean_sw_snap(&["S1", "S2"]);
+            let r_snap = RouterSolverSnapshot {
+                now_s: 1000.0,
+                active_generations: 0,
+                backend_inflight: BTreeMap::new(),
+                backend_healthy: [("S1".to_string(), true), ("S2".to_string(), true)]
+                    .into_iter()
+                    .collect(),
+                sticky_sessions: vec![],
+            };
+            if let Ok(mut g) = rt.switch_cache.write() {
+                *g = Some(Arc::new(sw.clone()));
+            }
+            let meta = rt.record_backend_meta(&mk_poll("S1", 1000.0, 10, "Qwen3", false));
+            let _ = rt.record_backend_meta(&mk_poll("S2", 1000.0, 10, "Qwen3", false));
+            let wl0 = build_workload_snapshot(&rt, &cfg, &topo, &r_snap, &sw, Some(1000.0));
+            rt.engine.prepare_drain(&wl0);
+            let _ = rt.engine.tick(&wl0);
+
+            for (ts, gen_tok) in [(1000.0, 10), (1001.0, 30)] {
+                let raw = mk_poll("S1", ts, gen_tok, "Qwen3", false);
+                let poll = build_poll_sample_from_raw(&rt, &raw).unwrap();
+                rt.try_send_obs(SolverObs::Poll(poll));
+            }
+            drain_solver_obs(&rt, &sw, &meta);
+
+            let s2_comp = build_completion_obs_from_report(
+                &rt,
+                &SolverCompletionReport {
+                    ts: 1001.5,
+                    backend_name: "S2".to_string(),
+                    model: Some("Qwen3".to_string()),
+                    prompt_tokens: 1024,
+                    cached_tokens: 128,
+                    ttft_ms: 150.0,
+                    fetch_ms: 20.0,
+                    admission_hold_ms: 0.0,
+                },
+            )
+            .unwrap();
+            for _ in 0..fill_count {
+                rt.try_send_obs(SolverObs::Completion(s2_comp.clone()));
+            }
+            let restart_raw = mk_poll("S1", 1002.0, 50, "Qwen3", true);
+            let restart_poll = build_poll_sample_from_raw(&rt, &restart_raw).unwrap();
+            rt.try_send_obs(SolverObs::Poll(restart_poll));
+            drain_solver_obs(&rt, &sw, &meta);
+
+            for (ts, gen_tok) in [(1003.0, 70), (1004.0, 90)] {
+                let raw = mk_poll("S1", ts, gen_tok, "Qwen3", false);
+                let poll = build_poll_sample_from_raw(&rt, &raw).unwrap();
+                rt.try_send_obs(SolverObs::Poll(poll));
+            }
+            let wl1 = build_workload_snapshot(
+                &rt,
+                &cfg,
+                &topo,
+                &RouterSolverSnapshot {
+                    now_s: 1005.0,
+                    ..r_snap
+                },
+                &sw,
+                Some(1005.0),
+            );
+            rt.engine.prepare_drain(&wl1);
+            drain_solver_obs(&rt, &sw, &meta);
+            let _ = rt.engine.tick(&wl1);
+
+            let snap = rt.engine.snapshot();
+            assert!(
+                snap.buckets.is_empty(),
+                "fill={fill_count} trained a PureDecode bucket across restart: {:?}",
+                snap.buckets
+            );
+            assert!(
+                snap.reject_counts
+                    .get(&ObsRejectReason::AttributionUnsafe)
+                    .copied()
+                    .unwrap_or(0)
+                    >= 1,
+                "fill={fill_count} missing AttributionUnsafe: {:?}",
+                snap.reject_counts
+            );
+        }
     }
 }
