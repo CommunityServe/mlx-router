@@ -1263,11 +1263,31 @@ fn rollback_rejected_action_restores_switch_budget_and_dwell() {
     }
     assert_eq!(rejected, 3, "must still propose after 2 rejected proposals (2/hr cap not burned)");
 
-    // Next proposal right after the 3rd rollback must succeed even without waiting 30s dwell or 3600s cap.
-    let mut accepted = false;
-    for step in 0..30 {
+    // Wrong-ID rollback must be a no-op; rolling back a proposal restores dwell, calm_until_s, and last_action.
+    let mut last_stepdown_ts = None;
+    let mut next_act = None;
+    let mut step_ts = ts;
+    for _ in 0..30 {
+        let wl = make_workload(step_ts, p_tp2.clone(), vec![p_tp1.clone()], 4, true, false, 0.0);
+        if let TickDecision::Proposed(act) = engine.tick(&wl).decision {
+            last_stepdown_ts = Some(step_ts);
+            next_act = Some(act);
+            break;
+        }
+        step_ts += 1.0;
+    }
+    let act4 = next_act.expect("expected 4th proposal after 3 rollbacks");
+    assert!(!engine.rollback_rejected_action(act4.id + 999), "wrong ID must not rollback");
+    assert_eq!(engine.snapshot().last_action.as_ref().map(|a| a.id), Some(act4.id));
+    assert!(engine.rollback_rejected_action(act4.id));
+    assert!(engine.snapshot().last_action.is_none(), "last_action must restore to None");
+
+    // Next proposal must fire strictly before min_dwell_s (30 s) and calm_s after the rolled-back StepDown.
+    let rolled_ts = last_stepdown_ts.unwrap();
+    let mut before_dwell = false;
+    for delta in 1..25 {
         let wl = make_workload(
-            ts + step as f64,
+            rolled_ts + delta as f64,
             p_tp2.clone(),
             vec![p_tp1.clone()],
             4,
@@ -1277,9 +1297,49 @@ fn rollback_rejected_action_restores_switch_budget_and_dwell() {
         );
         if let TickDecision::Proposed(act) = engine.tick(&wl).decision {
             assert_eq!(engine.snapshot().last_action.as_ref().map(|a| a.id), Some(act.id));
-            accepted = true;
+            before_dwell = true;
             break;
         }
     }
-    assert!(accepted, "expected a 4th proposal once rejected proposals rolled back");
+    assert!(before_dwell, "expected proposal strictly before 30s min_dwell_s after rollback");
+
+    // Verify StepDown rollback restores calm_until_s (allows immediate StepUp before calm_s elapses).
+    let mut st = mlx_router::solver::SolverState::new(SolverConfig {
+        policy: SolverPolicy::Solver,
+        ..Default::default()
+    })
+    .unwrap();
+    st.calm_until_s = Some(500.0);
+    st.last_switch_s = Some(400.0);
+    st.demand_switch_times.push_back(400.0);
+    st.demand_switch_times.push_back(1000.0);
+    st.last_switch_s = Some(1000.0);
+    st.calm_until_s = Some(1120.0);
+    st.pending_proposal_prev = Some(mlx_router::solver::PendingProposalPrev {
+        action_id: 7,
+        pushed_ts: 1000.0,
+        prev_last_switch_s: Some(400.0),
+        prev_calm_until_s: Some(500.0),
+        new_calm_until_s: Some(1120.0),
+        prev_last_action: None,
+    });
+    st.last_action = Some(mlx_router::solver::policy::SolverAction {
+        id: 7,
+        target_groups: vec!["P12".into()],
+        manual_epoch: 0,
+        base_tenure: 0,
+        expected_tenure: 0,
+        base_jobs: 1,
+        solver_rev: 1,
+        created_at_s: 1000.0,
+        drain_ceiling_s: 90.0,
+    });
+    assert!(!st.rollback_rejected_action(999));
+    assert_eq!(st.calm_until_s, Some(1120.0));
+    assert!(st.rollback_rejected_action(7));
+    assert_eq!(st.calm_until_s, Some(500.0));
+    assert_eq!(st.last_switch_s, Some(400.0));
+    assert_eq!(st.demand_switch_times.len(), 1);
+    assert_eq!(st.demand_switch_times[0], 400.0);
+    assert!(st.last_action.is_none());
 }

@@ -1913,8 +1913,9 @@ sandbox.window.document = sandbox.document;
   assert(byId.get("overview-nodes").textContent.includes("CLI lease"), "external CLI borrow must render CLI lease label");
 
   // UI-managed borrowed node shows unloaded/RAM free status + Release button.
+  const firstStart = Math.floor(Date.now() / 1000) - 30;
   clusterPayload.layout = {
-    S1: { borrowed: true, drained: true, ui_lease: true, phase: "stopped", lessee: "sam-eval", start: Math.floor(Date.now() / 1000) - 30, max_s: 900 },
+    S1: { borrowed: true, drained: true, ui_lease: true, phase: "stopped", lessee: "sam-eval", holder: 1111, start: firstStart, cmd: "ui-lease:sam-eval /tmp/a.release 99999", max_s: 900 },
   };
   intervalCb();
   await new Promise(r => setTimeout(r, 30));
@@ -1925,6 +1926,16 @@ sandbox.window.document = sandbox.document;
   await new Promise(r => setTimeout(r, 30));
   const leaseRelease = posted.filter(p => p.url === "/cluster/lease" && p.body.action === "release").pop();
   assert(leaseRelease && leaseRelease.body.node === "S1", "expected POST /cluster/lease release for S1");
+  const returningBtn = byId.get("overview-nodes").querySelector(".is-release");
+  assert(returningBtn && returningBtn.textContent === "Returning…" && returningBtn.getAttribute("disabled") !== null, "same lease stays Returning… while reloading");
+  // Replacement lease with new holder/start/cmd must NOT inherit Returning… even if free interval wasn't polled.
+  clusterPayload.layout = {
+    S1: { borrowed: true, drained: true, ui_lease: true, phase: "stopped", lessee: "new-owner", holder: 2222, start: firstStart + 40, cmd: "ui-lease:new-owner /tmp/b.release 99999", max_s: 900 },
+  };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  const freshBtn = byId.get("overview-nodes").querySelector(".is-release");
+  assert(freshBtn && freshBtn.textContent === "Release" && freshBtn.getAttribute("disabled") === null, "replacement lease must show enabled Release button");
   delete clusterPayload.lease_enabled;
   delete clusterPayload.layout;
 })();

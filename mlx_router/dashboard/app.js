@@ -2648,9 +2648,16 @@
         + (tpInfo ? " is-tp-member" : "")
         + (isTpFollower ? " is-tp-follower" : "");
       const pendingLeaseAct = pendingLeaseNodes.get(name) || null;
-      const returningSince = returningLeaseNodes.get(name) || 0;
-      const isReturning = returningSince > 0 && isBorrowed && Date.now() - returningSince <= 180000;
-      if (returningSince && !isReturning) returningLeaseNodes.delete(name);
+      const retEntry = returningLeaseNodes.get(name) || null;
+      const isReturning = Boolean(
+        retEntry
+        && isBorrowed
+        && Date.now() - retEntry.since <= 180000
+        && retEntry.holder === (lay && lay.holder != null ? lay.holder : null)
+        && retEntry.start === (lay && lay.start != null ? lay.start : null)
+        && retEntry.cmd === (lay && lay.cmd != null ? lay.cmd : null)
+      );
+      if (retEntry && !isReturning) returningLeaseNodes.delete(name);
       const leaseErrMsg = leaseErrors.get(name) || null;
       const leaseBarChildren = [];
       if (leaseEnabled) {
@@ -2683,7 +2690,7 @@
               ? "Reloading model and returning " + name + " to service"
               : "Release Latch lease and return " + name + " to service",
           }) : null;
-          if (relBtn) relBtn.addEventListener("click", () => { releaseNodeLease(name); });
+          if (relBtn) relBtn.addEventListener("click", () => { releaseNodeLease(name, lay); });
           leaseBarChildren.push(el("div", { className: "node-lease-row" }, [
             el("span", { className: "node-lease-state mono", textContent: statusText }),
             relBtn,
@@ -5884,7 +5891,7 @@
     }
   }
 
-  async function postClusterLease(node, action, body, failPrefix) {
+  async function postClusterLease(node, action, body, failPrefix, releaseMeta) {
     if (pendingLeaseNodes.has(node)) return;
     pendingLeaseNodes.set(node, action);
     leaseErrors.delete(node);
@@ -5919,7 +5926,12 @@
       } else if (action === "release") {
         const parsed = typeof res.json === "function" ? await res.json().catch(() => null) : null;
         if (!parsed || parsed.already_released !== true) {
-          returningLeaseNodes.set(node, Date.now());
+          returningLeaseNodes.set(node, {
+            since: Date.now(),
+            holder: releaseMeta ? releaseMeta.holder : null,
+            start: releaseMeta ? releaseMeta.start : null,
+            cmd: releaseMeta ? releaseMeta.cmd : null,
+          });
         } else {
           returningLeaseNodes.delete(node);
         }
@@ -5950,8 +5962,13 @@
     await postClusterLease(node, "acquire", payload, "Lease rejected");
   }
 
-  async function releaseNodeLease(node) {
-    await postClusterLease(node, "release", { action: "release", node }, "Release failed");
+  async function releaseNodeLease(node, lay) {
+    const meta = lay ? {
+      holder: lay.holder != null ? lay.holder : null,
+      start: lay.start != null ? lay.start : null,
+      cmd: lay.cmd != null ? lay.cmd : null,
+    } : null;
+    await postClusterLease(node, "release", { action: "release", node }, "Release failed", meta);
   }
 
   async function setClusterMode(mode) {
