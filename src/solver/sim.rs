@@ -208,12 +208,15 @@ pub fn is_valid_new_group(g: &GroupSpec) -> bool {
         && (g.width < 2 || g.signature.topology == TopologyClass::FullMesh)
 }
 
-/// Return whether `g` is retained verbatim (`name`, `members`, `width`) from `p_cur`.
+/// Return whether `g` is retained verbatim (`name`, `members`, `width`, `leader`, `signature`) from `p_cur`.
 pub fn is_retained_group(p_cur: &Partition, g: &GroupSpec) -> bool {
-    p_cur
-        .groups
-        .iter()
-        .any(|cg| cg.name == g.name && cg.members == g.members && cg.width == g.width)
+    p_cur.groups.iter().any(|cg| {
+        cg.name == g.name
+            && cg.members == g.members
+            && cg.width == g.width
+            && cg.leader == g.leader
+            && cg.signature == g.signature
+    })
 }
 
 /// Validate a non-current candidate partition: unique group names, unique disjoint members,
@@ -1431,6 +1434,9 @@ mod tests {
             mk_group("P12", vec!["s3", "s4"], s2.clone(), 8, 200_000, 100_000),
         ]);
         assert!(!is_valid_new_partition(&p_cur, &dup_name));
+        let gen_dup_name = generate_candidates(&p_cur, &dup_name.groups, false);
+        assert_eq!(gen_dup_name.len(), 1);
+        assert_eq!(gen_dup_name[0].id, p_cur.id);
 
         let dup_member = mk_group("P12d", vec!["s1", "s1"], s2.clone(), 8, 200_000, 100_000);
         assert!(!is_valid_new_group(&dup_member));
@@ -1460,6 +1466,16 @@ mod tests {
             true,
         );
         assert_eq!(retained_cands.len(), 2);
+
+        let mut changed_edge = p_tp2_low.groups[0].clone();
+        changed_edge.signature.canonical_edge_k[0] = 4;
+        assert!(!is_retained_group(&p_tp2_low, &changed_edge));
+        let mut changed_leader = p_tp2_low.groups[0].clone();
+        changed_leader.leader = "s2".into();
+        assert!(!is_retained_group(&p_tp2_low, &changed_leader));
+        let mut changed_build = p_tp2_low.groups[0].clone();
+        changed_build.signature.engine_build = "b2".into();
+        assert!(!is_retained_group(&p_tp2_low, &changed_build));
 
         let neg_active = vec![SimJob { id: 10, sticky_key: None, home_group: Some("T1".into()), arrival_s: -5.0, prefill_remaining: 0.0, decode_remaining: 100.0, ctx_tokens: 1024.0, kv_bytes: 0, is_active: true }];
         let sc_neg = simulate_partition(&p_cur, &p_cur, &neg_active, 30.0, &models, &edges, RoutingPolicy::ActualLegacyRouter, &TransitionParams::default(), None);

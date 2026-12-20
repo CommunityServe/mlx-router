@@ -1542,6 +1542,17 @@ mod tests {
         empty0.c_dec = 1;
         empty1.c_dec = 1;
         assert_eq!(derive_interval_obs(&empty0, &empty1, DEFAULT_MIN_COVERAGE), Err(ObsRejectReason::CohortCountMismatch));
+
+        let s_a = SessionPoll { router_id: Some("r1".into()), phase: SessionPhase::Decode, generated_tokens: 100, prefill_done: None, context_tokens: 4096 };
+        let s_b = SessionPoll { router_id: Some("r1".into()), phase: SessionPhase::Decode, generated_tokens: 150, prefill_done: None, context_tokens: 4096 };
+        let mut bad_prev = base_poll(1.0, &sig, Some(500.0), vec![s_a.clone()]);
+        bad_prev.router_id_coverage_frac = 1.01;
+        let good_cur = base_poll(2.0, &sig, Some(500.0), vec![s_b.clone()]);
+        assert_eq!(derive_interval_obs(&bad_prev, &good_cur, DEFAULT_MIN_COVERAGE), Err(ObsRejectReason::NonFiniteOrAbsurd));
+        let good_prev = base_poll(1.0, &sig, Some(500.0), vec![s_a]);
+        let mut bad_cur = base_poll(2.0, &sig, Some(500.0), vec![s_b]);
+        bad_cur.router_id_coverage_frac = 1.01;
+        assert_eq!(derive_interval_obs(&good_prev, &bad_cur, DEFAULT_MIN_COVERAGE), Err(ObsRejectReason::NonFiniteOrAbsurd));
     }
 
     #[test]
