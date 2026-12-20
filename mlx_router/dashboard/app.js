@@ -70,6 +70,14 @@
   let leaseFormNode = null;
   let leaseOwnerDraft = "";
   let leaseDurationDraft = "3600";
+  function leaseKey(lay) {
+    return {
+      holder: lay && lay.holder != null ? lay.holder : null,
+      start: lay && lay.start != null ? lay.start : null,
+      cmd: lay && lay.cmd != null ? lay.cmd : null,
+    };
+  }
+
   const pendingLeaseNodes = new Map();
   const returningLeaseNodes = new Map();
   const leaseErrors = new Map();
@@ -2649,13 +2657,14 @@
         + (isTpFollower ? " is-tp-follower" : "");
       const pendingLeaseAct = pendingLeaseNodes.get(name) || null;
       const retEntry = returningLeaseNodes.get(name) || null;
+      const curKey = leaseKey(lay);
       const isReturning = Boolean(
         retEntry
         && isBorrowed
         && Date.now() - retEntry.since <= 180000
-        && retEntry.holder === (lay && lay.holder != null ? lay.holder : null)
-        && retEntry.start === (lay && lay.start != null ? lay.start : null)
-        && retEntry.cmd === (lay && lay.cmd != null ? lay.cmd : null)
+        && retEntry.holder === curKey.holder
+        && retEntry.start === curKey.start
+        && retEntry.cmd === curKey.cmd
       );
       if (retEntry && !isReturning) returningLeaseNodes.delete(name);
       const leaseErrMsg = leaseErrors.get(name) || null;
@@ -5926,12 +5935,7 @@
       } else if (action === "release") {
         const parsed = typeof res.json === "function" ? await res.json().catch(() => null) : null;
         if (!parsed || parsed.already_released !== true) {
-          returningLeaseNodes.set(node, {
-            since: Date.now(),
-            holder: releaseMeta ? releaseMeta.holder : null,
-            start: releaseMeta ? releaseMeta.start : null,
-            cmd: releaseMeta ? releaseMeta.cmd : null,
-          });
+          returningLeaseNodes.set(node, Object.assign({ since: Date.now() }, leaseKey(releaseMeta)));
         } else {
           returningLeaseNodes.delete(node);
         }
@@ -5963,12 +5967,7 @@
   }
 
   async function releaseNodeLease(node, lay) {
-    const meta = lay ? {
-      holder: lay.holder != null ? lay.holder : null,
-      start: lay.start != null ? lay.start : null,
-      cmd: lay.cmd != null ? lay.cmd : null,
-    } : null;
-    await postClusterLease(node, "release", { action: "release", node }, "Release failed", meta);
+    await postClusterLease(node, "release", { action: "release", node }, "Release failed", leaseKey(lay));
   }
 
   async function setClusterMode(mode) {

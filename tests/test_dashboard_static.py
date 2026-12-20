@@ -450,6 +450,7 @@ let backendsDelayMs = 0;
 let backendsHttpFail = false;
 let statsHttpFail = false;
 let mirrorEnabled = false;
+let leaseAlreadyReleased = false;
 let clusterPayload = null;
 let sidecarPayload = null;
 let displayS1MemPct = 50;
@@ -594,7 +595,7 @@ async function fakeFetch(url, opts) {
       ok: true,
       status: 200,
       async json() {
-        return { ok: true, action: body.action, node: body.node };
+        return { ok: true, action: body.action, node: body.node, already_released: leaseAlreadyReleased };
       },
     };
   }
@@ -1936,6 +1937,48 @@ sandbox.window.document = sandbox.document;
   await new Promise(r => setTimeout(r, 30));
   const freshBtn = byId.get("overview-nodes").querySelector(".is-release");
   assert(freshBtn && freshBtn.textContent === "Release" && freshBtn.getAttribute("disabled") === null, "replacement lease must show enabled Release button");
+
+  // Same holder with changed start must clear Returning… (C4).
+  await freshBtn.trigger("click");
+  await new Promise(r => setTimeout(r, 30));
+  assert(byId.get("overview-nodes").querySelector(".is-release").textContent === "Returning…", "expected Returning… before start change");
+  clusterPayload.layout = {
+    S1: { borrowed: true, drained: true, ui_lease: true, phase: "stopped", lessee: "new-owner", holder: 2222, start: firstStart + 41, cmd: "ui-lease:new-owner /tmp/b.release 99999", max_s: 900 },
+  };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  assert(byId.get("overview-nodes").querySelector(".is-release").textContent === "Release", "same holder with new start must clear Returning…");
+
+  // Same holder + start with changed cmd must clear Returning… (C4).
+  await byId.get("overview-nodes").querySelector(".is-release").trigger("click");
+  await new Promise(r => setTimeout(r, 30));
+  assert(byId.get("overview-nodes").querySelector(".is-release").textContent === "Returning…", "expected Returning… before cmd change");
+  clusterPayload.layout = {
+    S1: { borrowed: true, drained: true, ui_lease: true, phase: "stopped", lessee: "new-owner", holder: 2222, start: firstStart + 41, cmd: "ui-lease:new-owner /tmp/c.release 99999", max_s: 900 },
+  };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  assert(byId.get("overview-nodes").querySelector(".is-release").textContent === "Release", "same holder+start with new cmd must clear Returning…");
+
+  // Expiry at 180001 ms must clear Returning… (C4).
+  const origNow = Date.now;
+  const baseNow = origNow();
+  Date.now = () => baseNow;
+  await byId.get("overview-nodes").querySelector(".is-release").trigger("click");
+  await new Promise(r => setTimeout(r, 30));
+  assert(byId.get("overview-nodes").querySelector(".is-release").textContent === "Returning…", "expected Returning… before expiry");
+  Date.now = () => baseNow + 180001;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  Date.now = origNow;
+  assert(byId.get("overview-nodes").querySelector(".is-release").textContent === "Release", "Returning… must expire at 180001 ms");
+
+  // already_released: true against stale borrowed stats must NOT stick on Returning… (C4).
+  leaseAlreadyReleased = true;
+  await byId.get("overview-nodes").querySelector(".is-release").trigger("click");
+  await new Promise(r => setTimeout(r, 30));
+  leaseAlreadyReleased = false;
+  assert(byId.get("overview-nodes").querySelector(".is-release").textContent === "Release", "already_released must leave Release enabled");
   delete clusterPayload.lease_enabled;
   delete clusterPayload.layout;
 })();

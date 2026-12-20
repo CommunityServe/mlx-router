@@ -4669,6 +4669,57 @@ async fn fit_to_form_refuses_mismatched_build_id_and_allows_absent() {
     );
     assert!(!rig.ctl.has_active_solver_action());
 
+    // Intact P12 with mixed P34 (S3 absent, S4 present) must fail accept_solver_action (C3).
+    {
+        let mut inner = rig.ctl.lock();
+        inner.polls.get_mut("S1").unwrap().report.as_mut().unwrap().build_id =
+            Some("build-alpha".to_string());
+        inner.polls.get_mut("S2").unwrap().report.as_mut().unwrap().build_id =
+            Some("build-alpha".to_string());
+        inner.polls.get_mut("S3").unwrap().report.as_mut().unwrap().build_id = None;
+        inner.polls.get_mut("S4").unwrap().report.as_mut().unwrap().build_id =
+            Some("build-alpha".to_string());
+    }
+    let bad_p34 = solver_action(&rig, 2, &["P12", "P34"], 2, 2);
+    assert_eq!(
+        rig.ctl.accept_solver_action(bad_p34, 2),
+        Err(StandDownReason::TargetUnfit)
+    );
+    assert!(!rig.ctl.has_active_solver_action());
+
+    // Retained pinned P12 must fail accept_solver_action even when already formed (C1).
+    let rig_pin = Rig::build(solver_group_cfg(), [1; 4], |dir, boxes| {
+        std::fs::write(dir.join("switch_n"), "100\n").unwrap();
+        boxes.insert("S1".into(), FakeBox::formed("P12", 2, 100, "leader"));
+        boxes.insert("S2".into(), FakeBox::formed("P12", 2, 100, "follower"));
+        boxes.insert("S3".into(), FakeBox::tp1());
+        boxes.insert("S4".into(), FakeBox::tp1());
+        std::fs::write(dir.join("switch.pinned.P12"), "1\n").unwrap();
+    });
+    rig_pin.tick().await;
+    let pin_act = solver_action(&rig_pin, 3, &["P12", "P34"], 2, 3);
+    assert_eq!(
+        rig_pin.ctl.accept_solver_action(pin_act, 3),
+        Err(StandDownReason::TargetUnfit)
+    );
+    assert!(!rig_pin.ctl.has_active_solver_action());
+
+    // Garbage tp2.max_prompt_tokens must fail accept_solver_action via width_cap (C1).
+    let rig_cap = Rig::build(solver_group_cfg(), [1; 4], |dir, boxes| {
+        std::fs::write(dir.join("tp2.max_prompt_tokens"), "not-a-number\n").unwrap();
+        boxes.insert("S1".into(), FakeBox::tp1());
+        boxes.insert("S2".into(), FakeBox::tp1());
+        boxes.insert("S3".into(), FakeBox::tp1());
+        boxes.insert("S4".into(), FakeBox::tp1());
+    });
+    rig_cap.tick().await;
+    let cap_act = solver_action(&rig_cap, 4, &["P12", "P34"], 2, 4);
+    assert_eq!(
+        rig_cap.ctl.accept_solver_action(cap_act, 4),
+        Err(StandDownReason::TargetUnfit)
+    );
+    assert!(!rig_cap.ctl.has_active_solver_action());
+
     // Both absent or both whitespace-empty stay permissive for older builds.
     let mut inner = rig.ctl.lock();
     let g = rig.ctl.groups.iter().find(|g| g.name == "P12").unwrap();

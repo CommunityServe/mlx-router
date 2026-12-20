@@ -284,13 +284,13 @@ pub struct TickOutcome {
 }
 
 #[derive(Debug, Clone)]
-pub struct PendingProposalPrev {
-    pub action_id: u64,
-    pub pushed_ts: f64,
-    pub prev_last_switch_s: Option<f64>,
-    pub prev_calm_until_s: Option<f64>,
-    pub new_calm_until_s: Option<f64>,
-    pub prev_last_action: Option<SolverAction>,
+struct PendingProposalPrev {
+    action_id: u64,
+    pushed_ts: f64,
+    prev_last_switch_s: Option<f64>,
+    prev_calm_until_s: Option<f64>,
+    new_calm_until_s: Option<f64>,
+    prev_last_action: Option<SolverAction>,
 }
 
 #[derive(Debug, Clone)]
@@ -324,7 +324,7 @@ pub struct SolverState {
     pub reject_counts: BTreeMap<ObsRejectReason, u64>,
     pub last_candidates: Vec<CandidateScoreSummary>,
     pub last_action: Option<SolverAction>,
-    pub pending_proposal_prev: Option<PendingProposalPrev>,
+    pending_proposal_prev: Option<PendingProposalPrev>,
 }
 
 impl SolverState {
