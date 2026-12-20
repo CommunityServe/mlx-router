@@ -961,6 +961,11 @@ fn validate_solver(val: &Value, path: &str) -> Result<SolverConfig, ConfigError>
     solver
         .validate()
         .map_err(|e| err(format!("{path}: {e}")))?;
+    if solver.probe_enabled {
+        return Err(err(format!(
+            "{path}.probe_enabled: idle probe runner is not yet wired in Phase 1"
+        )));
+    }
     Ok(solver)
 }
 
@@ -1479,14 +1484,23 @@ mod tests {
 
         let cfg = validate_config_value(&json!({"cluster": {"switcher": {"solver": {
             "policy": "shadow", "horizon_s": 45.0, "margin_down": 0.1, "margin_up": 0.3,
-            "probe_enabled": true,
         }}}}))
         .unwrap();
         let sv = &cfg.cluster.switcher.solver;
         assert_eq!(sv.policy, crate::solver::SolverPolicy::Shadow);
         assert_eq!(sv.horizon_s, 45.0);
-        assert!(sv.probe_enabled);
+        assert!(!sv.probe_enabled);
         assert_eq!(sv.min_dwell_s, SolverConfig::default().min_dwell_s);
+
+        let err_probe = validate_config_value(&json!({"cluster": {"switcher": {"solver": {
+            "probe_enabled": true,
+        }}}}))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_probe.contains("probe_enabled") && err_probe.contains("not yet wired"),
+            "{err_probe}"
+        );
 
         let cases = [
             (

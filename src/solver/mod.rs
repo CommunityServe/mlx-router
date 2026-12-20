@@ -439,18 +439,21 @@ impl SolverState {
         }
         let models: Vec<(UnitSignature, UnitModel)> = self
             .models
-            .iter()
+            .entries_mru_ordered()
+            .into_iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let edges: Vec<(EdgeKey, EdgeTransferModel)> = self
             .edges
-            .iter()
+            .entries_mru_ordered()
+            .into_iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let buckets: Vec<(CalibrationBucketKey, crate::solver::audit::CalibrationSketch)> = self
             .audit
             .buckets
-            .iter()
+            .entries_mru_ordered()
+            .into_iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let mut persisted = PersistedSolverState {
@@ -478,8 +481,26 @@ impl SolverState {
         }
         persisted.audit.recent_misses.clear();
         persisted.audit.recent_audits.clear();
-        let compact = serde_json::to_string(&persisted).ok()?;
-        (compact.len() <= max_bytes).then_some((self.dirty_gen, compact))
+        loop {
+            let compact = serde_json::to_string(&persisted).ok()?;
+            if compact.len() <= max_bytes {
+                return Some((self.dirty_gen, compact));
+            }
+            if persisted.audit.buckets.pop().is_some() {
+                continue;
+            }
+            if persisted.edges.pop().is_some() {
+                continue;
+            }
+            if persisted.models.pop().is_some() {
+                continue;
+            }
+            if !persisted.audit.miss_limits.is_empty() {
+                persisted.audit.miss_limits.clear();
+                continue;
+            }
+            return None;
+        }
     }
 
     fn from_restored_json(cfg: SolverConfig, raw: &str, now_s: f64) -> Result<Self, String> {
@@ -1320,20 +1341,12 @@ impl SolverEngine {
         self.external_obs_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn external_obs_dropped(&self) -> u64 {
-        self.external_obs_dropped.load(Ordering::Relaxed)
-    }
-
     pub fn export_posterior_json(&self, max_bytes: usize) -> Option<(u64, String)> {
         lock_unpoisoned(&self.state).export_posterior_json(max_bytes)
     }
 
     pub fn is_dirty(&self) -> bool {
         lock_unpoisoned(&self.state).is_dirty()
-    }
-
-    pub fn dirty_gen(&self) -> u64 {
-        lock_unpoisoned(&self.state).dirty_gen
     }
 
     pub fn ack_dirty(&self, acked_gen: u64) {

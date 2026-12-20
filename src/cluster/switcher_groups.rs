@@ -819,19 +819,7 @@ impl SwitchController {
                 formed.remove(&g.name);
             }
             let prev_topo = inner.formed_matrices.remove(&g.name);
-            inner.new_tenure(&g.members);
-            let tenure = inner.tenure.get(g.leader()).copied().unwrap_or(0);
-            inner.close_open_tenure(&g.name, now);
-            inner.push_tenure_record(TenureRecord {
-                tenure,
-                group: g.name.clone(),
-                leader: g.leader().to_string(),
-                members: g.members.clone(),
-                formed_topology: prev_topo,
-                start_ts: now,
-                end_ts: Some(now),
-                reason: format!("fault:{reason}"),
-            });
+            inner.record_tenure(g, prev_topo, now, Some(now), format!("fault:{reason}"));
             inner.reserved.retain(|_, r| r.group() != g.name);
             for member in &g.members {
                 inner.recovery.entry(member.clone()).or_insert(RecoveryState::Needed);
@@ -1117,19 +1105,7 @@ impl SwitchController {
                 // Adopted groups lack an authoritative formation-time RDMA snapshot.
                 inner.formed_matrices.remove(name);
                 if let Some(g) = self.group(name) {
-                    inner.new_tenure(&g.members);
-                    let tenure = inner.tenure.get(g.leader()).copied().unwrap_or(0);
-                    inner.close_open_tenure(&g.name, now);
-                    inner.push_tenure_record(TenureRecord {
-                        tenure,
-                        group: g.name.clone(),
-                        leader: g.leader().to_string(),
-                        members: g.members.clone(),
-                        formed_topology: None,
-                        start_ts: now,
-                        end_ts: None,
-                        reason: "adopted".to_string(),
-                    });
+                    inner.record_tenure(g, None, now, None, "adopted");
                 }
             }
             let placed = self
@@ -2227,6 +2203,18 @@ impl SwitchController {
                 continue;
             }
             let src_leader = released.leader();
+            let log_split = |to: Option<&str>, moved: u64, elapsed_ms: f64, skipped: Option<&str>| {
+                self.host.log_event(json!({
+                    "ts": unix_now_s(),
+                    "event": "split_rebalance",
+                    "group": released.name,
+                    "from": src_leader,
+                    "to": to,
+                    "moved": moved,
+                    "elapsed_ms": elapsed_ms,
+                    "skipped_reason": skipped,
+                }));
+            };
             let src_is_target_leader = overlapping_targets
                 .iter()
                 .any(|tg| tg.leader() == src_leader);
@@ -2238,16 +2226,7 @@ impl SwitchController {
                 .filter_map(|leader| self.spec(leader))
                 .collect();
             if other_leaders.is_empty() {
-                self.host.log_event(json!({
-                    "ts": unix_now_s(),
-                    "event": "split_rebalance",
-                    "group": released.name,
-                    "from": src_leader,
-                    "to": Value::Null,
-                    "moved": 0,
-                    "elapsed_ms": 0.0,
-                    "skipped_reason": "no_other_target_leader",
-                }));
+                log_split(None, 0, 0.0, Some("no_other_target_leader"));
                 continue;
             }
             let form_reserve = self.formation_need() + DRAIN_RESPONSE_MARGIN;
@@ -2261,16 +2240,7 @@ impl SwitchController {
             let total_cap = spare.mul_f64(SPLIT_REBALANCE_BUDGET_FRAC).min(hard_cap);
             if total_cap.is_zero() {
                 for dst_leader in &other_leaders {
-                    self.host.log_event(json!({
-                        "ts": unix_now_s(),
-                        "event": "split_rebalance",
-                        "group": released.name,
-                        "from": src_leader,
-                        "to": dst_leader.name,
-                        "moved": 0,
-                        "elapsed_ms": 0.0,
-                        "skipped_reason": "budget",
-                    }));
+                    log_split(Some(&dst_leader.name), 0, 0.0, Some("budget"));
                 }
                 continue;
             }
@@ -2285,26 +2255,18 @@ impl SwitchController {
                 let leg_budget = left.div_f64(remaining_legs as f64);
                 let t0 = Instant::now();
                 if leg_budget.is_zero() {
-                    self.host.log_event(json!({
-                        "ts": unix_now_s(),
-                        "event": "split_rebalance",
-                        "group": released.name,
-                        "from": src_leader,
-                        "to": dst_leader.name,
-                        "moved": 0,
-                        "elapsed_ms": 0.0,
-                        "skipped_reason": "budget",
-                    }));
+                    log_split(Some(&dst_leader.name), 0, 0.0, Some("budget"));
                     continue;
                 }
                 let denom = remaining_legs + usize::from(src_is_target_leader);
                 let fraction = 1.0 / (denom as f64);
+                let mover_budget = leg_budget.saturating_sub(Duration::from_millis(25).min(leg_budget / 2));
                 let outcome = tokio::time::timeout(
                     leg_budget,
                     self.host.preimport_from_fraction(
                         dst_leader,
                         &sources,
-                        leg_budget.as_secs_f64(),
+                        mover_budget.as_secs_f64(),
                         fraction,
                     ),
                 )
@@ -2323,16 +2285,7 @@ impl SwitchController {
                     }
                     Err(_) => (0, Some("timeout")),
                 };
-                self.host.log_event(json!({
-                    "ts": unix_now_s(),
-                    "event": "split_rebalance",
-                    "group": released.name,
-                    "from": src_leader,
-                    "to": dst_leader.name,
-                    "moved": moved,
-                    "elapsed_ms": elapsed_ms(t0),
-                    "skipped_reason": skipped_reason,
-                }));
+                log_split(Some(&dst_leader.name), moved, elapsed_ms(t0), skipped_reason);
             }
         }
     }
@@ -2346,19 +2299,7 @@ impl SwitchController {
                 formed.remove(&g.name);
             }
             let prev_topo = inner.formed_matrices.remove(&g.name);
-            inner.new_tenure(&g.members);
-            let tenure = inner.tenure.get(g.leader()).copied().unwrap_or(0);
-            inner.close_open_tenure(&g.name, now);
-            inner.push_tenure_record(TenureRecord {
-                tenure,
-                group: g.name.clone(),
-                leader: g.leader().to_string(),
-                members: g.members.clone(),
-                formed_topology: prev_topo,
-                start_ts: now,
-                end_ts: Some(now),
-                reason: reason.to_string(),
-            });
+            inner.record_tenure(g, prev_topo, now, Some(now), reason);
             Self::refresh_summary(&mut inner);
         }
         self.host.invalidate_prompt_credits(stale);
@@ -2532,19 +2473,7 @@ impl SwitchController {
                     inner.formed_matrices.remove(&g.name);
                 }
             }
-            inner.new_tenure(&g.members);
-            let tenure = inner.tenure.get(g.leader()).copied().unwrap_or(0);
-            inner.close_open_tenure(&g.name, now);
-            inner.push_tenure_record(TenureRecord {
-                tenure,
-                group: g.name.clone(),
-                leader: g.leader().to_string(),
-                members: g.members.clone(),
-                formed_topology,
-                start_ts: now,
-                end_ts: None,
-                reason: "formed".to_string(),
-            });
+            inner.record_tenure(g, formed_topology, now, None, "formed");
             for member in &g.members {
                 inner.recovery.remove(member);
             }
@@ -2710,28 +2639,35 @@ impl SwitchController {
                     formed,
                     formed_topology,
                     room_mib,
-                    max_slots: None,
                     transfer_open,
                     healthy,
                     leased_or_sidecar,
                 }
             })
             .collect();
-        let release_retry_at = inner
-            .release_retry_at
+        let backend_states = self
+            .backends
             .iter()
-            .map(|(k, v)| (k.clone(), *v))
+            .map(|b| {
+                (
+                    b.name.clone(),
+                    BackendSolverSnapshot {
+                        tenure: inner.tenure.get(&b.name).copied().unwrap_or(0),
+                        unresolved: self.config.enabled && self.unresolved(&inner, &b.name),
+                        reserved: inner.reserved.contains_key(&b.name),
+                        leased_or_sidecar: parked_set.contains(&b.name),
+                    },
+                )
+            })
             .collect();
         SwitchSolverSnapshot {
             manual_mode_auto: inner.control.pinned().is_none(),
             manual_epoch: inner.epoch.current,
             has_active_lease_or_sidecar,
             member_waiters: inner.member_waiters,
-            own_action_hold_waiters: 0,
-            prompt_homes: inner.prompt_homes.clone(),
+            backend_states,
             groups,
             tenure_history: inner.tenure_history.iter().cloned().collect(),
-            release_retry_at,
         }
     }
 

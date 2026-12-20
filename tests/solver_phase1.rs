@@ -13,9 +13,7 @@ use mlx_router::solver::sim::{GroupSpec, Partition, RoutingPolicy, SimJob, Trans
 use mlx_router::solver::{SolverConfig, SolverEngine, SolverObs, SolverPolicy, TickDecision, WorkloadSnapshot};
 use mlx_router::stats::{MetaKey, StatsStore, MAX_META_VALUE_BYTES};
 use mlx_router::types::{
-    AppConfig, BackendConfig, BackendSpec, ClusterConfig, DisplayConfig, FeedConfig, MirrorConfig,
-    MoverConfig, PeerFetchConfig, RequestLogConfig, SamplerConfig, SidecarConfig, StatsConfig,
-    StickyConfig, SwitchGroupConfig, SwitcherConfig, TransportMode, WatchdogConfig,
+    BackendConfig, BackendSpec, SwitchGroupConfig,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -271,134 +269,203 @@ fn shadow_loop_persistence_restore_rejection_and_tombstone_ordering() {
     store.shutdown_checked().unwrap();
 }
 
+#[test]
+fn sampler_hook_preserves_null_generated_tokens_as_none() {
+    let spec = BackendSpec::from_config(&BackendConfig {
+        name: "S1".to_string(),
+        url: "http://127.0.0.1:11301".to_string(),
+        box_name: "studio1".to_string(),
+        mem_total_gb: Some(256.0),
+        chip: Some("M5 Ultra".to_string()),
+        cpu_cores: Some(28),
+        gpu_cores: Some(80),
+    })
+    .unwrap();
+    let sampler = BackendSampler::new(vec![spec], None, 1.0, 10);
+    let captured: Arc<Mutex<Vec<RawBackendPoll>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_clone = Arc::clone(&captured);
+    sampler.set_solver_poll_hook(Arc::new(move |poll| {
+        cap_clone.lock().unwrap().push(poll);
+    }));
+    sampler.ingest_sample(
+        "S1",
+        Some(json!({
+            "gauges": {"requests_running": 1, "process_start_time_seconds": 100.0},
+            "counters": {"prefill_tokens_total": 0.0},
+            "sessions": [
+                {"router_id": "r1", "phase": "decode", "generated_tokens": null, "context_tokens": 2048},
+                {"router_id": "r2", "phase": "decode", "generated_tokens": "bad", "context_tokens": 2048},
+                {"router_id": "r3", "phase": "decode", "generated_tokens": 12, "context_tokens": 2048},
+            ]
+        })),
+        String::new(),
+        1000.0,
+    );
+    let polls = captured.lock().unwrap();
+    assert_eq!(polls.len(), 1);
+    assert_eq!(polls[0].sessions[0].generated_tokens, None);
+    assert_eq!(polls[0].sessions[1].generated_tokens, None);
+    assert_eq!(polls[0].sessions[2].generated_tokens, Some(12));
+}
+
+#[test]
+fn posterior_compaction_fits_50_signatures_in_64kib() {
+    let cfg = SolverConfig {
+        policy: SolverPolicy::Shadow,
+        ..Default::default()
+    };
+    let engine = SolverEngine::new(cfg.clone()).unwrap();
+    let mut groups = Vec::new();
+    let mut sigs = Vec::new();
+    for i in 0..50usize {
+        let node = format!("S{i}");
+        let prof = NodeHwProfile::from_raw(&node, Some("M5 Ultra"), Some(80), Some(256)).unwrap();
+        let sig = UnitSignature::canonicalize(
+            "Qwen3",
+            &format!("build-{i:03}"),
+            0,
+            vec![prof],
+            TopologyClass::SingleNode,
+            &[vec![0u8]],
+        )
+        .unwrap();
+        groups.push(single_group(&node, sig.clone()));
+        sigs.push((node, sig));
+    }
+    let wl = WorkloadSnapshot {
+        now_s: 1000.0,
+        snapshot_skew_s: 0.0,
+        current_partition: Partition::from_groups(groups),
+        candidates: vec![],
+        jobs: vec![],
+        transition: TransitionParams::default(),
+        partial_timeout_partition: None,
+        manual_mode_auto: true,
+        manual_epoch: 1,
+        current_tenure: 1,
+        calm_s: 10.0,
+        down_drain_s: 5.0,
+        hold_s: 30.0,
+        waiters: WaiterSnapshot {
+            total_waiters: 0,
+            own_action_hold_waiters: 0,
+        },
+        has_active_lease_or_sidecar: false,
+        routing_policy: RoutingPolicy::ActualLegacyRouter,
+    };
+    let _ = engine.tick(&wl);
+    for (i, (node, sig)) in sigs.iter().enumerate() {
+        engine.ingest(SolverObs::Completion(CompletionObs {
+            ts: 1000.0 + i as f64 * 0.01,
+            instance_id: node.clone(),
+            tenure: 1,
+            signature: sig.clone(),
+            prompt_tokens: 1024,
+            cached_tokens: 256,
+            prompt_tokens_incomplete: false,
+            finish_ok: true,
+            client_gone: false,
+            ttft_ms: 150.0,
+            fetch_ms: 30.0,
+            admission_hold_ms: 0.0,
+            ctx_tokens: 1024.0,
+        }));
+    }
+    let (_dgen, compact) = engine
+        .export_posterior_json(MAX_META_VALUE_BYTES)
+        .expect("50 signatures must compact to fit within 64 KiB");
+    assert!(
+        compact.len() <= MAX_META_VALUE_BYTES,
+        "compacted posterior {} bytes exceeds {}",
+        compact.len(),
+        MAX_META_VALUE_BYTES
+    );
+    let restored = SolverEngine::from_restored_json(cfg, &compact, 1010.0)
+        .expect("compacted posterior must restore cleanly");
+    assert!(restored.snapshot().model_count > 0);
+}
+
+async fn spawn_tp1_stub() -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let body = json!({
+        "mode": "tp1",
+        "n": 1,
+        "high_water": 1,
+        "state": "idle",
+        "role": "none",
+        "peers": 0,
+        "progress": null,
+        "quarantined": false,
+        "admitting": true,
+        "in_flight": 0,
+        "stalled_ms": 0,
+        "failure": "",
+        "failure_rank": null,
+        "clock_ms": null,
+        "room_mib": 20000,
+        "build_id": "test",
+        "cache_rdma": true
+    })
+    .to_string();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    port
+}
+
 #[tokio::test]
 async fn shadow_mode_never_mutates_live_layout_under_four_active_decodes() {
     let dir = TempDir::new().unwrap();
-    let mut cfg = AppConfig {
-        listen: "127.0.0.1:0".to_string(),
-        title: "test".to_string(),
-        api_key_env: None,
-        api_key_file: None,
-        read_timeout_s: 30.0,
-        probe_ttl_s: 3.0,
-        backends: vec![
-            BackendConfig {
-                name: "S1".to_string(),
-                url: "http://127.0.0.1:11301".to_string(),
-                box_name: "studio1".to_string(),
-                mem_total_gb: Some(256.0),
-                chip: Some("M5 Ultra".to_string()),
-                cpu_cores: Some(28),
-                gpu_cores: Some(80),
+    let p1 = spawn_tp1_stub().await;
+    let p2 = spawn_tp1_stub().await;
+    let mut cfg = mlx_router::config::default_config();
+    cfg.listen = "127.0.0.1:0".to_string();
+    cfg.backends = [("S1", p1), ("S2", p2)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (name, port))| BackendConfig {
+            name: name.to_string(),
+            url: format!("http://127.0.0.1:{port}"),
+            box_name: format!("studio{}", i + 1),
+            mem_total_gb: Some(256.0),
+            chip: Some("M5 Ultra".to_string()),
+            cpu_cores: Some(28),
+            gpu_cores: Some(80),
+        })
+        .collect();
+    let key_path = dir.path().join("internal.key");
+    std::fs::write(&key_path, "test-internal-key\n").unwrap();
+    cfg.cluster.enabled = true;
+    cfg.cluster.internal_key_file = Some(key_path.to_string_lossy().to_string());
+    cfg.cluster.layout_dir = dir.path().to_string_lossy().to_string();
+    cfg.cluster.peer_fetch.enabled = false;
+    cfg.cluster.mover.enabled = false;
+    cfg.cluster.watchdog.enabled = false;
+    cfg.cluster.switcher.enabled = true;
+    cfg.cluster.switcher.groups = Some(
+        [(
+            "P12".to_string(),
+            SwitchGroupConfig {
+                members: vec!["S1".to_string(), "S2".to_string()],
+                coordinator: "127.0.0.1:11442".to_string(),
             },
-            BackendConfig {
-                name: "S2".to_string(),
-                url: "http://127.0.0.1:11302".to_string(),
-                box_name: "studio2".to_string(),
-                mem_total_gb: Some(256.0),
-                chip: Some("M5 Ultra".to_string()),
-                cpu_cores: Some(28),
-                gpu_cores: Some(80),
-            },
-        ],
-        sticky: StickyConfig {
-            table_size: 128,
-            file: None,
-        },
-        request_log: RequestLogConfig {
-            path: None,
-            max_mb: 10.0,
-        },
-        feed: FeedConfig {
-            size: 100,
-            prompt_tail_chars: 200,
-        },
-        sampler: SamplerConfig {
-            interval_s: 1.0,
-            history: 10,
-        },
-        display: DisplayConfig {
-            enabled: false,
-            nodes: vec![],
-            layout: "auto".to_string(),
-            rotate_s: 10.0,
-            ttl_s: 30.0,
-            ingest_key_file: None,
-            state_file: None,
-            dim: None,
-            tz: "UTC".to_string(),
-            ha_dim: None,
-            mirror: MirrorConfig {
-                enabled: false,
-                url: None,
-                key_file: None,
-            },
-        },
-        cluster: ClusterConfig {
-            enabled: true,
-            layout_dir: dir.path().to_string_lossy().to_string(),
-            internal_key_file: None,
-            cache_transfer_key_file: None,
-            backend_api_key_file: None,
-            members: Default::default(),
-            node_addrs: Default::default(),
-            rdma_links: vec![],
-            window_ports: vec![],
-            peer_fetch: PeerFetchConfig {
-                enabled: false,
-                transport: TransportMode::Auto,
-                timeout_s: 5.0,
-                offer_grace_ms: 5000,
-                min_bytes_per_s: 1_000_000,
-            },
-            mover: MoverConfig {
-                enabled: false,
-                interval_s: 1.0,
-                max_concurrent: 1,
-            },
-            switcher: SwitcherConfig {
-                enabled: true,
-                leader: None,
-                up_stable_s: 1.0,
-                calm_s: 10.0,
-                backoff_s: 10.0,
-                hold_max_s: 2.0,
-                down_drain_s: 5.0,
-                recover_hold_s: 10.0,
-                recover_hold_max: 8,
-                tp4_floor_mib: 16384,
-                hold_s: 30.0,
-                tp2_floor_mib: 16384,
-                groups: Some(
-                    [(
-                        "P12".to_string(),
-                        SwitchGroupConfig {
-                            members: vec!["S1".to_string(), "S2".to_string()],
-                            coordinator: "127.0.0.1:11442".to_string(),
-                        },
-                    )]
-                    .into_iter()
-                    .collect(),
-                ),
-                solver: SolverConfig {
-                    policy: SolverPolicy::Shadow,
-                    ..Default::default()
-                },
-            },
-            watchdog: WatchdogConfig {
-                enabled: false,
-                poll_s: 1.0,
-                stall_s: 10.0,
-                prefill_stall_s: 20.0,
-            },
-        },
-        stats: StatsConfig {
-            enabled: false,
-            db_path: None,
-            electricity_usd_per_kwh: 0.15,
-        },
-        sidecar: SidecarConfig::default(),
-    };
+        )]
+        .into_iter()
+        .collect(),
+    );
+    cfg.cluster.switcher.solver.policy = SolverPolicy::Shadow;
     cfg.cluster.switcher.solver.probe_enabled = false;
 
     let specs: Vec<BackendSpec> = cfg
@@ -406,27 +473,81 @@ async fn shadow_mode_never_mutates_live_layout_under_four_active_decodes() {
         .iter()
         .map(|b| BackendSpec::from_config(b).unwrap())
         .collect();
-    let router = Router::builder(specs).build();
-    let wired = WiredCluster::new(&cfg, Arc::clone(&router), None, None).unwrap();
+    let router = Router::builder(specs.clone()).build();
+    let sampler = BackendSampler::new(specs, None, 1.0, 10);
+    let db_path = dir.path().join("stats.db");
+    let store = StatsStore::open(Some(&db_path), 0.15).unwrap();
+    let solver = Arc::new(SolverEngine::new(cfg.cluster.switcher.solver.clone()).unwrap());
+    let wired = WiredCluster::new_with_deps(
+        &cfg,
+        Arc::clone(&router),
+        Some(Arc::clone(&sampler) as Arc<dyn mlx_router::types::SamplerApi>),
+        None,
+        None,
+        solver,
+        Some(Arc::clone(&store)),
+    )
+    .unwrap();
+    sampler.set_solver_poll_hook(wired.sampler_poll_hook());
+    sampler.set_solver_poll_failure_hook(wired.sampler_poll_failure_hook());
+    wired.prime_switcher().await;
 
-    // Hold 4 active decodes via router generation guards and drive shadow ticks.
     let _g1 = router.generation_guard();
     let _g2 = router.generation_guard();
     let _g3 = router.generation_guard();
     let _g4 = router.generation_guard();
 
     let (mode_before, n_before) = mlx_router::types::ClusterApi::layout_mode_n(wired.as_ref());
-    for _ in 0..5 {
-        wired.solver_tick_once();
+    wired.solver_tick_once();
+    let now_s = wired.solver_engine().snapshot().last_tick_s.expect("shadow tick must advance clock");
+
+    // Feed polls through the real sampler hook (proves polls are not dropped).
+    for step in 0..9 {
+        sampler.ingest_sample(
+            "S1",
+            Some(json!({
+                "model": "Qwen3",
+                "build_id": "b1",
+                "gauges": {"requests_running": 1, "process_start_time_seconds": 100.0},
+                "counters": {"prefill_tokens_total": 0.0},
+                "sessions": [
+                    {"router_id": "r1", "phase": "decode", "generated_tokens": 10 + step * 20, "context_tokens": 2048}
+                ]
+            })),
+            String::new(),
+            now_s + step as f64,
+        );
     }
+    // Tick once more to register updated build/model, then queue a completion and flush on shutdown.
+    wired.solver_tick_once();
+    let t_comp = wired.solver_engine().snapshot().last_tick_s.unwrap();
+    wired.completion_hook()(mlx_router::proxy::SolverCompletionReport {
+        ts: t_comp,
+        backend_name: "S1".to_string(),
+        model: Some("client-alias".to_string()),
+        prompt_tokens: 1024,
+        cached_tokens: 256,
+        ttft_ms: 150.0,
+        fetch_ms: 30.0,
+        admission_hold_ms: 0.0,
+    });
+    // Shutdown flush must drain the queued completion before writing SQLite.
+    wired.flush_solver_blocking();
+
     let (mode_after, n_after) = mlx_router::types::ClusterApi::layout_mode_n(wired.as_ref());
     assert_eq!((mode_before, n_before), (mode_after, n_after));
     let snap = wired.solver_engine().snapshot();
     assert_eq!(snap.policy, SolverPolicy::Shadow);
     assert_eq!(snap.mode, "shadow");
     assert!(snap.healthy);
+    assert!(snap.obs_ingested >= 1, "queued completion must be drained and trained");
+    assert!(
+        store.read_meta_blocking(MetaKey::SolverPosteriorV1).is_some(),
+        "shutdown flush must persist drained completion checkpoint to SQLite"
+    );
     assert!(
         snap.last_action.is_none(),
         "shadow mode must never propose or apply switch actions"
     );
+    store.shutdown_checked().unwrap();
 }

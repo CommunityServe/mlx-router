@@ -748,6 +748,17 @@ impl<K: Ord + Clone, V> BoundedLruMap<K, V> {
         self.entries.iter().map(|(k, e)| (k, &e.value))
     }
 
+    /// Entries ordered newest-first by `(last_used_s, seq)` so `.pop()` evicts oldest entries.
+    pub fn entries_mru_ordered(&self) -> Vec<(&K, &V)> {
+        let mut items: Vec<_> = self.entries.iter().collect();
+        items.sort_by(|a, b| {
+            b.1.last_used_s
+                .total_cmp(&a.1.last_used_s)
+                .then_with(|| b.1.seq.cmp(&a.1.seq))
+        });
+        items.into_iter().map(|(k, e)| (k, &e.value)).collect()
+    }
+
     pub fn remove(&mut self, key: &K) -> Option<V> {
         self.entries.remove(key).map(|e| e.value)
     }

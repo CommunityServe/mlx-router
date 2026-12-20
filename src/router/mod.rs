@@ -468,9 +468,7 @@ impl StickyTable {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RouterSolverSnapshot {
     pub now_s: f64,
-    pub active_sessions: u64,
     pub active_generations: usize,
-    pub generation_peak: usize,
     pub backend_inflight: BTreeMap<String, u64>,
     /// Active sticky keys `(key, home_backend, approx_tokens, last_ts)`.
     pub sticky_sessions: Vec<(String, String, Option<u64>, f64)>,
@@ -1192,9 +1190,7 @@ impl Router {
     pub fn solver_router_snapshot(&self) -> RouterSolverSnapshot {
         let now = self.now();
         let core = self.core.lock().expect("router core poisoned");
-        let active_sessions = core.active_session_total_locked(now);
         let active_generations = core.generating;
-        let generation_peak = core.generating_peak;
         let backend_inflight = core
             .backends
             .iter()
@@ -1214,9 +1210,7 @@ impl Router {
             .collect();
         RouterSolverSnapshot {
             now_s: now,
-            active_sessions,
             active_generations,
-            generation_peak,
             backend_inflight,
             sticky_sessions,
         }

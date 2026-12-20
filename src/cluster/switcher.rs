@@ -67,6 +67,15 @@ pub struct TenureRecord {
     pub reason: String,
 }
 
+/// Per-backend authoritative attribution state exported to the solver without holding `SwitchInner`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackendSolverSnapshot {
+    pub tenure: u64,
+    pub unresolved: bool,
+    pub reserved: bool,
+    pub leased_or_sidecar: bool,
+}
+
 /// Per-group read-only snapshot exported to the solver without holding `SwitchInner`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GroupSolverSnapshot {
@@ -76,7 +85,6 @@ pub struct GroupSolverSnapshot {
     pub formed: bool,
     pub formed_topology: Option<FormedTopology>,
     pub room_mib: Option<u64>,
-    pub max_slots: Option<usize>,
     pub transfer_open: bool,
     pub healthy: bool,
     pub leased_or_sidecar: bool,
@@ -91,12 +99,9 @@ pub struct SwitchSolverSnapshot {
     pub manual_epoch: u64,
     pub has_active_lease_or_sidecar: bool,
     pub member_waiters: usize,
-    /// Currently `0` until Phase 2 `SolverAction` holds separate solver-owned waiters.
-    pub own_action_hold_waiters: usize,
-    pub prompt_homes: Vec<Option<String>>,
+    pub backend_states: BTreeMap<String, BackendSolverSnapshot>,
     pub groups: Vec<GroupSolverSnapshot>,
     pub tenure_history: Vec<TenureRecord>,
-    pub release_retry_at: BTreeMap<String, f64>,
 }
 
 /// Default `tp4.floor_mib` when `layout_dir/tp4.floor_mib` is absent.
@@ -200,15 +205,15 @@ pub trait SwitchHost: Send + Sync {
     }
 
     /// `preimport_from` capped to `fraction` (in `0.0..=1.0`) of active sessions on `sources`.
-    /// Defaults to `preimport_from` until a host wires `Mover::preimport_from_fraction`.
+    /// Defaults to disabled (fail-closed) until a host wires `Mover::preimport_from_fraction`.
     async fn preimport_from_fraction(
         &self,
-        leader: &BackendSpec,
-        sources: &[String],
-        budget_s: f64,
+        _leader: &BackendSpec,
+        _sources: &[String],
+        _budget_s: f64,
         _fraction: f64,
     ) -> Value {
-        self.preimport_from(leader, sources, budget_s).await
+        json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0})
     }
 
     fn log_event(&self, event: Value) {
@@ -624,22 +629,37 @@ impl SwitchInner {
         }
     }
 
-    fn close_open_tenure(&mut self, group: &str, end_ts: f64) {
+    fn record_tenure(
+        &mut self,
+        g: &SwitchGroup,
+        formed_topology: Option<FormedTopology>,
+        now: f64,
+        end_ts: Option<f64>,
+        reason: impl Into<String>,
+    ) {
+        self.new_tenure(&g.members);
+        let tenure = self.tenure.get(g.leader()).copied().unwrap_or(0);
         if let Some(rec) = self
             .tenure_history
             .iter_mut()
             .rev()
-            .find(|r| r.group == group && r.end_ts.is_none())
+            .find(|r| r.group == g.name && r.end_ts.is_none())
         {
-            rec.end_ts = Some(end_ts);
+            rec.end_ts = Some(now);
         }
-    }
-
-    fn push_tenure_record(&mut self, rec: TenureRecord) {
         while self.tenure_history.len() >= TENURE_HISTORY_CAP {
             self.tenure_history.pop_front();
         }
-        self.tenure_history.push_back(rec);
+        self.tenure_history.push_back(TenureRecord {
+            tenure,
+            group: g.name.clone(),
+            leader: g.leader().to_string(),
+            members: g.members.clone(),
+            formed_topology,
+            start_ts: now,
+            end_ts,
+            reason: reason.into(),
+        });
     }
 
     fn floor(&self) -> u64 {

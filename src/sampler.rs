@@ -86,6 +86,16 @@ fn json_opt_i64(val: Option<&Value>) -> Option<i64> {
         .map(|t| t as i64)
 }
 
+fn json_opt_strict_i64(val: Option<&Value>) -> Option<i64> {
+    val.and_then(|v| {
+        v.as_i64().or_else(|| {
+            v.as_f64()
+                .filter(|f| f.is_finite() && f.fract() == 0.0 && *f >= i64::MIN as f64 && *f <= i64::MAX as f64)
+                .map(|f| f as i64)
+        })
+    })
+}
+
 fn json_int_or_zero(val: Option<&Value>) -> i64 {
     json_opt_i64(val).unwrap_or(0)
 }
@@ -589,7 +599,7 @@ impl SessionSummary {
 pub struct RawSessionPoll {
     pub router_id: Option<String>,
     pub phase: String,
-    pub generated_tokens: i64,
+    pub generated_tokens: Option<i64>,
     pub prefill_done: Option<i64>,
     pub context_tokens: i64,
 }
@@ -613,6 +623,9 @@ pub struct RawBackendPoll {
 /// Non-blocking callback invoked after releasing the backend slot mutex on every successful poll.
 pub type SolverPollHook = Arc<dyn Fn(RawBackendPoll) + Send + Sync>;
 
+/// Non-blocking callback invoked after releasing the backend slot mutex when a poll fails.
+pub type SolverPollFailureHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 #[derive(Debug, Default)]
 struct BackendState {
     name: String,
@@ -633,7 +646,6 @@ struct BackendState {
     win_samples: VecDeque<Window5mSample>,
     prev_cumulative: Option<CumulativeSnapshot>,
     window_5m: Window5mSummary,
-    last_raw_poll: Option<RawBackendPoll>,
 }
 
 /// Outcome of the latest `/metrics.json` poll, with the data only a good poll can provide.
@@ -838,7 +850,7 @@ impl BackendState {
         }
     }
 
-    fn apply_success(&mut self, m: &Value, now: f64) {
+    fn apply_success(&mut self, m: &Value, now: f64, capture_raw: bool) -> Option<RawBackendPoll> {
         let was_ok = self.health.is_ok();
         let g = m.get("gauges").and_then(Value::as_object);
         let c = m.get("counters").and_then(Value::as_object);
@@ -899,13 +911,16 @@ impl BackendState {
         let series_pre = rates.pre.filter(|v| *v > 0.0).or(burst).or(rates.pre);
         self.series.push(now, &self.latest, series_pre);
 
-        let sessions: Vec<SessionSummary> = m
+        let session_objs: Vec<&Map<String, Value>> = m
             .get("sessions")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .filter_map(Value::as_object)
-            .map(SessionSummary::parse)
+            .collect();
+        let sessions: Vec<SessionSummary> = session_objs
+            .iter()
+            .map(|sobj| SessionSummary::parse(sobj))
             .collect();
         let top_max_ctx = positive_i64(
             m.get("max_context")
@@ -921,32 +936,35 @@ impl BackendState {
         if live_model.is_some() {
             self.model = live_model;
         }
-        let raw_sessions: Vec<RawSessionPoll> = sessions
-            .iter()
-            .map(|s| RawSessionPoll {
-                router_id: s.router_id.clone(),
-                phase: s.phase.clone(),
-                generated_tokens: s.generated_tokens,
-                prefill_done: s.prefill_done,
-                context_tokens: s.context_tokens,
-            })
-            .collect();
-        let engine_build = clean_model_name(
-            m.get("build_id")
-                .or_else(|| m.get("engine_build"))
-                .and_then(Value::as_str),
-        );
-        self.last_raw_poll = Some(RawBackendPoll {
-            backend_name: self.name.clone(),
-            ts: now,
-            process_start_s: obj_num(g, "process_start_time_seconds"),
-            prefill_tokens_total: obj_num(c, "prefill_tokens_total"),
-            model: self.model.clone(),
-            engine_build,
-            chip: self.chip.clone(),
-            gpu_cores: self.gpu_cores,
-            mem_total_gb: self.mem_total_gb,
-            sessions: raw_sessions,
+        let raw_poll = capture_raw.then(|| {
+            let raw_sessions: Vec<RawSessionPoll> = session_objs
+                .iter()
+                .zip(sessions.iter())
+                .map(|(sobj, s)| RawSessionPoll {
+                    router_id: s.router_id.clone(),
+                    phase: s.phase.clone(),
+                    generated_tokens: json_opt_strict_i64(sobj.get("generated_tokens")),
+                    prefill_done: s.prefill_done,
+                    context_tokens: s.context_tokens,
+                })
+                .collect();
+            let engine_build = clean_model_name(
+                m.get("build_id")
+                    .or_else(|| m.get("engine_build"))
+                    .and_then(Value::as_str),
+            );
+            RawBackendPoll {
+                backend_name: self.name.clone(),
+                ts: now,
+                process_start_s: obj_num(g, "process_start_time_seconds"),
+                prefill_tokens_total: obj_num(c, "prefill_tokens_total"),
+                model: self.model.clone(),
+                engine_build,
+                chip: self.chip.clone(),
+                gpu_cores: self.gpu_cores,
+                mem_total_gb: self.mem_total_gb,
+                sessions: raw_sessions,
+            }
         });
         self.health = SampleHealth::Ok {
             at: now,
@@ -954,11 +972,11 @@ impl BackendState {
             raw_progress,
             sessions,
         };
+        raw_poll
     }
 
     fn apply_failure(&mut self, note: String, now: f64) {
         let rates = self.rates.update(None, now);
-        self.last_raw_poll = None;
         self.health = SampleHealth::Err {
             note,
             last_ok_at: self.health.fetched_at(),
@@ -1151,6 +1169,7 @@ pub struct BackendSampler {
     models_fetcher: Option<PropsFetcherFn>,
     clock: ClockFn,
     solver_poll_hook: OnceLock<SolverPollHook>,
+    solver_poll_failure_hook: OnceLock<SolverPollFailureHook>,
 }
 
 impl BackendSampler {
@@ -1236,6 +1255,7 @@ impl BackendSampler {
             models_fetcher,
             clock,
             solver_poll_hook: OnceLock::new(),
+            solver_poll_failure_hook: OnceLock::new(),
         })
     }
 
@@ -1244,9 +1264,20 @@ impl BackendSampler {
         let _ = self.solver_poll_hook.set(hook);
     }
 
+    /// Install an optional non-blocking hook called after dropping the slot mutex when a poll fails.
+    pub fn set_solver_poll_failure_hook(&self, hook: SolverPollFailureHook) {
+        let _ = self.solver_poll_failure_hook.set(hook);
+    }
+
     fn emit_solver_poll(&self, poll: RawBackendPoll) {
         if let Some(hook) = self.solver_poll_hook.get() {
             hook(poll);
+        }
+    }
+
+    fn emit_solver_poll_failure(&self, backend_name: &str) {
+        if let Some(hook) = self.solver_poll_failure_hook.get() {
+            hook(backend_name);
         }
     }
 
@@ -1298,26 +1329,30 @@ impl BackendSampler {
             .is_err()
         {
             lock(&slot.state).apply_failure("timeout".to_string(), now);
+            self.emit_solver_poll_failure(&slot.spec.name);
             return;
         }
         let _guard = InFlightGuard(&slot.in_flight);
         let key = self.api_key.as_deref();
         let res = tokio::time::timeout(timeout, (self.fetcher)(&slot.spec, key)).await;
 
+        let capture_raw = self.solver_poll_hook.get().is_some();
         let (mut need_props, need_models, raw_poll) = {
             let mut st = lock(&slot.state);
             match res {
                 Ok((true, Some(payload), _)) => {
-                    st.apply_success(&payload, now);
+                    let raw = st.apply_success(&payload, now, capture_raw);
                     (
                         !st.props.is_done() && st.props.due(now) && st.has_missing_hardware(),
                         st.models.due(now) && (st.model.is_none() || st.sessions().is_empty()),
-                        st.last_raw_poll.clone(),
+                        raw,
                     )
                 }
                 other => {
                     let note = other.map_or_else(|_| "timeout".to_string(), |(_, _, note)| note);
                     st.apply_failure(note, now);
+                    drop(st);
+                    self.emit_solver_poll_failure(&slot.spec.name);
                     return;
                 }
             }
@@ -1370,23 +1405,23 @@ impl BackendSampler {
         note: String,
         now: f64,
     ) {
-        let raw_poll = {
+        let capture_raw = self.solver_poll_hook.get().is_some();
+        let (raw_poll, failed) = {
             let Some(mut st) = self.state(backend_name) else {
                 return;
             };
             match metrics {
-                Some(ref payload) => {
-                    st.apply_success(payload, now);
-                    st.last_raw_poll.clone()
-                }
+                Some(ref payload) => (st.apply_success(payload, now, capture_raw), false),
                 None => {
                     st.apply_failure(note, now);
-                    None
+                    (None, true)
                 }
             }
         };
         if let Some(poll) = raw_poll {
             self.emit_solver_poll(poll);
+        } else if failed {
+            self.emit_solver_poll_failure(backend_name);
         }
     }
 }

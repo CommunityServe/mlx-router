@@ -327,12 +327,7 @@ enum DbMsg {
     ),
     BackfillJsonl(PathBuf),
     Query(Box<PendingQuery>),
-    UpsertMeta {
-        key: MetaKey,
-        value: Option<String>,
-        generation: u64,
-        ack: Option<MetaAck>,
-    },
+    UpsertMeta(MetaOp),
     ReadMeta {
         key: MetaKey,
         reply: mpsc::SyncSender<Option<String>>,
@@ -791,12 +786,12 @@ impl StatsStore {
         let Some(tx) = self.running_tx() else {
             return false;
         };
-        tx.try_send(DbMsg::UpsertMeta {
+        tx.try_send(DbMsg::UpsertMeta(MetaOp {
             key,
             value,
             generation,
             ack,
-        })
+        }))
         .is_ok()
     }
 
@@ -809,18 +804,36 @@ impl StatsStore {
         value: Option<String>,
         generation: u64,
     ) -> Result<u64, ()> {
-        let (ack, ack_rx) = mpsc::sync_channel(1);
-        let deadline = std::time::Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
-        while !self.upsert_meta_try(key, value.clone(), generation, Some(ack.clone())) {
-            let closed = self.shutting_down.load(Ordering::Acquire)
-                || self.running_tx().is_none()
-                || value.as_ref().is_some_and(|v| v.len() > MAX_META_VALUE_BYTES);
-            if closed || std::time::Instant::now() >= deadline {
-                return Err(());
-            }
-            thread::sleep(Duration::from_millis(5));
+        if self.shutting_down.load(Ordering::Acquire)
+            || value.as_ref().is_some_and(|v| v.len() > MAX_META_VALUE_BYTES)
+        {
+            return Err(());
         }
-        drop(ack);
+        let tx = self.running_tx().ok_or(())?;
+        let (ack, ack_rx) = mpsc::sync_channel(1);
+        let mut msg = DbMsg::UpsertMeta(MetaOp {
+            key,
+            value,
+            generation,
+            ack: Some(ack),
+        });
+        let deadline = std::time::Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+        loop {
+            match tx.try_send(msg) {
+                Ok(()) => break,
+                Err(TrySendError::Disconnected(_)) => return Err(()),
+                Err(TrySendError::Full(m)) => {
+                    if std::time::Instant::now() >= deadline
+                        || self.shutting_down.load(Ordering::Acquire)
+                    {
+                        return Err(());
+                    }
+                    msg = m;
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        drop(tx);
         ack_rx
             .recv_timeout(SHUTDOWN_JOIN_TIMEOUT)
             .unwrap_or(Err(()))
@@ -1478,17 +1491,7 @@ fn run_db_actor(
                         }
                     }
                     DbMsg::Query(q) => query_opt = Some(*q),
-                    DbMsg::UpsertMeta {
-                        key,
-                        value,
-                        generation,
-                        ack,
-                    } => meta_ops.push(MetaOp {
-                        key,
-                        value,
-                        generation,
-                        ack,
-                    }),
+                    DbMsg::UpsertMeta(op) => meta_ops.push(op),
                     DbMsg::ReadMeta { key, reply } => read_meta_opt = Some((key, reply)),
                 }
                 if query_opt.is_some()
@@ -4420,12 +4423,12 @@ mod tests {
 
     fn upsert_msg(value: Option<&str>, generation: u64) -> (DbMsg, mpsc::Receiver<Result<u64, ()>>) {
         let (ack, ack_rx) = mpsc::sync_channel(1);
-        let msg = DbMsg::UpsertMeta {
+        let msg = DbMsg::UpsertMeta(MetaOp {
             key: MetaKey::SolverPosteriorV1,
             value: value.map(str::to_string),
             generation,
             ack: Some(ack),
-        };
+        });
         (msg, ack_rx)
     }
 

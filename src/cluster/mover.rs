@@ -134,6 +134,7 @@ enum DropReason {
     Balanced,
     PairBlocked,
     EvacBudget,
+    Budget,
     Undrained,
 }
 
@@ -150,6 +151,7 @@ impl DropReason {
             DropReason::Balanced => "balanced",
             DropReason::PairBlocked => "pair_blocked",
             DropReason::EvacBudget => "evac_budget",
+            DropReason::Budget => "budget",
             DropReason::Undrained => "undrained",
         }
     }
@@ -438,11 +440,98 @@ impl MoveSpec {
     }
 }
 
+/// Shared cancellation + deadline signal for bounded preimport legs.
+struct MoveCancel {
+    flag: std::sync::atomic::AtomicBool,
+    notify: Notify,
+    deadline: Instant,
+}
+
+impl MoveCancel {
+    fn new(deadline: Instant) -> Self {
+        Self {
+            flag: std::sync::atomic::AtomicBool::new(false),
+            notify: Notify::new(),
+            deadline,
+        }
+    }
+
+    fn cancel(&self) {
+        self.flag.store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::Acquire) || Instant::now() >= self.deadline
+    }
+
+    fn remaining(&self) -> Duration {
+        self.deadline.saturating_duration_since(Instant::now())
+    }
+}
+
+/// Cancels queued and running preimport moves if the caller returns or is timed out externally.
+struct PreimportCancelGuard<'a> {
+    mover: &'a Mover,
+    keys: &'a [String],
+    cancel: Arc<MoveCancel>,
+    done: bool,
+}
+
+impl PreimportCancelGuard<'_> {
+    fn cancel_now(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        self.cancel.cancel();
+        let mut guards = Vec::new();
+        {
+            let key_set: HashSet<&str> = self.keys.iter().map(String::as_str).collect();
+            let mut state = self.mover.state.lock().expect("mover mutex poisoned");
+            let drop_queued: HashSet<String> = self
+                .keys
+                .iter()
+                .filter(|k| {
+                    key_set.contains(k.as_str())
+                        && state
+                            .active
+                            .get(*k)
+                            .is_some_and(|mv| mv.phase == KeyMovePhase::Queued)
+                })
+                .cloned()
+                .collect();
+            if !drop_queued.is_empty() {
+                state.queue.retain(|k| !drop_queued.contains(k));
+                for k in &drop_queued {
+                    if let Some(mv) = state.active.remove(k) {
+                        state.dropped += 1;
+                        guards.push(ReservedInflightGuard::new(
+                            Arc::clone(&self.mover.host),
+                            mv.src,
+                            mv.held_dst,
+                        ));
+                    }
+                }
+            }
+        }
+        drop(guards);
+        self.mover.pending_done.notify_waiters();
+    }
+}
+
+impl Drop for PreimportCancelGuard<'_> {
+    fn drop(&mut self) {
+        self.cancel_now();
+    }
+}
+
 /// A move taken off the queue.
 struct QueuedMove {
     key: String,
     src: String,
     spec: MoveSpec,
+    cancel: Option<Arc<MoveCancel>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -461,6 +550,7 @@ struct ActiveMove {
     phase: KeyMovePhase,
     /// A request arrived since the transfer was claimed, so its copy may be stale.
     touched: bool,
+    cancel: Option<Arc<MoveCancel>>,
 }
 
 struct ActiveKeyReq {
@@ -533,6 +623,7 @@ impl MoverState {
         Some(QueuedMove {
             src: mv.src.clone(),
             spec: mv.spec.clone(),
+            cancel: mv.cancel.clone(),
             key,
         })
     }
@@ -651,6 +742,7 @@ impl Mover {
         src: &str,
         spec: MoveSpec,
         front: bool,
+        cancel: Option<Arc<MoveCancel>>,
     ) -> bool {
         let now = Instant::now();
         if state.active.contains_key(key) || state.unmovable.get(key).is_some_and(|&exp| exp > now) {
@@ -675,6 +767,7 @@ impl Mover {
             held_dst,
             phase: KeyMovePhase::Queued,
             touched: false,
+            cancel,
         };
         state.active.insert(key.to_string(), mv);
         true
@@ -688,7 +781,7 @@ impl Mover {
         };
         let ok = {
             let mut state = self.state.lock().expect("mover mutex poisoned");
-            Self::enqueue_locked(&mut state, self.host.as_ref(), key, src, spec, front)
+            Self::enqueue_locked(&mut state, self.host.as_ref(), key, src, spec, front, None)
         };
         if ok {
             self.wake.notify_one();
@@ -794,6 +887,7 @@ impl Mover {
                 hint: Some(target.spec.name.clone()),
             },
             false,
+            None,
         )
     }
 
@@ -897,7 +991,7 @@ impl Mover {
                 let active_keys = self.host.active_session_keys(name, self.tuning.evac_active_s);
                 for key in &active_keys {
                     let host = self.host.as_ref();
-                    woke |= Self::enqueue_locked(&mut state, host, key, name, MoveSpec::Evacuate, false);
+                    woke |= Self::enqueue_locked(&mut state, host, key, name, MoveSpec::Evacuate, false, None);
                 }
                 let mut exclude: HashSet<String> = active_keys.into_iter().collect();
                 exclude.extend(state.active.keys().cloned());
@@ -913,7 +1007,7 @@ impl Mover {
                 {
                     let spec = MoveSpec::EvacuateIdle;
                     let host = self.host.as_ref();
-                    woke |= Self::enqueue_locked(&mut state, host, &key, name, spec, false);
+                    woke |= Self::enqueue_locked(&mut state, host, &key, name, spec, false, None);
                 }
             }
         }
@@ -1090,11 +1184,24 @@ impl Mover {
             ordered_keys.truncate(keep);
         }
 
+        if budget.is_zero() {
+            let total_candidates = ordered_keys.len() + untagged;
+            return PreimportReport {
+                enabled: true,
+                candidates: total_candidates,
+                moved: 0,
+                cold: total_candidates,
+                untagged,
+            };
+        }
+
+        let cancel = Arc::new(MoveCancel::new(Instant::now() + budget));
+        let mut enqueued = Vec::with_capacity(ordered_keys.len());
         {
             let mut state = self.state.lock().expect("mover mutex poisoned");
             for key in &ordered_keys {
                 if let Some(src) = home_map.get(key) {
-                    Self::enqueue_locked(
+                    if Self::enqueue_locked(
                         &mut state,
                         self.host.as_ref(),
                         key,
@@ -1103,15 +1210,30 @@ impl Mover {
                             leader: leader_name.to_string(),
                         },
                         false,
-                    );
+                        Some(Arc::clone(&cancel)),
+                    ) {
+                        enqueued.push(key.clone());
+                    }
                 }
             }
         }
-        if !ordered_keys.is_empty() {
+        let mut cancel_guard = PreimportCancelGuard {
+            mover: self,
+            keys: &enqueued,
+            cancel,
+            done: false,
+        };
+        if !enqueued.is_empty() {
             self.wake.notify_one();
         }
 
         self.wait_for_pending(&ordered_keys, budget).await;
+        cancel_guard.cancel_now();
+        // Wait briefly for any in-flight move woken by `cancel_now()` to drop its slot guard.
+        if !enqueued.is_empty() {
+            self.wait_for_pending(&enqueued, Duration::from_millis(250))
+                .await;
+        }
 
         let moved = ordered_keys
             .iter()
@@ -1150,6 +1272,7 @@ impl Mover {
                     backend_name,
                     MoveSpec::Evacuate,
                     true,
+                    None,
                 );
             }
         }
@@ -1380,8 +1503,8 @@ impl Mover {
         started: Instant,
     ) {
         self.state.lock().expect("mover mutex poisoned").dropped += 1;
-        self.release_pending(&mv.key);
         drop(inflight_guard);
+        self.release_pending(&mv.key);
         self.log_move(MoveLog {
             key: &mv.key,
             src: &mv.src,
@@ -1492,6 +1615,12 @@ impl Mover {
             mv.spec.reserved_dst().map(ToString::to_string),
         );
 
+        if mv.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            let dst = mv.spec.reserved_dst();
+            self.drop_claimed(&mv, inflight_guard, dst, DropReason::Budget, started);
+            return;
+        }
+
         if kind == MoveKind::Rebalance {
             inflight_guard.retarget(None);
             set_held_dst(
@@ -1547,6 +1676,14 @@ impl Mover {
             }
 
             let mut timeout_s = self.tuning.move_fetch_s;
+            if let Some(cancel) = &mv.cancel {
+                if cancel.is_cancelled() {
+                    let dst = Some(dst_spec.name.as_str());
+                    self.drop_claimed(&mv, inflight_guard, dst, DropReason::Budget, started);
+                    return;
+                }
+                timeout_s = timeout_s.min(cancel.remaining().as_secs_f64());
+            }
             if kind == MoveKind::EvacuateIdle {
                 let rem_budget = {
                     let state = self.state.lock().expect("mover mutex poisoned");
@@ -1572,21 +1709,47 @@ impl Mover {
             let credit = self
                 .host
                 .snapshot_credit(&mv.key, &sid, &src_spec.name);
-            let res = self
-                .executor
-                .execute_move(
-                    &mv.key,
-                    &sid,
-                    &src_spec,
-                    &dst_spec,
-                    &auth,
-                    crate::util::safe_duration_secs(
-                        timeout_s,
-                        0.001,
-                        crate::util::MAX_SAFE_DURATION_SECS,
-                    ),
-                )
-                .await;
+            let exec_fut = self.executor.execute_move(
+                &mv.key,
+                &sid,
+                &src_spec,
+                &dst_spec,
+                &auth,
+                crate::util::safe_duration_secs(
+                    timeout_s,
+                    0.001,
+                    crate::util::MAX_SAFE_DURATION_SECS,
+                ),
+            );
+            let res = if let Some(cancel) = &mv.cancel {
+                let notified = cancel.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if cancel.is_cancelled() {
+                    let dst = Some(dst_spec.name.as_str());
+                    self.drop_claimed(&mv, inflight_guard, dst, DropReason::Budget, started);
+                    return;
+                }
+                let rem = cancel.remaining();
+                tokio::select! {
+                    biased;
+                    _ = notified => {
+                        let dst = Some(dst_spec.name.as_str());
+                        self.drop_claimed(&mv, inflight_guard, dst, DropReason::Budget, started);
+                        return;
+                    }
+                    r = tokio::time::timeout(rem, exec_fut) => match r {
+                        Ok(v) => v,
+                        Err(_) => {
+                            let dst = Some(dst_spec.name.as_str());
+                            self.drop_claimed(&mv, inflight_guard, dst, DropReason::Budget, started);
+                            return;
+                        }
+                    }
+                }
+            } else {
+                exec_fut.await
+            };
             tried.insert(dst_spec.name.clone());
 
             let is_mem_refusal =
