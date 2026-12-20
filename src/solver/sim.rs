@@ -229,6 +229,21 @@ fn is_eligible_partition_group(p_cur: &Partition, g: &GroupSpec) -> bool {
     !p_cur.groups.iter().any(|cg| cg.name == g.name) && (g.width < 2 || g.room_mib >= g.floor_mib)
 }
 
+pub(crate) fn no_same_name_conflict(reference: &Partition, cand: &Partition) -> bool {
+    cand.groups.iter().all(|g| {
+        !reference.groups.iter().any(|rg| rg.name == g.name) || is_retained_group(reference, g)
+    })
+}
+
+/// Validate a partial timeout outcome against `p_cur` and target `cand`.
+pub(crate) fn is_valid_partial_outcome(
+    p_cur: &Partition,
+    cand: &Partition,
+    partial: &Partition,
+) -> bool {
+    is_valid_new_partition(p_cur, partial) && no_same_name_conflict(cand, partial)
+}
+
 /// Validate a non-current candidate partition: unique group names, unique disjoint members,
 /// exact node coverage of `p_cur`, valid group specs, no same-name redefinition of `p_cur`
 /// groups, and forming floor `room_mib >= floor_mib` for newly formed `width >= 2` groups.
@@ -409,6 +424,9 @@ pub fn simulate_partition(
     let p_to = transition.p_timeout.clamp(0.0, 1.0);
     if !is_current && p_to > 0.0 {
         if let Some(partial) = partial_timeout_partition {
+            if !is_valid_partial_outcome(p_cur, candidate, partial) {
+                return normal;
+            }
             let partial_score = simulate_once(
                 p_cur,
                 partial,

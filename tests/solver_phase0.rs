@@ -8,9 +8,12 @@ use std::time::Duration;
 
 use mlx_router::solver::model::{CompletionObs, ObsRejectReason, PollSample, SessionPhase, SessionPoll};
 use mlx_router::solver::policy::WaiterSnapshot;
-use mlx_router::solver::signature::{NodeHwProfile, TopologyClass, UnitSignature};
+use mlx_router::solver::signature::{
+    BoundedLruMap, NodeHwProfile, TopologyClass, UnitSignature, DEFAULT_TTL_S,
+};
 use mlx_router::solver::sim::{
-    generate_candidates, GroupSpec, Partition, RoutingPolicy, SimJob, TransitionParams,
+    generate_candidates, simulate_partition, GroupSpec, Partition, RoutingPolicy, SimJob,
+    TransitionParams,
 };
 use mlx_router::solver::{
     SolverConfig, SolverEngine, SolverObs, SolverPolicy, TickDecision, WorkloadSnapshot,
@@ -925,4 +928,194 @@ fn same_name_conflicting_group_rejected_above_floor_without_backoff() {
         }
         assert!(proposed.is_none(), "mode={mode} proposed={proposed:?}");
     }
+}
+
+#[test]
+fn partial_timeout_outcome_validates_against_current_and_blocks_conflicts() {
+    let (p_tp2, p_tp1, _, _) = setups_4node();
+    let valid_partial = Partition::from_groups(vec![
+        p_tp2.groups[0].clone(),
+        p_tp1.groups[2].clone(),
+        p_tp1.groups[3].clone(),
+    ]);
+    let mut bad_p12 = p_tp2.groups[0].clone();
+    bad_p12.signature.canonical_edge_k[0] = 4;
+    let bad_partial = Partition::from_groups(vec![
+        bad_p12,
+        p_tp1.groups[2].clone(),
+        p_tp1.groups[3].clone(),
+    ]);
+
+    let mut bad_cand_p34 = p_tp2.groups[1].clone();
+    bad_cand_p34.signature.canonical_edge_k[0] = 4;
+    let tp1_cur = p_tp1.clone();
+    let tp2_cand = p_tp2.clone();
+    let cross_conflict_partial = Partition::from_groups(vec![
+        p_tp1.groups[0].clone(),
+        p_tp1.groups[1].clone(),
+        bad_cand_p34,
+    ]);
+
+    let jobs = vec![SimJob {
+        id: 0,
+        sticky_key: None,
+        home_group: None,
+        arrival_s: 0.0,
+        prefill_remaining: 0.0,
+        decode_remaining: 4_000.0,
+        ctx_tokens: 4_096.0,
+        kv_bytes: 0,
+        is_active: false,
+    }];
+    let models = BoundedLruMap::new(16, DEFAULT_TTL_S);
+    let edges = BoundedLruMap::new(16, DEFAULT_TTL_S);
+    let transition = TransitionParams {
+        p_timeout: 0.9,
+        ..Default::default()
+    };
+
+    let valid_sc = simulate_partition(
+        &p_tp2,
+        &p_tp1,
+        &jobs,
+        30.0,
+        &models,
+        &edges,
+        RoutingPolicy::ActualLegacyRouter,
+        &transition,
+        Some(&valid_partial),
+    );
+    assert!(valid_sc.partial_timeout_simulated);
+
+    let bad_sc = simulate_partition(
+        &p_tp2,
+        &p_tp1,
+        &jobs,
+        30.0,
+        &models,
+        &edges,
+        RoutingPolicy::ActualLegacyRouter,
+        &transition,
+        Some(&bad_partial),
+    );
+    assert!(!bad_sc.partial_timeout_simulated);
+
+    let cross_sc = simulate_partition(
+        &tp1_cur,
+        &tp2_cand,
+        &jobs,
+        30.0,
+        &models,
+        &edges,
+        RoutingPolicy::ActualLegacyRouter,
+        &transition,
+        Some(&cross_conflict_partial),
+    );
+    assert!(!cross_sc.partial_timeout_simulated);
+
+    for (label, partial, p_timeout, expect_scores) in [
+        ("valid_0.9", valid_partial, 0.9, true),
+        ("conflict_0.9", bad_partial.clone(), 0.9, false),
+        ("conflict_1.0", bad_partial, 1.0, false),
+    ] {
+        let engine = seeded_engine();
+        for sec in 2001..=2030 {
+            let mut wl = make_workload(
+                sec as f64,
+                p_tp2.clone(),
+                vec![p_tp1.clone()],
+                1,
+                true,
+                false,
+                0.0,
+            );
+            wl.transition.p_timeout = p_timeout;
+            wl.partial_timeout_partition = Some(partial.clone());
+            let out = engine.tick(&wl);
+            assert!(
+                !matches!(out.decision, TickDecision::Proposed(_)),
+                "label={label} sec={sec} proposed={:?}",
+                out.decision
+            );
+            if expect_scores {
+                assert_eq!(out.scores.len(), 2, "label={label}");
+                assert!(out.scores[1].1.partial_timeout_simulated, "label={label}");
+            } else {
+                assert!(out.scores.is_empty(), "label={label}");
+            }
+        }
+    }
+}
+
+#[test]
+fn rejected_candidate_signatures_do_not_authorize_learning() {
+    let (p_tp2, p_tp1, _, t1) = setups_4node();
+    let mut bad_p12 = p_tp2.groups[0].clone();
+    bad_p12.signature.canonical_edge_k[0] = 4;
+    let rejected_sig = bad_p12.signature.clone();
+    let rejected_cand = Partition::from_groups(vec![
+        bad_p12,
+        p_tp1.groups[2].clone(),
+        p_tp1.groups[3].clone(),
+    ]);
+
+    // Rejected candidate alone: polls for the conflicting signature must fail with UnknownSignature.
+    let e_only = SolverEngine::new(SolverConfig {
+        policy: SolverPolicy::Solver,
+        ..Default::default()
+    })
+    .unwrap();
+    let out = e_only.tick(&make_workload(
+        1.0,
+        p_tp2.clone(),
+        vec![rejected_cand.clone()],
+        1,
+        true,
+        false,
+        0.0,
+    ));
+    assert_eq!(out.scores.len(), 1);
+    for ts in 1..=5 {
+        e_only.ingest(SolverObs::Poll(simple_poll(ts as f64, 1, 1, &rejected_sig)));
+    }
+    let snap = e_only.snapshot();
+    assert_eq!(
+        snap.reject_counts.get(&ObsRejectReason::UnknownSignature).copied(),
+        Some(5)
+    );
+    assert_eq!(snap.model_count, 0);
+
+    // Alongside an eligible candidate: rejected stays blocked, current and eligible learn.
+    let e_mixed = SolverEngine::new(SolverConfig {
+        policy: SolverPolicy::Solver,
+        ..Default::default()
+    })
+    .unwrap();
+    let out_mixed = e_mixed.tick(&make_workload(
+        1.0,
+        p_tp2.clone(),
+        vec![rejected_cand, p_tp1],
+        1,
+        true,
+        false,
+        0.0,
+    ));
+    assert_eq!(out_mixed.scores.len(), 2);
+    for ts in 1..=5 {
+        e_mixed.ingest(SolverObs::Poll(simple_poll(ts as f64, 1, 1, &rejected_sig)));
+    }
+    assert_eq!(
+        e_mixed
+            .snapshot()
+            .reject_counts
+            .get(&ObsRejectReason::UnknownSignature)
+            .copied(),
+        Some(5)
+    );
+    assert_eq!(e_mixed.snapshot().model_count, 0);
+
+    let current_sig = p_tp2.groups[0].signature.clone();
+    feed_decode_window(&e_mixed, "s1", &current_sig, 10.0, 1, 200);
+    feed_decode_window(&e_mixed, "s1", &t1.signature, 20.0, 1, 120);
+    assert_eq!(e_mixed.snapshot().model_count, 2);
 }

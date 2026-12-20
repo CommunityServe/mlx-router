@@ -32,7 +32,8 @@ use crate::solver::signature::{
     MAX_CANDIDATES_PER_TICK, MAX_EDGE_MODELS, MAX_UNIT_SIGNATURES,
 };
 use crate::solver::sim::{
-    is_retained_group, is_valid_new_partition, score_candidates, Partition, RoutingPolicy,
+    is_retained_group, is_valid_new_partition, is_valid_partial_outcome, score_candidates,
+    Partition, RoutingPolicy,
     ScoreBreakdown, SimJob, TransitionParams, MAX_SIM_JOBS,
 };
 use crate::util::lock_unpoisoned;
@@ -789,7 +790,12 @@ impl SolverState {
 
     fn register_partition_signatures(&mut self, current: &Partition, candidates: &[Partition]) {
         let sigs: Vec<UnitSignature> = std::iter::once(current)
-            .chain(candidates.iter().take(MAX_CANDIDATES_PER_TICK))
+            .chain(
+                candidates
+                    .iter()
+                    .take(MAX_CANDIDATES_PER_TICK)
+                    .filter(|cand| cand.id != current.id && is_valid_new_partition(current, cand)),
+            )
             .flat_map(|part| part.groups.iter().map(|g| g.signature.clone()))
             .take(MAX_UNIT_SIGNATURES * 4)
             .collect();
@@ -921,6 +927,26 @@ impl SolverState {
             }
         }
 
+        let partial_timeout = match workload.partial_timeout_partition.as_ref() {
+            Some(partial) if workload.transition.p_timeout.clamp(0.0, 1.0) > 0.0 => {
+                let valid = is_valid_new_partition(&workload.current_partition, partial)
+                    && candidates
+                        .iter()
+                        .filter(|c| c.id != workload.current_partition.id)
+                        .all(|c| is_valid_partial_outcome(&workload.current_partition, c, partial));
+                if !valid {
+                    self.reset_tick_accumulator();
+                    return TickOutcome {
+                        decision: TickDecision::KeepCurrent,
+                        scores: Vec::new(),
+                        tombstone_required: self.tombstone_pending(),
+                    };
+                }
+                Some(partial)
+            }
+            _ => None,
+        };
+
         let scored = score_candidates(
             &workload.current_partition,
             &candidates,
@@ -930,7 +956,7 @@ impl SolverState {
             &self.edges,
             workload.routing_policy,
             &workload.transition,
-            workload.partial_timeout_partition.as_ref(),
+            partial_timeout,
         );
 
         for (_, sc) in &scored {
