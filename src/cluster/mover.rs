@@ -1039,6 +1039,35 @@ impl Mover {
         sources: Option<&[String]>,
         budget: Duration,
     ) -> PreimportReport {
+        self.preimport_from_inner(leader_name, sources, budget, None)
+            .await
+    }
+
+    /// Like `preimport_from`, but caps enqueued candidates to `floor(candidates * fraction)`
+    /// (ordered largest-first) so a split rebalance moves only a share of active sessions.
+    pub async fn preimport_from_fraction(
+        &self,
+        leader_name: &str,
+        sources: Option<&[String]>,
+        budget: Duration,
+        fraction: f64,
+    ) -> PreimportReport {
+        let clamped = if fraction.is_finite() {
+            fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.preimport_from_inner(leader_name, sources, budget, Some(clamped))
+            .await
+    }
+
+    async fn preimport_from_inner(
+        &self,
+        leader_name: &str,
+        sources: Option<&[String]>,
+        budget: Duration,
+        max_fraction: Option<f64>,
+    ) -> PreimportReport {
         if !self.enabled() {
             return PreimportReport::default();
         }
@@ -1055,7 +1084,11 @@ impl Mover {
             .collect();
         let candidates_only: Vec<IdleCandidate> =
             tagged_items.into_iter().map(|(_, c)| c).collect();
-        let ordered_keys = order_idle_candidates(&candidates_only);
+        let mut ordered_keys = order_idle_candidates(&candidates_only);
+        if let Some(frac) = max_fraction {
+            let keep = ((ordered_keys.len() as f64) * frac).floor().max(0.0) as usize;
+            ordered_keys.truncate(keep);
+        }
 
         {
             let mut state = self.state.lock().expect("mover mutex poisoned");
@@ -2384,6 +2417,55 @@ mod tests {
         let rep = mover.preimport_from("B", Some(&held), Duration::from_millis(300)).await;
         assert_eq!((rep.candidates, rep.moved), (1, 0));
         assert_eq!(host.table_home("other").as_deref(), Some("C"));
+
+        let _ = tx_stop.send(true);
+        let _ = loop_task.await;
+    }
+
+    #[tokio::test]
+    async fn preimport_from_fraction_moves_only_share_of_sessions() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("fetch.on"), "").unwrap();
+        let host = Arc::new(MockHost::new(dir.path().to_path_buf(), &["S1", "S3"]));
+        for key in ["k1", "k2", "k3", "k4"] {
+            host.table.lock().unwrap().insert(key.into(), "S1".into());
+            host.sids.lock().unwrap().insert(key.into(), key.into());
+            host.active_keys.lock().unwrap().insert(key.into(), (100.0, "S1".into()));
+        }
+        let exec = Arc::new(ScriptedExecutor::new(|_k, _src, _dst| ok_res()));
+        let mover = Arc::new(Mover::new(
+            MoverConfig {
+                enabled: true,
+                interval_s: 0.1,
+                max_concurrent: 1,
+            },
+            Arc::clone(&host) as Arc<dyn MoverHost>,
+            Arc::clone(&exec) as Arc<dyn MoveTransferExecutor>,
+        ));
+        let (tx_stop, rx_stop) = watch::channel(false);
+        let loop_task = tokio::spawn(Arc::clone(&mover).run(rx_stop));
+
+        let sources = ["S1".to_string()];
+        let rep = mover
+            .preimport_from_fraction("S3", Some(&sources), Duration::from_secs(2), 0.5)
+            .await;
+        assert_eq!((rep.candidates, rep.moved), (2, 2));
+        let on_s3 = ["k1", "k2", "k3", "k4"]
+            .iter()
+            .filter(|k| host.table_home(k).as_deref() == Some("S3"))
+            .count();
+        assert_eq!(on_s3, 2, "half of S1's active sessions should move to S3");
+
+        // Lone session is never migrated away by a 0.5 share.
+        host.table.lock().unwrap().retain(|k, _| *k == "k1");
+        host.active_keys.lock().unwrap().retain(|k, _| *k == "k1");
+        host.table.lock().unwrap().insert("k1".into(), "S1".into());
+        host.active_keys.lock().unwrap().insert("k1".into(), (100.0, "S1".into()));
+        let rep_lone = mover
+            .preimport_from_fraction("S3", Some(&sources), Duration::from_secs(1), 0.5)
+            .await;
+        assert_eq!((rep_lone.candidates, rep_lone.moved), (0, 0));
+        assert_eq!(host.table_home("k1").as_deref(), Some("S1"));
 
         let _ = tx_stop.send(true);
         let _ = loop_task.await;

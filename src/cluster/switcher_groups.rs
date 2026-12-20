@@ -21,6 +21,11 @@ struct GroupFacts {
 /// A group demand would pick that cannot form: `(group, reason, detail)`.
 type Unfit = (SwitchGroup, String, Value);
 
+/// Hard upper bound (seconds) on pre-formation split rebalance inside `FormHold`.
+const SPLIT_REBALANCE_MAX_S: f64 = 1.5;
+/// Fraction of spare hold time (past `formation_need + DRAIN_RESPONSE_MARGIN`) allowed for split rebalance.
+const SPLIT_REBALANCE_BUDGET_FRAC: f64 = 0.25;
+
 /// A formed group to release at its attempt, and why.
 type Release = (SwitchGroup, u64, ReleaseReason);
 
@@ -338,7 +343,7 @@ impl SwitchController {
         self.backends.iter().find(|b| b.name == backend_name)
     }
 
-    fn box_name(&self, backend_name: &str) -> String {
+    pub(super) fn box_name(&self, backend_name: &str) -> String {
         self.spec(backend_name)
             .map_or_else(|| backend_name.to_string(), |b| self.box_of(b))
     }
@@ -441,16 +446,22 @@ impl SwitchController {
         None
     }
 
-    pub(super) fn form_payload(&self, g: &SwitchGroup, n: u64, rank: usize, deadline_ms: u64) -> Value {
+    pub(super) fn form_payload(
+        &self,
+        g: &SwitchGroup,
+        n: u64,
+        rank: usize,
+        deadline_ms: u64,
+        snap: &RdmaTopologySnapshot,
+    ) -> Value {
         let boxes: Vec<String> = g.members.iter().map(|m| self.box_name(m)).collect();
-        let links = self.rdma_topology.links();
         json!({
             "n": n,
             "group": g.name,
             "size": g.size(),
             "rank": rank,
             "coordinator": g.coordinator,
-            "ibv_devices": group_device_matrix(&boxes, &links),
+            "ibv_devices": group_device_matrix(&boxes, &snap.links),
             "deadline_ms": deadline_ms,
         })
     }
@@ -798,6 +809,7 @@ impl SwitchController {
     }
 
     async fn fall_group(&self, g: &SwitchGroup, n: u64, reason: &str) -> bool {
+        let now = (self.clock)();
         {
             let mut inner = self.lock();
             if inner.formed().get(&g.name) != Some(&n) {
@@ -806,7 +818,20 @@ impl SwitchController {
             if let Some(formed) = inner.formed_mut() {
                 formed.remove(&g.name);
             }
+            let prev_topo = inner.formed_matrices.remove(&g.name);
             inner.new_tenure(&g.members);
+            let tenure = inner.tenure.get(g.leader()).copied().unwrap_or(0);
+            inner.close_open_tenure(&g.name, now);
+            inner.push_tenure_record(TenureRecord {
+                tenure,
+                group: g.name.clone(),
+                leader: g.leader().to_string(),
+                members: g.members.clone(),
+                formed_topology: prev_topo,
+                start_ts: now,
+                end_ts: Some(now),
+                reason: format!("fault:{reason}"),
+            });
             inner.reserved.retain(|_, r| r.group() != g.name);
             for member in &g.members {
                 inner.recovery.entry(member.clone()).or_insert(RecoveryState::Needed);
@@ -1084,12 +1109,27 @@ impl SwitchController {
                     Adoption::Never => {}
                 }
             }
+            let now = (self.clock)();
             for (name, _, n) in &found {
                 if let Some(formed) = inner.formed_mut() {
                     formed.insert(name.clone(), *n);
                 }
+                // Adopted groups lack an authoritative formation-time RDMA snapshot.
+                inner.formed_matrices.remove(name);
                 if let Some(g) = self.group(name) {
                     inner.new_tenure(&g.members);
+                    let tenure = inner.tenure.get(g.leader()).copied().unwrap_or(0);
+                    inner.close_open_tenure(&g.name, now);
+                    inner.push_tenure_record(TenureRecord {
+                        tenure,
+                        group: g.name.clone(),
+                        leader: g.leader().to_string(),
+                        members: g.members.clone(),
+                        formed_topology: None,
+                        start_ts: now,
+                        end_ts: None,
+                        reason: "adopted".to_string(),
+                    });
                 }
             }
             let placed = self
@@ -1449,6 +1489,7 @@ impl SwitchController {
         let mut held_legs: Vec<(&SwitchGroup, HoldBudget)> = Vec::new();
         let mut handoff_holds: Vec<HeldMembers<'_>> = Vec::new();
         let mut pre_held_releases: HashMap<String, HeldMembers<'_>> = HashMap::new();
+        let mut split_rebalance_inputs: Vec<(SwitchGroup, HoldBudget)> = Vec::new();
         if due {
             self.pre_hold_wider_step_ups(
                 &target,
@@ -1487,6 +1528,9 @@ impl SwitchController {
                 held_legs.push((g, budget));
             }
             if let Some(held) = maybe_held {
+                if outcome == "ok" && keep_held {
+                    split_rebalance_inputs.push((g.clone(), budget));
+                }
                 handoff_holds.push(held);
             }
         }
@@ -1494,6 +1538,10 @@ impl SwitchController {
         if !due {
             self.log_policy_state(&target, due, &borrows);
             return;
+        }
+        if !split_rebalance_inputs.is_empty() {
+            self.rebalance_split_releases(&split_rebalance_inputs, &target, plan_epoch)
+                .await;
         }
         for name in &target {
             if self.lock().epoch.current != plan_epoch {
@@ -2157,14 +2205,160 @@ impl SwitchController {
         }
     }
 
+    /// Move a share of active sessions off a cleanly released leader onto the other overlapping
+    /// target group leader(s) while members sit in settled `FormHold` (`preimport_open == true`,
+    /// `transfer_open == false`). Strictly bounded and fail-soft so formation is never starved.
+    async fn rebalance_split_releases(
+        &self,
+        released_groups: &[(SwitchGroup, HoldBudget)],
+        target: &[String],
+        plan_epoch: u64,
+    ) {
+        for (released, budget) in released_groups {
+            if self.lock().epoch.current != plan_epoch {
+                return;
+            }
+            let overlapping_targets: Vec<&SwitchGroup> = target
+                .iter()
+                .filter_map(|name| self.group(name))
+                .filter(|tg| tg.overlaps(released))
+                .collect();
+            if overlapping_targets.len() < 2 {
+                continue;
+            }
+            let src_leader = released.leader();
+            let src_is_target_leader = overlapping_targets
+                .iter()
+                .any(|tg| tg.leader() == src_leader);
+            let mut seen_leaders = HashSet::new();
+            let other_leaders: Vec<&BackendSpec> = overlapping_targets
+                .iter()
+                .map(|tg| tg.leader())
+                .filter(|leader| *leader != src_leader && seen_leaders.insert(*leader))
+                .filter_map(|leader| self.spec(leader))
+                .collect();
+            if other_leaders.is_empty() {
+                self.host.log_event(json!({
+                    "ts": unix_now_s(),
+                    "event": "split_rebalance",
+                    "group": released.name,
+                    "from": src_leader,
+                    "to": Value::Null,
+                    "moved": 0,
+                    "elapsed_ms": 0.0,
+                    "skipped_reason": "no_other_target_leader",
+                }));
+                continue;
+            }
+            let form_reserve = self.formation_need() + DRAIN_RESPONSE_MARGIN;
+            let spare = budget.spare(form_reserve);
+            let hard_cap_s = if self.tuning.preimport_s.is_finite() {
+                self.tuning.preimport_s.clamp(0.0, SPLIT_REBALANCE_MAX_S)
+            } else {
+                0.0
+            };
+            let hard_cap = Duration::from_secs_f64(hard_cap_s);
+            let total_cap = spare.mul_f64(SPLIT_REBALANCE_BUDGET_FRAC).min(hard_cap);
+            if total_cap.is_zero() {
+                for dst_leader in &other_leaders {
+                    self.host.log_event(json!({
+                        "ts": unix_now_s(),
+                        "event": "split_rebalance",
+                        "group": released.name,
+                        "from": src_leader,
+                        "to": dst_leader.name,
+                        "moved": 0,
+                        "elapsed_ms": 0.0,
+                        "skipped_reason": "budget",
+                    }));
+                }
+                continue;
+            }
+            let deadline = Instant::now() + total_cap;
+            let sources = [src_leader.to_string()];
+            for (idx, dst_leader) in other_leaders.iter().enumerate() {
+                if self.lock().epoch.current != plan_epoch {
+                    return;
+                }
+                let remaining_legs = other_leaders.len() - idx;
+                let left = deadline.saturating_duration_since(Instant::now());
+                let leg_budget = left.div_f64(remaining_legs as f64);
+                let t0 = Instant::now();
+                if leg_budget.is_zero() {
+                    self.host.log_event(json!({
+                        "ts": unix_now_s(),
+                        "event": "split_rebalance",
+                        "group": released.name,
+                        "from": src_leader,
+                        "to": dst_leader.name,
+                        "moved": 0,
+                        "elapsed_ms": 0.0,
+                        "skipped_reason": "budget",
+                    }));
+                    continue;
+                }
+                let denom = remaining_legs + usize::from(src_is_target_leader);
+                let fraction = 1.0 / (denom as f64);
+                let outcome = tokio::time::timeout(
+                    leg_budget,
+                    self.host.preimport_from_fraction(
+                        dst_leader,
+                        &sources,
+                        leg_budget.as_secs_f64(),
+                        fraction,
+                    ),
+                )
+                .await;
+                let (moved, skipped_reason) = match outcome {
+                    Ok(rep) => {
+                        let moved = rep.get("moved").and_then(Value::as_u64).unwrap_or(0);
+                        let skipped = if rep.get("error").is_some() {
+                            Some("error")
+                        } else if rep.get("enabled").and_then(Value::as_bool) == Some(false) {
+                            Some("disabled")
+                        } else {
+                            None
+                        };
+                        (moved, skipped)
+                    }
+                    Err(_) => (0, Some("timeout")),
+                };
+                self.host.log_event(json!({
+                    "ts": unix_now_s(),
+                    "event": "split_rebalance",
+                    "group": released.name,
+                    "from": src_leader,
+                    "to": dst_leader.name,
+                    "moved": moved,
+                    "elapsed_ms": elapsed_ms(t0),
+                    "skipped_reason": skipped_reason,
+                }));
+            }
+        }
+    }
+
     /// Drop `g` from the committed layout and discard the credit of `stale` members.
-    fn forget_group(&self, g: &SwitchGroup, stale: &[String]) {
+    pub(super) fn forget_group(&self, g: &SwitchGroup, stale: &[String], reason: &str) {
+        let now = (self.clock)();
         {
             let mut inner = self.lock();
             if let Some(formed) = inner.formed_mut() {
                 formed.remove(&g.name);
             }
+            let prev_topo = inner.formed_matrices.remove(&g.name);
             inner.new_tenure(&g.members);
+            let tenure = inner.tenure.get(g.leader()).copied().unwrap_or(0);
+            inner.close_open_tenure(&g.name, now);
+            inner.push_tenure_record(TenureRecord {
+                tenure,
+                group: g.name.clone(),
+                leader: g.leader().to_string(),
+                members: g.members.clone(),
+                formed_topology: prev_topo,
+                start_ts: now,
+                end_ts: Some(now),
+                reason: reason.to_string(),
+            });
             Self::refresh_summary(&mut inner);
         }
         self.host.invalidate_prompt_credits(stale);
@@ -2213,7 +2407,7 @@ impl SwitchController {
 
         let (status, _) = self.command(leader, "tp1", Some(json!({"n": n})), down()).await;
         if status != 200 {
-            self.forget_group(g, &g.members);
+            self.forget_group(g, &g.members, "release_tp1_refused");
             self.abort_boxes(&targets, n, false).await;
             self.poll_targets(Some(g)).await;
             drop(held);
@@ -2241,7 +2435,7 @@ impl SwitchController {
             .filter(|m| m.as_str() != g.leader() || missing.contains(m))
             .cloned()
             .collect();
-        self.forget_group(g, &stale);
+        self.forget_group(g, &stale, if missing.is_empty() { "released" } else { "release_partial" });
 
         let ok = missing.is_empty();
         let kept_hold = if ok && keep_held {
@@ -2312,7 +2506,14 @@ impl SwitchController {
     }
 
     /// Atomically verify operator epoch/width and commit `g` under a single `inner` lock.
-    fn try_commit_group(&self, g: &SwitchGroup, n: u64, expected_epoch: Option<u64>) -> bool {
+    pub(super) fn try_commit_group(
+        &self,
+        g: &SwitchGroup,
+        n: u64,
+        expected_epoch: Option<u64>,
+        formed_topology: Option<FormedTopology>,
+    ) -> bool {
+        let now = (self.clock)();
         {
             let mut inner = self.lock();
             if inner.superseded(expected_epoch)
@@ -2323,7 +2524,27 @@ impl SwitchController {
             if let Some(formed) = inner.formed_mut() {
                 formed.insert(g.name.clone(), n);
             }
+            match formed_topology.as_ref() {
+                Some(ft) => {
+                    inner.formed_matrices.insert(g.name.clone(), ft.clone());
+                }
+                None => {
+                    inner.formed_matrices.remove(&g.name);
+                }
+            }
             inner.new_tenure(&g.members);
+            let tenure = inner.tenure.get(g.leader()).copied().unwrap_or(0);
+            inner.close_open_tenure(&g.name, now);
+            inner.push_tenure_record(TenureRecord {
+                tenure,
+                group: g.name.clone(),
+                leader: g.leader().to_string(),
+                members: g.members.clone(),
+                formed_topology,
+                start_ts: now,
+                end_ts: None,
+                reason: "formed".to_string(),
+            });
             for member in &g.members {
                 inner.recovery.remove(member);
             }
@@ -2396,7 +2617,10 @@ impl SwitchController {
             Some(reason) => Err(reason.clone()),
             None => self.form_group(n, Some(g), Some(&budget), &mut t1, &mut per_box).await,
         };
-        let mut why = formed.err().unwrap_or_else(|| "ok".to_string());
+        let (mut why, formed_topology) = match formed {
+            Ok(ft) => ("ok".to_string(), ft),
+            Err(err) => (err, None),
+        };
         if why == "ok" {
             stood_down = self.stand_down_reason(g, false);
         } else if why == DEFERRED_BUDGET {
@@ -2405,7 +2629,7 @@ impl SwitchController {
         if let Some(reason) = &stood_down {
             why = reason.clone();
         }
-        if why == "ok" && !self.try_commit_group(g, n, expected_epoch) {
+        if why == "ok" && !self.try_commit_group(g, n, expected_epoch, formed_topology) {
             why = "superseded:manual".to_string();
             stood_down = Some(why.clone());
         }
@@ -2439,6 +2663,76 @@ impl SwitchController {
             (!self.demand_plan_with_epoch(&borrows).0.contains(&g.name)).then_some(ReleaseReason::Demand)
         };
         forced.or_else(unwanted).map(|why| format!("superseded:{}", why.as_str()))
+    }
+
+    /// Take a single brief `SwitchInner` snapshot for read-only solver consumption.
+    ///
+    /// Filesystem/lease/sidecar checks run before acquiring `SwitchInner`, and the lock is
+    /// dropped before returning so `SolverEngine` is never called under `SwitchInner`.
+    pub fn solver_switch_snapshot(&self) -> SwitchSolverSnapshot {
+        let borrows = read_all_borrows(&self.layout_dir);
+        let parked_set: HashSet<String> = self
+            .backends
+            .iter()
+            .filter(|b| self.parked(&b.name, &borrows))
+            .map(|b| b.name.clone())
+            .collect();
+        let has_active_lease_or_sidecar = !parked_set.is_empty();
+        let grouped = self.grouped();
+        let inner = self.lock();
+        let groups = self
+            .groups
+            .iter()
+            .map(|g| {
+                let formed = inner.formed().contains_key(&g.name);
+                let formed_topology = if formed {
+                    inner.formed_matrices.get(&g.name).cloned()
+                } else {
+                    None
+                };
+                let room_mib = g
+                    .members
+                    .iter()
+                    .map(|m| inner.report(m).and_then(|r| r.room_mib))
+                    .collect::<Option<Vec<u64>>>()
+                    .and_then(|vals| vals.into_iter().min());
+                let transfer_open = if !grouped {
+                    true
+                } else {
+                    self.member_ready_allowing(&inner, g.leader(), |_| false)
+                };
+                let healthy = g.members.iter().all(|m| self.member_healthy(&inner, m));
+                let leased_or_sidecar = g.members.iter().any(|m| parked_set.contains(m));
+                GroupSolverSnapshot {
+                    name: g.name.clone(),
+                    members: g.members.clone(),
+                    leader: g.leader().to_string(),
+                    formed,
+                    formed_topology,
+                    room_mib,
+                    max_slots: None,
+                    transfer_open,
+                    healthy,
+                    leased_or_sidecar,
+                }
+            })
+            .collect();
+        let release_retry_at = inner
+            .release_retry_at
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        SwitchSolverSnapshot {
+            manual_mode_auto: inner.control.pinned().is_none(),
+            manual_epoch: inner.epoch.current,
+            has_active_lease_or_sidecar,
+            member_waiters: inner.member_waiters,
+            own_action_hold_waiters: 0,
+            prompt_homes: inner.prompt_homes.clone(),
+            groups,
+            tenure_history: inner.tenure_history.iter().cloned().collect(),
+            release_retry_at,
+        }
     }
 
     pub(super) fn add_group_stats(&self, stats: &mut Value) {
