@@ -4106,3 +4106,248 @@ async fn chaos_rdma_split_preserves_safety_hold_and_retries_after_unpin() {
     s1_task.abort();
     s3_task.abort();
 }
+
+#[tokio::test]
+async fn cancelled_release_drain_bumps_tenure() {
+    let rig = Rig::with_pairs().await;
+    assert_eq!(rig.formed(), pairs(1, 2));
+    let before = rig
+        .ctl
+        .solver_switch_snapshot()
+        .backend_states["S3"]
+        .tenure;
+
+    // Hold S3 busy so pinning tp1 leaves P34 in ReleaseDrain, then cancel by returning to auto.
+    rig.host.inflight.lock().unwrap().insert("S3".to_string(), 1);
+    rig.ctl.set_manual_mode("tp1").unwrap();
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("P34", 2), "P34 must stay formed while draining");
+    let during = rig
+        .ctl
+        .solver_switch_snapshot()
+        .backend_states["S3"]
+        .tenure;
+    assert!(
+        during > before,
+        "entering ReleaseDrain must bump S3 tenure ({before} -> {during})"
+    );
+
+    rig.ctl.set_manual_mode("auto").unwrap();
+    rig.tick().await;
+    let after = rig
+        .ctl
+        .solver_switch_snapshot()
+        .backend_states["S3"]
+        .tenure;
+    assert!(
+        after >= during && after > before,
+        "cancelling ReleaseDrain must preserve bumped tenure (before={before}, during={during}, after={after})"
+    );
+}
+
+#[tokio::test]
+async fn chaos_quarantine() {
+    let rig = Rig::with_pairs().await;
+    assert_eq!(rig.formed(), pairs(1, 2));
+    rig.with_box("S2", |b| b.quarantined = true);
+    rig.tick().await;
+    let snap = rig.ctl.solver_switch_snapshot();
+    assert!(
+        !snap.backend_states["S2"].healthy,
+        "quarantined S2 polled through Rig must report healthy=false"
+    );
+    let p12 = snap.groups.iter().find(|g| g.name == "P12").unwrap();
+    assert!(
+        !p12.healthy,
+        "group P12 containing quarantined S2 must report healthy=false"
+    );
+}
+
+#[tokio::test]
+async fn chaos_rdma_fast_cleanup() {
+    use crate::cluster::peer_fetch::{
+        AutoTransport, InflightTracker, PeerFetchCoordinator, RdmaTransport, RelayTransport,
+    };
+    use crate::types::{RdmaLinkConfig, TransportMode};
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::Bytes;
+    use hyper::server::conn::http1 as server_http1;
+    use hyper::service::service_fn;
+    use hyper::{Request, Response};
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+    use tokio::net::TcpListener;
+
+    struct HostInflightTracker(Arc<GroupHost>);
+    impl InflightTracker for HostInflightTracker {
+        fn acquire(&self, backend_name: &str) {
+            *self.0.inflight.lock().unwrap().entry(backend_name.into()).or_insert(0) += 1;
+        }
+        fn release(&self, backend_name: &str) {
+            let mut m = self.0.inflight.lock().unwrap();
+            let e = m.entry(backend_name.into()).or_insert(0);
+            *e = e.saturating_sub(1);
+        }
+    }
+
+    async fn spawn_stub<F, Fut>(handler: F) -> (u16, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(Request<hyper::body::Incoming>) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Response<Full<Bytes>>> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handler = Arc::new(handler);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req| {
+                        let h = Arc::clone(&handler);
+                        async move { Ok::<_, Infallible>(h(req).await) }
+                    });
+                    let _ = server_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (port, task)
+    }
+
+    let props_ok = || {
+        Response::builder()
+            .status(200)
+            .body(Full::new(Bytes::from_static(
+                br#"{"server_version":"b1","cache_transfer":{"enabled":true,"http":true,"rdma":true}}"#,
+            )))
+            .unwrap()
+    };
+
+    let (s1_port, s1_task) = spawn_stub(move |req| async move {
+        let path = req.uri().path().to_string();
+        let method = req.method().clone();
+        let _ = req.into_body().collect().await;
+        if path == "/props" {
+            return props_ok();
+        }
+        if method == hyper::Method::POST && path == "/v1/cache/rdma/offer" {
+            let body = json!({
+                "transfer_id": "tx-fast",
+                "server_version": "b1",
+                "byte_len": 4096,
+                "import_peak": 5120,
+                "token_count": 128,
+                "rdma_dev": "rdma_en2",
+                "qp_mode": "persistent",
+                "regions": [{"addr": 4096, "rkey": 99, "len": 4096}],
+                "expires_ms": 20000
+            });
+            return Response::builder()
+                .status(200)
+                .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+                .unwrap();
+        }
+        if method == hyper::Method::DELETE && path == "/v1/cache/rdma/offer/tx-fast" {
+            tokio::time::sleep(Duration::from_millis(65)).await;
+            return Response::builder()
+                .status(200)
+                .body(Full::new(Bytes::from_static(br#"{"unpinned":true}"#)))
+                .unwrap();
+        }
+        Response::builder()
+            .status(404)
+            .body(Full::new(Bytes::from_static(b"{}")))
+            .unwrap()
+    })
+    .await;
+
+    let (s3_port, s3_task) = spawn_stub(move |req| async move {
+        let path = req.uri().path().to_string();
+        let _ = req.into_body().collect().await;
+        if path == "/props" {
+            return props_ok();
+        }
+        if path == "/v1/cache/rdma/pull" {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            return Response::builder()
+                .status(200)
+                .body(Full::new(Bytes::from_static(
+                    br#"{"status":"imported","bytes":4096,"rdma_ms":1.0,"attach_ms":0.2}"#,
+                )))
+                .unwrap();
+        }
+        Response::builder()
+            .status(404)
+            .body(Full::new(Bytes::from_static(b"{}")))
+            .unwrap()
+    })
+    .await;
+
+    let rig = Rig::new();
+    std::fs::write(rig.dir.path().join("fetch.on"), "").unwrap();
+    rig.settle(1).await;
+    assert_eq!(rig.formed(), only("T4", 1));
+
+    let specs = backends_on([s1_port, 1, s3_port, 1]);
+    let bridge = Arc::new(RealMoverBridge {
+        layout_dir: rig.dir.path().to_path_buf(),
+        host: Arc::clone(&rig.host),
+        ctl: Arc::clone(&rig.ctl),
+        specs,
+        table: Mutex::new(HashMap::new()),
+        sids: Mutex::new(HashMap::new()),
+    });
+    for key in ["k1", "k2"] {
+        bridge.table.lock().unwrap().insert(key.into(), "S1".into());
+        bridge.sids.lock().unwrap().insert(key.into(), key.into());
+    }
+    let links = vec![RdmaLinkConfig {
+        a: "studio1".into(),
+        a_dev: "rdma_en2".into(),
+        a_ip: "10.0.0.1".into(),
+        b: "studio3".into(),
+        b_dev: "rdma_en2".into(),
+        b_ip: "10.0.0.3".into(),
+        preferred: true,
+    }];
+    let auto = Arc::new(AutoTransport::new(
+        TransportMode::Rdma,
+        RdmaTransport::new(links, None, 5000),
+        RelayTransport::new(None, 50_000_000),
+    ));
+    let coord = Arc::new(
+        PeerFetchCoordinator::new(auto, 5.0)
+            .with_inflight_tracker(Arc::new(HostInflightTracker(Arc::clone(&rig.host)))),
+    );
+    let exec = Arc::new(crate::cluster::mover::CoordinatorMoveExecutor::new(coord));
+    let mover = Arc::new(crate::cluster::mover::Mover::new(
+        crate::types::MoverConfig {
+            enabled: true,
+            interval_s: 0.05,
+            max_concurrent: 1,
+        },
+        Arc::clone(&bridge) as Arc<dyn crate::cluster::mover::MoverHost>,
+        exec,
+    ));
+    *rig.host.mover.lock().unwrap() = Some(Arc::clone(&mover));
+    let (tx_stop, rx_stop) = tokio::sync::watch::channel(false);
+    let mover_task = tokio::spawn(Arc::clone(&mover).run(rx_stop));
+
+    // With DELETE delayed 65ms (inside the 250ms cleanup wait), both P12 and P34 must form on the split tick.
+    rig.settle(3).await;
+    let formed = rig.formed();
+    assert!(
+        formed.iter().any(|(name, _)| name == "P12")
+            && formed.iter().any(|(name, _)| name == "P34"),
+        "both P12 and P34 must form within cleanup wait when DELETE finishes in 65ms, got {formed:?}"
+    );
+
+    let _ = tx_stop.send(true);
+    let _ = mover_task.await;
+    s1_task.abort();
+    s3_task.abort();
+}

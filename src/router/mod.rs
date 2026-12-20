@@ -4,7 +4,6 @@ pub mod sticky;
 pub mod windows;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -195,6 +194,7 @@ pub enum Reachability {
 pub struct BackendState {
     pub spec: BackendSpec,
     pub inflight: u64,
+    pub transfer_inflight: u64,
     pub routed: u64,
     pub failed: u64,
     pub cut: u64,
@@ -215,6 +215,7 @@ impl BackendState {
         Self {
             spec,
             inflight: 0,
+            transfer_inflight: 0,
             routed: 0,
             failed: 0,
             cut: 0,
@@ -371,9 +372,9 @@ enum BranchKind {
 
 #[derive(Debug, Clone)]
 struct InflightBranchEntry {
-    count: NonZeroUsize,
     kind: BranchKind,
     backend: String,
+    backends: std::collections::BTreeMap<String, usize>,
 }
 
 impl InflightBranchEntry {
@@ -388,12 +389,13 @@ pub struct InflightBranchGuard {
     router: Arc<Router>,
     key: String,
     sid: String,
+    backend: String,
 }
 
 impl Drop for InflightBranchGuard {
     fn drop(&mut self) {
         let mut core = self.router.core.lock().expect("router core poisoned");
-        core.leave_branch(&self.key, &self.sid);
+        core.leave_branch(&self.key, &self.sid, &self.backend);
     }
 }
 
@@ -580,31 +582,41 @@ impl RouterCore {
     fn join_branch(&mut self, key: &str, sid: &str, backend: &str, kind: BranchKind) {
         let branches = self.inflight_branches.entry(key.to_string()).or_default();
         let Some(entry) = branches.get_mut(sid) else {
+            let mut backends = std::collections::BTreeMap::new();
+            backends.insert(backend.to_string(), 1);
             let entry = InflightBranchEntry {
-                count: NonZeroUsize::MIN,
                 kind,
                 backend: backend.to_string(),
+                backends,
             };
             branches.insert(sid.to_string(), entry);
             return;
         };
-        entry.count = entry.count.saturating_add(1);
+        *entry.backends.entry(backend.to_string()).or_insert(0) += 1;
         entry.backend = backend.to_string();
         if entry.kind == BranchKind::Messageless {
             entry.kind = kind;
         }
     }
 
-    /// Release one hold on `(key, sid)`, dropping entries and keys that reach zero.
-    fn leave_branch(&mut self, key: &str, sid: &str) {
+    /// Release one hold on `(key, sid, backend)`, dropping entries and keys that reach zero.
+    fn leave_branch(&mut self, key: &str, sid: &str, backend: &str) {
         let Some(branches) = self.inflight_branches.get_mut(key) else {
             return;
         };
         if let Some(entry) = branches.get_mut(sid) {
-            match NonZeroUsize::new(entry.count.get() - 1) {
-                Some(count) => entry.count = count,
-                None => {
-                    branches.remove(sid);
+            if let Some(count) = entry.backends.get_mut(backend) {
+                if *count <= 1 {
+                    entry.backends.remove(backend);
+                } else {
+                    *count -= 1;
+                }
+            }
+            if entry.backends.is_empty() {
+                branches.remove(sid);
+            } else if entry.backend == backend {
+                if let Some(next_backend) = entry.backends.keys().next().cloned() {
+                    entry.backend = next_backend;
                 }
             }
         }
@@ -963,11 +975,16 @@ impl RouterCore {
 pub struct InflightGuard {
     router: Arc<Router>,
     backend_name: String,
+    is_transfer: bool,
 }
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        self.router.release_inflight(&self.backend_name);
+        if self.is_transfer {
+            self.router.release_transfer_inflight(&self.backend_name);
+        } else {
+            self.router.release_inflight(&self.backend_name);
+        }
     }
 }
 
@@ -1195,7 +1212,12 @@ impl Router {
         let backend_inflight = core
             .backends
             .iter()
-            .map(|b| (b.spec.name.clone(), b.inflight))
+            .map(|b| {
+                (
+                    b.spec.name.clone(),
+                    b.inflight.saturating_sub(b.transfer_inflight),
+                )
+            })
             .collect();
         let backend_healthy = core
             .backends
@@ -1207,8 +1229,10 @@ impl Router {
             let tokens = core.key_meta.get(k).and_then(|m| m.tokens);
             let last = core.key_meta.get(k).map_or(now, |m| m.last);
             for entry in branches.values() {
-                for _ in 0..entry.count.get() {
-                    sticky_sessions.push((k.clone(), entry.backend.clone(), tokens, last));
+                for (backend, &count) in &entry.backends {
+                    for _ in 0..count {
+                        sticky_sessions.push((k.clone(), backend.clone(), tokens, last));
+                    }
                 }
             }
         }
@@ -1259,9 +1283,37 @@ impl Router {
             .is_some()
     }
 
+    /// Acquire a transfer safety hold on backend `name` (counts for drain/quiesce safety,
+    /// excluded from solver HTTP request inflight).
+    pub fn acquire_transfer_inflight(&self, name: &str) -> bool {
+        self.with_backend(name, |b| {
+            b.inflight += 1;
+            b.transfer_inflight += 1;
+        })
+        .is_some()
+    }
+
+    /// Release a transfer safety hold on backend `name`.
+    pub fn release_transfer_inflight(&self, name: &str) -> bool {
+        self.with_backend(name, |b| {
+            b.inflight = b.inflight.saturating_sub(1);
+            b.transfer_inflight = b.transfer_inflight.saturating_sub(1);
+        })
+        .is_some()
+    }
+
     /// RAII inflight guard for `PeerFetch` / `Mover` / cluster tasks.
     pub fn inflight_guard(self: &Arc<Self>, name: &str) -> Option<InflightGuard> {
         self.acquire_inflight(name).then(|| self.wrap_acquired_inflight(name))
+    }
+
+    /// RAII transfer safety-hold guard for `PeerFetch` / `Mover`.
+    pub fn transfer_inflight_guard(self: &Arc<Self>, name: &str) -> Option<InflightGuard> {
+        self.acquire_transfer_inflight(name).then(|| InflightGuard {
+            router: Arc::clone(self),
+            backend_name: name.to_string(),
+            is_transfer: true,
+        })
     }
 
     /// Wrap an inflight slot already acquired by `pick_route` into an RAII `InflightGuard`.
@@ -1269,6 +1321,7 @@ impl Router {
         InflightGuard {
             router: Arc::clone(self),
             backend_name: name.to_string(),
+            is_transfer: false,
         }
     }
 
@@ -1672,6 +1725,7 @@ impl Router {
                 router: Arc::clone(self),
                 key: key.to_string(),
                 sid,
+                backend: backend_name.to_string(),
             },
         )
     }
@@ -1689,6 +1743,7 @@ impl Router {
             router: Arc::clone(self),
             key: key.to_string(),
             sid: sid.to_string(),
+            backend: backend_name.to_string(),
         }
     }
 

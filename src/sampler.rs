@@ -621,6 +621,7 @@ pub struct RawBackendPoll {
     pub ts: f64,
     pub process_start_s: Option<f64>,
     pub prefill_tokens_total: Option<f64>,
+    pub restarted: bool,
     pub model: Option<String>,
     pub engine_build: Option<String>,
     pub chip: Option<String>,
@@ -755,7 +756,7 @@ impl BackendState {
         }
     }
 
-    fn update_window_5m(&mut self, m: &Value, now: f64) {
+    fn update_window_5m(&mut self, m: &Value, now: f64) -> bool {
         let g = m.get("gauges").and_then(Value::as_object);
         let h = m.get("histograms").and_then(Value::as_object);
         let counters: BTreeMap<String, f64> = m
@@ -789,7 +790,8 @@ impl BackendState {
         };
 
         let prev = self.prev_cumulative.as_ref();
-        if prev.is_some_and(|prev| cumulative.restarted_since(prev)) {
+        let restarted = prev.is_some_and(|prev| cumulative.restarted_since(prev));
+        if restarted {
             self.win_samples.clear();
             self.props = MetadataFetch::default();
             self.models = MetadataFetch::default();
@@ -821,6 +823,7 @@ impl BackendState {
             }
             _ => Window5mSummary::default(),
         };
+        restarted
     }
 
     fn has_missing_hardware(&self) -> bool {
@@ -864,7 +867,7 @@ impl BackendState {
         let g = m.get("gauges").and_then(Value::as_object);
         let c = m.get("counters").and_then(Value::as_object);
         let rates = self.rates.update(Some(m), now);
-        self.update_window_5m(m, now);
+        let restarted = self.update_window_5m(m, now);
         if !was_ok {
             self.props = MetadataFetch::default();
             self.models = MetadataFetch::default();
@@ -967,6 +970,7 @@ impl BackendState {
                 ts: now,
                 process_start_s: obj_num(g, "process_start_time_seconds"),
                 prefill_tokens_total: obj_num(c, "prefill_tokens_total"),
+                restarted,
                 model: self.model.clone(),
                 engine_build,
                 chip: self.chip.clone(),

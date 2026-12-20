@@ -2993,6 +2993,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chaos_aba_preserves_replacement_preimport() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("fetch.on"), "").unwrap();
+        let host = Arc::new(MockHost::new(dir.path().to_path_buf(), &["S1", "S3", "S4"]));
+        host.table.lock().unwrap().insert("k".into(), "S1".into());
+        host.sids.lock().unwrap().insert("k".into(), "sid-k".into());
+        host.active_keys
+            .lock()
+            .unwrap()
+            .insert("k".into(), (100.0, "S1".into()));
+
+        let mover = Arc::new(Mover::new(
+            MoverConfig {
+                enabled: true,
+                interval_s: 0.1,
+                max_concurrent: 1,
+            },
+            Arc::clone(&host) as Arc<dyn MoverHost>,
+            Arc::new(ScriptedExecutor::new(|_k, _src, _dst| ok_res())),
+        ));
+        let old_cancel = Arc::new(MoveCancel::new(Instant::now() + Duration::from_millis(80)));
+        let new_cancel = Arc::new(MoveCancel::new(Instant::now() + Duration::from_secs(5)));
+        let enqueued = vec!["k".to_string()];
+        {
+            let mut state = mover.state.lock().unwrap();
+            assert!(Mover::enqueue_locked(
+                &mut state,
+                mover.host.as_ref(),
+                "k",
+                "S1",
+                MoveSpec::Preimport {
+                    leader: "S3".to_string(),
+                },
+                false,
+                Some(Arc::clone(&old_cancel)),
+            ));
+        }
+        assert!(mover.process_next().await);
+        assert_eq!(host.table_home("k").as_deref(), Some("S3"));
+        {
+            let mut state = mover.state.lock().unwrap();
+            assert!(Mover::enqueue_locked(
+                &mut state,
+                mover.host.as_ref(),
+                "k",
+                "S3",
+                MoveSpec::Preimport {
+                    leader: "S4".to_string(),
+                },
+                false,
+                Some(Arc::clone(&new_cancel)),
+            ));
+        }
+        assert_eq!(host.inflight_of("S3"), 1);
+
+        // Expiring the old preimport guard must leave the replacement preimport (with new_cancel) untouched.
+        let mut guard = PreimportCancelGuard {
+            mover: &mover,
+            keys: &enqueued,
+            cancel: old_cancel,
+            done: false,
+        };
+        guard.cancel_now();
+        mover
+            .wait_for_pending(&enqueued, Duration::from_millis(80), Some(&guard.cancel))
+            .await;
+        assert_eq!(
+            host.inflight_of("S3"),
+            1,
+            "replacement preimport inflight must remain 1"
+        );
+        assert!(
+            mover.state.lock().unwrap().active.contains_key("k"),
+            "replacement preimport must remain queued"
+        );
+        assert!(!new_cancel.is_cancelled(), "replacement cancel token must stay live");
+    }
+
+    #[tokio::test]
     async fn chaos_permit_cancel_releases_queued_move_while_permits_busy() {
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join("fetch.on"), "").unwrap();

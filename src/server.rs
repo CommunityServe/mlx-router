@@ -147,7 +147,7 @@ fn source_slot_then<T>(
     src: &str,
     judge: impl FnOnce() -> T,
 ) -> (Option<crate::router::InflightGuard>, T) {
-    let slot = router.inflight_guard(src);
+    let slot = router.transfer_inflight_guard(src);
     (slot, judge())
 }
 
@@ -157,11 +157,11 @@ struct RouterInflightTracker {
 
 impl InflightTracker for RouterInflightTracker {
     fn acquire(&self, backend_name: &str) {
-        let _ = self.router.acquire_inflight(backend_name);
+        let _ = self.router.acquire_transfer_inflight(backend_name);
     }
 
     fn release(&self, backend_name: &str) {
-        let _ = self.router.release_inflight(backend_name);
+        let _ = self.router.release_transfer_inflight(backend_name);
     }
 }
 
@@ -449,11 +449,11 @@ impl MoverHost for ClusterMoverHost {
     }
 
     fn acquire_inflight(&self, backend_name: &str) {
-        let _ = self.router.acquire_inflight(backend_name);
+        let _ = self.router.acquire_transfer_inflight(backend_name);
     }
 
     fn release_inflight(&self, backend_name: &str) {
-        let _ = self.router.release_inflight(backend_name);
+        let _ = self.router.release_transfer_inflight(backend_name);
     }
 
     fn snapshot_credit(&self, key: &str, sid: &str, src: &str) -> Option<PromptCredit> {
@@ -617,7 +617,7 @@ impl SolverRuntime {
             (Some(_), None) | (None, Some(_)) => true,
             (None, None) => false,
         };
-        if start_changed {
+        if start_changed || raw.restarted {
             entry.build = None;
             if raw.model.is_none() {
                 entry.model = None;
@@ -852,15 +852,6 @@ fn build_group_spec(
     })
 }
 
-fn latest_tenure_for_group(sw: &SwitchSolverSnapshot, group_name: &str) -> u64 {
-    sw.tenure_history
-        .iter()
-        .rev()
-        .find(|rec| rec.group == group_name && rec.end_ts.is_none())
-        .or_else(|| sw.tenure_history.iter().rev().find(|rec| rec.group == group_name))
-        .map_or(0, |rec| rec.tenure)
-}
-
 struct BackendAttribution {
     signature: UnitSignature,
     tenure: u64,
@@ -891,7 +882,7 @@ fn backend_attribution(
             .as_ref()
             .map(|ft| (ft.class, ft.edge_matrix.as_slice()));
         let signature = build_group_signature(rt, meta_map, &group.members, &group.leader, topo)?;
-        let tenure = latest_tenure_for_group(sw, &group.name);
+        let tenure = sw.backend_states.get(&group.leader).map_or(0, |s| s.tenure);
         return Some(BackendAttribution {
             signature,
             tenure,
@@ -1077,7 +1068,8 @@ fn build_workload_snapshot(
         for m in &g.members {
             covered.insert(m.clone());
         }
-        current_tenure = current_tenure.max(latest_tenure_for_group(sw_snap, &g.name));
+        current_tenure =
+            current_tenure.max(sw_snap.backend_states.get(&g.leader).map_or(0, |s| s.tenure));
         formed_by_name.insert(g.name.clone(), gs.clone());
         current_groups.push(gs);
     }
@@ -1147,6 +1139,10 @@ fn build_workload_snapshot(
         } else {
             (TopologyClass::Unknown, vec![vec![0u8; g.members.len()]; g.members.len()])
         };
+        let group_router_healthy = g
+            .members
+            .iter()
+            .all(|m| r_snap.backend_healthy.get(m).copied().unwrap_or(true));
         if let Some(gs) = build_group_spec(
             &ctx,
             &g.name,
@@ -1156,7 +1152,7 @@ fn build_workload_snapshot(
             GroupSpecFlags {
                 room_mib: g.room_mib.unwrap_or(0),
                 transfer_open: g.transfer_open,
-                healthy: g.healthy,
+                healthy: g.healthy && group_router_healthy,
                 leased_or_sidecar: g.leased_or_sidecar,
             },
         ) {
@@ -1261,17 +1257,19 @@ fn obs_matches_attribution(
     sw_snap: &SwitchSolverSnapshot,
     meta_map: &BackendMetaCache,
     obs: &SolverObs,
-) -> bool {
+) -> Result<(), ObsRejectReason> {
     let (instance_id, tenure, sig) = match obs {
         SolverObs::Poll(p) => (&p.instance_id, p.tenure, &p.signature),
         SolverObs::Completion(c) => (&c.instance_id, c.tenure, &c.signature),
-        SolverObs::EdgeTransfer { .. } => return true,
+        SolverObs::EdgeTransfer { .. } => return Ok(()),
     };
     let Some(live) = backend_attribution(rt, sw_snap, meta_map, instance_id) else {
-        return false;
+        return Err(ObsRejectReason::UnknownSignature);
     };
-    if !live.is_leader
-        || live.unresolved
+    if !live.is_leader {
+        return Err(ObsRejectReason::NotLeader);
+    }
+    if live.unresolved
         || live.reserved
         || live.leased_or_sidecar
         || is_drained(&rt.layout_dir, instance_id)
@@ -1280,13 +1278,19 @@ fn obs_matches_attribution(
             .as_ref()
             .is_some_and(|sc| sc.is_sidecar_owned(instance_id))
     {
-        return false;
+        return Err(ObsRejectReason::AttributionUnsafe);
     }
-    tenure == live.tenure
-        && sig.width == live.signature.width
-        && sig.topology == live.signature.topology
-        && sig.member_profiles == live.signature.member_profiles
-        && sig.canonical_edge_k == live.signature.canonical_edge_k
+    if tenure != live.tenure {
+        return Err(ObsRejectReason::TenureChanged);
+    }
+    if sig.width != live.signature.width
+        || sig.topology != live.signature.topology
+        || sig.member_profiles != live.signature.member_profiles
+        || sig.canonical_edge_k != live.signature.canonical_edge_k
+    {
+        return Err(ObsRejectReason::SignatureChanged);
+    }
+    Ok(())
 }
 
 fn drain_solver_obs(
@@ -1296,8 +1300,11 @@ fn drain_solver_obs(
 ) {
     if let Ok(rx) = rt.obs_rx.lock() {
         while let Ok(obs) = rx.try_recv() {
-            if !obs_matches_attribution(rt, sw_snap, meta_map, &obs) {
-                rt.engine.note_reject(ObsRejectReason::TenureChanged);
+            if let Err(reason) = obs_matches_attribution(rt, sw_snap, meta_map, &obs) {
+                match obs {
+                    SolverObs::Poll(p) => rt.engine.reject_poll(&p.instance_id, reason),
+                    _ => rt.engine.note_reject(reason),
+                }
                 continue;
             }
             rt.engine.ingest(obs);
@@ -2882,6 +2889,7 @@ mod tests {
             ts,
             process_start_s: Some(100.0),
             prefill_tokens_total: Some(0.0),
+            restarted: false,
             model: Some("Qwen3".to_string()),
             engine_build: Some("v1".to_string()),
             chip: Some("M5 Ultra".to_string()),
@@ -2959,6 +2967,7 @@ mod tests {
             ts,
             process_start_s: Some(100.0),
             prefill_tokens_total: Some(0.0),
+            restarted: false,
             model: Some(model.to_string()),
             engine_build: Some("v1".to_string()),
             chip: Some("M5 Ultra".to_string()),
@@ -3033,6 +3042,7 @@ mod tests {
             ts,
             process_start_s: Some(start),
             prefill_tokens_total: Some(0.0),
+            restarted: false,
             model: Some("Qwen3".to_string()),
             engine_build: build.map(str::to_string),
             chip: Some("M5 Ultra".to_string()),
@@ -3073,6 +3083,7 @@ mod tests {
             ts,
             process_start_s: Some(100.0),
             prefill_tokens_total: Some(0.0),
+            restarted: false,
             model: Some("Qwen3".to_string()),
             engine_build: Some("v1".to_string()),
             chip: Some("M5 Ultra".to_string()),
@@ -3114,6 +3125,7 @@ mod tests {
             ts,
             process_start_s: start,
             prefill_tokens_total: Some(0.0),
+            restarted: false,
             model: model.map(str::to_string),
             engine_build: build.map(str::to_string),
             chip: Some("M5 Ultra".to_string()),
@@ -3226,6 +3238,7 @@ mod tests {
             ts: 999.0,
             process_start_s: Some(100.0),
             prefill_tokens_total: Some(0.0),
+            restarted: false,
             model: Some("Qwen3".to_string()),
             engine_build: Some("v1".to_string()),
             chip: Some("M5 Ultra".to_string()),
@@ -3238,6 +3251,7 @@ mod tests {
             ts: 999.0,
             process_start_s: Some(100.0),
             prefill_tokens_total: Some(0.0),
+            restarted: false,
             model: Some("Qwen3".to_string()),
             engine_build: Some("v1".to_string()),
             chip: Some("M5 Ultra".to_string()),
@@ -3316,6 +3330,469 @@ mod tests {
         assert_eq!(snap.obs_ingested, 0, "stale TP1 completion must never train after P12 forms");
         assert!(
             snap.reject_counts.contains_key(&ObsRejectReason::TenureChanged),
+            "expected TenureChanged reject, got {:?}",
+            snap.reject_counts
+        );
+    }
+
+    #[test]
+    fn cross_drain_poll_resets_window_and_records_exact_reject_reasons() {
+        let (_dir, rt, cfg) = test_solver_runtime(&["S1", "S2"], true);
+        let topo = full_mesh_4();
+        let sw_tp1 = clean_sw_snap(&["S1", "S2"]);
+        *rt.switch_cache.write().unwrap() = Some(Arc::new(sw_tp1.clone()));
+        let mk_raw = |name: &str, ts: f64, gen: i64| RawBackendPoll {
+            backend_name: name.to_string(),
+            ts,
+            process_start_s: Some(100.0),
+            prefill_tokens_total: Some(0.0),
+            restarted: false,
+            model: Some("Qwen3".to_string()),
+            engine_build: Some("v1".to_string()),
+            chip: Some("M5 Ultra".to_string()),
+            gpu_cores: Some(80),
+            mem_total_gb: Some(256.0),
+            sessions: vec![crate::sampler::RawSessionPoll {
+                router_id: Some("r1".to_string()),
+                phase: "decode".to_string(),
+                generated_tokens: Some(gen),
+                prefill_done: Some(0),
+                context_tokens: 1024,
+            }],
+        };
+        let meta = rt.record_backend_meta(&mk_raw("S1", 999.0, 0));
+        let meta = {
+            let _ = meta;
+            rt.record_backend_meta(&mk_raw("S2", 999.0, 0))
+        };
+        let r_snap = RouterSolverSnapshot {
+            now_s: 1000.0,
+            active_generations: 0,
+            backend_inflight: BTreeMap::new(),
+            backend_healthy: BTreeMap::new(),
+            sticky_sessions: vec![],
+        };
+        let wl = build_workload_snapshot(&rt, &cfg, &topo, &r_snap, &sw_tp1, Some(1000.0));
+        rt.engine.prepare_drain(&wl);
+        let _ = rt.engine.tick(&wl);
+
+        // Baseline poll (1000) + second poll (1001) -> 1 interval observation ingested.
+        for (ts, gen) in [(1000.0, 10), (1001.0, 20)] {
+            let p = build_poll_sample_from_raw(&rt, &mk_raw("S1", ts, gen)).unwrap();
+            rt.try_send_obs(SolverObs::Poll(p));
+            drain_solver_obs(&rt, &sw_tp1, &meta);
+        }
+        assert_eq!(rt.engine.snapshot().obs_ingested, 1);
+
+        // Poll during drain.S1 (1002) must be rejected with AttributionUnsafe and reset last_polls/windows.
+        let drain_file = rt.layout_dir.join("drain.S1");
+        std::fs::write(&drain_file, "").unwrap();
+        let p_drain = build_poll_sample_from_raw(&rt, &mk_raw("S1", 1002.0, 30)).unwrap();
+        assert!(p_drain.is_draining);
+        rt.try_send_obs(SolverObs::Poll(p_drain));
+        drain_solver_obs(&rt, &sw_tp1, &meta);
+
+        // Clear drain and send 1003: it must become a fresh baseline, NOT pair with 1001.
+        std::fs::remove_file(&drain_file).unwrap();
+        let p_after = build_poll_sample_from_raw(&rt, &mk_raw("S1", 1003.0, 40)).unwrap();
+        rt.try_send_obs(SolverObs::Poll(p_after));
+        drain_solver_obs(&rt, &sw_tp1, &meta);
+        let snap = rt.engine.snapshot();
+        assert_eq!(
+            snap.obs_ingested, 1,
+            "post-drain poll 1003 must not bridge interval with pre-drain poll 1001"
+        );
+        assert_eq!(
+            snap.reject_counts.get(&ObsRejectReason::AttributionUnsafe).copied(),
+            Some(1),
+            "drained poll must record AttributionUnsafe, got {:?}",
+            snap.reject_counts
+        );
+
+        // Steady-state follower poll on formed P12 (S1 leader, S2 follower) must record NotLeader.
+        let mut sw_p12 = clean_sw_snap(&["S1", "S2"]);
+        sw_p12.groups = vec![crate::cluster::switcher::GroupSolverSnapshot {
+            name: "P12".to_string(),
+            members: vec!["S1".to_string(), "S2".to_string()],
+            leader: "S1".to_string(),
+            formed: true,
+            formed_topology: None,
+            room_mib: Some(65_536),
+            transfer_open: true,
+            healthy: true,
+            leased_or_sidecar: false,
+        }];
+        let follower_poll = build_poll_sample_from_raw(&rt, &mk_raw("S2", 1004.0, 50)).unwrap();
+        rt.try_send_obs(SolverObs::Poll(follower_poll));
+        drain_solver_obs(&rt, &sw_p12, &meta);
+        let snap2 = rt.engine.snapshot();
+        assert_eq!(
+            snap2.reject_counts.get(&ObsRejectReason::NotLeader).copied(),
+            Some(1),
+            "follower poll must record NotLeader, got {:?}",
+            snap2.reject_counts
+        );
+        assert!(
+            !snap2.reject_counts.contains_key(&ObsRejectReason::TenureChanged),
+            "follower poll must not be misattributed as TenureChanged, got {:?}",
+            snap2.reject_counts
+        );
+    }
+
+    #[test]
+    fn formed_group_tenure_ignores_wrapped_history() {
+        let (_dir, rt, cfg) = test_solver_runtime(&["S1", "S2", "S3", "S4"], true);
+        let topo = full_mesh_4();
+        let mut sw = clean_sw_snap(&["S1", "S2", "S3", "S4"]);
+        sw.backend_states.get_mut("S1").unwrap().tenure = 99;
+        sw.backend_states.get_mut("S2").unwrap().tenure = 99;
+        let formed_topo = crate::cluster::switcher::FormedTopology::from_snapshot(
+            topo.snapshot(),
+            vec!["studio1".to_string(), "studio2".to_string()],
+        );
+        sw.groups = vec![crate::cluster::switcher::GroupSolverSnapshot {
+            name: "P12".to_string(),
+            members: vec!["S1".to_string(), "S2".to_string()],
+            leader: "S1".to_string(),
+            formed: true,
+            formed_topology: Some(formed_topo),
+            room_mib: Some(65_536),
+            transfer_open: true,
+            healthy: true,
+            leased_or_sidecar: false,
+        }];
+        // Wrap the 64-entry ring with unrelated P34 transitions while P12 remains formed.
+        for i in 0..64u64 {
+            sw.tenure_history.push(crate::cluster::switcher::TenureRecord {
+                group: "P34".to_string(),
+                leader: "S3".to_string(),
+                tenure: i + 1,
+                members: vec!["S3".to_string(), "S4".to_string()],
+                formed_topology: None,
+                start_ts: 100.0 + i as f64,
+                end_ts: Some(100.5 + i as f64),
+                reason: "churn".to_string(),
+            });
+        }
+        let meta = rt.meta_snapshot();
+        let attr = backend_attribution(&rt, &sw, &meta, "S1").unwrap();
+        assert_eq!(attr.tenure, 99, "formed group tenure must come from live leader backend_states");
+        let r_snap = RouterSolverSnapshot {
+            now_s: 1000.0,
+            active_generations: 0,
+            backend_inflight: BTreeMap::new(),
+            backend_healthy: BTreeMap::new(),
+            sticky_sessions: vec![],
+        };
+        let wl = build_workload_snapshot(&rt, &cfg, &topo, &r_snap, &sw, Some(1000.0));
+        assert_eq!(wl.current_tenure, 99, "workload current_tenure must ignore wrapped history");
+    }
+
+    #[test]
+    fn concurrent_sid() {
+        let (_dir, rt, cfg) = test_solver_runtime(&["S1", "S2"], true);
+        let router = Arc::new(Router::builder(rt.specs.clone()).build());
+        let sw = clean_sw_snap(&["S1", "S2"]);
+        let topo = full_mesh_4();
+
+        assert!(router.acquire_inflight("S1"));
+        assert!(router.acquire_inflight("S2"));
+        let g1 = router.acquire_inflight_branch("shared", "shared", "S1");
+        let g2 = router.acquire_inflight_branch("shared", "shared", "S2");
+
+        let r_snap = router.solver_router_snapshot();
+        let wl = build_workload_snapshot(&rt, &cfg, &topo, &r_snap, &sw, Some(r_snap.now_s));
+        assert_eq!(
+            wl.jobs.len(),
+            2,
+            "shared SID live on S1=1 and S2=1 must emit 2 jobs, not 3: {:?}",
+            wl.jobs
+        );
+        let homes: Vec<Option<&str>> = wl.jobs.iter().map(|j| j.home_group.as_deref()).collect();
+        assert_eq!(homes, vec![Some("S1"), Some("S2")]);
+
+        drop(g2);
+        router.release_inflight("S2");
+        let r_snap2 = router.solver_router_snapshot();
+        let wl2 = build_workload_snapshot(&rt, &cfg, &topo, &r_snap2, &sw, Some(r_snap2.now_s));
+        assert_eq!(wl2.jobs.len(), 1);
+        assert_eq!(wl2.jobs[0].home_group.as_deref(), Some("S1"));
+
+        drop(g1);
+        router.release_inflight("S1");
+    }
+
+    #[test]
+    fn idle_transfer() {
+        let (_dir, rt, cfg) = test_solver_runtime(&["S1", "S2"], true);
+        let router = Arc::new(Router::builder(rt.specs.clone()).build());
+        let sw = clean_sw_snap(&["S1", "S2"]);
+        let topo = full_mesh_4();
+
+        // Simulate idle Mover/peer_fetch safety holds.
+        let _hold_s1 = router.transfer_inflight_guard("S1").unwrap();
+        assert!(router.acquire_transfer_inflight("S2"));
+        // Drain/quiesce safety must still see the transfer holds.
+        assert_eq!(router.inflight_of(&["S1".to_string()]), 1);
+        assert_eq!(router.inflight_of(&["S2".to_string()]), 1);
+
+        let r_snap = router.solver_router_snapshot();
+        assert_eq!(r_snap.backend_inflight.get("S1").copied(), Some(0));
+        assert_eq!(r_snap.backend_inflight.get("S2").copied(), Some(0));
+        let wl = build_workload_snapshot(&rt, &cfg, &topo, &r_snap, &sw, Some(r_snap.now_s));
+        assert!(
+            wl.jobs.is_empty(),
+            "idle transfer safety holds must not produce phantom decode jobs: {:?}",
+            wl.jobs
+        );
+        assert!(router.release_transfer_inflight("S2"));
+        assert_eq!(router.inflight_of(&["S2".to_string()]), 0);
+    }
+
+    #[test]
+    fn chaos_actual_down() {
+        let (_dir, rt, cfg) = test_solver_runtime(&["S1", "S2", "S3", "S4"], true);
+        let router = Router::builder(rt.specs.clone()).build();
+        let topo = full_mesh_4();
+        let mut sw = clean_sw_snap(&["S1", "S2", "S3", "S4"]);
+        let mk_g = |name: &str, members: &[&str], leader: &str| {
+            crate::cluster::switcher::GroupSolverSnapshot {
+                name: name.to_string(),
+                members: members.iter().map(|m| (*m).to_string()).collect(),
+                leader: leader.to_string(),
+                formed: false,
+                formed_topology: None,
+                room_mib: Some(65_536),
+                transfer_open: true,
+                healthy: true,
+                leased_or_sidecar: false,
+            }
+        };
+        sw.groups = vec![
+            mk_g("P12", &["S1", "S2"], "S1"),
+            mk_g("P34", &["S3", "S4"], "S3"),
+            mk_g("T4", &["S1", "S2", "S3", "S4"], "S1"),
+        ];
+
+        router.mark_down("S2", "conn refused");
+        let r_snap = router.solver_router_snapshot();
+        assert_eq!(r_snap.backend_healthy.get("S2").copied(), Some(false));
+        let wl = build_workload_snapshot(&rt, &cfg, &topo, &r_snap, &sw, Some(r_snap.now_s));
+        for cand in &wl.candidates {
+            assert!(
+                !cand.groups.iter().any(|g| g.name == "P12" || g.name == "T4"),
+                "unhealthy candidate group involving router-down S2 must be excluded: {}",
+                cand.id
+            );
+        }
+        let out = rt.engine.tick(&wl);
+        for (partition_id, _score) in &out.scores {
+            assert!(
+                !partition_id.contains("P12") && !partition_id.contains("T4"),
+                "solver must not score P12 or T4 when S2 is router-down: {:?}",
+                out.scores
+            );
+        }
+    }
+
+    #[test]
+    fn no_process_restart() {
+        let (_dir, rt, _cfg) = test_solver_runtime(&["S1"], true);
+        let sw = clean_sw_snap(&["S1"]);
+        *rt.switch_cache.write().unwrap() = Some(Arc::new(sw));
+
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<RawBackendPoll>::new()));
+        let cap_hook = Arc::clone(&captured);
+        let sampler = crate::sampler::BackendSampler::new(
+            vec![rt.specs[0].clone()],
+            None,
+            1.0,
+            10,
+        );
+        sampler.set_solver_poll_hook(Arc::new(move |poll| {
+            cap_hook.lock().unwrap().push(poll);
+        }));
+
+        // Poll 1: prefill_tokens_total=100, build_id="v1", process_start_time_seconds omitted.
+        sampler.ingest_sample(
+            "S1",
+            Some(json!({
+                "model": "Qwen3",
+                "build_id": "v1",
+                "gauges": {"requests_running": 0},
+                "counters": {"prefill_tokens_total": 100.0},
+                "sessions": []
+            })),
+            String::new(),
+            1000.0,
+        );
+        // Poll 2: counter rolls back 100 -> 0 with build_id and process_start_time_seconds absent.
+        sampler.ingest_sample(
+            "S1",
+            Some(json!({
+                "model": "Qwen3",
+                "gauges": {"requests_running": 0},
+                "counters": {"prefill_tokens_total": 0.0},
+                "sessions": []
+            })),
+            String::new(),
+            1001.0,
+        );
+
+        let polls = captured.lock().unwrap().clone();
+        assert_eq!(polls.len(), 2);
+        assert!(!polls[0].restarted);
+        assert!(
+            polls[1].restarted,
+            "counter rollback 100 -> 0 without process_start_time_seconds must flag restarted"
+        );
+
+        let p0 = build_poll_sample_from_raw(&rt, &polls[0]).unwrap();
+        assert_eq!(p0.signature.engine_build, "v1");
+        let p1 = build_poll_sample_from_raw(&rt, &polls[1]).unwrap();
+        assert_eq!(
+            p1.signature.engine_build, "unknown:S1",
+            "restarted poll must invalidate cached engine_build=v1"
+        );
+        let comp = build_completion_obs_from_report(
+            &rt,
+            &SolverCompletionReport {
+                ts: 1001.5,
+                backend_name: "S1".to_string(),
+                model: Some("Qwen3".to_string()),
+                prompt_tokens: 1024,
+                cached_tokens: 0,
+                ttft_ms: 100.0,
+                fetch_ms: 0.0,
+                admission_hold_ms: 0.0,
+            },
+        )
+        .unwrap();
+        assert_ne!(
+            comp.signature.engine_build, "v1",
+            "completion after counter-rollback restart must not persist engine_build=v1"
+        );
+    }
+
+    #[test]
+    fn clock_probe() {
+        let (_dir, rt, cfg) = test_solver_runtime(&["S1", "S2", "S3", "S4"], true);
+        let router = Arc::new(Router::builder(rt.specs.clone()).build());
+        let sw = clean_sw_snap(&["S1", "S2", "S3", "S4"]);
+        let topo = full_mesh_4();
+
+        let mut guards = Vec::new();
+        for (i, backend) in ["S1", "S2", "S3", "S4"].into_iter().enumerate() {
+            let key = format!("sticky-{i}");
+            assert!(router.acquire_inflight(backend));
+            guards.push((
+                backend,
+                router.acquire_inflight_branch(&key, &key, backend),
+            ));
+        }
+
+        let r_snap = router.solver_router_snapshot();
+        assert_eq!(
+            r_snap.sticky_sessions.len(),
+            4,
+            "all 4 real sticky branch claims must appear in snapshot"
+        );
+        let wl = build_workload_snapshot(&rt, &cfg, &topo, &r_snap, &sw, Some(r_snap.now_s));
+        assert_eq!(wl.jobs.len(), 4);
+        let mut keys: Vec<&str> = wl
+            .jobs
+            .iter()
+            .map(|j| j.sticky_key.as_deref().expect("sticky_key must be preserved"))
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["sticky-0", "sticky-1", "sticky-2", "sticky-3"]);
+
+        for (backend, guard) in guards {
+            drop(guard);
+            router.release_inflight(backend);
+        }
+    }
+
+    #[test]
+    fn chaos_same_width() {
+        let (_dir, rt, cfg) = test_solver_runtime(&["S1", "S2"], true);
+        let topo = full_mesh_4();
+        let r_snap = RouterSolverSnapshot {
+            now_s: 1000.0,
+            active_generations: 0,
+            backend_inflight: BTreeMap::new(),
+            backend_healthy: BTreeMap::new(),
+            sticky_sessions: vec![],
+        };
+        let mut sw_before = clean_sw_snap(&["S1", "S2"]);
+        sw_before.backend_states.get_mut("S1").unwrap().tenure = 0;
+        *rt.switch_cache.write().unwrap() = Some(Arc::new(sw_before.clone()));
+        let mk_raw = |name: &str| RawBackendPoll {
+            backend_name: name.to_string(),
+            ts: 999.0,
+            process_start_s: Some(100.0),
+            prefill_tokens_total: Some(0.0),
+            restarted: false,
+            model: Some("Qwen3".to_string()),
+            engine_build: Some("v1".to_string()),
+            chip: Some("M5 Ultra".to_string()),
+            gpu_cores: Some(80),
+            mem_total_gb: Some(256.0),
+            sessions: vec![],
+        };
+        rt.record_backend_meta(&mk_raw("S1"));
+        rt.record_backend_meta(&mk_raw("S2"));
+        let wl0 = build_workload_snapshot(&rt, &cfg, &topo, &r_snap, &sw_before, Some(1000.0));
+        rt.engine.prepare_drain(&wl0);
+        let _ = rt.engine.tick(&wl0);
+
+        // Completion captured at TP1 tenure 0 (width 1).
+        let stale_comp = build_completion_obs_from_report(
+            &rt,
+            &SolverCompletionReport {
+                ts: 1000.5,
+                backend_name: "S1".to_string(),
+                model: Some("Qwen3".to_string()),
+                prompt_tokens: 1024,
+                cached_tokens: 128,
+                ttft_ms: 150.0,
+                fetch_ms: 20.0,
+                admission_hold_ms: 0.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(stale_comp.tenure, 0);
+        assert_eq!(stale_comp.signature.width, 1);
+        rt.try_send_obs(SolverObs::Completion(stale_comp));
+
+        // TP1 -> pairs -> TP1 between ticks: identical width 1 and signature, but tenure bumped 0 -> 4.
+        let mut sw_after = clean_sw_snap(&["S1", "S2"]);
+        sw_after.backend_states.get_mut("S1").unwrap().tenure = 4;
+        sw_after.backend_states.get_mut("S2").unwrap().tenure = 4;
+        let meta_map = rt.meta_snapshot();
+        let wl1 = build_workload_snapshot(
+            &rt,
+            &cfg,
+            &topo,
+            &RouterSolverSnapshot {
+                now_s: 1001.0,
+                ..r_snap
+            },
+            &sw_after,
+            Some(1001.0),
+        );
+        rt.engine.prepare_drain(&wl1);
+        drain_solver_obs(&rt, &sw_after, &meta_map);
+        let _ = rt.engine.tick(&wl1);
+
+        let snap = rt.engine.snapshot();
+        assert_eq!(
+            snap.obs_ingested, 0,
+            "same-width stale TP1 completion from tenure 0 must be rejected at tenure 4"
+        );
+        assert_eq!(
+            snap.reject_counts.get(&ObsRejectReason::TenureChanged).copied(),
+            Some(1),
             "expected TenureChanged reject, got {:?}",
             snap.reject_counts
         );

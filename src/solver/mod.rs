@@ -1385,6 +1385,15 @@ impl SolverEngine {
         let _ = self.run_guarded("note_reject", |state| state.record_reject(reason));
     }
 
+    pub fn reject_poll(&self, instance_id: &str, reason: ObsRejectReason) {
+        let key = instance_id.to_string();
+        let _ = self.run_guarded("reject_poll", |state| {
+            state.windows.remove(&key);
+            state.last_polls.remove(&key);
+            state.record_reject(reason);
+        });
+    }
+
     pub fn prepare_drain(&self, workload: &WorkloadSnapshot) {
         let _ = self.run_guarded("prepare_drain", |state| state.prepare_drain(workload));
     }

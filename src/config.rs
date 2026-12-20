@@ -753,9 +753,11 @@ fn validate_cluster(
     }
 
     let switcher = &mut cluster.switcher;
-    if switcher.solver.policy != crate::solver::SolverPolicy::Legacy && switcher.groups.is_none() {
+    if switcher.solver.policy != crate::solver::SolverPolicy::Legacy
+        && (!switcher.enabled || switcher.groups.is_none())
+    {
         return Err(err(
-            "cluster.switcher.solver requires grouped switcher mode (cluster.switcher.groups)",
+            "cluster.switcher.solver requires grouped switcher mode (cluster.switcher.enabled and cluster.switcher.groups)",
         ));
     }
     if switcher.recover_hold_s > 0.0 && switcher.recover_hold_s < switcher.hold_max_s {
@@ -1497,6 +1499,28 @@ mod tests {
             "{err_ungrouped}"
         );
 
+        let err_groups_disabled = validate_config_value(&json!({
+            "backends": [
+                {"name": "S1", "url": "http://127.0.0.1:11311"},
+                {"name": "S2", "url": "http://127.0.0.1:11312"}
+            ],
+            "cluster": {
+                "switcher": {
+                    "enabled": false,
+                    "groups": {
+                        "P12": {"members": ["S1", "S2"], "coordinator": "127.0.0.1:11442"}
+                    },
+                    "solver": {"policy": "shadow"}
+                }
+            }
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err_groups_disabled.contains("cluster.switcher.solver requires grouped switcher mode"),
+            "{err_groups_disabled}"
+        );
+
         let cfg = validate_config_value(&json!({
             "backends": [
                 {"name": "S1", "url": "http://127.0.0.1:11311"},
@@ -1504,6 +1528,7 @@ mod tests {
             ],
             "cluster": {
                 "switcher": {
+                    "enabled": true,
                     "groups": {
                         "P12": {"members": ["S1", "S2"], "coordinator": "127.0.0.1:11442"}
                     },
