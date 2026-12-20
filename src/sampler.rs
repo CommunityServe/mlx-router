@@ -655,6 +655,7 @@ struct BackendState {
     series: SeriesRing,
     win_samples: VecDeque<Window5mSample>,
     prev_cumulative: Option<CumulativeSnapshot>,
+    synth_start_s: Option<f64>,
     window_5m: Window5mSummary,
 }
 
@@ -953,7 +954,10 @@ impl BackendState {
                 .iter()
                 .zip(sessions.iter())
                 .map(|(sobj, s)| RawSessionPoll {
-                    router_id: s.router_id.clone(),
+                    router_id: s
+                        .router_id
+                        .clone()
+                        .or_else(|| s.id.as_deref().map(|id| format!("req:{id}"))),
                     phase: s.phase.clone(),
                     generated_tokens: json_opt_strict_i64(sobj.get("generated_tokens")),
                     prefill_done: s.prefill_done,
@@ -965,10 +969,16 @@ impl BackendState {
                     .or_else(|| m.get("engine_build"))
                     .and_then(Value::as_str),
             );
+            let raw_start = obj_num(g, "process_start_time_seconds");
+            if raw_start.is_some() {
+                self.synth_start_s = None;
+            } else if restarted || self.synth_start_s.is_none() {
+                self.synth_start_s = Some(now);
+            }
             RawBackendPoll {
                 backend_name: self.name.clone(),
                 ts: now,
-                process_start_s: obj_num(g, "process_start_time_seconds"),
+                process_start_s: raw_start.or(self.synth_start_s),
                 prefill_tokens_total: obj_num(c, "prefill_tokens_total"),
                 restarted,
                 model: self.model.clone(),
@@ -989,6 +999,7 @@ impl BackendState {
     }
 
     fn apply_failure(&mut self, note: String, now: f64) {
+        self.synth_start_s = None;
         let rates = self.rates.update(None, now);
         self.health = SampleHealth::Err {
             note,
@@ -2711,5 +2722,57 @@ mod tests {
             1000.0,
         );
         assert_eq!(*seen.lock().unwrap(), vec![None]);
+    }
+
+    #[test]
+    fn raw_poll_falls_back_to_request_id_and_tracks_synth_start_across_restart_and_failure() {
+        let seen = Arc::new(Mutex::new(Vec::<RawBackendPoll>::new()));
+        let seen_hook = Arc::clone(&seen);
+        let sampler = BackendSampler::new_with_hooks(
+            vec![spec("S1", "127.0.0.1", 11311, "studio1", Some(256.0))],
+            None,
+            1.0,
+            10,
+            Arc::new(|_b, _k| Box::pin(async { (false, None, String::new()) })),
+            Arc::new(|| 1000.0),
+        );
+        sampler.set_solver_poll_hook(Arc::new(move |raw| {
+            seen_hook.lock().unwrap().push(raw);
+        }));
+        let poll = |pre: f64, req_id: u64, gen_tok: u64| {
+            json!({
+                "gauges": {"requests_running": 1, "requests_decoding": 1},
+                "counters": {"prefill_tokens_total": pre, "generation_tokens_total": gen_tok},
+                "sessions": [{
+                    "model": "DeepSeek-V4.1",
+                    "request_id": req_id,
+                    "phase": "decode",
+                    "context_tokens": 249986,
+                    "cached_tokens": 248757,
+                    "generated_tokens": gen_tok
+                }]
+            })
+        };
+
+        sampler.ingest_sample("S1", Some(poll(100.0, 39, 10)), String::new(), 1000.0);
+        sampler.ingest_sample("S1", Some(poll(100.0, 39, 60)), String::new(), 1001.0);
+        // Counter rollback simulates backend restart while process_start_time_seconds is absent.
+        sampler.ingest_sample("S1", Some(poll(0.0, 1, 5)), String::new(), 1002.0);
+        // Transient failure clears synth_start_s so post-outage polls never stitch.
+        sampler.ingest_sample("S1", None, "down".to_string(), 1003.0);
+        sampler.ingest_sample("S1", Some(poll(0.0, 2, 12)), String::new(), 1004.0);
+
+        let polls = seen.lock().unwrap();
+        assert_eq!(polls.len(), 4);
+        assert_eq!(polls[0].sessions[0].router_id.as_deref(), Some("req:39"));
+        assert_eq!(polls[0].process_start_s, Some(1000.0));
+        assert_eq!(polls[1].process_start_s, Some(1000.0));
+        assert!(!polls[1].restarted);
+        assert_eq!(polls[2].sessions[0].router_id.as_deref(), Some("req:1"));
+        assert_eq!(polls[2].process_start_s, Some(1002.0));
+        assert!(polls[2].restarted);
+        assert_eq!(polls[3].process_start_s, Some(1004.0));
+        // Dashboard SessionSummary.router_id stays None (only RawSessionPoll uses req:<id>).
+        assert!(sampler.snapshot()["backends"]["S1"]["sessions"][0].get("router_id").is_none());
     }
 }

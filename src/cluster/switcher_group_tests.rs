@@ -4351,3 +4351,142 @@ async fn chaos_rdma_fast_cleanup() {
     s1_task.abort();
     s3_task.abort();
 }
+
+fn solver_group_cfg() -> SwitcherConfig {
+    let mut cfg = group_cfg();
+    cfg.solver.policy = crate::solver::SolverPolicy::Solver;
+    cfg
+}
+
+fn solver_action(
+    rig: &Rig,
+    id: u64,
+    targets: &[&str],
+    base_jobs: usize,
+    solver_rev: u64,
+) -> crate::solver::policy::SolverAction {
+    let snap = rig.ctl.solver_switch_snapshot();
+    let base_tenure = snap
+        .groups
+        .iter()
+        .filter(|g| g.formed)
+        .filter_map(|g| snap.backend_states.get(&g.leader).map(|s| s.tenure))
+        .max()
+        .unwrap_or(0);
+    crate::solver::policy::SolverAction {
+        id,
+        target_groups: targets.iter().map(|s| s.to_string()).collect(),
+        manual_epoch: snap.manual_epoch,
+        base_tenure,
+        expected_tenure: base_tenure,
+        base_jobs,
+        solver_rev,
+        created_at_s: *rig.now.lock().unwrap(),
+        drain_ceiling_s: 120.0,
+    }
+}
+
+#[tokio::test]
+async fn solver_action_executes_t4_to_pairs_and_clears_on_settle() {
+    let rig = Rig::build(solver_group_cfg(), [1; 4], |dir, boxes| {
+        std::fs::write(dir.join("switch_n"), "100\n").unwrap();
+        boxes.insert("S1".into(), FakeBox::formed("T4", 4, 100, "leader"));
+        for m in ["S2", "S3", "S4"] {
+            boxes.insert(m.into(), FakeBox::formed("T4", 4, 100, "follower"));
+        }
+    });
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("T4", 100));
+
+    // Without an active solver action, policy_groups holds T4 steady (does not run widest_for).
+    rig.host.active.store(4, Ordering::SeqCst);
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("T4", 100));
+
+    let action = solver_action(&rig, 1, &["P12", "P34"], 4, 1);
+    rig.ctl.accept_solver_action(action, 1).unwrap();
+    assert!(rig.ctl.has_active_solver_action());
+
+    rig.tick().await;
+    assert_eq!(rig.formed(), pairs(101, 102));
+    assert!(!rig.ctl.has_active_solver_action());
+    assert_eq!(
+        rig.ctl.take_solver_release_outcomes(),
+        vec![crate::cluster::switcher::SolverReleaseOutcome::ReleaseOk {
+            group: "T4".to_string()
+        }]
+    );
+}
+
+#[tokio::test]
+async fn solver_action_drain_timeout_clears_action_and_queues_outcome() {
+    let rig = Rig::build(solver_group_cfg(), [1; 4], |dir, boxes| {
+        std::fs::write(dir.join("switch_n"), "100\n").unwrap();
+        boxes.insert("S1".into(), FakeBox::formed("T4", 4, 100, "leader"));
+        for m in ["S2", "S3", "S4"] {
+            boxes.insert(m.into(), FakeBox::formed("T4", 4, 100, "follower"));
+        }
+    });
+    rig.tick().await;
+    assert_eq!(rig.formed(), only("T4", 100));
+
+    // Keep S1 busy past down_drain_s to force drain_timeout.
+    rig.host.inflight.lock().unwrap().insert("S1".to_string(), 1);
+    let action = solver_action(&rig, 2, &["S1", "S2", "S3", "S4"], 1, 2);
+    rig.ctl.accept_solver_action(action, 2).unwrap();
+
+    rig.tick().await;
+    assert!(rig.ctl.has_active_solver_action(), "must stay latched while draining");
+
+    *rig.now.lock().unwrap() += 65.0;
+    rig.tick().await;
+    assert!(!rig.ctl.has_active_solver_action(), "drain_timeout must clear active action");
+    let outcomes = rig.ctl.take_solver_release_outcomes();
+    assert!(
+        matches!(
+            outcomes.as_slice(),
+            [crate::cluster::switcher::SolverReleaseOutcome::DrainTimeout { group, .. }]
+                if group == "T4"
+        ),
+        "expected DrainTimeout for T4, got {outcomes:?}"
+    );
+}
+
+#[tokio::test]
+async fn solver_action_rejects_stale_inputs_and_fallback_returns_to_legacy() {
+    let rig = Rig::build(solver_group_cfg(), [1; 4], |dir, boxes| {
+        std::fs::write(dir.join("switch_n"), "100\n").unwrap();
+        boxes.insert("S1".into(), FakeBox::formed("T4", 4, 100, "leader"));
+        for m in ["S2", "S3", "S4"] {
+            boxes.insert(m.into(), FakeBox::formed("T4", 4, 100, "follower"));
+        }
+    });
+    rig.tick().await;
+
+    let mut bad_tenure = solver_action(&rig, 3, &["P12", "P34"], 1, 3);
+    bad_tenure.base_tenure += 1;
+    assert_eq!(
+        rig.ctl.accept_solver_action(bad_tenure, 3),
+        Err(crate::solver::policy::StandDownReason::TenureChanged)
+    );
+
+    let bad_rev = solver_action(&rig, 4, &["P12", "P34"], 1, 3);
+    assert_eq!(
+        rig.ctl.accept_solver_action(bad_rev, 99),
+        Err(crate::solver::policy::StandDownReason::SolverRevChanged)
+    );
+
+    let ok = solver_action(&rig, 5, &["P12", "P34"], 1, 5);
+    rig.ctl.accept_solver_action(ok, 5).unwrap();
+    rig.ctl.set_solver_fallback_legacy(true);
+    assert!(!rig.ctl.has_active_solver_action());
+
+    // Manual pin preempts and refuses new solver actions.
+    rig.ctl.set_solver_fallback_legacy(false);
+    rig.ctl.set_manual_mode("tp1").unwrap();
+    let preempted = solver_action(&rig, 6, &["T4"], 1, 6);
+    assert_eq!(
+        rig.ctl.accept_solver_action(preempted, 6),
+        Err(crate::solver::policy::StandDownReason::ManualPreempt)
+    );
+}

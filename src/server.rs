@@ -1184,11 +1184,14 @@ fn build_workload_snapshot(
         }
     }
 
-    let candidates: Vec<Partition> =
-        generate_candidates(&current_partition, &available_groups, true)
-            .into_iter()
-            .filter(|p| p.id != current_partition.id)
-            .collect();
+    let candidates: Vec<Partition> = generate_candidates(
+        &current_partition,
+        &available_groups,
+        cfg.switcher.solver.allow_asymmetric,
+    )
+    .into_iter()
+    .filter(|p| p.id != current_partition.id)
+    .collect();
 
     let home_group_for = |backend: &str| {
         current_partition
@@ -1367,6 +1370,17 @@ fn run_solver_tick(
     if cfg.switcher.solver.policy == SolverPolicy::Legacy {
         return;
     }
+    for outcome in switcher.take_solver_release_outcomes() {
+        match outcome {
+            crate::cluster::switcher::SolverReleaseOutcome::DrainTimeout { group, now_s } => {
+                rt.engine
+                    .record_drain_timeout(&group, now_s, cfg.switcher.calm_s);
+            }
+            crate::cluster::switcher::SolverReleaseOutcome::ReleaseOk { group } => {
+                rt.engine.record_release_success(&group);
+            }
+        }
+    }
     let r_snap = router.solver_router_snapshot();
     let sw_snap = Arc::new(switcher.solver_switch_snapshot());
     if let Ok(mut guard) = rt.switch_cache.write() {
@@ -1377,7 +1391,43 @@ fn run_solver_tick(
     let wl = build_workload_snapshot(rt, cfg, rdma_topology, &r_snap, &sw_snap, sampler_now);
     rt.engine.prepare_drain(&wl);
     drain_solver_obs(rt, &sw_snap, &meta_map);
-    let _outcome = rt.engine.tick(&wl);
+    let outcome = rt.engine.tick(&wl);
+    if cfg.switcher.solver.policy != SolverPolicy::Solver {
+        return;
+    }
+    match outcome.decision {
+        crate::solver::TickDecision::FallbackLegacy => {
+            switcher.set_solver_fallback_legacy(true);
+            emit_structured_log(&json!({
+                "event": "solver_fallback_legacy",
+                "reason": rt.engine.snapshot().fallback_reason,
+            }));
+        }
+        crate::solver::TickDecision::Proposed(action) => {
+            if switcher.has_active_solver_action() {
+                return;
+            }
+            let solver_rev = rt.engine.snapshot().solver_rev;
+            let action_id = action.id;
+            let targets = action.target_groups.clone();
+            match switcher.accept_solver_action(action, solver_rev) {
+                Ok(()) => emit_structured_log(&json!({
+                    "event": "solver_action_accepted",
+                    "action_id": action_id,
+                    "solver_rev": solver_rev,
+                    "targets": targets,
+                })),
+                Err(reason) => emit_structured_log(&json!({
+                    "event": "solver_action_rejected",
+                    "action_id": action_id,
+                    "solver_rev": solver_rev,
+                    "targets": targets,
+                    "reason": reason.as_str(),
+                })),
+            }
+        }
+        crate::solver::TickDecision::KeepCurrent | crate::solver::TickDecision::NoOp => {}
+    }
 }
 
 /// Production `ClusterApi` integrating `Layout` / `WindowProber`, `InternalClient`,

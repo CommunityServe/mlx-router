@@ -25,7 +25,9 @@ use crate::cluster::layout::{
     resolve_switch_groups, SwitchGroup,
 };
 use crate::cluster::rdma_topology::{RdmaTopologySnapshot, RdmaTopologyStore};
+use crate::solver::policy::{SolverAction, StandDownReason, WaiterSnapshot};
 use crate::solver::signature::{classify_topology_snapshot, TopologyClass};
+use crate::solver::SolverPolicy;
 use crate::types::{
     unix_now_s, BackendSpec, InternalApi, ModeReport, RdmaLinkConfig, SwitcherConfig,
 };
@@ -538,6 +540,21 @@ struct SwitchInner {
     tenure_history: VecDeque<TenureRecord>,
     /// Last logged grouped policy-state signature so `policy_state` logs on every meaningful change without spam.
     last_policy_sig: Option<String>,
+    /// Active immutable action handed off from `SolverEngine` when `policy == "solver"`.
+    active_solver_action: Option<SolverAction>,
+    /// Latched when `SolverEngine` falls back to legacy policy.
+    solver_fallback_legacy: bool,
+    /// Subset of `member_waiters` currently held by `active_solver_action`'s own reservations.
+    own_action_hold_waiters: usize,
+    /// Pending release outcomes drained by `run_solver_tick` outside `SwitchInner`.
+    solver_release_outcomes: Vec<SolverReleaseOutcome>,
+}
+
+/// Release outcome queued under `SwitchInner` and drained by `run_solver_tick` outside the lock.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SolverReleaseOutcome {
+    DrainTimeout { group: String, now_s: f64 },
+    ReleaseOk { group: String },
 }
 
 static NO_GROUPS: BTreeMap<String, u64> = BTreeMap::new();
