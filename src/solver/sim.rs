@@ -219,9 +219,19 @@ pub fn is_retained_group(p_cur: &Partition, g: &GroupSpec) -> bool {
     })
 }
 
+fn is_eligible_partition_group(p_cur: &Partition, g: &GroupSpec) -> bool {
+    if !is_valid_new_group(g) {
+        return false;
+    }
+    if is_retained_group(p_cur, g) {
+        return true;
+    }
+    !p_cur.groups.iter().any(|cg| cg.name == g.name) && (g.width < 2 || g.room_mib >= g.floor_mib)
+}
+
 /// Validate a non-current candidate partition: unique group names, unique disjoint members,
-/// exact node coverage of `p_cur`, valid group specs, and forming floor `room_mib >= floor_mib`
-/// for newly formed `width >= 2` groups.
+/// exact node coverage of `p_cur`, valid group specs, no same-name redefinition of `p_cur`
+/// groups, and forming floor `room_mib >= floor_mib` for newly formed `width >= 2` groups.
 pub fn is_valid_new_partition(p_cur: &Partition, cand: &Partition) -> bool {
     if cand.groups.is_empty() {
         return false;
@@ -234,10 +244,7 @@ pub fn is_valid_new_partition(p_cur: &Partition, cand: &Partition) -> bool {
     let mut names: BTreeSet<&str> = BTreeSet::new();
     let mut covered: BTreeSet<&str> = BTreeSet::new();
     for g in &cand.groups {
-        if !names.insert(g.name.as_str()) || !is_valid_new_group(g) {
-            return false;
-        }
-        if !is_retained_group(p_cur, g) && g.width >= 2 && g.room_mib < g.floor_mib {
+        if !names.insert(g.name.as_str()) || !is_eligible_partition_group(p_cur, g) {
             return false;
         }
         for m in &g.members {
@@ -250,7 +257,8 @@ pub fn is_valid_new_partition(p_cur: &Partition, cand: &Partition) -> bool {
 }
 
 /// Generate up to `MAX_CANDIDATES_PER_TICK` valid non-overlapping candidate partitions.
-/// `p_cur` and retained groups (`name`, `members`, `width`) are exempt from forming floor checks.
+/// `p_cur` and retained groups (`name`, `members`, `width`, `leader`, `signature`) are exempt
+/// from forming floor checks; same-name groups differing from `p_cur` are excluded.
 pub fn generate_candidates(
     p_cur: &Partition,
     available_groups: &[GroupSpec],
@@ -263,10 +271,7 @@ pub fn generate_candidates(
 
     let usable: Vec<&GroupSpec> = available_groups
         .iter()
-        .filter(|g| {
-            is_valid_new_group(g)
-                && (g.width < 2 || g.room_mib >= g.floor_mib || is_retained_group(p_cur, g))
-        })
+        .filter(|g| is_eligible_partition_group(p_cur, g))
         .collect();
     let target_nodes: BTreeSet<&str> = p_cur
         .groups

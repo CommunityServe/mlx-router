@@ -877,3 +877,52 @@ fn concurrent_ingest_snapshot_counters_never_regress() {
         assert_eq!(watch.join().unwrap(), None);
     });
 }
+
+#[test]
+fn same_name_conflicting_group_rejected_above_floor_without_backoff() {
+    let (p_tp2, p_tp1, _, _) = setups_4node();
+    for (mode, expected_valid, expected_generated) in [
+        ("control", true, 2usize),
+        ("matrix", false, 1),
+        ("build", false, 1),
+        ("leader", false, 1),
+    ] {
+        let mut keep = p_tp2.groups[0].clone();
+        assert_eq!(keep.room_mib, 200_000);
+        assert_eq!(keep.floor_mib, 100_000);
+        match mode {
+            "matrix" => keep.signature.canonical_edge_k[0] = 4,
+            "build" => keep.signature.engine_build = "b2".to_string(),
+            "leader" => keep.leader = "s2".to_string(),
+            _ => {}
+        }
+        let target = Partition::from_groups(vec![
+            keep,
+            p_tp1.groups[2].clone(),
+            p_tp1.groups[3].clone(),
+        ]);
+        let valid = mlx_router::solver::sim::is_valid_new_partition(&p_tp2, &target);
+        let generated = generate_candidates(&p_tp2, &target.groups, true).len();
+        assert_eq!(valid, expected_valid, "mode={mode}");
+        assert_eq!(generated, expected_generated, "mode={mode}");
+
+        let engine = seeded_engine();
+        let mut proposed = None;
+        for sec in 2001..=2030 {
+            let out = engine.tick(&make_workload(
+                sec as f64,
+                p_tp2.clone(),
+                vec![target.clone()],
+                1,
+                true,
+                false,
+                0.0,
+            ));
+            if let TickDecision::Proposed(act) = out.decision {
+                proposed = Some(act);
+                break;
+            }
+        }
+        assert!(proposed.is_none(), "mode={mode} proposed={proposed:?}");
+    }
+}
