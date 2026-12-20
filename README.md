@@ -33,43 +33,13 @@ Running multiple `mlx-serve` boxes today forces bad trade-offs:
 
 ### Request routing and proxy path
 
-```mermaid
-flowchart TB
-  C["Clients (Claude Code, Cursor, Aider, SDKs, curl)"] -->|"http://router:11234"| R
-
-  subgraph R["mlx-router (single Rust binary)"]
-    direction TB
-    K["Conversation key + variant hash"] -->|"Warm hit"| G["transfer_open spill gate"]
-    G --> Q["AdmissionQueue & SwitchController"]
-    Q --> M["Mover & PeerFetch (TB5 RDMA / relay)"]
-    Q --> S["SidecarPool (primary / sidecar swap)"]
-    W["ProgressWatchdog & Sampler"] -.-> D["/dashboard, /stats.json, /backends.json"]
-  end
-
-  R -->|"Unbuffered SSE relay (X-DS41-Request-Id, X-DS41-Group)"| N1["node1 (mlx-serve)"]
-  R -->|"Unbuffered SSE relay"| N2["node2 (mlx-serve)"]
-  R -->|"Unbuffered SSE relay"| N3["node3 (mlx-serve)"]
-```
+![Request routing and proxy path through mlx-router showing clients, affinity and transfer_open spill gate, admission and switching, unbuffered SSE relay, Mover and PeerFetch, SidecarPool, Watchdog and Sampler, and backend nodes](docs/images/routing-proxy-flow.png)
 
 ### Direct Thunderbolt 5 RDMA KV-cache migration
 
 When `cluster.enabled` and `cluster.peer_fetch.enabled` are `true`, `mlx-router` coordinates single-flight KV transfers without touching cache bytes on the data path:
 
-```mermaid
-sequenceDiagram
-  autonumber
-  participant R as mlx-router (control plane, ~1 KB)
-  participant A as mlx-serve A (src)
-  participant B as mlx-serve B (dst)
-
-  R->>A: POST /v1/cache/rdma/offer
-  A-->>R: ticket (pages pinned)
-  R->>B: POST /v1/cache/rdma/pull (ticket)
-  B->>A: Direct TB5 RDMA READ (rdma_enX <-> rdma_enY)
-  A-->>B: KV-cache pages (zero router hops)
-  B-->>R: pull result
-  R->>A: DELETE /v1/cache/rdma/offer/{id}?clean=1|0
-```
+![Direct Thunderbolt 5 RDMA KV-cache migration sequence showing the 1 KB HTTP control plane on mlx-router, direct RDMA READ between source and destination mlx-serve nodes, and DMA-safe DELETE unpin](docs/images/rdma-kv-migration.png)
 
 - **Two-tier transport ladder (`auto` / `rdma` / `relay`)**: Probes `GET /props` for `cache_transfer.{enabled, http, rdma}` and `server_version`. Uses direct TB5 RDMA when a configured `rdma_links` pair exists and `cache_transfer.rdma` is `true`, and falls back to 2 MB buffered HTTP `relay` (`POST /v1/cache/export` -> `POST /v1/cache/import`) otherwise. Sends `cluster.cache_transfer_key_file` (when set) as `Authorization: Bearer <key>` on `/v1/cache/*`.
 - **Terminal vs. fallback errors**: `400 import_no_room` / `507` / `memory_refused`, `cache_miss`, `409` duplicate, `409 mixed_build` / `409 version_mismatch`, and `422` stop immediately instead of retrying over relay.
@@ -81,13 +51,7 @@ sequenceDiagram
 
 When a chat session has a warm sticky home and load rises, `Router::pick_route_for_request` checks `transfer_open` for both home and candidate peers outside `RouterCore`'s lock:
 
-```mermaid
-flowchart TD
-  P["pick_from_snapshot (holds only inflight slot on dst)"] --> V["Recheck admits(dst), !barred(dst), transfer_open(home), transfer_open(dst)"]
-  V -->|Rejected| R["Release dst slot; leave table/sessions untouched; retry (final retry stays on home)"]
-  V -->|Accepted| C["Lock core; verify table[key] == home; commit provisional claim"]
-  C -->|"Home moved concurrently"| R
-```
+![Deferred spillover commit flow showing snapshot pick, outside-lock transfer_open validation, accepted lock-and-commit path, and rejected slot release and retry loop](docs/images/spillover-commit-gate.png)
 
 Unvalidated voluntary spills never mutate `core.table` or `core.sessions`, so concurrent requests cannot adopt an unchecked target, restored sticky homes survive rejected spills, and `sticky.table_size` pruning cannot evict a claim mid-validation. Compulsory reroutes (drained or down homes) still pick the best live backend regardless of `transfer_open`.
 
