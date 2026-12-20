@@ -11,6 +11,7 @@ pub mod sim;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -42,6 +43,35 @@ pub const MAX_SNAPSHOT_SKEW_S: f64 = 1.0;
 pub const MAX_VALID_TS_S: f64 = 4_102_444_800.0;
 pub const MAX_TICK_GAP_S: f64 = 5.0;
 pub const MAX_SINGLE_TICK_CREDIT_S: f64 = 2.0;
+pub const POSTERIOR_SCHEMA_VERSION: u32 = 1;
+pub const MAX_RESTORED_JSON_BYTES: usize = 65_536;
+const MAX_RESTORE_FUTURE_SKEW_S: f64 = 60.0;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedAudit {
+    buckets: Vec<(CalibrationBucketKey, crate::solver::audit::CalibrationSketch)>,
+    miss_limits: BoundedLruMap<String, f64>,
+    last_global_miss_s: Option<f64>,
+    misses_suppressed: u64,
+    recent_misses: VecDeque<PredictionMissEvent>,
+    recent_audits: VecDeque<SwitchAuditRecord>,
+    switches_right: u64,
+    switches_wrong: u64,
+    switches_cancelled: u64,
+    switches_inconclusive: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedSolverState {
+    schema_version: u32,
+    saved_at_s: f64,
+    models: Vec<(UnitSignature, UnitModel)>,
+    edges: Vec<(EdgeKey, EdgeTransferModel)>,
+    audit: PersistedAudit,
+    drift_events: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -260,6 +290,8 @@ pub struct SolverState {
     pub fallback_reason: Option<String>,
     pub tombstone_gen: u64,
     pub acked_tombstone_gen: u64,
+    pub dirty_gen: u64,
+    pub acked_dirty_gen: u64,
     pub solver_rev: u64,
     pub next_action_id: u64,
     pub engine_clock_s: Option<f64>,
@@ -299,6 +331,8 @@ impl SolverState {
             fallback_reason: None,
             tombstone_gen: 0,
             acked_tombstone_gen: 0,
+            dirty_gen: 0,
+            acked_dirty_gen: 0,
             solver_rev: 0,
             next_action_id: 1,
             engine_clock_s: None,
@@ -385,6 +419,141 @@ impl SolverState {
             return Err("invalid demand_switch_times in restored solver".to_string());
         }
         Ok(())
+    }
+
+    fn mark_dirty(&mut self) {
+        self.dirty_gen = self.dirty_gen.saturating_add(1);
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        !self.fallback_latched && !self.tombstone_pending() && self.dirty_gen > self.acked_dirty_gen
+    }
+
+    fn export_posterior_json(&self, max_bytes: usize) -> Option<(u64, String)> {
+        if !self.is_dirty() {
+            return None;
+        }
+        let saved_at_s = self.engine_clock_s.or(self.last_tick_s)?;
+        if !saved_at_s.is_finite() || !(0.0..=MAX_VALID_TS_S).contains(&saved_at_s) {
+            return None;
+        }
+        let models: Vec<(UnitSignature, UnitModel)> = self
+            .models
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let edges: Vec<(EdgeKey, EdgeTransferModel)> = self
+            .edges
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let buckets: Vec<(CalibrationBucketKey, crate::solver::audit::CalibrationSketch)> = self
+            .audit
+            .buckets
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut persisted = PersistedSolverState {
+            schema_version: POSTERIOR_SCHEMA_VERSION,
+            saved_at_s,
+            models,
+            edges,
+            audit: PersistedAudit {
+                buckets,
+                miss_limits: self.audit.miss_limits.clone(),
+                last_global_miss_s: self.audit.last_global_miss_s,
+                misses_suppressed: self.audit.misses_suppressed,
+                recent_misses: self.audit.recent_misses.clone(),
+                recent_audits: self.audit.recent_audits.clone(),
+                switches_right: self.audit.switches_right,
+                switches_wrong: self.audit.switches_wrong,
+                switches_cancelled: self.audit.switches_cancelled,
+                switches_inconclusive: self.audit.switches_inconclusive,
+            },
+            drift_events: self.drift_events,
+        };
+        let encoded = serde_json::to_string(&persisted).ok()?;
+        if encoded.len() <= max_bytes {
+            return Some((self.dirty_gen, encoded));
+        }
+        persisted.audit.recent_misses.clear();
+        persisted.audit.recent_audits.clear();
+        let compact = serde_json::to_string(&persisted).ok()?;
+        (compact.len() <= max_bytes).then_some((self.dirty_gen, compact))
+    }
+
+    fn from_restored_json(cfg: SolverConfig, raw: &str, now_s: f64) -> Result<Self, String> {
+        if raw.len() > MAX_RESTORED_JSON_BYTES {
+            return Err(format!(
+                "restored solver posterior exceeds {MAX_RESTORED_JSON_BYTES} bytes ({})",
+                raw.len()
+            ));
+        }
+        if !now_s.is_finite() || !(0.0..=MAX_VALID_TS_S).contains(&now_s) {
+            return Err("invalid restore timestamp".to_string());
+        }
+        let persisted: PersistedSolverState =
+            serde_json::from_str(raw).map_err(|e| format!("invalid solver posterior JSON: {e}"))?;
+        if persisted.schema_version != POSTERIOR_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported solver posterior schema version {}",
+                persisted.schema_version
+            ));
+        }
+        if !persisted.saved_at_s.is_finite()
+            || !(0.0..=MAX_VALID_TS_S).contains(&persisted.saved_at_s)
+        {
+            return Err("non-finite or out-of-range saved_at_s".to_string());
+        }
+        if persisted.saved_at_s > now_s + MAX_RESTORE_FUTURE_SKEW_S {
+            return Err("restored solver posterior timestamp is in the future".to_string());
+        }
+        if now_s - persisted.saved_at_s > DEFAULT_TTL_S {
+            return Err("restored solver posterior is stale (older than TTL)".to_string());
+        }
+        let mut state = Self::new(cfg)?;
+        let snap_bounds = |actual: &mut [f64], expected: &[f64]| {
+            for (a, e) in actual.iter_mut().zip(expected.iter()) {
+                if a.is_finite() && (*a - *e).abs() <= 1.0e-9 {
+                    *a = *e;
+                }
+            }
+        };
+        for (sig, mut model) in persisted.models {
+            sig.validate().map_err(|e| format!("invalid restored signature: {e}"))?;
+            // `serde_json` without `float_roundtrip` can shift 17-digit constants by 1 ULP.
+            let expected = UnitModel::from_signature(&sig);
+            snap_bounds(&mut model.decode.low, &expected.decode.low);
+            snap_bounds(&mut model.decode.high, &expected.decode.high);
+            snap_bounds(&mut model.prefill.low, &expected.prefill.low);
+            snap_bounds(&mut model.prefill.high, &expected.prefill.high);
+            snap_bounds(&mut model.mixed.low, &expected.mixed.low);
+            snap_bounds(&mut model.mixed.high, &expected.mixed.high);
+            state.models.insert(sig, model, persisted.saved_at_s);
+        }
+        for (key, edge) in persisted.edges {
+            state.edges.insert(key, edge, persisted.saved_at_s);
+        }
+        let mut audit = AuditLedger::new();
+        for (bkey, sketch) in persisted.audit.buckets {
+            bkey.signature
+                .validate()
+                .map_err(|e| format!("invalid restored audit signature: {e}"))?;
+            audit.buckets.insert(bkey, sketch, persisted.saved_at_s);
+        }
+        audit.miss_limits = persisted.audit.miss_limits;
+        audit.last_global_miss_s = persisted.audit.last_global_miss_s;
+        audit.misses_suppressed = persisted.audit.misses_suppressed;
+        audit.recent_misses = persisted.audit.recent_misses;
+        audit.recent_audits = persisted.audit.recent_audits;
+        audit.switches_right = persisted.audit.switches_right;
+        audit.switches_wrong = persisted.audit.switches_wrong;
+        audit.switches_cancelled = persisted.audit.switches_cancelled;
+        audit.switches_inconclusive = persisted.audit.switches_inconclusive;
+        state.audit = audit;
+        state.drift_events = persisted.drift_events;
+        state.validate_restored(now_s)?;
+        Ok(state)
     }
 
     pub fn pending_tombstone_gen(&self) -> Option<u64> {
@@ -496,6 +665,7 @@ impl SolverState {
                     .is_some_and(|m| m.update(bytes, duration_s, clk));
                 if updated {
                     self.obs_ingested = self.obs_ingested.saturating_add(1);
+                    self.mark_dirty();
                 } else {
                     self.obs_dropped = self.obs_dropped.saturating_add(1);
                 }
@@ -719,6 +889,7 @@ impl SolverState {
             if !chk.committed {
                 continue;
             }
+            self.mark_dirty();
             if chk.drift_triggered {
                 self.drift_events = self.drift_events.saturating_add(1);
             }
@@ -768,6 +939,7 @@ impl SolverState {
         };
         if updated {
             self.obs_ingested = self.obs_ingested.saturating_add(1);
+            self.mark_dirty();
         } else {
             self.obs_dropped = self.obs_dropped.saturating_add(1);
         }
@@ -1120,6 +1292,7 @@ impl SolverState {
 pub struct SolverEngine {
     state: Mutex<SolverState>,
     snapshot: RwLock<Arc<SolverStatsSnapshot>>,
+    external_obs_dropped: AtomicU64,
 }
 
 impl SolverEngine {
@@ -1129,10 +1302,48 @@ impl SolverEngine {
         Ok(Self {
             state: Mutex::new(state),
             snapshot: RwLock::new(snap),
+            external_obs_dropped: AtomicU64::new(0),
         })
     }
 
-    fn publish_snapshot_locked(&self, snap: SolverStatsSnapshot) {
+    pub fn from_restored_json(config: SolverConfig, raw: &str, now_s: f64) -> Result<Self, String> {
+        let state = SolverState::from_restored_json(config, raw, now_s)?;
+        let snap = Arc::new(state.build_snapshot());
+        Ok(Self {
+            state: Mutex::new(state),
+            snapshot: RwLock::new(snap),
+            external_obs_dropped: AtomicU64::new(0),
+        })
+    }
+
+    pub fn note_obs_dropped(&self) {
+        self.external_obs_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn external_obs_dropped(&self) -> u64 {
+        self.external_obs_dropped.load(Ordering::Relaxed)
+    }
+
+    pub fn export_posterior_json(&self, max_bytes: usize) -> Option<(u64, String)> {
+        lock_unpoisoned(&self.state).export_posterior_json(max_bytes)
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        lock_unpoisoned(&self.state).is_dirty()
+    }
+
+    pub fn dirty_gen(&self) -> u64 {
+        lock_unpoisoned(&self.state).dirty_gen
+    }
+
+    pub fn ack_dirty(&self, acked_gen: u64) {
+        let mut state = lock_unpoisoned(&self.state);
+        state.acked_dirty_gen = state.acked_dirty_gen.max(acked_gen.min(state.dirty_gen));
+    }
+
+    fn publish_snapshot_locked(&self, mut snap: SolverStatsSnapshot) {
+        let ext = self.external_obs_dropped.load(Ordering::Relaxed);
+        snap.obs_dropped = snap.obs_dropped.saturating_add(ext);
         let arc = Arc::new(snap);
         match self.snapshot.write() {
             Ok(mut guard) => *guard = arc,

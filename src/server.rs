@@ -1,10 +1,11 @@
 //! Server wiring: WiredFeed, WiredCluster, and run_server lifecycle (owned by V2-U8).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::mpsc::{self, TryRecvError, TrySendError};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -27,19 +28,26 @@ use crate::cluster::peer_fetch::{
     AutoTransport, BackendFailureHook, FetchOutcome, InflightTracker, PeerFetchCoordinator,
     PeerFetchLogFn, RdmaTransport, RelayTransport,
 };
-use crate::cluster::rdma_topology::RdmaTopologyStore;
-use crate::cluster::switcher::{SwitchController, SwitchHost};
+use crate::cluster::rdma_topology::{RdmaTopologyStore, TopologyOrigin};
+use crate::cluster::switcher::{SwitchController, SwitchHost, SwitchSolverSnapshot};
 use crate::cluster::watchdog::{ProgressWatchdog, WatchdogHost};
 use crate::config::{resolve_api_key, resolve_backend_api_key, resolve_cache_transfer_key};
 use crate::display::service::DisplayService;
 use crate::feed::direct::{DirectCache, DIRECT_DEADLINE_S, DIRECT_TIMEOUT_S};
 use crate::feed::{RequestFeed, RequestLog};
-use crate::proxy::{serve_listener, FeedApi, ProxyState};
+use crate::proxy::{serve_listener, FeedApi, ProxyState, SolverCompletionHook, SolverCompletionReport};
 use crate::router::sticky::StickyStore;
-use crate::router::{Router, ACTIVE_S};
-use crate::sampler::BackendSampler;
+use crate::router::{Router, RouterSolverSnapshot, ACTIVE_S};
+use crate::sampler::{BackendSampler, RawBackendPoll, SolverPollHook};
 use crate::sidecar::SidecarPool;
-use crate::stats::StatsStore;
+use crate::solver::model::{CompletionObs, PollSample, SessionPhase, SessionPoll};
+use crate::solver::policy::WaiterSnapshot;
+use crate::solver::signature::{
+    classify_topology_snapshot, sanitize_engine_build, NodeHwProfile, TopologyClass, UnitSignature,
+};
+use crate::solver::sim::{GroupSpec, Partition, RoutingPolicy, SimJob, TransitionParams};
+use crate::solver::{SolverConfig, SolverEngine, SolverObs, SolverPolicy, WorkloadSnapshot};
+use crate::stats::{MetaKey, StatsStore, MAX_META_VALUE_BYTES};
 use crate::types::{
     unix_now_s, AppConfig, BackendSpec, ClusterApi, ClusterConfig, DisplayApi, NoopCluster,
     PeerFetchResult, PromptCredit, SamplerApi, TransportMode,
@@ -47,6 +55,9 @@ use crate::types::{
 use crate::util::{emit_structured_log, expand_tilde, parse_listen};
 
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+const SOLVER_OBS_CHANNEL_CAP: usize = 512;
+const SOLVER_TICK_INTERVAL: Duration = Duration::from_secs(1);
+const SOLVER_FLUSH_INTERVAL_S: f64 = 60.0;
 
 /// Production `FeedApi` wrapping `RequestFeed`, optional `0600` `RequestLog` (seeded at boot),
 /// and `DirectCache`.
@@ -163,13 +174,21 @@ impl ClusterSwitchHost {
         leader: &BackendSpec,
         sources: Option<&[String]>,
         budget_s: f64,
+        max_fraction: Option<f64>,
     ) -> Value {
         let Some(mover) = self.mover.get().and_then(Weak::upgrade) else {
             return json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0});
         };
         let budget =
             crate::util::safe_duration_secs(budget_s, 0.1, crate::util::MAX_SAFE_DURATION_SECS);
-        let rep = mover.preimport_from(&leader.name, sources, budget).await;
+        let rep = match max_fraction {
+            Some(fraction) => {
+                mover
+                    .preimport_from_fraction(&leader.name, sources, budget, fraction)
+                    .await
+            }
+            None => mover.preimport_from(&leader.name, sources, budget).await,
+        };
         serde_json::to_value(rep)
             .unwrap_or_else(|_| json!({"enabled": false, "candidates": 0, "moved": 0, "cold": 0}))
     }
@@ -222,7 +241,7 @@ impl SwitchHost for ClusterSwitchHost {
     }
 
     async fn preimport(&self, leader: &BackendSpec, budget_s: f64) -> Value {
-        self.preimport_scoped(leader, None, budget_s).await
+        self.preimport_scoped(leader, None, budget_s, None).await
     }
 
     async fn preimport_from(
@@ -231,7 +250,19 @@ impl SwitchHost for ClusterSwitchHost {
         sources: &[String],
         budget_s: f64,
     ) -> Value {
-        self.preimport_scoped(leader, Some(sources), budget_s).await
+        self.preimport_scoped(leader, Some(sources), budget_s, None)
+            .await
+    }
+
+    async fn preimport_from_fraction(
+        &self,
+        leader: &BackendSpec,
+        sources: &[String],
+        budget_s: f64,
+        fraction: f64,
+    ) -> Value {
+        self.preimport_scoped(leader, Some(sources), budget_s, Some(fraction))
+            .await
     }
 
     fn log_event(&self, event: Value) {
@@ -501,6 +532,689 @@ fn transport_mode_str(mode: TransportMode) -> &'static str {
     }
 }
 
+type BackendMetaCache = BTreeMap<String, (Option<String>, Option<String>)>;
+
+struct SolverRuntime {
+    engine: Arc<SolverEngine>,
+    obs_tx: mpsc::SyncSender<SolverObs>,
+    obs_rx: Mutex<mpsc::Receiver<SolverObs>>,
+    stats_store: Option<Arc<StatsStore>>,
+    switch_cache: RwLock<Option<Arc<SwitchSolverSnapshot>>>,
+    /// Latest `(model, engine_build)` seen per backend from sampler polls.
+    backend_builds: RwLock<BackendMetaCache>,
+    specs: Vec<BackendSpec>,
+    sidecar: Option<Arc<SidecarPool>>,
+    layout_dir: PathBuf,
+}
+
+impl SolverRuntime {
+    fn new(
+        engine: Arc<SolverEngine>,
+        stats_store: Option<Arc<StatsStore>>,
+        specs: Vec<BackendSpec>,
+        sidecar: Option<Arc<SidecarPool>>,
+        layout_dir: PathBuf,
+    ) -> Self {
+        let (obs_tx, obs_rx) = mpsc::sync_channel(SOLVER_OBS_CHANNEL_CAP);
+        Self {
+            engine,
+            obs_tx,
+            obs_rx: Mutex::new(obs_rx),
+            stats_store,
+            switch_cache: RwLock::new(None),
+            backend_builds: RwLock::new(BTreeMap::new()),
+            specs,
+            sidecar,
+            layout_dir,
+        }
+    }
+
+    fn try_send_obs(&self, obs: SolverObs) {
+        if let Err(TrySendError::Full(_)) = self.obs_tx.try_send(obs) {
+            self.engine.note_obs_dropped();
+        }
+    }
+
+    fn spec_by_name(&self, name: &str) -> Option<&BackendSpec> {
+        self.specs.iter().find(|s| s.name == name)
+    }
+
+    fn cached_switch(&self) -> Option<Arc<SwitchSolverSnapshot>> {
+        self.switch_cache
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(Arc::clone))
+    }
+
+    fn record_backend_meta(&self, backend_name: &str, model: &Option<String>, build: &Option<String>) {
+        if model.is_none() && build.is_none() {
+            return;
+        }
+        let Ok(mut map) = self.backend_builds.write() else {
+            return;
+        };
+        let entry = map.entry(backend_name.to_string()).or_insert((None, None));
+        if model.is_some() {
+            entry.0 = model.clone();
+        }
+        if build.is_some() {
+            entry.1 = build.clone();
+        }
+    }
+
+    fn model_and_build(
+        &self,
+        backend_name: &str,
+        fallback_model: Option<&str>,
+        fallback_build: Option<&str>,
+    ) -> (String, String) {
+        let cached = self
+            .backend_builds
+            .read()
+            .ok()
+            .and_then(|m| m.get(backend_name).cloned());
+        let model = fallback_model
+            .map(str::to_string)
+            .or_else(|| cached.as_ref().and_then(|(m, _)| m.clone()))
+            .or_else(|| {
+                self.backend_builds
+                    .read()
+                    .ok()
+                    .and_then(|m| m.values().find_map(|(mdl, _)| mdl.clone()))
+            })
+            .unwrap_or_else(|| "pending".to_string());
+        let build_opt = fallback_build
+            .map(str::to_string)
+            .or_else(|| cached.and_then(|(_, b)| b));
+        let build = sanitize_engine_build(build_opt.as_deref(), backend_name);
+        (model, build)
+    }
+}
+
+struct SolverPersistenceState {
+    last_flush_s: f64,
+    pending_tombstone_ack: Option<mpsc::Receiver<Result<u64, ()>>>,
+    pending_dirty_ack: Option<mpsc::Receiver<Result<u64, ()>>>,
+}
+
+impl SolverPersistenceState {
+    fn new(now_s: f64) -> Self {
+        Self {
+            last_flush_s: now_s,
+            pending_tombstone_ack: None,
+            pending_dirty_ack: None,
+        }
+    }
+
+    fn poll(&mut self, engine: &SolverEngine, store: &StatsStore, now_s: f64) {
+        if let Some(rx) = &self.pending_tombstone_ack {
+            match rx.try_recv() {
+                Ok(Ok(acked_gen)) => {
+                    engine.ack_tombstone(acked_gen);
+                    self.pending_tombstone_ack = None;
+                }
+                Ok(Err(())) | Err(TryRecvError::Disconnected) => {
+                    self.pending_tombstone_ack = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.pending_dirty_ack {
+            match rx.try_recv() {
+                Ok(Ok(acked_gen)) => {
+                    engine.ack_dirty(acked_gen);
+                    self.pending_dirty_ack = None;
+                }
+                Ok(Err(())) | Err(TryRecvError::Disconnected) => {
+                    self.pending_dirty_ack = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(tgen) = engine.pending_tombstone_gen() {
+            if self.pending_tombstone_ack.is_none() {
+                let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+                if store.upsert_meta_try(MetaKey::SolverPosteriorV1, None, tgen, Some(ack_tx)) {
+                    self.pending_tombstone_ack = Some(ack_rx);
+                }
+            }
+            return;
+        }
+        if self.pending_dirty_ack.is_none()
+            && engine.is_dirty()
+            && now_s - self.last_flush_s >= SOLVER_FLUSH_INTERVAL_S
+        {
+            if let Some((dgen, json)) = engine.export_posterior_json(MAX_META_VALUE_BYTES) {
+                let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+                if store.upsert_meta_try(MetaKey::SolverPosteriorV1, Some(json), dgen, Some(ack_tx))
+                {
+                    self.pending_dirty_ack = Some(ack_rx);
+                    self.last_flush_s = now_s;
+                }
+            }
+        }
+    }
+}
+
+fn restore_or_fresh_solver(
+    solver_cfg: SolverConfig,
+    stats_store: Option<&StatsStore>,
+    has_db_path: bool,
+    now_s: f64,
+) -> Result<Arc<SolverEngine>, String> {
+    if solver_cfg.policy != SolverPolicy::Legacy && has_db_path {
+        if let Some(store) = stats_store {
+            if let Some(raw) = store.read_meta_blocking(MetaKey::SolverPosteriorV1) {
+                match SolverEngine::from_restored_json(solver_cfg.clone(), &raw, now_s) {
+                    Ok(engine) => {
+                        emit_structured_log(&json!({
+                            "event": "solver_posterior_restored",
+                            "policy": solver_cfg.policy.as_str(),
+                            "models": engine.snapshot().model_count,
+                            "edges": engine.snapshot().edge_count,
+                        }));
+                        return Ok(Arc::new(engine));
+                    }
+                    Err(err) => {
+                        emit_structured_log(&json!({
+                            "event": "solver_posterior_restore_rejected",
+                            "policy": solver_cfg.policy.as_str(),
+                            "error": err,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+    Ok(Arc::new(SolverEngine::new(solver_cfg)?))
+}
+
+fn solver_session_phase(raw: &str) -> SessionPhase {
+    if raw.eq_ignore_ascii_case("decode") || raw.eq_ignore_ascii_case("generating") {
+        SessionPhase::Decode
+    } else if raw.eq_ignore_ascii_case("prefill") || raw.eq_ignore_ascii_case("prefilling") {
+        SessionPhase::Prefill
+    } else {
+        SessionPhase::Other
+    }
+}
+
+fn build_hw_profile(
+    spec: &BackendSpec,
+    chip_override: Option<&str>,
+    cores_override: Option<u32>,
+    mem_gb_override: Option<f64>,
+) -> Option<NodeHwProfile> {
+    let mem_gib = mem_gb_override
+        .or(spec.mem_total_gb)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|g| g.round().clamp(1.0, u32::MAX as f64) as u32);
+    NodeHwProfile::from_raw(
+        &spec.name,
+        chip_override.or(spec.chip.as_deref()),
+        cores_override.or(spec.gpu_cores),
+        mem_gib,
+    )
+    .ok()
+}
+
+fn latest_tenure_for_group(sw: &SwitchSolverSnapshot, group_name: &str) -> u64 {
+    sw.tenure_history
+        .iter()
+        .rev()
+        .find(|rec| rec.group == group_name && rec.end_ts.is_none())
+        .or_else(|| sw.tenure_history.iter().rev().find(|rec| rec.group == group_name))
+        .map_or(0, |rec| rec.tenure)
+}
+
+fn unit_signature_for_backend(
+    rt: &SolverRuntime,
+    backend_name: &str,
+    model_override: Option<&str>,
+    build_override: Option<&str>,
+    hw_override: Option<(Option<&str>, Option<u32>, Option<f64>)>,
+) -> Option<(UnitSignature, u64, bool, bool)> {
+    let sw_opt = rt.cached_switch();
+    if let Some(ref sw) = sw_opt {
+        if let Some(group) = sw
+            .groups
+            .iter()
+            .find(|g| g.formed && g.members.iter().any(|m| m == backend_name))
+        {
+            let (model_id, build) = rt.model_and_build(&group.leader, model_override, build_override);
+            let mut profiles = Vec::with_capacity(group.members.len());
+            for member in &group.members {
+                let spec = rt.spec_by_name(member)?;
+                let ov = if member == backend_name {
+                    hw_override
+                } else {
+                    None
+                };
+                profiles.push(build_hw_profile(
+                    spec,
+                    ov.and_then(|(c, _, _)| c),
+                    ov.and_then(|(_, g, _)| g),
+                    ov.and_then(|(_, _, m)| m),
+                )?);
+            }
+            let leader_idx = group
+                .members
+                .iter()
+                .position(|m| m == &group.leader)
+                .unwrap_or(0);
+            let sig = match &group.formed_topology {
+                Some(ft) => UnitSignature::canonicalize(
+                    &model_id,
+                    &build,
+                    leader_idx,
+                    profiles,
+                    ft.class,
+                    &ft.edge_matrix,
+                )
+                .ok()?,
+                // Adopted groups have no authoritative formation matrix and stay Unknown.
+                None => UnitSignature::adopted_unknown(&model_id, &build, leader_idx, profiles)
+                    .ok()?,
+            };
+            let tenure = latest_tenure_for_group(sw, &group.name);
+            let is_leader = group.leader == backend_name;
+            return Some((sig, tenure, is_leader, group.leased_or_sidecar));
+        }
+    }
+    let spec = rt.spec_by_name(backend_name)?;
+    let (model_id, build) = rt.model_and_build(backend_name, model_override, build_override);
+    let profile = build_hw_profile(
+        spec,
+        hw_override.and_then(|(c, _, _)| c),
+        hw_override.and_then(|(_, g, _)| g),
+        hw_override.and_then(|(_, _, m)| m),
+    )?;
+    let sig = UnitSignature::canonicalize(
+        &model_id,
+        &build,
+        0,
+        vec![profile],
+        TopologyClass::SingleNode,
+        &[vec![0u8]],
+    )
+    .ok()?;
+    let leased_or_sidecar = sw_opt.is_some_and(|sw| {
+        sw.groups
+            .iter()
+            .any(|g| g.members.iter().any(|m| m == backend_name) && g.leased_or_sidecar)
+    });
+    Some((sig, 0, true, leased_or_sidecar))
+}
+
+fn build_poll_sample_from_raw(rt: &SolverRuntime, raw: &RawBackendPoll) -> Option<PollSample> {
+    rt.record_backend_meta(&raw.backend_name, &raw.model, &raw.engine_build);
+    let (signature, tenure, is_leader, leased_or_sidecar) = unit_signature_for_backend(
+        rt,
+        &raw.backend_name,
+        raw.model.as_deref(),
+        raw.engine_build.as_deref(),
+        Some((raw.chip.as_deref(), raw.gpu_cores, raw.mem_total_gb)),
+    )?;
+    let mut c_dec = 0u32;
+    let mut c_pre = 0u32;
+    let mut ctx_sum = 0.0_f64;
+    let mut covered = 0usize;
+    let mut sessions = Vec::with_capacity(raw.sessions.len());
+    for s in &raw.sessions {
+        let phase = solver_session_phase(&s.phase);
+        match phase {
+            SessionPhase::Decode => c_dec = c_dec.saturating_add(1),
+            SessionPhase::Prefill => c_pre = c_pre.saturating_add(1),
+            SessionPhase::Other => {}
+        }
+        if s.router_id.as_deref().is_some_and(|r| !r.is_empty()) {
+            covered += 1;
+        }
+        ctx_sum += s.context_tokens.max(0) as f64;
+        sessions.push(SessionPoll {
+            router_id: s.router_id.clone(),
+            phase,
+            generated_tokens: s.generated_tokens,
+            prefill_done: s.prefill_done,
+            context_tokens: s.context_tokens,
+        });
+    }
+    let router_id_coverage_frac = if sessions.is_empty() {
+        1.0
+    } else {
+        covered as f64 / sessions.len() as f64
+    };
+    let ctx_mean = if sessions.is_empty() {
+        0.0
+    } else {
+        ctx_sum / sessions.len() as f64
+    };
+    let is_sidecar = rt
+        .sidecar
+        .as_ref()
+        .is_some_and(|sc| sc.is_sidecar_owned(&raw.backend_name));
+    let is_draining = is_drained(&rt.layout_dir, &raw.backend_name);
+    Some(PollSample {
+        ts: raw.ts,
+        instance_id: raw.backend_name.clone(),
+        tenure,
+        signature,
+        process_start_s: raw.process_start_s,
+        prefill_tokens_total: raw.prefill_tokens_total,
+        c_dec,
+        c_pre,
+        ctx_mean,
+        sessions,
+        router_id_coverage_frac,
+        is_leader,
+        is_reserved: false,
+        is_draining,
+        is_borrowed: leased_or_sidecar,
+        is_sidecar,
+        boundary_straddling: false,
+    })
+}
+
+fn build_completion_obs_from_report(
+    rt: &SolverRuntime,
+    rep: &SolverCompletionReport,
+) -> Option<CompletionObs> {
+    let (signature, tenure, _is_leader, _leased) =
+        unit_signature_for_backend(rt, &rep.backend_name, rep.model.as_deref(), None, None)?;
+    Some(CompletionObs {
+        ts: rep.ts,
+        instance_id: rep.backend_name.clone(),
+        tenure,
+        signature,
+        prompt_tokens: rep.prompt_tokens,
+        cached_tokens: rep.cached_tokens,
+        prompt_tokens_incomplete: rep.prompt_tokens_incomplete,
+        finish_ok: rep.finish_ok,
+        client_gone: rep.client_gone,
+        ttft_ms: rep.ttft_ms,
+        fetch_ms: rep.fetch_ms,
+        admission_hold_ms: rep.admission_hold_ms,
+        ctx_tokens: rep.prompt_tokens as f64,
+    })
+}
+
+fn single_node_group_spec(
+    rt: &SolverRuntime,
+    spec: &BackendSpec,
+    sw: &SwitchSolverSnapshot,
+    cfg: &ClusterConfig,
+    primary_model: Option<&str>,
+) -> Option<GroupSpec> {
+    let (model_id, build) = rt.model_and_build(&spec.name, primary_model, None);
+    let profile = build_hw_profile(spec, None, None, None)?;
+    let signature = UnitSignature::canonicalize(
+        &model_id,
+        &build,
+        0,
+        vec![profile],
+        TopologyClass::SingleNode,
+        &[vec![0u8]],
+    )
+    .ok()?;
+    let leased_or_sidecar = sw
+        .groups
+        .iter()
+        .any(|g| g.members.iter().any(|m| m == &spec.name) && g.leased_or_sidecar);
+    let room_mib = spec
+        .mem_total_gb
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|g| (g * 1024.0) as u64)
+        .unwrap_or(0);
+    Some(GroupSpec {
+        name: spec.name.clone(),
+        members: vec![spec.name.clone()],
+        leader: spec.name.clone(),
+        signature,
+        width: 1,
+        max_slots: 1,
+        room_mib,
+        floor_mib: cfg.switcher.tp2_floor_mib,
+        transfer_open: true,
+        healthy: true,
+        leased_or_sidecar,
+    })
+}
+
+fn build_workload_snapshot(
+    rt: &SolverRuntime,
+    cfg: &ClusterConfig,
+    rdma_topology: &RdmaTopologyStore,
+    r_snap: &RouterSolverSnapshot,
+    sw_snap: &SwitchSolverSnapshot,
+    sampler_now: Option<f64>,
+    primary_model: Option<&str>,
+) -> WorkloadSnapshot {
+    let mut covered: HashSet<String> = HashSet::new();
+    let mut current_groups: Vec<GroupSpec> = Vec::new();
+    let mut current_tenure = 0u64;
+
+    for g in sw_snap.groups.iter().filter(|g| g.formed) {
+        let (model_id, build) = rt.model_and_build(&g.leader, primary_model, None);
+        let profiles: Option<Vec<NodeHwProfile>> = g
+            .members
+            .iter()
+            .map(|m| rt.spec_by_name(m).and_then(|s| build_hw_profile(s, None, None, None)))
+            .collect();
+        let Some(profiles) = profiles else {
+            continue;
+        };
+        let leader_idx = g.members.iter().position(|m| m == &g.leader).unwrap_or(0);
+        let sig_res = match &g.formed_topology {
+            Some(ft) => UnitSignature::canonicalize(
+                &model_id,
+                &build,
+                leader_idx,
+                profiles,
+                ft.class,
+                &ft.edge_matrix,
+            ),
+            None => UnitSignature::adopted_unknown(&model_id, &build, leader_idx, profiles),
+        };
+        let Ok(signature) = sig_res else {
+            continue;
+        };
+        for m in &g.members {
+            covered.insert(m.clone());
+        }
+        current_tenure = current_tenure.max(latest_tenure_for_group(sw_snap, &g.name));
+        let floor_mib = if g.members.len() >= 4 {
+            cfg.switcher.tp4_floor_mib
+        } else {
+            cfg.switcher.tp2_floor_mib
+        };
+        current_groups.push(GroupSpec {
+            name: g.name.clone(),
+            members: g.members.clone(),
+            leader: g.leader.clone(),
+            signature,
+            width: g.members.len() as u8,
+            max_slots: g.max_slots.unwrap_or(1),
+            room_mib: g.room_mib.unwrap_or(0),
+            floor_mib,
+            transfer_open: g.transfer_open,
+            healthy: g.healthy,
+            leased_or_sidecar: g.leased_or_sidecar,
+        });
+    }
+
+    let mut all_singles: BTreeMap<String, GroupSpec> = BTreeMap::new();
+    for spec in &rt.specs {
+        if let Some(gs) = single_node_group_spec(rt, spec, sw_snap, cfg, primary_model) {
+            if !covered.contains(&spec.name) {
+                current_groups.push(gs.clone());
+            }
+            all_singles.insert(spec.name.clone(), gs);
+        }
+    }
+
+    let current_partition = Partition::from_groups(current_groups);
+    let mut candidates: Vec<Partition> = Vec::new();
+    if !all_singles.is_empty() {
+        candidates.push(Partition::from_groups(all_singles.values().cloned().collect()));
+    }
+    let topo_snap = rdma_topology.snapshot();
+    for g in &sw_snap.groups {
+        let (model_id, build) = rt.model_and_build(&g.leader, primary_model, None);
+        let profiles: Option<Vec<NodeHwProfile>> = g
+            .members
+            .iter()
+            .map(|m| rt.spec_by_name(m).and_then(|s| build_hw_profile(s, None, None, None)))
+            .collect();
+        let Some(profiles) = profiles else {
+            continue;
+        };
+        let boxes: Vec<String> = g
+            .members
+            .iter()
+            .filter_map(|m| rt.spec_by_name(m).map(|s| s.box_name.clone()))
+            .collect();
+        let (class, matrix) = if boxes.len() == g.members.len() {
+            classify_topology_snapshot(&topo_snap, &boxes)
+        } else {
+            (TopologyClass::Unknown, vec![vec![0u8; g.members.len()]; g.members.len()])
+        };
+        let leader_idx = g.members.iter().position(|m| m == &g.leader).unwrap_or(0);
+        let Ok(signature) =
+            UnitSignature::canonicalize(&model_id, &build, leader_idx, profiles, class, &matrix)
+        else {
+            continue;
+        };
+        let floor_mib = if g.members.len() >= 4 {
+            cfg.switcher.tp4_floor_mib
+        } else {
+            cfg.switcher.tp2_floor_mib
+        };
+        let mut pgroups = vec![GroupSpec {
+            name: g.name.clone(),
+            members: g.members.clone(),
+            leader: g.leader.clone(),
+            signature,
+            width: g.members.len() as u8,
+            max_slots: g.max_slots.unwrap_or(1),
+            room_mib: g.room_mib.unwrap_or(0),
+            floor_mib,
+            transfer_open: g.transfer_open,
+            healthy: g.healthy,
+            leased_or_sidecar: g.leased_or_sidecar,
+        }];
+        for (name, gs) in &all_singles {
+            if !g.members.iter().any(|m| m == name) {
+                pgroups.push(gs.clone());
+            }
+        }
+        candidates.push(Partition::from_groups(pgroups));
+    }
+
+    let jobs: Vec<SimJob> = r_snap
+        .sticky_sessions
+        .iter()
+        .enumerate()
+        .map(|(idx, (key, home, tokens, _last))| {
+            let home_group = current_partition
+                .groups
+                .iter()
+                .find(|gr| gr.members.iter().any(|m| m == home))
+                .map(|gr| gr.name.clone());
+            SimJob {
+                id: idx as u64 + 1,
+                sticky_key: Some(key.clone()),
+                home_group,
+                arrival_s: r_snap.now_s,
+                prefill_remaining: 0.0,
+                decode_remaining: 256.0,
+                ctx_tokens: tokens.unwrap_or(0) as f64,
+                kv_bytes: tokens.unwrap_or(0).saturating_mul(16 * 1024),
+                is_active: true,
+            }
+        })
+        .collect();
+
+    let snapshot_skew_s = sampler_now.map_or(0.0, |sn| (r_snap.now_s - sn).abs());
+    WorkloadSnapshot {
+        now_s: r_snap.now_s,
+        snapshot_skew_s,
+        current_partition,
+        candidates,
+        jobs,
+        transition: TransitionParams {
+            drain_s: cfg.switcher.down_drain_s.max(0.0),
+            down_drain_s: cfg.switcher.down_drain_s.max(0.0),
+            preimport_s: 0.5,
+            quiesce_s: 0.5,
+            t1_t3_s: 1.5,
+            p_timeout: 0.0,
+            kv_miss_overhead_s: 0.0,
+        },
+        partial_timeout_partition: None,
+        manual_mode_auto: sw_snap.manual_mode_auto,
+        manual_epoch: sw_snap.manual_epoch,
+        current_tenure,
+        calm_s: cfg.switcher.calm_s.max(0.0),
+        down_drain_s: cfg.switcher.down_drain_s.max(0.0),
+        hold_s: cfg.switcher.hold_s.max(0.0),
+        waiters: WaiterSnapshot {
+            total_waiters: sw_snap.member_waiters,
+            own_action_hold_waiters: sw_snap.own_action_hold_waiters,
+        },
+        has_active_lease_or_sidecar: sw_snap.has_active_lease_or_sidecar,
+        routing_policy: RoutingPolicy::ActualLegacyRouter,
+    }
+}
+
+fn drain_solver_obs(rt: &SolverRuntime) {
+    if let Ok(rx) = rt.obs_rx.lock() {
+        while let Ok(obs) = rx.try_recv() {
+            rt.engine.ingest(obs);
+        }
+    }
+}
+
+fn run_solver_tick(
+    router: &Router,
+    switcher: &SwitchController,
+    rdma_topology: &RdmaTopologyStore,
+    sampler: Option<&dyn SamplerApi>,
+    rt: &SolverRuntime,
+    cfg: &ClusterConfig,
+) {
+    if cfg.switcher.solver.policy == SolverPolicy::Legacy {
+        return;
+    }
+    let r_snap = router.solver_router_snapshot();
+    let sw_snap = switcher.solver_switch_snapshot();
+    if let Ok(mut guard) = rt.switch_cache.write() {
+        *guard = Some(Arc::new(sw_snap.clone()));
+    }
+    let (sampler_now, primary_model) = match sampler {
+        Some(s) => (
+            s.snapshot().get("now").and_then(Value::as_f64),
+            s.primary_loaded_model(),
+        ),
+        None => (None, None),
+    };
+    let wl = build_workload_snapshot(
+        rt,
+        cfg,
+        rdma_topology,
+        &r_snap,
+        &sw_snap,
+        sampler_now,
+        primary_model.as_deref(),
+    );
+    if rt.engine.snapshot().last_tick_s.is_none() {
+        let _ = rt.engine.tick(&wl);
+        drain_solver_obs(rt);
+        return;
+    }
+    drain_solver_obs(rt);
+    let _outcome = rt.engine.tick(&wl);
+}
+
 /// Production `ClusterApi` integrating `Layout` / `WindowProber`, `InternalClient`,
 /// `PeerFetchCoordinator` (RDMA + Relay), `Mover`, `AdmissionQueue`, `SwitchController`, and `ProgressWatchdog`.
 pub struct WiredCluster {
@@ -515,6 +1229,8 @@ pub struct WiredCluster {
     admission: Arc<AdmissionQueue>,
     switcher: Arc<SwitchController>,
     watchdog: Arc<ProgressWatchdog>,
+    sampler: Option<Arc<dyn SamplerApi>>,
+    solver_rt: Arc<SolverRuntime>,
 }
 
 impl WiredCluster {
@@ -534,6 +1250,19 @@ impl WiredCluster {
         sampler: Option<Arc<dyn SamplerApi>>,
         api_key: Option<String>,
         sidecar: Option<Arc<SidecarPool>>,
+    ) -> Result<Arc<Self>, String> {
+        let solver = Arc::new(SolverEngine::new(cfg.cluster.switcher.solver.clone())?);
+        Self::new_with_deps(cfg, router, sampler, api_key, sidecar, solver, None)
+    }
+
+    pub fn new_with_deps(
+        cfg: &AppConfig,
+        router: Arc<Router>,
+        sampler: Option<Arc<dyn SamplerApi>>,
+        api_key: Option<String>,
+        sidecar: Option<Arc<SidecarPool>>,
+        solver: Arc<SolverEngine>,
+        stats_store: Option<Arc<StatsStore>>,
     ) -> Result<Arc<Self>, String> {
         let cluster_cfg = &cfg.cluster;
         let specs = router.backend_specs();
@@ -628,7 +1357,7 @@ impl WiredCluster {
             cfg: cluster_cfg.clone(),
             switcher: Arc::clone(&switcher),
             api_key: backend_api_key.or_else(|| api_key.clone()),
-            sidecar,
+            sidecar: sidecar.clone(),
         });
         let move_executor: Arc<dyn MoveTransferExecutor> =
             Arc::new(CoordinatorMoveExecutor::new(Arc::clone(&peer_fetch)));
@@ -641,14 +1370,22 @@ impl WiredCluster {
 
         let watchdog_host = Arc::new(ClusterWatchdogHost::new(Arc::clone(&router)));
         let watchdog = Arc::new(ProgressWatchdog::new(
-            specs,
+            specs.clone(),
             layout_dir.clone(),
             members,
             cluster_cfg.watchdog.clone(),
-            sampler,
+            sampler.clone(),
             cluster_cfg.switcher.enabled.then(|| Arc::clone(&switcher)),
             Arc::clone(&watchdog_host) as Arc<dyn WatchdogHost>,
             api_key,
+        ));
+
+        let solver_rt = Arc::new(SolverRuntime::new(
+            solver,
+            stats_store,
+            specs,
+            sidecar,
+            layout_dir.clone(),
         ));
 
         Ok(Arc::new(Self {
@@ -663,7 +1400,70 @@ impl WiredCluster {
             admission,
             switcher,
             watchdog,
+            sampler,
+            solver_rt,
         }))
+    }
+
+    pub fn solver_engine(&self) -> Arc<SolverEngine> {
+        Arc::clone(&self.solver_rt.engine)
+    }
+
+    pub fn sampler_poll_hook(&self) -> SolverPollHook {
+        let rt = Arc::clone(&self.solver_rt);
+        Arc::new(move |raw: RawBackendPoll| {
+            if let Some(poll) = build_poll_sample_from_raw(&rt, &raw) {
+                rt.try_send_obs(SolverObs::Poll(poll));
+            }
+        })
+    }
+
+    pub fn completion_hook(&self) -> SolverCompletionHook {
+        let rt = Arc::clone(&self.solver_rt);
+        Arc::new(move |rep: SolverCompletionReport| {
+            if let Some(comp) = build_completion_obs_from_report(&rt, &rep) {
+                rt.try_send_obs(SolverObs::Completion(comp));
+            }
+        })
+    }
+
+    pub fn solver_tick_once(&self) {
+        run_solver_tick(
+            &self.router,
+            &self.switcher,
+            &self.rdma_topology,
+            self.sampler.as_deref(),
+            &self.solver_rt,
+            &self.cfg,
+        );
+    }
+
+    pub fn flush_solver_blocking(&self) {
+        let Some(ref store) = self.solver_rt.stats_store else {
+            return;
+        };
+        if let Some(tgen) = self.solver_rt.engine.pending_tombstone_gen() {
+            if let Ok(acked_gen) = store.upsert_meta_blocking(MetaKey::SolverPosteriorV1, None, tgen)
+            {
+                if acked_gen >= tgen {
+                    self.solver_rt.engine.ack_tombstone(acked_gen);
+                }
+            }
+            return;
+        }
+        if let Some((dgen, json)) = self
+            .solver_rt
+            .engine
+            .export_posterior_json(MAX_META_VALUE_BYTES)
+        {
+            if let Ok(acked_gen) =
+                store.upsert_meta_blocking(MetaKey::SolverPosteriorV1, Some(json), dgen)
+            {
+                if acked_gen >= dgen {
+                    self.solver_rt.engine.ack_dirty(acked_gen);
+                }
+            }
+        }
     }
 
     /// Shared live RDMA topology store (updated from agent `/ingest` reports).
@@ -697,8 +1497,39 @@ impl WiredCluster {
         }
         if self.cfg.watchdog.enabled {
             let wd = Arc::clone(&self.watchdog);
+            let rx = shutdown.clone();
             handles.push(tokio::spawn(async move {
-                wd.run_until(shutdown).await;
+                wd.run_until(rx).await;
+            }));
+        }
+        if self.cfg.switcher.solver.policy != SolverPolicy::Legacy {
+            let router = Arc::clone(&self.router);
+            let switcher = Arc::clone(&self.switcher);
+            let rdma_topology = Arc::clone(&self.rdma_topology);
+            let sampler = self.sampler.clone();
+            let rt = Arc::clone(&self.solver_rt);
+            let cfg = self.cfg.clone();
+            let mut rx = shutdown;
+            handles.push(tokio::spawn(async move {
+                let mut persist = SolverPersistenceState::new(unix_now_s());
+                loop {
+                    run_solver_tick(
+                        &router,
+                        &switcher,
+                        &rdma_topology,
+                        sampler.as_deref(),
+                        &rt,
+                        &cfg,
+                    );
+                    if let Some(ref store) = rt.stats_store {
+                        persist.poll(&rt.engine, store, unix_now_s());
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = rx.wait_for(|stop| *stop) => break,
+                        _ = tokio::time::sleep(SOLVER_TICK_INTERVAL) => {}
+                    }
+                }
             }));
         }
         handles
@@ -781,6 +1612,10 @@ impl WiredCluster {
         out.insert("mover".into(), self.mover.stats());
         out.insert("watchdog".into(), watchdog_stats);
         out.insert("layout".into(), layout);
+        out.insert(
+            "solver".into(),
+            serde_json::to_value(self.solver_rt.engine.public_summary()).unwrap_or(Value::Null),
+        );
         Value::Object(out)
     }
 }
@@ -874,6 +1709,10 @@ impl ClusterApi for WiredCluster {
 
     fn cluster_stats(&self) -> Value {
         self.stats()
+    }
+
+    fn cluster_solver_detail(&self) -> Option<Value> {
+        Some(serde_json::to_value(&*self.solver_rt.engine.snapshot()).unwrap_or(Value::Null))
     }
 
     async fn wait_admission(
@@ -1217,13 +2056,34 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
     };
 
     let wired_cluster: Option<Arc<WiredCluster>> = if cfg.cluster.enabled {
-        Some(WiredCluster::new_with_sidecar(
+        let solver_engine = restore_or_fresh_solver(
+            cfg.cluster.switcher.solver.clone(),
+            stats_store.as_deref(),
+            cfg.stats.db_path.is_some(),
+            unix_now_s(),
+        )?;
+        let wired = WiredCluster::new_with_deps(
             &cfg,
             Arc::clone(&router),
             Some(Arc::clone(&sampler_api)),
             api_key,
             sidecar_pool.clone(),
-        )?)
+            solver_engine,
+            stats_store.clone(),
+        )?;
+        if cfg.cluster.switcher.solver.policy != SolverPolicy::Legacy {
+            let topo = wired.rdma_topology().snapshot();
+            if topo.source == TopologyOrigin::Config && topo.links.is_empty() {
+                emit_structured_log(&json!({
+                    "event": "solver_rdma_topology_unknown",
+                    "policy": cfg.cluster.switcher.solver.policy.as_str(),
+                    "topology_class": "Unknown",
+                    "message": "solver policy active with empty config rdma_links; multi-node groups remain TopologyClass::Unknown until live RDMA discovery reports links",
+                }));
+            }
+            sampler.set_solver_poll_hook(wired.sampler_poll_hook());
+        }
+        Some(wired)
     } else {
         None
     };
@@ -1276,6 +2136,11 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
     if let Some(ref sc) = sidecar_pool {
         state = state.with_sidecar(Arc::clone(sc));
     }
+    if let Some(ref wired) = wired_cluster {
+        if cfg.cluster.switcher.solver.policy != SolverPolicy::Legacy {
+            state = state.with_solver_completion(wired.completion_hook());
+        }
+    }
     let state = Arc::new(state);
 
     println!(
@@ -1319,6 +2184,12 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
 
     if let Some(disp) = display {
         disp.save_state();
+    }
+    if let Some(ref wired) = wired_cluster {
+        if cfg.cluster.switcher.solver.policy != SolverPolicy::Legacy {
+            let w = Arc::clone(wired);
+            let _ = tokio::task::spawn_blocking(move || w.flush_solver_blocking()).await;
+        }
     }
     if let Some(st) = stats_store {
         let st_ref = Arc::clone(&st);

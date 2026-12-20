@@ -464,6 +464,18 @@ impl StickyTable {
     }
 }
 
+/// Read-only snapshot of `RouterCore` state for solver tick construction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RouterSolverSnapshot {
+    pub now_s: f64,
+    pub active_sessions: u64,
+    pub active_generations: usize,
+    pub generation_peak: usize,
+    pub backend_inflight: BTreeMap<String, u64>,
+    /// Active sticky keys `(key, home_backend, approx_tokens, last_ts)`.
+    pub sticky_sessions: Vec<(String, String, Option<u64>, f64)>,
+}
+
 /// All mutable routing state protected by a single non-reentrant `Mutex<RouterCore>`.
 pub struct RouterCore {
     pub backends: Vec<BackendState>,
@@ -1173,6 +1185,41 @@ impl Router {
         let now = self.now();
         let core = self.core.lock().expect("router core poisoned");
         core.active_session_total_locked(now)
+    }
+
+    /// Read-only snapshot of routing state for the solver tick loop.
+    /// Does not mutate `generating_peak` so legacy `SwitchController` behavior is untouched.
+    pub fn solver_router_snapshot(&self) -> RouterSolverSnapshot {
+        let now = self.now();
+        let core = self.core.lock().expect("router core poisoned");
+        let active_sessions = core.active_session_total_locked(now);
+        let active_generations = core.generating;
+        let generation_peak = core.generating_peak;
+        let backend_inflight = core
+            .backends
+            .iter()
+            .map(|b| (b.spec.name.clone(), b.inflight))
+            .collect();
+        let sticky_sessions = core
+            .table
+            .homes
+            .iter()
+            .filter_map(|(k, home)| {
+                let meta = core.key_meta.get(k)?;
+                if now - meta.last > ACTIVE_S {
+                    return None;
+                }
+                Some((k.clone(), home.clone(), meta.tokens, meta.last))
+            })
+            .collect();
+        RouterSolverSnapshot {
+            now_s: now,
+            active_sessions,
+            active_generations,
+            generation_peak,
+            backend_inflight,
+            sticky_sessions,
+        }
     }
 
     /// Backend the sticky table currently maps `key` to.
