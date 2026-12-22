@@ -293,6 +293,19 @@ struct PendingProposalPrev {
 }
 
 #[derive(Debug, Clone)]
+struct ScoredWorkload {
+    model_gen: (u64, u64),
+    edge_gen: (u64, u64),
+    candidates: Vec<Partition>,
+    jobs: Vec<SimJob>,
+    horizon_s: f64,
+    routing: RoutingPolicy,
+    transition: TransitionParams,
+    partial_timeout: Option<Partition>,
+    summaries: Vec<CandidateScoreSummary>,
+}
+
+#[derive(Debug, Clone)]
 pub struct SolverState {
     pub config: SolverConfig,
     pub fallback_latched: bool,
@@ -309,8 +322,8 @@ pub struct SolverState {
     pub calm_until_s: Option<f64>,
     pub demand_switch_times: VecDeque<f64>,
     pub allowed_signatures: BTreeSet<UnitSignature>,
-    pub models: BoundedLruMap<UnitSignature, UnitModel>,
-    pub edges: BoundedLruMap<EdgeKey, EdgeTransferModel>,
+    models: BoundedLruMap<UnitSignature, UnitModel>,
+    edges: BoundedLruMap<EdgeKey, EdgeTransferModel>,
     pub last_polls: BoundedLruMap<String, PollSample>,
     pub windows: BoundedLruMap<String, (WindowKey, LinearWindowBuffer)>,
     pub bucket: LeakyBucket,
@@ -321,7 +334,9 @@ pub struct SolverState {
     pub sim_overflow_drops: u64,
     pub drift_events: u64,
     pub reject_counts: BTreeMap<ObsRejectReason, u64>,
-    pub last_candidates: Vec<CandidateScoreSummary>,
+    scored_workload: Option<ScoredWorkload>,
+    #[cfg(test)]
+    score_runs: usize,
     pub last_action: Option<SolverAction>,
     pending_proposal_prev: Option<PendingProposalPrev>,
 }
@@ -363,7 +378,9 @@ impl SolverState {
             sim_overflow_drops: 0,
             drift_events: 0,
             reject_counts: BTreeMap::new(),
-            last_candidates: Vec::new(),
+            scored_workload: None,
+            #[cfg(test)]
+            score_runs: 0,
             last_action: None,
             pending_proposal_prev: None,
         })
@@ -1184,48 +1201,86 @@ impl SolverState {
             _ => None,
         };
 
-        let scored = score_candidates(
-            &workload.current_partition,
-            &candidates,
-            &workload.jobs,
-            self.config.horizon_s,
-            &self.models,
-            &self.edges,
-            workload.routing_policy,
-            &workload.transition,
-            partial_timeout,
-        );
+        let model_gen = self.models.write_and_eviction_counts();
+        let edge_gen = self.edges.write_and_eviction_counts();
+        let cache_hit = self.scored_workload.as_ref().is_some_and(|cached| {
+            cached.model_gen == model_gen
+                && cached.edge_gen == edge_gen
+                // The first eligible candidate is the full current partition.
+                && cached.candidates == candidates
+                && cached.horizon_s == self.config.horizon_s
+                && cached.routing == workload.routing_policy
+                && cached.transition == workload.transition
+                && cached.partial_timeout.as_ref() == partial_timeout
+                && cached.jobs == workload.jobs
+                // The simulator sorts arrivals with total_cmp, which distinguishes signed zero.
+                && cached.jobs.iter().zip(&workload.jobs).all(|(a, b)| {
+                    a.arrival_s.to_bits() == b.arrival_s.to_bits()
+                })
+        });
+        if !cache_hit {
+            #[cfg(test)]
+            {
+                self.score_runs += 1;
+            }
+            let scored = score_candidates(
+                &workload.current_partition,
+                &candidates,
+                &workload.jobs,
+                self.config.horizon_s,
+                &self.models,
+                &self.edges,
+                workload.routing_policy,
+                &workload.transition,
+                partial_timeout,
+            );
 
-        for (_, sc) in &scored {
-            if !sc.total_s.is_finite() || !sc.adv.is_finite() || sc.adv > 1.0 + 1.0e-9 {
-                self.latch_fallback("non-finite or out-of-range simulator score".to_string());
-                return TickOutcome {
-                    decision: TickDecision::FallbackLegacy,
-                    scores: Vec::new(),
-                    tombstone_required: self.tombstone_pending(),
-                };
+            for (_, sc) in &scored {
+                if !sc.total_s.is_finite() || !sc.adv.is_finite() || sc.adv > 1.0 + 1.0e-9 {
+                    self.latch_fallback("non-finite or out-of-range simulator score".to_string());
+                    return TickOutcome {
+                        decision: TickDecision::FallbackLegacy,
+                        scores: Vec::new(),
+                        tombstone_required: self.tombstone_pending(),
+                    };
+                }
+                if sc.hit_event_cap {
+                    self.reset_tick_accumulator();
+                    return TickOutcome {
+                        decision: TickDecision::KeepCurrent,
+                        scores: Vec::new(),
+                        tombstone_required: self.tombstone_pending(),
+                    };
+                }
             }
-            if sc.hit_event_cap {
-                self.reset_tick_accumulator();
-                return TickOutcome {
-                    decision: TickDecision::KeepCurrent,
-                    scores: Vec::new(),
-                    tombstone_required: self.tombstone_pending(),
-                };
-            }
+            let summaries = scored
+                .into_iter()
+                .map(|(p, score)| CandidateScoreSummary {
+                    leader_count: p.leader_count(),
+                    partition_id: p.id,
+                    score,
+                })
+                .collect();
+            self.scored_workload = Some(ScoredWorkload {
+                model_gen,
+                edge_gen,
+                candidates,
+                jobs: workload.jobs.clone(),
+                horizon_s: self.config.horizon_s,
+                routing: workload.routing_policy,
+                transition: workload.transition.clone(),
+                partial_timeout: partial_timeout.cloned(),
+                summaries,
+            });
         }
-
-        self.last_candidates = scored
+        let scored = self
+            .scored_workload
+            .as_ref()
+            .expect("scores were reused or computed");
+        let out_scores: Vec<_> = scored
+            .summaries
             .iter()
-            .map(|(p, sc)| CandidateScoreSummary {
-                partition_id: p.id.clone(),
-                leader_count: p.leader_count(),
-                score: sc.clone(),
-            })
-            .collect();
-        let out_scores: Vec<(String, ScoreBreakdown)> = scored
-            .iter()
-            .map(|(p, sc)| (p.id.clone(), sc.clone()))
+            .map(|c| (c.partition_id.clone(), c.score.clone()))
             .collect();
 
         if self.config.policy == SolverPolicy::Shadow {
@@ -1238,7 +1293,9 @@ impl SolverState {
 
         let cur_leaders = workload.current_partition.leader_count();
         let best = scored
+            .candidates
             .iter()
+            .zip(scored.summaries.iter().map(|c| &c.score))
             .filter(|(p, _)| {
                 if p.id == workload.current_partition.id {
                     return true;
@@ -1378,7 +1435,10 @@ impl SolverState {
             solver_rev: self.solver_rev,
             reject_counts: self.reject_counts.clone(),
             buckets,
-            last_candidates: self.last_candidates.clone(),
+            last_candidates: self
+                .scored_workload
+                .as_ref()
+                .map_or_else(Vec::new, |scored| scored.summaries.clone()),
             recent_misses: self.audit.recent_misses.iter().cloned().collect(),
             recent_audits: self.audit.recent_audits.iter().cloned().collect(),
             last_action: self.last_action.clone(),
@@ -1583,6 +1643,121 @@ impl SolverEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::solver::signature::{EdgeTransport, NodeHwProfile, TopologyClass};
+    use crate::solver::sim::GroupSpec;
+
+    #[test]
+    fn identical_ticks_reuse_scores_until_scoring_inputs_change() {
+        let signature = UnitSignature::canonicalize(
+            "model",
+            "build",
+            0,
+            vec![NodeHwProfile::from_raw("s1", Some("M5 Ultra"), Some(80), Some(512)).unwrap()],
+            TopologyClass::SingleNode,
+            &[vec![0]],
+        )
+        .unwrap();
+        let current_partition = Partition::from_groups(vec![GroupSpec {
+            name: "s1".into(),
+            members: vec!["s1".into()],
+            leader: "s1".into(),
+            signature: signature.clone(),
+            width: 1,
+            max_slots: 8,
+            room_mib: 200_000,
+            floor_mib: 100_000,
+            transfer_open: true,
+            healthy: true,
+            leased_or_sidecar: false,
+        }]);
+        let mut workload = WorkloadSnapshot {
+            now_s: 100.0,
+            snapshot_skew_s: 0.0,
+            current_partition,
+            candidates: Vec::new(),
+            jobs: Vec::new(),
+            transition: TransitionParams::default(),
+            partial_timeout_partition: None,
+            manual_mode_auto: true,
+            manual_epoch: 1,
+            current_tenure: 1,
+            calm_s: 120.0,
+            down_drain_s: 60.0,
+            hold_s: 30.0,
+            waiters: WaiterSnapshot {
+                total_waiters: 0,
+                own_action_hold_waiters: 0,
+            },
+            has_active_lease_or_sidecar: false,
+            routing_policy: RoutingPolicy::ActualLegacyRouter,
+        };
+        let mut state = SolverState::new(SolverConfig {
+            policy: SolverPolicy::Shadow,
+            ..Default::default()
+        })
+        .unwrap();
+        let first = state.tick(&workload);
+        assert_eq!(first.scores.len(), 1);
+        workload.now_s += 1.0;
+        assert_eq!(state.tick(&workload), first);
+        assert_eq!(state.score_runs, 1);
+
+        workload.jobs.push(SimJob {
+            id: 1,
+            sticky_key: None,
+            home_group: None,
+            arrival_s: 0.0,
+            prefill_remaining: 100.0,
+            decode_remaining: 100.0,
+            ctx_tokens: 512.0,
+            kv_bytes: 0,
+            is_active: false,
+        });
+        workload.now_s += 1.0;
+        assert_ne!(state.tick(&workload).scores, first.scores);
+        assert_eq!(state.score_runs, 2);
+
+        state.ingest(SolverObs::Completion(CompletionObs {
+            ts: workload.now_s,
+            instance_id: "s1".into(),
+            tenure: 1,
+            signature,
+            prompt_tokens: 512,
+            cached_tokens: 0,
+            prompt_tokens_incomplete: false,
+            finish_ok: true,
+            client_gone: false,
+            ttft_ms: 400.0,
+            fetch_ms: 0.0,
+            admission_hold_ms: 0.0,
+            ctx_tokens: 512.0,
+        }));
+        workload.now_s += 1.0;
+        let with_model = state.tick(&workload);
+        assert_eq!(state.models.len(), 1);
+        assert_eq!(state.score_runs, 3);
+
+        state.ingest(SolverObs::EdgeTransfer {
+            key: EdgeKey::new("s1", "s2", EdgeTransport::Relay),
+            bytes: 1_000_000,
+            duration_s: 0.01,
+            now_s: workload.now_s,
+        });
+        workload.now_s += 1.0;
+        assert_eq!(state.tick(&workload), with_model);
+        assert_eq!(state.edges.len(), 1);
+        assert_eq!(state.score_runs, 4);
+
+        workload.now_s += DEFAULT_TTL_S + 1.0;
+        assert_eq!(state.tick(&workload).scores.len(), 1);
+        assert!(state.models.is_empty() && state.edges.is_empty());
+        assert_eq!(state.score_runs, 5);
+
+        workload.current_partition.groups[0].max_slots -= 1;
+        workload.now_s += 1.0;
+        state.tick(&workload);
+        assert_eq!(state.score_runs, 6);
+    }
 
     #[test]
     fn config_rejects_unknown_keys_non_finite_and_out_of_range() {

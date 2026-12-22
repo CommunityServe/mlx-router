@@ -313,20 +313,23 @@ impl DisplayService {
         })
     }
 
-    /// Advance one display tick: poll sampler, update history/peaks, render, and push to mirror sink.
+    /// Poll the sampler, update history and peaks, and push a mirror frame if enabled.
     pub async fn tick(&self) {
         let updates = self.poll_sampler_updates();
 
-        let (mirror_enabled, rgb, now, power_samples) = {
+        let (mirror_frame, now, power_samples) = {
             let mut inner = self.lock();
             apply_sampler_updates_locked(&mut inner, updates);
             inner.rgb_cache.clear();
             inner.png_cache.clear();
             inner.board.tick();
 
-            let current_layout = inner.board.layout(None);
-            let rgb = render_rgb_locked(&mut inner, &current_layout)
-                .expect("current layout must be valid");
+            let mirror_frame = self.sink.as_ref().filter(|_| inner.mirror_enabled).map(|sink| {
+                let layout = inner.board.layout(None);
+                let rgb = render_rgb_locked(&mut inner, &layout)
+                    .expect("current layout must be valid");
+                (sink, rgb)
+            });
 
             let now = (self.clock)();
             let power_samples: Vec<NodePowerSample> = if self.stats_store.get().is_some() {
@@ -355,7 +358,7 @@ impl DisplayService {
                 self.save_state_locked(&mut inner);
             }
 
-            (inner.mirror_enabled, rgb, now, power_samples)
+            (mirror_frame, now, power_samples)
         };
 
         if let Some(store) = self.stats_store.get() {
@@ -364,11 +367,9 @@ impl DisplayService {
             }
         }
 
-        if mirror_enabled {
-            if let Some(ref sink) = self.sink {
-                let (factor, floor) = self.dim_factor_and_floor(now);
-                let _ = sink.push(&dim_image(&rgb, factor, floor)).await;
-            }
+        if let Some((sink, rgb)) = mirror_frame {
+            let (factor, floor) = self.dim_factor_and_floor(now);
+            let _ = sink.push(&dim_image(&rgb, factor, floor)).await;
         }
     }
 }
@@ -700,6 +701,45 @@ mod tests {
         });
 
         (format!("http://{}", addr), frames)
+    }
+
+    #[tokio::test]
+    async fn ticks_render_only_for_frame_requests_or_mirroring() {
+        let (clock, now) = FakeClock::new(1000.0);
+        let (url, frames) = spawn_relay().await;
+        let mut cfg = base_cfg();
+        cfg.layout = "rows".into();
+        cfg.mirror.url = Some(url);
+        let svc = DisplayService::with_clock(cfg, None, now).unwrap();
+        svc.ingest(&json!({"node": "studio1", "gpu": 80})).unwrap();
+
+        for _ in 0..3 {
+            clock.advance(1.0);
+            svc.tick().await;
+            assert!(svc.lock().rgb_cache.is_empty());
+        }
+        assert!(frames.lock().unwrap().is_empty());
+
+        let expected = layouts::render("rows", &svc.lock().board.nodes())
+            .unwrap()
+            .into_bytes();
+        assert_eq!(svc.frame_rgb(None).unwrap(), expected);
+        assert_eq!(
+            svc.frame_png(None).unwrap(),
+            png::encode_rgb(&expected, W as u32, H as u32).unwrap()
+        );
+
+        svc.set_mirror(true);
+        clock.advance(1.0);
+        svc.tick().await;
+        let expected = layouts::render("rows", &svc.lock().board.nodes())
+            .unwrap()
+            .into_bytes();
+        assert_eq!(
+            frames.lock().unwrap().as_slice(),
+            std::slice::from_ref(&expected)
+        );
+        assert_eq!(svc.frame_rgb(None).unwrap(), expected);
     }
 
     #[tokio::test]

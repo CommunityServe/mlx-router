@@ -110,17 +110,6 @@ fn build_direct_report(backend: &BackendSpec, status: u16, data: &[u8]) -> Direc
     }
 }
 
-/// Fetch a backend's `/metrics.json` and split `recent_requests` by absent `router_id` (newest first).
-pub async fn direct_rows(
-    backend: &BackendSpec,
-    api_key: Option<&str>,
-    timeout: Duration,
-) -> DirectReport {
-    let (status, data) =
-        http_fetch_metrics(backend.clone(), api_key.map(str::to_string), timeout).await;
-    build_direct_report(backend, status, &data)
-}
-
 type FetchRx = watch::Receiver<Option<DirectReport>>;
 
 #[derive(Default)]
@@ -190,17 +179,6 @@ impl std::fmt::Debug for DirectCache {
 }
 
 impl DirectCache {
-    /// Create a `DirectCache` with default TTL (2.0 s), timeout (`DIRECT_TIMEOUT_S`), and deadline (`DIRECT_DEADLINE_S`).
-    pub fn new(backends: Vec<BackendSpec>, api_key: Option<String>) -> Self {
-        Self::with_options(
-            backends,
-            api_key,
-            2.0,
-            Duration::from_secs_f64(DIRECT_TIMEOUT_S),
-            Duration::from_secs_f64(DIRECT_DEADLINE_S),
-        )
-    }
-
     /// Create a `DirectCache` with explicit `ttl_s`, `timeout`, and `deadline`.
     pub fn with_options(
         backends: Vec<BackendSpec>,
@@ -484,11 +462,6 @@ mod tests {
         .await;
         assert!(!rep_403.available);
         assert_eq!(rep_403.note, "/metrics.json answered 403");
-
-        // Unreachable backend returns 502-style server unreachable
-        let rep_unreach = direct_rows(&ba, None, Duration::from_millis(50)).await;
-        assert!(!rep_unreach.available);
-        assert_eq!(rep_unreach.note, "server unreachable");
     }
 
     #[test]

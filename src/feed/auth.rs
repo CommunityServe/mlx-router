@@ -1,27 +1,11 @@
 //! Constant-time feed auth and `metrics_for_caller` stripping.
 
-use std::net::{IpAddr, SocketAddr};
-
 use http::HeaderMap;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-/// Return `true` if `addr` represents a loopback address (`127/8`, `::1`, `::ffff:127/8`),
-/// stripping optional brackets, zone identifiers, and ports.
-pub fn is_loopback_ip(addr: &str) -> bool {
-    let mut s = addr.trim();
-    if let Some((inside, _)) = s.strip_prefix('[').and_then(|rest| rest.split_once(']')) {
-        s = inside;
-    }
-    if let Some((before_zone, _)) = s.split_once('%') {
-        s = before_zone;
-    }
-    s.parse::<IpAddr>()
-        .ok()
-        .or_else(|| s.parse::<SocketAddr>().ok().map(|sa| sa.ip()))
-        .is_some_and(crate::util::is_loopback_ip)
-}
+use crate::util::is_loopback_addr;
 
 /// Constant-time API key check using `subtle::ConstantTimeEq` over SHA-256 digests
 /// so mismatched lengths do not early-exit; returns `false` when either value is `None` or empty.
@@ -37,7 +21,7 @@ pub fn check_api_key(offered: Option<&str>, expected: Option<&str>) -> bool {
 /// Admit loopback callers, or remote callers presenting `api_key` via `Authorization: Bearer` or `x-api-key`.
 /// When no `api_key` is configured, only loopback callers are admitted.
 pub fn feed_allowed(client_addr: &str, headers: &HeaderMap, api_key: Option<&str>) -> bool {
-    if is_loopback_ip(client_addr) {
+    if is_loopback_addr(client_addr) {
         return true;
     }
     let Some(expected) = api_key.filter(|k| !k.is_empty()) else {

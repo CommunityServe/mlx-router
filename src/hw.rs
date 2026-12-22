@@ -4,7 +4,7 @@
 //! fields so heterogeneous Apple Silicon (M3/M4/M5 Base/Pro/Max/Ultra) and Linux hosts display
 //! accurate hardware specs without manual configuration or hardcoded defaults.
 
-#[cfg(target_os = "macos")]
+use std::ffi::OsStr;
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -47,10 +47,10 @@ pub fn normalize_chip_name(raw: &str) -> Option<String> {
 
 /// Convert total memory in bytes to GiB, snapping within 0.05 GiB of whole integers (e.g. 128, 256).
 pub fn bytes_to_gb(bytes: f64) -> Option<f64> {
-    if !bytes.is_finite() || bytes <= 0.0 {
-        return None;
-    }
-    let gb = bytes / (1024.0 * 1024.0 * 1024.0);
+    normalize_mem_gb(bytes / (1024.0 * 1024.0 * 1024.0))
+}
+
+fn normalize_mem_gb(gb: f64) -> Option<f64> {
     if !gb.is_finite() || gb <= 0.0 || gb > 1_000_000.0 {
         return None;
     }
@@ -86,15 +86,20 @@ pub fn parse_ioreg_agx(text: &str) -> (Option<String>, Option<u32>) {
     (model, gpu_cores)
 }
 
-/// Parse Linux `/proc/meminfo` for `MemTotal` in GiB.
+/// Parse Linux `/proc/meminfo` for unrounded `MemTotal` in GiB.
 pub fn parse_proc_meminfo(text: &str) -> Option<f64> {
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
-            return bytes_to_gb(kb * 1024.0);
-        }
-    }
-    None
+    proc_meminfo_gb(text, "MemTotal:")
+}
+
+pub(crate) fn proc_meminfo_gb(text: &str, field: &str) -> Option<f64> {
+    let kib: f64 = text
+        .lines()
+        .find_map(|line| line.strip_prefix(field))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    Some(kib / (1024.0 * 1024.0))
 }
 
 /// Parse Linux `/proc/cpuinfo` for the first `model name`.
@@ -236,13 +241,11 @@ pub fn extract_hardware_from_json(val: &Value) -> HardwareInfo {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn run_cmd_stdout(bin: &str, args: &[&str]) -> Option<String> {
+pub(crate) fn run_cmd_stdout(bin: impl AsRef<OsStr>, args: &[&str]) -> Option<String> {
     let out = Command::new(bin).args(args).output().ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    String::from_utf8(out.stdout).ok()
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 #[cfg(target_os = "macos")]
@@ -289,7 +292,8 @@ fn detect_local_hardware() -> HardwareInfo {
     let mem_total_gb = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .as_deref()
-        .and_then(parse_proc_meminfo);
+        .and_then(parse_proc_meminfo)
+        .and_then(normalize_mem_gb);
     let cpu_cores = std::thread::available_parallelism()
         .ok()
         .and_then(|n| u32::try_from(n.get()).ok())

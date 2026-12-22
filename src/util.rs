@@ -3,7 +3,7 @@
 use std::fs::{self, OpenOptions};
 use std::future::Future;
 use std::io::{self, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -252,14 +252,17 @@ pub fn is_loopback_ip(ip: IpAddr) -> bool {
 }
 
 /// Return `true` if `addr` is an IPv4 `127.0.0.0/8`, IPv6 `::1`, or IPv4-mapped `::ffff:127.0.0.0/8`
-/// address, stripping surrounding `[...]` brackets and any `%zone` suffix.
+/// address, accepting socket addresses, surrounding brackets, and IPv6 zones.
 pub fn is_loopback_addr(addr: &str) -> bool {
     let mut text = addr.trim();
-    if text.is_empty() {
-        return false;
+    if let Ok(socket) = text.parse::<SocketAddr>() {
+        return is_loopback_ip(socket.ip());
     }
-    if text.starts_with('[') && text.ends_with(']') && text.len() >= 2 {
-        text = &text[1..text.len() - 1];
+    if let Some((host, suffix)) = text.strip_prefix('[').and_then(|s| s.split_once(']')) {
+        if !suffix.is_empty() && suffix.strip_prefix(':').is_none_or(|p| p.parse::<u16>().is_err()) {
+            return false;
+        }
+        text = host;
     }
     if let Some((ip_part, _zone)) = text.split_once('%') {
         text = ip_part;
@@ -499,6 +502,7 @@ pub struct HttpRawReq<'a> {
 #[derive(Debug, Clone)]
 pub struct HttpRawResp {
     pub status: u16,
+    pub content_type: Option<HeaderValue>,
     pub body: Bytes,
 }
 
@@ -573,9 +577,11 @@ where
         .await
         .map_err(|e| HttpRawErr::Send(e.to_string()))?;
     let status = resp.status().as_u16();
+    let content_type = resp.headers().get(http::header::CONTENT_TYPE).cloned();
     if !read_body(status) {
         return Ok(HttpRawResp {
             status,
+            content_type,
             body: Bytes::new(),
         });
     }
@@ -583,7 +589,11 @@ where
         Ok(c) => c.to_bytes(),
         Err(e) => return Err(HttpRawErr::Body(e.to_string())),
     };
-    Ok(HttpRawResp { status, body })
+    Ok(HttpRawResp {
+        status,
+        content_type,
+        body,
+    })
 }
 
 /// Send one HTTP/1.1 request over an already-connected async stream.
@@ -648,10 +658,13 @@ mod tests {
             "127.0.0.1",
             "127.0.0.2",
             "127.255.255.254",
+            "127.0.0.1:8080",
             "::1",
             "[::1]",
+            "[::1]:1234",
             "::1%lo0",
             "[::1%lo0]",
+            "[::1%lo0]:1234",
             "::ffff:127.0.0.1",
             "::ffff:127.1.2.3",
             "[::ffff:127.0.0.1]",
@@ -672,8 +685,8 @@ mod tests {
             "localhost",
             "not-an-ip",
             "[::1",
-            "[::1]:1234",
-            "127.0.0.1:8080",
+            "10.0.0.1:8080",
+            "[::1]:65536",
         ] {
             assert!(!is_loopback_addr(addr), "expected non-loopback for {addr:?}");
         }
