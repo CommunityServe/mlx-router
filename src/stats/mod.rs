@@ -338,10 +338,13 @@ const HISTORY_CACHE_TTL_S: f64 = 3.0;
 const HISTORY_CACHE_MAX_ENTRIES: usize = 64;
 
 /// `/stats/history.json` reports keyed by their filters. Lives on the DB actor thread, which
-/// clears it before serving anything queued after new request rows. Power ticks arrive at 1 Hz
-/// and only age out through the TTL.
+/// clears it before serving anything queued after new request rows, and drops it when the write
+/// error count moves. Successful 1 Hz power ticks only age out through the TTL.
 #[derive(Default)]
-struct HistoryCache(HashMap<String, (f64, Value)>);
+struct HistoryCache {
+    reports: HashMap<String, (f64, Value)>,
+    write_errors: u64,
+}
 
 impl HistoryCache {
     fn key(q: &HistoryQuery) -> String {
@@ -368,24 +371,30 @@ impl HistoryCache {
     fn get_or_compute(
         &mut self,
         q: &HistoryQuery,
+        write_errors: u64,
         compute: impl FnOnce() -> Result<Value, String>,
     ) -> Result<Value, String> {
+        // Every dropped or failed write bumps the count, and reports carry it.
+        if self.write_errors != write_errors {
+            self.clear();
+            self.write_errors = write_errors;
+        }
         let key = Self::key(q);
-        if let Some((at, report)) = self.0.get(&key) {
+        if let Some((at, report)) = self.reports.get(&key) {
             if Self::fresh(*at, q.now) {
                 return Ok(report.clone());
             }
         }
         let report = compute()?;
-        self.0.retain(|_, (at, _)| Self::fresh(*at, q.now));
-        if self.0.len() < HISTORY_CACHE_MAX_ENTRIES {
-            self.0.insert(key, (q.now, report.clone()));
+        self.reports.retain(|_, (at, _)| Self::fresh(*at, q.now));
+        if self.reports.len() < HISTORY_CACHE_MAX_ENTRIES {
+            self.reports.insert(key, (q.now, report.clone()));
         }
         Ok(report)
     }
 
     fn clear(&mut self) {
-        self.0.clear();
+        self.reports.clear();
     }
 }
 
@@ -1700,7 +1709,8 @@ fn run_db_actor(
             // Opportunistically persist any unpersisted gap counters before serving a query
             // so recovered outages survive restarts even when traffic goes idle.
             persist_gaps(&mut conn);
-            let res = history_cache.get_or_compute(&pq.query, || {
+            let write_errors = telemetry.write_errors.load(Ordering::Relaxed);
+            let res = history_cache.get_or_compute(&pq.query, write_errors, || {
                 execute_history_query(&conn, &pq.query, pq.electricity_usd_per_kwh, &telemetry)
             });
             let _ = pq.reply.send(res);
@@ -2402,7 +2412,8 @@ thread_local! {
     static HISTORY_STATEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The only two doors `execute_history_query` uses to reach SQLite, so tests can count statements.
+/// Tallies one history statement. `query_one` and `query_vec` call it, so tests can bound how
+/// many `execute_history_query` runs.
 fn count_statement() {
     #[cfg(test)]
     HISTORY_STATEMENTS.with(|n| n.set(n.get() + 1));
@@ -4821,5 +4832,86 @@ mod tests {
         let after_write = report(t0 + 3.5, StatsWindow::D1);
         assert_eq!(after_write["now"], t0 + 3.5);
         assert_eq!(after_write["summary"]["requests"], 2);
+    }
+
+    fn d1_query(now: f64, model: Option<String>) -> HistoryQuery {
+        HistoryQuery {
+            window: StatsWindow::D1,
+            model,
+            model_missing: false,
+            swarm: None,
+            member: None,
+            member_missing: false,
+            session: None,
+            now,
+        }
+    }
+
+    #[test]
+    fn a_failed_power_only_write_invalidates_the_cached_report() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("stats.db");
+        let store = StatsStore::open(Some(&path), 0.2).unwrap();
+        let t0 = 1_800_000_000.0;
+        let report = |now: f64| store.query_history_blocking(d1_query(now, None)).unwrap();
+        let before = report(t0);
+        assert_eq!(before["coverage"]["persistence_complete"], true);
+
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_power BEFORE INSERT ON power_minutes
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+            )
+            .unwrap();
+        store.record_power_tick(
+            t0,
+            &[NodePowerSample { node: "studio1".to_string(), watts: 100.0, active: false }],
+        );
+
+        let after = report(t0 + 1.0);
+        assert_eq!(after["coverage"]["write_errors"], 1);
+        assert_eq!(after["coverage"]["persistence_complete"], false);
+    }
+
+    #[test]
+    fn a_backfill_clears_cached_history() {
+        let dir = TempDir::new().unwrap();
+        let jsonl = dir.path().join("requests.jsonl");
+        std::fs::write(&jsonl, "").unwrap();
+        let store = StatsStore::open(None, 0.2).unwrap();
+        let t0 = 1_800_000_000.0;
+        let report = |now: f64| store.query_history_blocking(d1_query(now, None)).unwrap();
+        assert_eq!(report(t0)["now"], t0);
+        store.schedule_backfill(&jsonl);
+        let after = report(t0 + 1.0);
+        assert_eq!(after["now"], t0 + 1.0);
+        assert_eq!(after["coverage"]["write_errors"], 0);
+    }
+
+    #[test]
+    fn history_cache_recomputes_on_a_backward_clock_and_caps_its_entries() {
+        let mut cache = HistoryCache::default();
+        let mut computed = 0;
+        let mut get = |cache: &mut HistoryCache, now: f64, model: usize| {
+            let q = d1_query(now, Some(model.to_string()));
+            cache
+                .get_or_compute(&q, 0, || {
+                    computed += 1;
+                    Ok(json!(computed))
+                })
+                .unwrap()
+        };
+        assert_eq!(get(&mut cache, 100.0, 0), 1);
+        assert_eq!(get(&mut cache, 101.0, 0), 1);
+        assert_eq!(get(&mut cache, 99.0, 0), 2);
+
+        for model in 1..=HISTORY_CACHE_MAX_ENTRIES {
+            get(&mut cache, 99.0, model);
+        }
+        assert_eq!(cache.reports.len(), HISTORY_CACHE_MAX_ENTRIES);
+        // The entry past the cap was served but never stored.
+        let uncached = get(&mut cache, 99.0, HISTORY_CACHE_MAX_ENTRIES);
+        assert_ne!(get(&mut cache, 99.0, HISTORY_CACHE_MAX_ENTRIES), uncached);
     }
 }

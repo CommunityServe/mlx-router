@@ -273,20 +273,35 @@ fn json_reply(status: StatusCode, val: &Value) -> Response<ProxyBody> {
     reply(status, "application/json", body)
 }
 
-/// Whether an `If-None-Match` list names `etag`, compared weakly (RFC 9110 §13.1.2).
+/// Whether `If-None-Match` names `etag`, compared weakly (RFC 9110 §13.1.2). `*` counts only as
+/// a whole field value, and a list is read tag by quoted tag, so commas inside quotes are data.
 fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
-    let opaque = etag.trim_start_matches("W/");
+    let opaque = etag.strip_prefix("W/").unwrap_or(etag);
     headers
         .get_all(header::IF_NONE_MATCH)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
-        .any(|tag| tag == "*" || tag.trim_start_matches("W/") == opaque)
+        .any(|v| v.trim() == "*" || entity_tags(v).any(|tag| tag == opaque))
 }
 
-/// A 200 JSON reply tagged with a weak ETag of its bytes, or an empty 304 when the caller
-/// already holds those bytes. For the routes the dashboard polls.
+/// The quoted opaque tags of an entity-tag list, ending at the first malformed member.
+fn entity_tags(list: &str) -> impl Iterator<Item = &str> {
+    let skip = |s: &str| s.len() - s.trim_start_matches([' ', '\t', ',']).len();
+    let mut rest = list;
+    std::iter::from_fn(move || {
+        rest = &rest[skip(rest)..];
+        let tag = rest.strip_prefix("W/").unwrap_or(rest);
+        let end = tag.strip_prefix('"')?.find('"')? + 2;
+        let (tag, after) = tag.split_at(end);
+        let after = after.trim_start_matches([' ', '\t']);
+        rest = if after.starts_with(',') { after } else { "" };
+        (after.is_empty() || after.starts_with(',')).then_some(tag)
+    })
+}
+
+/// JSON reply for the routes the dashboard polls: a 200 tagged with a weak ETag of its bytes, or
+/// an empty 304 when `If-None-Match` shows the caller holds them. The body depends on the
+/// caller's credentials, so shared caches must not reuse it.
 fn polled_json_reply(headers: &HeaderMap, val: &Value) -> Response<ProxyBody> {
     let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
     let etag = format!("W/\"{:08x}-{}\"", crc32fast::hash(&body), body.len());
@@ -298,7 +313,8 @@ fn polled_json_reply(headers: &HeaderMap, val: &Value) -> Response<ProxyBody> {
     if let Ok(hv) = HeaderValue::from_str(&etag) {
         resp.headers_mut().insert(header::ETAG, hv);
     }
-    resp
+    let resp = with_header(resp, header::VARY, "authorization, x-api-key");
+    with_header(resp, header::CACHE_CONTROL, "private, no-cache")
 }
 
 fn error_reply(status: StatusCode, error: impl serde::Serialize) -> Response<ProxyBody> {
@@ -5796,5 +5812,71 @@ mod tests {
 
         let _ = tx.send(true);
         let _ = handle.await;
+    }
+
+    #[test]
+    fn if_none_match_reads_quoted_entity_tags() {
+        let etag = "W/\"abc-3\"";
+        let matches = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(value).unwrap());
+            if_none_match(&headers, etag)
+        };
+        for value in [
+            "*",
+            " * ",
+            "\"abc-3\"",
+            "W/\"abc-3\"",
+            "\"a,b\", W/\"abc-3\"",
+            " ,\"x\" ,\t\"abc-3\" ",
+        ] {
+            assert!(matches(value), "{value}");
+        }
+        for value in [
+            "a, *, b",
+            "\"x\", *",
+            "W/W/\"abc-3\"",
+            "abc-3",
+            "\"x,\"abc-3\"",
+            "\"abc-3",
+            "\"abc-3\"junk",
+            "",
+        ] {
+            assert!(!matches(value), "{value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn time_stamped_polled_routes_answer_304_to_their_own_etag() {
+        let router = Router::builder(vec![make_spec("A", 1, "studio1")]).build();
+        let state = ProxyState::new(router);
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        for path in ["/stats.json", "/requests.json"] {
+            let get = |headers: HeaderMap| {
+                let state = &state;
+                async move {
+                    handle_local_get(&headers, path, "", ip, state)
+                        .await
+                        .expect("local GET route")
+                }
+            };
+            // Both bodies carry a clock, so poll until two reads land on the same tick.
+            let mut matched = None;
+            for _ in 0..1000 {
+                let etag = get(HeaderMap::new()).await.headers()[header::ETAG].clone();
+                let mut headers = HeaderMap::new();
+                headers.insert(header::IF_NONE_MATCH, etag.clone());
+                let resp = get(headers).await;
+                if resp.status() == StatusCode::NOT_MODIFIED {
+                    assert_eq!(resp.headers()[header::ETAG], etag, "{path}");
+                    matched = Some(resp);
+                    break;
+                }
+            }
+            let resp = matched.unwrap_or_else(|| panic!("{path}: never answered 304"));
+            assert_eq!(resp.headers()[header::VARY], "authorization, x-api-key");
+            assert_eq!(resp.headers()[header::CACHE_CONTROL], "private, no-cache");
+            assert!(resp.into_body().collect().await.unwrap().to_bytes().is_empty());
+        }
     }
 }

@@ -1660,7 +1660,7 @@ impl Router {
     }
 
     /// [`Router::peek_session`] over a precomputed [`message_chain`].
-    pub fn peek_chain(&self, key: &str, chain: &[String]) -> Option<String> {
+    pub(crate) fn peek_chain(&self, key: &str, chain: &[String]) -> Option<String> {
         let tip = chain[chain.len() - 1].as_str();
         let core = self.core.lock().expect("router core poisoned");
         let matched = core
@@ -1684,7 +1684,7 @@ impl Router {
     }
 
     /// [`Router::claim_branch_for_backend`] over a precomputed [`message_chain`].
-    pub fn claim_chain_for_backend(
+    pub(crate) fn claim_chain_for_backend(
         self: &Arc<Self>,
         key: &str,
         chain: &[String],
@@ -1775,7 +1775,7 @@ impl Router {
     }
 
     /// [`Router::commit_session_branch`] over a precomputed [`message_chain`].
-    pub fn commit_chain(
+    pub(crate) fn commit_chain(
         &self,
         key: &str,
         candidate_sid: &str,
@@ -1888,7 +1888,7 @@ impl Router {
     }
 
     /// [`Router::fetch_sid_for_messages`] over a precomputed [`message_chain`].
-    pub fn fetch_sid_for_chain(
+    pub(crate) fn fetch_sid_for_chain(
         &self,
         key: &str,
         sid: Option<&str>,
