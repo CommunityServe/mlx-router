@@ -273,6 +273,34 @@ fn json_reply(status: StatusCode, val: &Value) -> Response<ProxyBody> {
     reply(status, "application/json", body)
 }
 
+/// Whether an `If-None-Match` list names `etag`, compared weakly (RFC 9110 §13.1.2).
+fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
+    let opaque = etag.trim_start_matches("W/");
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .any(|tag| tag == "*" || tag.trim_start_matches("W/") == opaque)
+}
+
+/// A 200 JSON reply tagged with a weak ETag of its bytes, or an empty 304 when the caller
+/// already holds those bytes. For the routes the dashboard polls.
+fn polled_json_reply(headers: &HeaderMap, val: &Value) -> Response<ProxyBody> {
+    let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+    let etag = format!("W/\"{:08x}-{}\"", crc32fast::hash(&body), body.len());
+    let mut resp = if if_none_match(headers, &etag) {
+        empty_reply(StatusCode::NOT_MODIFIED)
+    } else {
+        reply(StatusCode::OK, "application/json", body)
+    };
+    if let Ok(hv) = HeaderValue::from_str(&etag) {
+        resp.headers_mut().insert(header::ETAG, hv);
+    }
+    resp
+}
+
 fn error_reply(status: StatusCode, error: impl serde::Serialize) -> Response<ProxyBody> {
     json_reply(status, &json!({"error": error}))
 }
@@ -461,7 +489,7 @@ async fn handle_display_route(
         let layout = layout.as_deref();
         let frame = match path {
             "/display/state.json" => {
-                return json_reply(StatusCode::OK, &display.state(is_feed_caller));
+                return polled_json_reply(req.headers(), &display.state(is_feed_caller));
             }
             "/display/frame.png" => display
                 .frame_png(layout)
@@ -622,7 +650,7 @@ async fn handle_local_get(
                     }
                 }
             }
-            json_reply(StatusCode::OK, &report)
+            polled_json_reply(headers, &report)
         }
         "/stats/history.json" | "/requests.json" if !allowed() => need_key(),
         "/stats/history.json" => history_report(query, state).await,
@@ -633,10 +661,10 @@ async fn handle_local_get(
                     v.clamp(0, FEED_MAX as isize) as usize
                 });
             let report = requests_report(state.feed.as_ref(), limit).await;
-            json_reply(StatusCode::OK, &report)
+            polled_json_reply(headers, &report)
         }
         "/backends.json" => match &state.sampler {
-            Some(sampler) => json_reply(StatusCode::OK, &sampler.snapshot()),
+            Some(sampler) => polled_json_reply(headers, &sampler.snapshot()),
             None => error_reply(StatusCode::SERVICE_UNAVAILABLE, "sampler unavailable"),
         },
         "/dashboard" => serve_dashboard(path),
@@ -691,18 +719,28 @@ fn verify_control_post_origin(headers: &HeaderMap) -> Result<(), (StatusCode, &'
     Ok(())
 }
 
+/// Authorize a `/cluster/*` or `/requests/*` control POST (API key or loopback, same origin)
+/// and read its JSON object. The error is the reply to send.
+async fn authorized_control_body(
+    req: Request<Incoming>,
+    client_ip: IpAddr,
+    state: &ProxyState,
+) -> Result<Map<String, Value>, Box<Response<ProxyBody>>> {
+    if !feed_allowed(client_ip, req.headers(), state.router.api_key()) {
+        return Err(Box::new(unauthorized()));
+    }
+    if let Err((status, msg)) = verify_control_post_origin(req.headers()) {
+        return Err(Box::new(error_reply(status, msg)));
+    }
+    read_json_control_body(req).await
+}
+
 async fn handle_cluster_mode(
     req: Request<Incoming>,
     client_ip: IpAddr,
     state: &ProxyState,
 ) -> Response<ProxyBody> {
-    if !feed_allowed(client_ip, req.headers(), state.router.api_key()) {
-        return unauthorized();
-    }
-    if let Err((status, msg)) = verify_control_post_origin(req.headers()) {
-        return error_reply(status, msg);
-    }
-    let payload = match read_json_control_body(req).await {
+    let payload = match authorized_control_body(req, client_ip, state).await {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
@@ -723,13 +761,7 @@ async fn handle_request_cancel(
     client_ip: IpAddr,
     state: &ProxyState,
 ) -> Response<ProxyBody> {
-    if !feed_allowed(client_ip, req.headers(), state.router.api_key()) {
-        return unauthorized();
-    }
-    if let Err((status, msg)) = verify_control_post_origin(req.headers()) {
-        return error_reply(status, msg);
-    }
-    let payload = match read_json_control_body(req).await {
+    let payload = match authorized_control_body(req, client_ip, state).await {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
@@ -787,13 +819,7 @@ async fn handle_cluster_lease(
     client_ip: IpAddr,
     state: &ProxyState,
 ) -> Response<ProxyBody> {
-    if !feed_allowed(client_ip, req.headers(), state.router.api_key()) {
-        return unauthorized();
-    }
-    if let Err((status, msg)) = verify_control_post_origin(req.headers()) {
-        return error_reply(status, msg);
-    }
-    let payload = match read_json_control_body(req).await {
+    let payload = match authorized_control_body(req, client_ip, state).await {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
@@ -5715,6 +5741,58 @@ mod tests {
         assert_eq!(v["cancelled"], 2);
         assert!(*rx2.borrow());
         assert!(*rx3.borrow());
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn polled_routes_answer_304_to_a_matching_etag_and_200_otherwise() {
+        let router = Router::builder(vec![make_spec("A", 1, "studio1")]).build();
+        let state = Arc::new(
+            ProxyState::new(router)
+                .with_sampler(Arc::new(FakeSampler))
+                .with_display(Arc::new(FakeDisplay::new(None))),
+        );
+        let (addr, tx, handle) = spawn_test_server(state).await;
+
+        for path in ["/backends.json", "/display/state.json", "/stats.json"] {
+            let (st, hdrs, full) = http_send(addr, "GET", path, &[], None).await.unwrap();
+            assert_eq!(st, 200, "{path}");
+            let etag = hdrs["etag"].to_str().unwrap().to_string();
+            assert!(etag.starts_with("W/\""), "{path}: {etag}");
+
+            let (st, _, _) =
+                http_send(addr, "GET", path, &[("If-None-Match", "W/\"0-0\"")], None)
+                    .await
+                    .unwrap();
+            assert_eq!(st, 200, "{path}");
+            // `/stats.json` carries an uptime, so only its mismatch half is deterministic.
+            if path == "/stats.json" {
+                continue;
+            }
+            let strong = etag.trim_start_matches("W/").to_string();
+            for offered in [etag.clone(), format!("\"other\", {strong}")] {
+                let (st, hdrs, body) =
+                    http_send(addr, "GET", path, &[("If-None-Match", offered.as_str())], None)
+                        .await
+                        .unwrap();
+                assert_eq!(st, 304, "{path} {offered}");
+                assert!(body.is_empty(), "{path}");
+                assert_eq!(hdrs["etag"], etag.as_str());
+            }
+            assert!(!full.is_empty());
+        }
+
+        // `/requests.json` stamps `now` into every body; the tag still tracks the bytes.
+        let (st, hdrs, _) = http_send(addr, "GET", "/requests.json", &[], None).await.unwrap();
+        assert_eq!(st, 200);
+        assert!(hdrs.contains_key("etag"));
+        let (st, _, body) =
+            http_send(addr, "GET", "/requests.json", &[("If-None-Match", "*")], None)
+                .await
+                .unwrap();
+        assert_eq!((st, body.len()), (304, 0));
 
         let _ = tx.send(true);
         let _ = handle.await;
