@@ -24,8 +24,9 @@ use tokio::task::JoinHandle;
 use crate::feed::tail::{extract_usage, prompt_tail, PROMPT_TAIL_CHARS};
 use crate::feed::{RequestFeed, FEED_DEFAULT_LIMIT, FEED_MAX};
 use crate::router::{
-    chat_cache_variant, fetch_metrics, is_memory_refusal, parse_request, rewrite_top_level_model,
-    GenerationGuard, InflightBranchGuard, InflightGuard, Router, CONNECT_S, GENERATION_PATHS,
+    chat_cache_variant, fetch_metrics, is_memory_refusal, message_chain, parse_request,
+    rewrite_top_level_model, GenerationGuard, InflightBranchGuard, InflightGuard, Router,
+    CONNECT_S, GENERATION_PATHS,
 };
 use crate::sidecar::{SidecarInflightGuard, SidecarPool};
 use crate::stats::{HistoryQuery, StatsStore, StatsWindow};
@@ -1989,6 +1990,12 @@ async fn proxy_request(
         Default::default()
     };
 
+    // Hashed once per request: every branch lookup, claim, fetch and commit below reuses it.
+    let chain = messages
+        .as_deref()
+        .filter(|_| kind.is_primary_chat() && key.is_some())
+        .map(|msgs| message_chain(msgs, Some(&variant)));
+
     let home = pin_group
         .clone()
         .or_else(|| key.as_deref().and_then(|k| state.router.sticky_home(k)));
@@ -2003,8 +2010,8 @@ async fn proxy_request(
     };
     // Judged live on every pick (before admission AND under the held route slot):
     // re-peeks the current committed branch so concurrent advances cannot authorize stale credit.
-    let uncached_now = || match (kind.is_primary_chat(), key.as_deref(), messages.as_deref()) {
-        (true, Some(k), Some(msgs)) => match state.router.peek_session(k, msgs, Some(&variant)) {
+    let uncached_now = || match (kind.is_primary_chat(), key.as_deref(), chain.as_deref()) {
+        (true, Some(k), Some(chain)) => match state.router.peek_chain(k, chain) {
             Some(live_sid) => uncached_on_home(k, &live_sid),
             None => prompt_tokens,
         },
@@ -2254,13 +2261,10 @@ async fn proxy_request(
         // in-flight branch guard that releases automatically on retry, refusal, error, or EOF.
         let session_id: Option<String> = match key.as_deref().filter(|_| kind.is_primary_chat()) {
             Some(k) => {
-                let (sid, guard) = match messages.as_deref() {
-                    Some(msgs) => state.router.claim_branch_for_backend(
-                        k,
-                        msgs,
-                        Some(&variant),
-                        &backend.name,
-                    ),
+                let (sid, guard) = match chain.as_deref() {
+                    Some(chain) => state
+                        .router
+                        .claim_chain_for_backend(k, chain, &backend.name),
                     None => {
                         let guard = state.router.acquire_inflight_branch(k, k, &backend.name);
                         (k.to_string(), guard)
@@ -2289,11 +2293,10 @@ async fn proxy_request(
         // Peer KV-cache fetch when moving sticky key off a previous backend.
         if let (FetchPhase::Pending, Some(k), Some(src)) = (fetch_phase, key.as_deref(), &prev) {
             if src.name != backend.name && state.cluster.fetch_enabled() {
-                let sid = state.router.fetch_sid_for_messages(
+                let sid = state.router.fetch_sid_for_chain(
                     k,
                     session_id.as_deref(),
-                    messages.as_deref(),
-                    Some(&variant),
+                    chain.as_deref(),
                     Some(&src.name),
                 );
                 let credit = state.router.prompt_credit(k, &sid, &src.box_name);
@@ -2530,13 +2533,12 @@ async fn proxy_request(
                         if let Some(k) = &key {
                             router.clear_refusals(Some(k));
                             if kind.is_primary_chat() {
-                                if let Some(msgs) = &messages {
+                                if let Some(chain) = chain {
                                     let cand = session_id.as_deref().unwrap_or(k);
-                                    committed_sid = Some(router.commit_session_branch(
+                                    committed_sid = Some(router.commit_chain(
                                         k,
                                         cand,
-                                        msgs,
-                                        Some(&variant),
+                                        chain,
                                         &served.name,
                                     ));
                                 } else if let Some(sid) = &session_id {

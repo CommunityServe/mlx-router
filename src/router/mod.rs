@@ -1656,13 +1656,17 @@ impl Router {
         messages: &[Value],
         variant: Option<&IndexMap<String, String>>,
     ) -> Option<String> {
-        let chain = message_chain(messages, variant);
+        self.peek_chain(key, &message_chain(messages, variant))
+    }
+
+    /// [`Router::peek_session`] over a precomputed [`message_chain`].
+    pub fn peek_chain(&self, key: &str, chain: &[String]) -> Option<String> {
         let tip = chain[chain.len() - 1].as_str();
         let core = self.core.lock().expect("router core poisoned");
         let matched = core
             .convs
             .get(key)
-            .and_then(|entry| continued_session(&entry.sids, &chain))?;
+            .and_then(|entry| continued_session(&entry.sids, chain))?;
         (!core.branch_diverges(key, &matched, tip)).then_some(matched)
     }
 
@@ -1676,7 +1680,16 @@ impl Router {
         variant: Option<&IndexMap<String, String>>,
         backend_name: &str,
     ) -> (String, InflightBranchGuard) {
-        let chain = message_chain(messages, variant);
+        self.claim_chain_for_backend(key, &message_chain(messages, variant), backend_name)
+    }
+
+    /// [`Router::claim_branch_for_backend`] over a precomputed [`message_chain`].
+    pub fn claim_chain_for_backend(
+        self: &Arc<Self>,
+        key: &str,
+        chain: &[String],
+        backend_name: &str,
+    ) -> (String, InflightBranchGuard) {
         let tip = chain[chain.len() - 1].clone();
         let mut core = self.core.lock().expect("router core poisoned");
 
@@ -1691,7 +1704,7 @@ impl Router {
         let reusable_committed_sid = if same_inflight_sid.is_none() {
             core.convs
                 .get(key)
-                .and_then(|entry| continued_session(&entry.sids, &chain))
+                .and_then(|entry| continued_session(&entry.sids, chain))
                 .filter(|matched| !core.branch_diverges(key, matched, &tip))
         } else {
             None
@@ -1758,6 +1771,17 @@ impl Router {
         backend_name: &str,
     ) -> String {
         let chain = message_chain(messages, variant);
+        self.commit_chain(key, candidate_sid, chain, backend_name)
+    }
+
+    /// [`Router::commit_session_branch`] over a precomputed [`message_chain`].
+    pub fn commit_chain(
+        &self,
+        key: &str,
+        candidate_sid: &str,
+        chain: Vec<String>,
+        backend_name: &str,
+    ) -> String {
         let count = chain.len() - 1;
         let now = self.now();
         let fresh = SessionEntry {
@@ -1843,7 +1867,7 @@ impl Router {
     }
 
     pub fn fetch_sid(&self, key: &str, sid: Option<&str>) -> String {
-        self.fetch_sid_for_messages(key, sid, None, None, None)
+        self.fetch_sid_for_chain(key, sid, None, None)
     }
 
     /// Choose the best cached source session ID to export when moving `key` to another backend.
@@ -1859,7 +1883,18 @@ impl Router {
         variant: Option<&IndexMap<String, String>>,
         src_backend: Option<&str>,
     ) -> String {
-        let req_chain = messages.map(|msgs| message_chain(msgs, variant));
+        let chain = messages.map(|msgs| message_chain(msgs, variant));
+        self.fetch_sid_for_chain(key, sid, chain.as_deref(), src_backend)
+    }
+
+    /// [`Router::fetch_sid_for_messages`] over a precomputed [`message_chain`].
+    pub fn fetch_sid_for_chain(
+        &self,
+        key: &str,
+        sid: Option<&str>,
+        req_chain: Option<&[String]>,
+        src_backend: Option<&str>,
+    ) -> String {
         let now = self.now();
         let core = self.core.lock().expect("router core poisoned");
         let src_box = src_backend
@@ -1882,7 +1917,7 @@ impl Router {
                     return s.to_string();
                 }
             }
-            if let Some(ref chain) = req_chain {
+            if let Some(chain) = req_chain {
                 let mut best_on_src: Option<(usize, &str)> = None;
                 let mut best_any: Option<(usize, &str)> = None;
                 for tagged_sid in entry.tagged.iter().rev() {
@@ -2936,26 +2971,28 @@ pub fn chat_cache_variant(body: &[u8]) -> IndexMap<String, String> {
     out
 }
 
-fn sort_json_keys(v: &Value) -> Value {
-    match v {
-        Value::Object(map) => {
-            let mut sorted: BTreeMap<&str, Value> = BTreeMap::new();
-            for (k, val) in map {
-                sorted.insert(k.as_str(), sort_json_keys(val));
+/// Serializes a `Value` with object keys in sorted order, without building a sorted copy.
+struct Canonical<'a>(&'a Value);
+
+impl Serialize for Canonical<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Object(map) => {
+                let mut fields: Vec<(&String, &Value)> = map.iter().collect();
+                fields.sort_unstable_by_key(|(k, _)| *k);
+                serializer.collect_map(fields.into_iter().map(|(k, v)| (k, Canonical(v))))
             }
-            let mut out = Map::with_capacity(sorted.len());
-            for (k, val) in sorted {
-                out.insert(k.to_string(), val);
-            }
-            Value::Object(out)
+            Value::Array(items) => serializer.collect_seq(items.iter().map(Canonical)),
+            scalar => scalar.serialize(serializer),
         }
-        Value::Array(arr) => Value::Array(arr.iter().map(sort_json_keys).collect()),
-        other => other.clone(),
     }
 }
 
 /// Compute cumulative SHA-256 hash chain matching `ds41-router.py:3792-3799`:
 /// insertion-order `variant` seed + sorted-key message JSON blobs.
+///
+/// Hashing a long conversation is the costly part of routing it, so the proxy builds the chain
+/// once per request, outside the core lock, and hands it to the `*_chain` methods.
 pub fn message_chain(
     messages: &[Value],
     variant: Option<&IndexMap<String, String>>,
@@ -2970,12 +3007,15 @@ pub fn message_chain(
 
     let mut chain = Vec::with_capacity(messages.len() + 1);
     chain.push(seed_hash);
+    let mut blob = Vec::new();
     for m in messages {
-        let sorted = sort_json_keys(m);
-        let blob = serde_json::to_string(&sorted).unwrap_or_default();
-        let prev = chain.last().expect("chain non-empty");
-        let combined = format!("{prev}{blob}");
-        chain.push(sha256_hex(combined.as_bytes()));
+        blob.clear();
+        // Writing a `Value` into a `Vec` cannot fail.
+        let _ = serde_json::to_writer(&mut blob, &Canonical(m));
+        let mut hasher = Sha256::new();
+        hasher.update(chain.last().expect("chain non-empty"));
+        hasher.update(&blob);
+        chain.push(hex::encode(hasher.finalize()));
     }
     chain
 }
@@ -3181,6 +3221,73 @@ mod tests {
         assert_eq!(chain[0], expected_seed);
         let expected_tip = sha256_hex(format!("{expected_seed}{{\"content\":\"hi\",\"role\":\"user\"}}").as_bytes());
         assert_eq!(chain[1], expected_tip);
+    }
+
+    /// The pre-streaming implementation: sorted deep clone, serialize, concatenate, hash.
+    fn cloning_chain_oracle(messages: &[Value]) -> Vec<String> {
+        fn sorted(v: &Value) -> Value {
+            match v {
+                Value::Object(map) => {
+                    let fields: BTreeMap<&String, Value> =
+                        map.iter().map(|(k, v)| (k, sorted(v))).collect();
+                    Value::Object(fields.into_iter().map(|(k, v)| (k.clone(), v)).collect())
+                }
+                Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+                other => other.clone(),
+            }
+        }
+        let mut chain = vec![String::new()];
+        for m in messages {
+            let blob = serde_json::to_string(&sorted(m)).unwrap();
+            let combined = format!("{}{blob}", chain.last().unwrap());
+            chain.push(sha256_hex(combined.as_bytes()));
+        }
+        chain
+    }
+
+    #[test]
+    fn message_chain_is_bit_identical_on_nested_unicode_and_numeric_messages() {
+        let msgs: Vec<Value> = serde_json::from_str(
+            r#"[
+              {"role":"user","content":[{"type":"text","text":"héllo 🌊 \u0000 \n \"q\""},{"z":null,"a":true}]},
+              {"tool_calls":[{"function":{"name":"f","arguments":"{}"},"id":"1"}],"role":"assistant","content":""},
+              {"Z":1,"a":2,"é":3,"_":4,"10":5,"9":6,"":7},
+              {"n":[0,-0,-1,18446744073709551615,-9223372036854775808,1.0,-0.0,1e300,5e-324,0.1]},
+              "bare string", 7, [], {}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(message_chain(&msgs, None), cloning_chain_oracle(&msgs));
+    }
+
+    #[test]
+    fn precomputed_chain_survives_retries_across_divergent_branches() {
+        let r = Router::builder(vec![
+            make_spec("A", 11301, "s1"),
+            make_spec("B", 11302, "s2"),
+        ])
+        .build();
+        let turn = |last: &str| {
+            vec![
+                serde_json::json!({"role": "user", "content": "root"}),
+                serde_json::json!({"role": "assistant", "content": "ok"}),
+                serde_json::json!({"role": "user", "content": last}),
+            ]
+        };
+        let (one, two) = (message_chain(&turn("one"), None), message_chain(&turn("two"), None));
+
+        // A refused attempt drops its guard; the retry reuses the same chain on the next backend.
+        let (_, refused) = r.claim_chain_for_backend("k", &one, "A");
+        drop(refused);
+        let (sid_one, guard_one) = r.claim_chain_for_backend("k", &one, "B");
+        let (sid_two, guard_two) = r.claim_chain_for_backend("k", &two, "B");
+        assert_ne!(sid_one, sid_two);
+        assert_eq!(r.commit_chain("k", &sid_one, one.clone(), "B"), sid_one);
+        assert_eq!(r.commit_chain("k", &sid_two, two.clone(), "B"), sid_two);
+        drop((guard_one, guard_two));
+
+        assert_eq!(r.peek_chain("k", &one).as_deref(), Some(sid_one.as_str()));
+        assert_eq!(r.peek_session("k", &turn("two"), None).as_deref(), Some(sid_two.as_str()));
     }
 
     #[test]
