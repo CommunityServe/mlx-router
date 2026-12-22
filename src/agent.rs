@@ -618,7 +618,7 @@ mod platform {
         let avail_gb = crate::hw::proc_meminfo_gb(&text, "MemAvailable:");
         let used_gb = total_gb
             .zip(avail_gb)
-            .and_then(|(total, avail)| (total >= avail).then(|| total - avail));
+            .and_then(|(total, avail)| (total >= avail).then_some(total - avail));
         (used_gb, total_gb)
     }
 }
