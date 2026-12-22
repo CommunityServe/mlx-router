@@ -17,6 +17,7 @@
 
   const POLL_MS = 3000;
   const FETCH_TIMEOUT_MS = 8000;
+  const FLUSH_DEADLINE_MS = 200;
   const KEY_SLOT = "mlx-router-key";
   const THEME_SLOT = "mlx-router-theme";
   const STATS_WIN_SLOT = "mlx-router-stats-window";
@@ -26,12 +27,16 @@
   const LEASE_OWNER_SLOT = "mlx-router-lease-owner";
   const DEFAULT_LAYOUTS = ["rows", "cols", "quad", "spark", "focus"];
   const STATS_WINDOWS = ["5m", "15m", "1h", "8h", "1d", "7d", "30d", "90d", "365d", "lifetime"];
-
+  const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   const CHIP_PALETTE = [
-    "#00c8ff", "#00e178", "#ffbe28", "#c77dff",
-    "#ff6452", "#95adff", "#38bdf8", "#f472b6",
-    "#a3e635", "#fb923c", "#2dd4bf", "#e879f9",
+    "#00c8ff", "#00e178", "#ffbe28", "#c77dff", "#ff6452", "#95adff",
+    "#38bdf8", "#f472b6", "#a3e635", "#fb923c", "#2dd4bf", "#e879f9",
   ];
+  const RGL_BREAKPOINTS = { lg: 1080, sm: 0 };
+  const RGL_COLS = { lg: 12, sm: 6 };
+  const RGL_ROW_H = 28;
+  const RGL_MARGIN = [18, 18];
+  const RGL_PADDING = [0, 0];
 
   let memKey = null;
   let memTheme = "auto";
@@ -40,18 +45,18 @@
   let lastBackends = null;
   let lastRequests = null;
   let lastDisplay = null;
-  let lastRdmaPortsSig = "";
   let lastStatsHistory = null;
   let statsWindow = "7d";
-  const statsFilter = { model: "", modelMissing: false, swarm: "", member: "", memberMissing: false, session: "" };
   let statsEntityTab = "swarms";
   let statsEntityTabPinned = false;
   let statsEntitySearch = "";
-  const statsExpandedSwarms = new Set();
   let statsCustomRate = null;
   let statsHistorySeq = 0;
   let statsPollCounter = 0;
   let statsChartState = null;
+  let statsSessionOptions = [];
+  let statsSessionComboOpen = false;
+  let statsSessionComboIdx = -1;
   let genSpeedMode = "aggregate";
   let rglLocked = false;
   let rglLayouts = null;
@@ -63,6 +68,7 @@
   let promptHoverIdx = -1;
   let backendsPollOk = false;
   let statsPollOk = false;
+  let requestsPollOk = false;
   let telemetryDirty = false;
   let frameTick = 0;
   let pendingClusterMode = null;
@@ -70,24 +76,24 @@
   let leaseFormNode = null;
   let leaseOwnerDraft = "";
   let leaseDurationDraft = "3600";
-  function leaseKey(lay) {
-    return {
-      holder: lay && lay.holder != null ? lay.holder : null,
-      start: lay && lay.start != null ? lay.start : null,
-      cmd: lay && lay.cmd != null ? lay.cmd : null,
-    };
-  }
+  let activeCache = null;
+  let drawRafId = null;
+  let pollTimerId = null;
+  let flushTimerId = null;
 
+  const statsFilter = { model: "", modelMissing: false, swarm: "", member: "", memberMissing: false, session: "" };
+  const statsExpandedSwarms = new Set();
   const pendingLeaseNodes = new Map();
   const returningLeaseNodes = new Map();
   const leaseErrors = new Map();
-
   const openTails = new Map();
   const convLabelCache = new Map();
   const sourceErrors = new Map();
   const pendingDraws = new Map();
-  let drawRafId = null;
-  let pollTimerId = null;
+  const routeEtags = new Map();
+  const dirty = new Set();
+  const clusterHist = { gpu: [], cpu: [], mem: [], watts: [], dec: [], pre: [] };
+  const busy = { stats: false, statsHistory: false, backends: false, requests: false, display: false };
 
   function scheduleDraw(key, fn) {
     if (typeof document !== "undefined" && document.hidden) return;
@@ -120,21 +126,8 @@
       c.height = 0;
     }
   }
-  const clusterHist = {
-    gpu: [],
-    cpu: [],
-    mem: [],
-    watts: [],
-    dec: [],
-    pre: [],
-  };
-  const busy = {
-    stats: false,
-    statsHistory: false,
-    backends: false,
-    requests: false,
-    display: false,
-  };
+
+  // ---- storage ----
 
   function safeGetStorage(slot) {
     try {
@@ -161,501 +154,158 @@
   }
 
   function safeSetStorage(slot, value) {
+    const remove = value == null || value === "";
     let wroteLocal = false;
     try {
       if (window.localStorage) {
-        if (value == null || value === "") {
-          window.localStorage.removeItem(slot);
-        } else {
-          window.localStorage.setItem(slot, value);
-        }
+        if (remove) window.localStorage.removeItem(slot);
+        else window.localStorage.setItem(slot, value);
         wroteLocal = true;
       }
     } catch (e) {
       /* localStorage unavailable; fall back to sessionStorage */
     }
     try {
-      if (value == null || value === "") {
-        window.sessionStorage.removeItem(slot);
-      } else if (!wroteLocal) {
-        window.sessionStorage.setItem(slot, value);
-      }
+      if (remove) window.sessionStorage.removeItem(slot);
+      else if (!wroteLocal) window.sessionStorage.setItem(slot, value);
     } catch (e) {
       /* sessionStorage unavailable; keep tab-memory fallback */
     }
   }
 
-  memKey = safeGetStorage(KEY_SLOT);
-  const storedTheme = safeGetStorage(THEME_SLOT);
-  if (storedTheme === "light" || storedTheme === "dark" || storedTheme === "auto") {
-    memTheme = storedTheme;
-  }
-  const storedStatsWin = safeGetStorage(STATS_WIN_SLOT);
-  if (storedStatsWin && STATS_WINDOWS.includes(storedStatsWin)) {
-    statsWindow = storedStatsWin;
-  }
-  const storedRateRaw = safeGetStorage(STATS_RATE_SLOT);
-  if (storedRateRaw != null && storedRateRaw !== "") {
-    const parsedRate = Number(storedRateRaw);
-    if (Number.isFinite(parsedRate) && parsedRate >= 0 && parsedRate <= 5) {
-      statsCustomRate = parsedRate;
+  function loadPreferences() {
+    memKey = safeGetStorage(KEY_SLOT);
+    const theme = safeGetStorage(THEME_SLOT);
+    if (["light", "dark", "auto"].includes(theme)) memTheme = theme;
+    const win = safeGetStorage(STATS_WIN_SLOT);
+    if (STATS_WINDOWS.includes(win)) statsWindow = win;
+    const rawRate = safeGetStorage(STATS_RATE_SLOT);
+    if (rawRate != null && rawRate !== "") {
+      const rate = Number(rawRate);
+      if (Number.isFinite(rate) && rate >= 0 && rate <= 5) statsCustomRate = rate;
     }
-  }
-  if (safeGetStorage(RGL_LOCK_SLOT) === "1") {
-    rglLocked = true;
+    rglLocked = safeGetStorage(RGL_LOCK_SLOT) === "1";
   }
 
-  const RGL_BREAKPOINTS = { lg: 1080, sm: 0 };
-  const RGL_COLS = { lg: 12, sm: 6 };
-  const RGL_ROW_H = 28;
-  const RGL_MARGIN = [18, 18];
-  const RGL_PADDING = [0, 0];
+  // ---- DOM helpers ----
 
-  function defaultRglLayouts() {
-    return {
-      lg: [
-        { i: "gen", x: 0, y: 0, w: 6, h: 6, minW: 3, minH: 5 },
-        { i: "pre", x: 6, y: 0, w: 6, h: 6, minW: 3, minH: 5 },
-        { i: "mesh", x: 0, y: 6, w: 6, h: 9, minW: 4, minH: 6 },
-        { i: "traffic", x: 0, y: 15, w: 6, h: 9, minW: 4, minH: 7 },
-        { i: "requests", x: 6, y: 6, w: 6, h: 18, minW: 4, minH: 6 },
-      ],
-      sm: [
-        { i: "gen", x: 0, y: 0, w: 6, h: 6, minW: 3, minH: 5 },
-        { i: "pre", x: 0, y: 6, w: 6, h: 6, minW: 3, minH: 5 },
-        { i: "requests", x: 0, y: 12, w: 6, h: 12, minW: 3, minH: 6 },
-        { i: "mesh", x: 0, y: 24, w: 6, h: 9, minW: 3, minH: 6 },
-        { i: "traffic", x: 0, y: 33, w: 6, h: 9, minW: 3, minH: 7 },
-      ],
-    };
-  }
+  const $ = (id) => document.getElementById(id);
 
-  function wideRequestsRglLayoutLg() {
-    return [
-      { i: "gen", x: 0, y: 0, w: 6, h: 6, minW: 3, minH: 5 },
-      { i: "pre", x: 6, y: 0, w: 6, h: 6, minW: 3, minH: 5 },
-      { i: "requests", x: 0, y: 6, w: 12, h: 11, minW: 4, minH: 6 },
-      { i: "mesh", x: 0, y: 17, w: 6, h: 9, minW: 4, minH: 6 },
-      { i: "traffic", x: 6, y: 17, w: 6, h: 9, minW: 4, minH: 7 },
-    ];
-  }
-
-  function rglApi() {
-    return (typeof window !== "undefined" && window.RGLCore) || (typeof globalThis !== "undefined" && globalThis.RGLCore) || null;
-  }
-
-  function loadStoredRglLayouts() {
-    const defs = defaultRglLayouts();
-    const raw = safeGetStorage(RGL_LAYOUTS_SLOT);
-    if (!raw) return defs;
-    try {
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object") return defs;
-      const merged = {};
-      for (const bp of Object.keys(defs)) {
-        const defList = defs[bp];
-        const savedList = Array.isArray(parsed[bp]) ? parsed[bp] : null;
-        if (!savedList) {
-          merged[bp] = defList.map((it) => Object.assign({}, it));
-          continue;
-        }
-        const byId = new Map();
-        for (const s of savedList) {
-          if (s && typeof s.i === "string") byId.set(s.i, s);
-        }
-        merged[bp] = defList.map((d) => {
-          const s = byId.get(d.i);
-          if (!s || !Number.isFinite(s.x) || !Number.isFinite(s.y) || !Number.isFinite(s.w) || !Number.isFinite(s.h)) {
-            return Object.assign({}, d);
-          }
-          return {
-            i: d.i,
-            x: Math.max(0, Math.round(s.x)),
-            y: Math.max(0, Math.round(s.y)),
-            w: Math.max(d.minW || 1, Math.round(s.w)),
-            h: Math.max(d.minH || 1, Math.round(s.h)),
-            minW: d.minW,
-            minH: d.minH,
-          };
-        });
-      }
-      return merged;
-    } catch (e) {
-      return defs;
-    }
-  }
-
-  function saveRglLayouts() {
-    if (!rglLayouts) return;
-    try {
-      safeSetStorage(RGL_LAYOUTS_SLOT, JSON.stringify(rglLayouts));
-    } catch (e) {
-      /* ignore */
-    }
-  }
-
-  function applyRglLock(locked) {
-    rglLocked = Boolean(locked);
-    safeSetStorage(RGL_LOCK_SLOT, rglLocked ? "1" : null);
-    const grid = document.getElementById("overview-rgl-grid");
-    if (grid) grid.classList.toggle("is-locked", rglLocked);
-    const btn = document.getElementById("overview-rgl-lock");
-    if (btn) {
-      btn.classList.toggle("is-active", rglLocked);
-      btn.setAttribute("aria-pressed", rglLocked ? "true" : "false");
-      btn.setAttribute("title", rglLocked ? "Overview layout locked — click to unlock drag & resize" : "Overview layout unlocked — drag panel headers to move, corner to resize (click to lock)");
-    }
-  }
-
-  function getRglItemElements() {
-    const grid = document.getElementById("overview-rgl-grid");
-    if (!grid) return new Map();
-    const map = new Map();
-    const nodes = grid.querySelectorAll(".rgl-item[data-grid-id]");
-    const list = nodes.length ? nodes : document.querySelectorAll(".rgl-item[data-grid-id]");
-    for (const n of list) {
-      if (n && n.dataset && n.dataset.gridId) map.set(n.dataset.gridId, n);
-    }
-    return map;
-  }
-
-  function getRglPositionParams(width, cols) {
-    return {
-      margin: RGL_MARGIN,
-      containerPadding: RGL_PADDING,
-      containerWidth: Math.max(320, width),
-      cols,
-      rowHeight: RGL_ROW_H,
-      maxRows: Infinity,
-    };
-  }
-
-  function mergeVisibleBackIntoBp(bpLayout, visibleCompact) {
-    const byId = new Map();
-    for (const it of visibleCompact) byId.set(it.i, it);
-    return bpLayout.map((it) => (byId.has(it.i) ? Object.assign({}, it, byId.get(it.i)) : it));
-  }
-
-  function applyBoxStyle(node, pos) {
-    if (!node || !pos) return;
-    const styleStr =
-      "width:" + Math.round(pos.width) + "px;" +
-      "height:" + Math.round(pos.height) + "px;" +
-      "transform:translate3d(" + Math.round(pos.left) + "px," + Math.round(pos.top) + "px,0)";
-    node.setAttribute("style", styleStr);
-  }
-
-  function layoutOverviewGrid(redrawCharts, overrideActiveId, overrideBox) {
-    const rgl = rglApi();
-    const grid = document.getElementById("overview-rgl-grid");
-    if (!rgl || !grid) return null;
-    if (!rglLayouts) rglLayouts = loadStoredRglLayouts();
-
-    const width = Math.max(0, Math.round(grid.clientWidth || 0));
-    if (width <= 0) return null;
-
-    const bp = rgl.getBreakpointFromWidth(RGL_BREAKPOINTS, width);
-    const cols = rgl.getColsFromBreakpoint(bp, RGL_COLS);
-    rglActiveBp = bp;
-
-    const itemsById = getRglItemElements();
-    let bpLayout = rglLayouts[bp];
-    if (!bpLayout) {
-      bpLayout = rgl.findOrGenerateResponsiveLayout(rglLayouts, RGL_BREAKPOINTS, bp, bp, cols, rgl.verticalCompactor);
-      rglLayouts[bp] = bpLayout;
-    }
-
-    const visibleRaw = [];
-    for (const item of bpLayout) {
-      const node = itemsById.get(item.i);
-      if (node && !node.hidden) {
-        visibleRaw.push(Object.assign({}, item));
+  // attrs is a class name or an attribute object; a lone string child becomes textContent.
+  function el(tag, attrs, ...children) {
+    const node = document.createElement(tag);
+    if (typeof attrs === "string") {
+      if (attrs) node.className = attrs;
+    } else if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v == null || v === false) continue;
+        if (k === "className") node.className = v;
+        else if (k === "textContent") node.textContent = String(v);
+        else if (k === "dataset") {
+          for (const [dk, dv] of Object.entries(v)) node.dataset[dk] = String(dv);
+        } else if (k === "open" && v === true) node.open = true;
+        else node.setAttribute(k, v === true ? "" : String(v));
       }
     }
-    const validated = rgl.validateLayoutInput(visibleRaw, { cols });
-    const bounded = rgl.correctBounds(rgl.cloneLayout(validated), { cols });
-    const compacted = rgl.verticalCompactor.compact(bounded, cols);
-    rglLayouts[bp] = mergeVisibleBackIntoBp(bpLayout, compacted);
-
-    const posParams = getRglPositionParams(width, cols);
-    const totalRows = rgl.bottom(compacted);
-    const containerH = totalRows > 0
-      ? (totalRows * RGL_ROW_H + Math.max(0, totalRows - 1) * RGL_MARGIN[1] + RGL_PADDING[1] * 2)
-      : 320;
-    grid.classList.add("is-rgl-ready");
-    grid.setAttribute("style", "height:" + Math.round(containerH) + "px");
-
-    let reqItem = null;
-    let reqPos = null;
-    for (const item of compacted) {
-      const node = itemsById.get(item.i);
-      if (!node) continue;
-      const pos = rgl.calcGridItemPosition(posParams, item.x, item.y, item.w, item.h);
-      if (item.i === overrideActiveId && overrideBox) {
-        applyBoxStyle(node, overrideBox);
-      } else {
-        applyBoxStyle(node, pos);
-      }
-      if (item.i === "requests") {
-        reqItem = item;
-        reqPos = pos;
-      }
+    const list = children.flat().filter((c) => c != null && c !== false);
+    if (list.length === 1 && typeof list[0] !== "object") {
+      node.textContent = String(list[0]);
+      return node;
     }
-
-    const reqPanel = itemsById.get("requests");
-    const isWide = Boolean(reqItem && ((cols >= 12 && reqItem.w >= 9) || (reqPos && reqPos.width >= 820)));
-    if (reqPanel) reqPanel.classList.toggle("is-wide-panel", isWide);
-    const wideBtn = document.getElementById("overview-req-wide-btn");
-    if (wideBtn) {
-      const isFull = Boolean(reqItem && reqItem.w >= cols);
-      wideBtn.classList.toggle("is-active", isFull);
-      wideBtn.setAttribute("aria-pressed", isFull ? "true" : "false");
-      wideBtn.setAttribute("title", isFull ? "Return to side-by-side layout" : "Expand Live & Recent Requests full width");
-    }
-
-    if (redrawCharts && activeTab === "overview") {
-      scheduleDraw("overviewCharts", () => redrawOverviewChartCanvasesOnly());
-    }
-    return { bp, cols, posParams, compacted };
+    for (const c of list) node.appendChild(typeof c === "object" ? c : document.createTextNode(String(c)));
+    return node;
   }
 
-  function toggleOverviewRequestsWide() {
-    const rgl = rglApi();
-    if (!rgl) return;
-    if (!rglLayouts) rglLayouts = loadStoredRglLayouts();
-    const cols = RGL_COLS[rglActiveBp] || 12;
-    const curLayout = rglLayouts[rglActiveBp] || defaultRglLayouts()[rglActiveBp] || defaultRglLayouts().lg;
-    const reqItem = rgl.getLayoutItem(curLayout, "requests");
-    const currentlyFull = Boolean(reqItem && reqItem.w >= cols);
-    if (rglActiveBp === "lg") {
-      rglLayouts.lg = currentlyFull ? defaultRglLayouts().lg : wideRequestsRglLayoutLg();
-    } else if (reqItem) {
-      reqItem.w = currentlyFull ? Math.max(reqItem.minW || 3, Math.floor(cols / 2)) : cols;
-      reqItem.x = 0;
-    }
-    saveRglLayouts();
-    layoutOverviewGrid(true);
+  const div = (attrs, ...children) => el("div", attrs, ...children);
+  const span = (attrs, ...children) => el("span", attrs, ...children);
+  const badge = (cls, text, title) => span({ className: "badge" + (cls ? " " + cls : ""), title }, text);
+  const widthSeg = (cls, pct, digits) => div({ className: cls, style: "width:" + pct.toFixed(digits) + "%" });
+
+  function on(node, event, handler) {
+    if (node) node.addEventListener(event, handler);
   }
 
-  function resetOverviewGridLayout() {
-    rglLayouts = defaultRglLayouts();
-    saveRglLayouts();
-    layoutOverviewGrid(true);
+  const onId = (id, event, handler) => on($(id), event, handler);
+
+  function button(attrs, onClick, ...children) {
+    const btn = el("button", Object.assign({ type: "button" }, attrs), ...children);
+    on(btn, "click", onClick);
+    return btn;
   }
 
-  function initOverviewRglInteractions() {
-    const grid = document.getElementById("overview-rgl-grid");
-    const placeholder = document.getElementById("overview-rgl-placeholder");
-    if (!grid) return;
-
-    applyRglLock(rglLocked);
-    layoutOverviewGrid(false);
-
-    const lockBtn = document.getElementById("overview-rgl-lock");
-    if (lockBtn) {
-      lockBtn.addEventListener("click", () => applyRglLock(!rglLocked));
-    }
-    const resetBtn = document.getElementById("overview-rgl-reset");
-    if (resetBtn) {
-      resetBtn.addEventListener("click", resetOverviewGridLayout);
-    }
-
-    const startInteraction = (kind, ev, itemEl) => {
-      if (rglLocked || rglInteracting) return;
-      if (ev.button != null && ev.button !== 0) return;
-      const rgl = rglApi();
-      if (!rgl) return;
-      const id = itemEl && itemEl.dataset && itemEl.dataset.gridId;
-      if (!id) return;
-
-      const state = layoutOverviewGrid(false);
-      if (!state) return;
-      const { bp, cols, posParams, compacted } = state;
-      const startItem = rgl.getLayoutItem(compacted, id);
-      if (!startItem) return;
-      const startPos = rgl.calcGridItemPosition(posParams, startItem.x, startItem.y, startItem.w, startItem.h);
-      const startClientX = ev.clientX;
-      const startClientY = ev.clientY;
-
-      ev.preventDefault();
-      rglInteracting = true;
-      grid.classList.add("is-interacting");
-      itemEl.classList.add(kind === "drag" ? "is-dragging" : "is-resizing");
-      if (placeholder) {
-        placeholder.hidden = false;
-        applyBoxStyle(placeholder, startPos);
-      }
-
-      let working = rgl.cloneLayout(compacted);
-      let lastLiveBox = Object.assign({}, startPos);
-
-      const onMove = (moveEv) => {
-        const dx = moveEv.clientX - startClientX;
-        const dy = moveEv.clientY - startClientY;
-        const curItem = rgl.getLayoutItem(working, id);
-        if (!curItem) return;
-        const constraintCtx = {
-          cols,
-          maxRows: Infinity,
-          containerWidth: posParams.containerWidth,
-          containerHeight: 0,
-          rowHeight: RGL_ROW_H,
-          margin: RGL_MARGIN,
-          layout: working,
-        };
-
-        if (kind === "drag") {
-          const liveLeft = Math.max(0, Math.min(posParams.containerWidth - startPos.width, startPos.left + dx));
-          const liveTop = Math.max(0, startPos.top + dy);
-          lastLiveBox = { left: liveLeft, top: liveTop, width: startPos.width, height: startPos.height };
-          const rawXY = rgl.calcXY(posParams, liveTop, liveLeft, curItem.w, curItem.h);
-          const constrained = rgl.applyPositionConstraints(rgl.defaultConstraints, curItem, rawXY.x, rawXY.y, constraintCtx);
-          const moved = rgl.moveElement(working, curItem, constrained.x, constrained.y, true, false, "vertical", cols, false);
-          working = rgl.verticalCompactor.compact(moved, cols);
-        } else {
-          const liveW = Math.max(120, startPos.width + dx);
-          const liveH = Math.max(100, startPos.height + dy);
-          lastLiveBox = { left: startPos.left, top: startPos.top, width: liveW, height: liveH };
-          const rawWH = rgl.calcWH(posParams, liveW, liveH, curItem.x, curItem.y, "se");
-          const constrained = rgl.applySizeConstraints(rgl.defaultConstraints, curItem, rawWH.w, rawWH.h, "se", constraintCtx);
-          curItem.w = constrained.w;
-          curItem.h = constrained.h;
-          const bounded = rgl.correctBounds(working, { cols });
-          working = rgl.verticalCompactor.compact(bounded, cols);
-        }
-
-        rglLayouts[bp] = mergeVisibleBackIntoBp(rglLayouts[bp], working);
-        const updatedItem = rgl.getLayoutItem(working, id);
-        if (placeholder && updatedItem) {
-          const snapPos = rgl.calcGridItemPosition(posParams, updatedItem.x, updatedItem.y, updatedItem.w, updatedItem.h);
-          applyBoxStyle(placeholder, snapPos);
-        }
-        layoutOverviewGrid(false, id, lastLiveBox);
-      };
-
-      const onEnd = () => {
-        window.removeEventListener("pointermove", onMove);
-        window.removeEventListener("pointerup", onEnd);
-        window.removeEventListener("pointercancel", onEnd);
-        rglInteracting = false;
-        grid.classList.remove("is-interacting");
-        itemEl.classList.remove("is-dragging");
-        itemEl.classList.remove("is-resizing");
-        if (placeholder) placeholder.hidden = true;
-        saveRglLayouts();
-        layoutOverviewGrid(true);
-      };
-
-      window.addEventListener("pointermove", onMove);
-      window.addEventListener("pointerup", onEnd);
-      window.addEventListener("pointercancel", onEnd);
-    };
-
-    grid.addEventListener("pointerdown", (ev) => {
-      if (rglLocked) return;
-      const target = ev.target;
-      if (!target || typeof target.closest !== "function") return;
-      const resizeHandle = target.closest(".rgl-resize-handle");
-      if (resizeHandle) {
-        const itemEl = resizeHandle.closest(".rgl-item[data-grid-id]");
-        if (itemEl) startInteraction("resize", ev, itemEl);
-        return;
-      }
-      const dragHandle = target.closest(".rgl-drag-handle");
-      if (dragHandle) {
-        if (target.closest("button, input, select, a, label, .seg-toggle, .follow-pill")) return;
-        const itemEl = dragHandle.closest(".rgl-item[data-grid-id]");
-        if (itemEl) startInteraction("drag", ev, itemEl);
-      }
-    });
-
-    if (typeof ResizeObserver === "function") {
-      let roTimer = null;
-      const ro = new ResizeObserver(() => {
-        if (rglInteracting || activeTab !== "overview") return;
-        if (roTimer) clearTimeout(roTimer);
-        roTimer = setTimeout(() => layoutOverviewGrid(true), 40);
-      });
-      ro.observe(grid);
-    }
+  function setText(id, text) {
+    const node = $(id);
+    if (node) node.textContent = text;
   }
 
-  function loadKey() {
-    return memKey;
+  function setHidden(id, hidden) {
+    const node = $(id);
+    if (node) node.hidden = hidden;
   }
+
+  function setPressed(node, active) {
+    if (!node) return;
+    node.classList.toggle("is-active", active);
+    node.setAttribute("aria-pressed", active ? "true" : "false");
+  }
+
+  function emptyRow(colSpan, text, cls) {
+    const cell = el("td", cls === "empty-cell" ? { className: cls, colspan: colSpan } : { colSpan, className: cls }, text);
+    return el("tr", null, cell);
+  }
+
+  function buildTable(tableEl, headers, rows, emptyMsg) {
+    const thead = el("thead", null, el("tr", null, headers.map((h) => el("th", null, h))));
+    const body = rows.length ? rows : [emptyRow(headers.length, emptyMsg, "empty-cell")];
+    tableEl.replaceChildren(thead, el("tbody", null, body));
+  }
+
+  // ---- auth, theme, banners ----
+
+  const authHeaders = () => (memKey ? { Authorization: "Bearer " + memKey } : {});
 
   function saveKey(value) {
     memKey = value || null;
+    routeEtags.clear();
     safeSetStorage(KEY_SLOT, memKey);
     updateKeyButton();
   }
 
-  function authHeaders() {
-    const k = loadKey();
-    return k ? { Authorization: "Bearer " + k } : {};
+  function updateKeyButton() {
+    const btn = $("key-btn");
+    if (btn) btn.title = memKey ? "Router API key (set)" : "Configure router API key";
+    setHidden("key-dot", !memKey);
   }
 
-  function updateKeyButton() {
-    const btn = document.getElementById("key-btn");
-    const dot = document.getElementById("key-dot");
-    const hasKey = Boolean(loadKey());
-    if (btn) btn.title = hasKey ? "Router API key (set)" : "Configure router API key";
-    if (dot) dot.hidden = !hasKey;
+  function showKeyDrawer(show) {
+    const drawer = $("key-drawer");
+    if (!drawer) return;
+    drawer.hidden = !show;
+    if (show && $("key-input")) $("key-input").focus();
   }
 
   function applyTheme(mode) {
     memTheme = mode;
     safeSetStorage(THEME_SLOT, mode);
     const root = document.documentElement;
-    if (mode === "light" || mode === "dark") {
-      root.setAttribute("data-theme", mode);
-    } else {
-      root.removeAttribute("data-theme");
-    }
-    const label = mode === "light" ? "Light" : mode === "dark" ? "Dark" : "Auto";
-    const btn = document.getElementById("theme-toggle");
-    if (btn) btn.title = "Theme: " + label;
-    const sr = document.getElementById("theme-toggle-text");
-    if (sr) sr.textContent = "Theme: " + label;
+    if (mode === "light" || mode === "dark") root.setAttribute("data-theme", mode);
+    else root.removeAttribute("data-theme");
+    const label = "Theme: " + (mode === "light" ? "Light" : mode === "dark" ? "Dark" : "Auto");
+    const btn = $("theme-toggle");
+    if (btn) btn.title = label;
+    setText("theme-toggle-text", label);
     redrawVisibleCanvases();
   }
 
   function cycleTheme() {
     const order = ["auto", "light", "dark"];
-    const next = order[(order.indexOf(memTheme) + 1) % order.length];
-    applyTheme(next);
-  }
-
-  function el(tag, attrs, children) {
-    const node = document.createElement(tag);
-    if (attrs) {
-      for (const [k, v] of Object.entries(attrs)) {
-        if (v == null || v === false) continue;
-        if (k === "className") node.className = v;
-        else if (k === "textContent") node.textContent = String(v);
-        else if (k === "dataset") {
-          for (const [dk, dv] of Object.entries(v)) {
-            node.dataset[dk] = String(dv);
-          }
-        } else if (k === "open" && v === true) {
-          node.open = true;
-        } else {
-          node.setAttribute(k, v === true ? "" : String(v));
-        }
-      }
-    }
-    if (children != null) {
-      const list = Array.isArray(children) ? children : [children];
-      for (const c of list) {
-        if (c == null || c === false) continue;
-        node.appendChild(typeof c === "string" || typeof c === "number" ? document.createTextNode(String(c)) : c);
-      }
-    }
-    return node;
+    applyTheme(order[(order.indexOf(memTheme) + 1) % order.length]);
   }
 
   function setBanner(source, message, level, action) {
+    const prev = sourceErrors.get(source);
     if (!message) {
+      if (!prev) return;
       sourceErrors.delete(source);
     } else {
       sourceErrors.set(source, { message, level: level || "error", action: action || null });
@@ -663,120 +313,65 @@
     renderBanners();
   }
 
-  function makeAddKeyButton(label) {
-    const btn = el("button", {
-      type: "button",
-      className: "btn btn-primary banner-action",
-      textContent: label || "Add API key",
-    });
-    btn.addEventListener("click", () => showKeyDrawer(true));
-    return btn;
-  }
+  const keyButtonLabel = (hasKey) => (hasKey ? "Update API key" : "Add API key");
+  const makeAddKeyButton = (label) =>
+    button({ className: "btn btn-primary banner-action" }, () => showKeyDrawer(true), label || "Add API key");
 
   function renderBanners() {
-    const wrap = document.getElementById("banners");
+    const wrap = $("banners");
     if (!wrap) return;
-    const nodes = [];
-    for (const [src, info] of sourceErrors.entries()) {
-      const cls = info.level === "warn" ? "banner warn" : "banner";
-      const children = [el("span", { textContent: src + ": " + info.message })];
-      if (info.action === "key") {
-        children.push(makeAddKeyButton(loadKey() ? "Update API key" : "Add API key"));
-      }
-      nodes.push(el("div", { className: cls }, children));
-    }
-    wrap.replaceChildren(...nodes);
+    wrap.replaceChildren(...Array.from(sourceErrors, ([src, info]) =>
+      div(info.level === "warn" ? "banner warn" : "banner",
+        span(null, src + ": " + info.message),
+        info.action === "key" ? makeAddKeyButton(keyButtonLabel(memKey)) : null)));
   }
 
-  function fmtDur(seconds) {
-    if (seconds == null || !Number.isFinite(seconds)) return "—";
+  // ---- formatters ----
+
+  const fin = Number.isFinite;
+  const finOr = (v, fallback) => (fin(v) ? v : fallback);
+  const atLeast0 = (v) => (fin(v) ? Math.max(0, v) : null);
+  const positive = (v) => (fin(v) && v > 0 ? v : null);
+  const dashed = (format) => (v, ...rest) => (v == null || !fin(v) ? "—" : format(v, ...rest));
+  const pad2 = (n) => String(n).padStart(2, "0");
+  const trimFixedZeros = (s) => (s.indexOf(".") !== -1 ? s.replace(/\.?0+$/, "") : s);
+
+  // First [min, divisor, digits, suffix] row that v reaches, else null.
+  function scaled(v, rows) {
+    const row = rows.find((r) => v >= r[0]);
+    return row ? (v / row[1]).toFixed(row[2]) + row[3] : null;
+  }
+
+  const fmtDur = dashed((seconds) => {
     const s = Math.max(0, Math.floor(seconds));
     const h = Math.floor(s / 3600);
     const m = Math.floor((s % 3600) / 60);
-    const sec = s % 60;
     if (h > 0) return h + "h " + m + "m";
-    if (m > 0) return m + "m " + sec + "s";
-    return sec + "s";
+    return m > 0 ? m + "m " + (s % 60) + "s" : (s % 60) + "s";
+  });
+  const fmtAge = dashed((s) => (s < 10 ? s.toFixed(1) + "s" : fmtDur(s)));
+  const fmtElapsedActive = dashed((s) => {
+    if (s < 0) return "—";
+    return s < 60 ? s.toFixed(s < 10 ? 2 : 1) + " s" : fmtDur(s);
+  });
+
+  function fmtLeaseDur(secs) {
+    if (secs == null || !fin(secs) || secs < 0) return "";
+    const s = Math.floor(secs);
+    if (s < 60) return s + "s";
+    if (s < 3600) return Math.floor(s / 60) + "m";
+    const m = Math.floor((s % 3600) / 60);
+    return Math.floor(s / 3600) + "h" + (m > 0 ? m + "m" : "");
   }
 
-  function fmtAge(seconds) {
-    if (seconds == null || !Number.isFinite(seconds)) return "—";
-    if (seconds < 10) return seconds.toFixed(1) + "s";
-    return fmtDur(seconds);
-  }
+  const fmtMemBinary = dashed((b) => {
+    if (b < 0) return "—";
+    const G = 1073741824;
+    const M = 1048576;
+    return scaled(b, [[G, G, 2, " GiB"], [M, M, 1, " MiB"], [1024, 1024, 0, " KiB"]]) || Math.round(b) + " B";
+  });
 
-  function fmtElapsedActive(seconds) {
-    if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return "—";
-    if (seconds < 10) return seconds.toFixed(2) + " s";
-    if (seconds < 60) return seconds.toFixed(1) + " s";
-    return fmtDur(seconds);
-  }
-
-  function fmtMemBinary(bytes) {
-    if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return "—";
-    if (bytes >= 1073741824) return (bytes / 1073741824).toFixed(2) + " GiB";
-    if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + " MiB";
-    if (bytes >= 1024) return Math.round(bytes / 1024) + " KiB";
-    return Math.round(bytes) + " B";
-  }
-
-  function trimFixedZeros(s) {
-    return s.indexOf(".") !== -1 ? s.replace(/\.?0+$/, "") : s;
-  }
-
-  function fmtTokAxis(v) {
-    if (!Number.isFinite(v) || v <= 0) return "0";
-    if (v >= 1e6) {
-      const m = v / 1e6;
-      const decimals = Math.abs(m - Math.round(m)) < 1e-6 ? 0 : 2;
-      return trimFixedZeros(m.toFixed(decimals)) + "M";
-    }
-    if (v >= 1e3) {
-      const k = v / 1e3;
-      const decimals = Math.abs(k - Math.round(k)) < 1e-6 ? 0 : (Math.abs((k * 4) - Math.round(k * 4)) < 1e-6 ? 2 : 1);
-      return trimFixedZeros(k.toFixed(decimals)) + "k";
-    }
-    return Number.isInteger(v) ? String(v) : trimFixedZeros(v.toFixed(1));
-  }
-
-  function fmtModelShort(raw) {
-    const s = String(raw || "").trim();
-    if (!s) return "";
-    const ds = s.match(/^deepseek[-_ ]v?(\d+)\.(\d+)(?:[-_ ]flash)?(?:[-_ ](\d{4}))?(?:$|[-_ ])/i);
-    if (ds) {
-      return "DS" + ds[1] + ds[2] + (ds[3] ? "-" + ds[3] : "");
-    }
-    const stripped = s.replace(/-(?:\d{4,8}-)?(?:sushi|stq|mlx|gguf|awq|gptq|exl2|fp8|bf16|q\d+[_a-z0-9]*|\d+(?:\.\d+)?bpw).*$/i, "");
-    return stripped || s;
-  }
-
-  function fmtContextLimit(n) {
-    if (n == null || !Number.isFinite(n) || n <= 0) return "";
-    if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
-    if (n >= 1e3) return Math.round(n / 1e3) + "k";
-    return fmtInt(n);
-  }
-
-  function niceAxisMax(rawMax, floor) {
-    const baseFloor = floor || 10;
-    if (!Number.isFinite(rawMax) || rawMax <= 0) return baseFloor;
-    const target = Math.max(baseFloor, rawMax * 1.12);
-    const exp = Math.pow(10, Math.floor(Math.log10(target)));
-    const norm = target / exp;
-    const mult = norm <= 1 ? 1 : norm <= 1.25 ? 1.25 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10;
-    return mult * exp;
-  }
-
-  function fmtWindowAgoLabel(spanS) {
-    if (!Number.isFinite(spanS) || spanS <= 0) return "-5m";
-    if (spanS < 90) return "-" + Math.max(15, Math.round(spanS)) + "s";
-    if (spanS < 5400) return "-" + Math.round(spanS / 60) + "m";
-    if (spanS < 172800) return "-" + Math.round(spanS / 3600) + "h";
-    return "-" + Math.round(spanS / 86400) + "d";
-  }
-
-  function fmtBytes(n) {
-    if (n == null || !Number.isFinite(n)) return "—";
+  const fmtBytes = dashed((n) => {
     if (n === 0) return "0 B";
     const units = ["B", "KB", "MB", "GB", "TB"];
     let i = 0;
@@ -786,255 +381,196 @@
       i += 1;
     }
     return (i === 0 ? v : v.toFixed(1)) + " " + units[i];
+  });
+
+  function fmtTokAxis(v) {
+    if (!fin(v) || v <= 0) return "0";
+    const whole = (x) => Math.abs(x - Math.round(x)) < 1e-6;
+    if (v >= 1e6) return trimFixedZeros((v / 1e6).toFixed(whole(v / 1e6) ? 0 : 2)) + "M";
+    if (v >= 1e3) {
+      const k = v / 1e3;
+      return trimFixedZeros(k.toFixed(whole(k) ? 0 : whole(k * 4) ? 2 : 1)) + "k";
+    }
+    return Number.isInteger(v) ? String(v) : trimFixedZeros(v.toFixed(1));
   }
 
-  function fmtMs(v) {
-    if (v == null || !Number.isFinite(v)) return "—";
-    return v >= 1000 ? (v / 1000).toFixed(2) + "s" : Math.round(v) + "ms";
+  function fmtModelShort(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    const ds = s.match(/^deepseek[-_ ]v?(\d+)\.(\d+)(?:[-_ ]flash)?(?:[-_ ](\d{4}))?(?:$|[-_ ])/i);
+    if (ds) return "DS" + ds[1] + ds[2] + (ds[3] ? "-" + ds[3] : "");
+    const quant = /-(?:\d{4,8}-)?(?:sushi|stq|mlx|gguf|awq|gptq|exl2|fp8|bf16|q\d+[_a-z0-9]*|\d+(?:\.\d+)?bpw).*$/i;
+    return s.replace(quant, "") || s;
   }
 
-  function fmtRateCompact(v) {
-    if (v == null || !Number.isFinite(v)) return "—";
+  const fmtInt = dashed((n) => Math.round(n).toLocaleString());
+
+  function fmtContextLimit(n) {
+    if (n == null || !fin(n) || n <= 0) return "";
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    return n >= 1e3 ? Math.round(n / 1e3) + "k" : fmtInt(n);
+  }
+
+  function niceAxisMax(rawMax, floor) {
+    const baseFloor = floor || 10;
+    if (!fin(rawMax) || rawMax <= 0) return baseFloor;
+    const target = Math.max(baseFloor, rawMax * 1.12);
+    const exp = Math.pow(10, Math.floor(Math.log10(target)));
+    return ([1, 1.25, 2, 2.5, 5].find((m) => target / exp <= m) || 10) * exp;
+  }
+
+  function fmtWindowAgoLabel(spanS) {
+    if (!fin(spanS) || spanS <= 0) return "-5m";
+    if (spanS < 90) return "-" + Math.max(15, Math.round(spanS)) + "s";
+    if (spanS < 5400) return "-" + Math.round(spanS / 60) + "m";
+    return spanS < 172800 ? "-" + Math.round(spanS / 3600) + "h" : "-" + Math.round(spanS / 86400) + "d";
+  }
+
+  const fmtMs = dashed((v) => (v >= 1000 ? (v / 1000).toFixed(2) + "s" : Math.round(v) + "ms"));
+
+  const fmtRateCompact = dashed((v) => {
     if (v >= 10000) return Math.round(v / 1000) + "K";
     if (v >= 1000) return (v / 1000).toFixed(1) + "K";
     if (v >= 100) return Math.round(v) + "";
     if (v >= 10) return v.toFixed(0);
     return v > 0 ? v.toFixed(1) : "0";
-  }
+  });
 
-  function fmtTokCompact(n) {
-    if (n == null || !Number.isFinite(n)) return "—";
-    if (n >= 1000000000) return (n / 1000000000).toFixed(2) + "B";
-    if (n >= 1000000) return (n / 1000000).toFixed(1) + "M";
-    if (n >= 1000) return (n / 1000).toFixed(1) + "K";
-    return String(Math.round(n));
-  }
+  const fmtTokCompact = dashed((n) =>
+    scaled(n, [[1e9, 1e9, 2, "B"], [1e6, 1e6, 1, "M"], [1e3, 1e3, 1, "K"]]) || String(Math.round(n)));
 
-  function fmtInt(n) {
-    if (n == null || !Number.isFinite(n)) return "—";
-    return Math.round(n).toLocaleString();
-  }
-
-  function fmtEnergy(wh) {
-    if (wh == null || !Number.isFinite(wh)) return "—";
+  const fmtEnergy = dashed((wh) => {
     if (wh >= 1000) return (wh / 1000).toFixed(2) + " kWh";
-    if (wh >= 100) return wh.toFixed(0) + " Wh";
-    if (wh >= 10) return wh.toFixed(1) + " Wh";
-    if (wh >= 0.1) return wh.toFixed(2) + " Wh";
-    if (wh > 0) return (wh * 1000).toFixed(1) + " mWh";
-    return "0 Wh";
-  }
+    if (wh >= 0.1) return wh.toFixed(wh >= 100 ? 0 : wh >= 10 ? 1 : 2) + " Wh";
+    return wh > 0 ? (wh * 1000).toFixed(1) + " mWh" : "0 Wh";
+  });
 
-  function fmtUsd(v) {
-    if (v == null || !Number.isFinite(v)) return "—";
+  const fmtUsd = dashed((v) => {
     if (v >= 100) return "$" + v.toFixed(0);
-    if (v >= 1) return "$" + v.toFixed(2);
     if (v >= 0.01) return "$" + v.toFixed(2);
-    if (v > 0) return "$" + v.toFixed(4);
-    return "$0.00";
-  }
+    return v > 0 ? "$" + v.toFixed(4) : "$0.00";
+  });
 
   function fmtRelTs(ts, now) {
-    if (ts == null || !Number.isFinite(ts) || ts <= 0) return "—";
+    if (ts == null || !fin(ts) || ts <= 0) return "—";
     const diff = Math.max(0, Math.floor((now || (Date.now() / 1000)) - ts));
     if (diff < 60) return diff + "s ago";
     if (diff < 3600) return Math.floor(diff / 60) + "m ago";
-    if (diff < 86400) return Math.floor(diff / 3600) + "h ago";
-    return Math.floor(diff / 86400) + "d ago";
+    return diff < 86400 ? Math.floor(diff / 3600) + "h ago" : Math.floor(diff / 86400) + "d ago";
   }
 
-  function fmtDateShort(ts) {
-    if (ts == null || !Number.isFinite(ts) || ts <= 0) return "—";
-    const d = new Date(ts * 1000);
-    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    return months[d.getMonth()] + " " + d.getDate();
-  }
+  const monthDay = (d) => MONTHS[d.getMonth()] + " " + d.getDate();
+  const fmtDateShort = (ts) => (ts == null || !fin(ts) || ts <= 0 ? "—" : monthDay(new Date(ts * 1000)));
 
   function fmtBucketAxisLabel(ts, win) {
     const d = new Date(ts * 1000);
-    const pad = (n) => String(n).padStart(2, "0");
-    if (win === "5m" || win === "15m" || win === "1h" || win === "8h" || win === "1d") {
-      return pad(d.getHours()) + ":" + pad(d.getMinutes());
-    }
-    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-    if (win === "7d") {
-      return months[d.getMonth()] + " " + d.getDate() + " " + pad(d.getHours()) + "h";
-    }
-    return months[d.getMonth()] + " " + d.getDate();
+    if (["5m", "15m", "1h", "8h", "1d"].includes(win)) return pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+    return win === "7d" ? monthDay(d) + " " + pad2(d.getHours()) + "h" : monthDay(d);
   }
 
-  function fmtRate(v, unit) {
-    if (v == null || !Number.isFinite(v)) return "—";
-    return (v >= 100 ? v.toFixed(0) : v.toFixed(1)) + (unit ? " " + unit : "");
-  }
-
-  function fmtPctVal(v) {
-    if (v == null || !Number.isFinite(v)) return "—";
-    return v.toFixed(1) + "%";
-  }
-
-  function fmtRatioPct(v) {
-    if (v == null || !Number.isFinite(v)) return "—";
-    return (v * 100).toFixed(1) + "%";
-  }
-
-  function fmtTime(ts) {
-    if (ts == null || !Number.isFinite(ts)) return "—";
-    return new Date(ts * 1000).toLocaleTimeString();
-  }
-
-  function fmtClock(ts) {
-    if (ts == null || !Number.isFinite(ts)) return "—";
+  const fmtRate = dashed((v, unit) => v.toFixed(v >= 100 ? 0 : 1) + (unit ? " " + unit : ""));
+  const fmtPctVal = dashed((v) => v.toFixed(1) + "%");
+  const fmtRatioPct = dashed((v) => (v * 100).toFixed(1) + "%");
+  const fmtTime = dashed((ts) => new Date(ts * 1000).toLocaleTimeString());
+  const fmtClock = dashed((ts) => {
     const d = new Date(ts * 1000);
-    const pad = (n) => String(n).padStart(2, "0");
-    return pad(d.getHours()) + ":" + pad(d.getMinutes()) + ":" + pad(d.getSeconds());
-  }
-
-  function computeRequestSpeeds(r) {
-    const prompt = Number.isFinite(r.prompt_tokens) ? Math.max(0, r.prompt_tokens) : null;
-    const comp = Number.isFinite(r.completion_tokens) ? Math.max(0, r.completion_tokens) : null;
-    const cachedKnown = prompt != null && Number.isFinite(r.cached_tokens);
-    const cached = cachedKnown ? Math.min(Math.max(0, r.cached_tokens), prompt) : null;
-    const uncached = cachedKnown ? Math.max(0, prompt - cached) : null;
-    const ttftMs = Number.isFinite(r.ttft_ms) ? r.ttft_ms : null;
-    const ttfbMs = Number.isFinite(r.ttfb_ms) ? r.ttfb_ms : null;
-    const durMs = Number.isFinite(r.dur_ms) ? r.dur_ms : null;
-    const heldMs = Number.isFinite(r.held_ms) && r.held_ms > 0 ? r.held_ms : 0;
-    const wallMs = (Number.isFinite(r.ts_start) && Number.isFinite(r.ts_end) && r.ts_end >= r.ts_start)
-      ? (r.ts_end - r.ts_start) * 1000
-      : null;
-    const totalMs = Number.isFinite(r.total_ms)
-      ? r.total_ms
-      : (wallMs != null && heldMs > 0
-          ? Math.max(wallMs, durMs != null ? durMs : 0)
-          : (durMs != null ? durMs + heldMs : (heldMs > 0 ? heldMs : null)));
-    const prefillTps = (cachedKnown && uncached > 0 && ttftMs != null && ttftMs >= 5)
-      ? (uncached / (ttftMs / 1000))
-      : null;
-    const decMs = (durMs != null && ttftMs != null && durMs >= ttftMs)
-      ? (durMs - ttftMs)
-      : null;
-    const decodeTps = (comp != null && comp >= 2 && decMs != null && decMs >= 10)
-      ? ((comp - 1) / (decMs / 1000))
-      : null;
-    const cachePct = (cachedKnown && prompt > 0) ? Math.round((cached / prompt) * 100) : null;
-    return {
-      prompt, cached, cachedKnown, comp, uncached,
-      ttftMs, ttfbMs, durMs, heldMs, totalMs,
-      prefillTps, decodeTps, cachePct,
-    };
-  }
-
-  function buildTraceMetaGrid(r, sp) {
-    const items = [];
-    const add = (label, val, cls) => {
-      if (val == null || val === "") return;
-      items.push(
-        el("div", { className: "trace-meta-item" + (cls ? " " + cls : "") }, [
-          el("span", { className: "trace-meta-k", textContent: label }),
-          el("span", { className: "trace-meta-v", textContent: String(val) }),
-        ])
-      );
-    };
-    const ts = r.ts_end || r.ts_start;
-    if (ts != null) add("Time", fmtTime(ts));
-    if (r.model) add("Model", String(r.model));
-    if (r.swarm) add("Swarm", String(r.swarm) + (r.member ? " / " + String(r.member) : ""));
-    if (r.active_wh != null && Number.isFinite(r.active_wh)) add("Energy", "~" + fmtEnergy(r.active_wh));
-    if (sp.totalMs != null || sp.ttftMs != null || sp.ttfbMs != null) {
-      const parts = [];
-      if (sp.totalMs != null) parts.push(fmtMs(sp.totalMs));
-      if (sp.ttftMs != null) parts.push("TTFT " + fmtMs(sp.ttftMs));
-      else if (sp.ttfbMs != null) parts.push("TTFB " + fmtMs(sp.ttfbMs));
-      if (sp.heldMs > 0) parts.push("held " + fmtMs(sp.heldMs));
-      add("Timing", parts.join(" · "));
-    }
-    if (sp.decodeTps != null || sp.prefillTps != null) {
-      const parts = [];
-      if (sp.decodeTps != null) parts.push("dec " + fmtRate(sp.decodeTps, "t/s"));
-      if (sp.prefillTps != null) parts.push("pre " + fmtRate(sp.prefillTps, "t/s"));
-      add("Speed", parts.join(" · "));
-    }
-    if (sp.prompt != null || sp.comp != null) {
-      const pStr = sp.prompt != null ? fmtTokCompact(sp.prompt) : "?";
-      const cStr = sp.cachePct != null ? " (" + sp.cachePct + "% cached)" : "";
-      const gStr = sp.comp != null ? fmtTokCompact(sp.comp) : "?";
-      add("Tokens", pStr + cStr + " → " + gStr);
-    }
-    if (r.bytes_in != null || r.bytes_out != null) {
-      add("Size", fmtBytes(r.bytes_in || 0) + " in / " + fmtBytes(r.bytes_out || 0) + " out");
-    }
-    const routeParts = [(r.method || "POST") + " " + String(r.path || "")];
-    if (r.mode) routeParts.push(String(r.mode).toUpperCase() + (r.N != null ? " N=" + r.N : ""));
-    add("Route", routeParts.join(" · "));
-    if (r.client || r.key) {
-      const cParts = [];
-      if (r.client) cParts.push(String(r.client));
-      if (r.key) cParts.push("key " + String(r.key).slice(0, 8));
-      add("Client", cParts.join(" · "));
-    }
-    if (r.fetch && r.fetch !== "none") {
-      add("KV Fetch", r.fetch + (r.fetch_ms != null ? " (" + fmtMs(r.fetch_ms) + ")" : ""));
-    }
-    if (r.reason) {
-      add("Reason", r.reason, "is-err");
-    }
-    return el("div", { className: "trace-meta-grid" }, items);
-  }
+    return pad2(d.getHours()) + ":" + pad2(d.getMinutes()) + ":" + pad2(d.getSeconds());
+  });
 
   function fmtTok(prompt, cached, completion) {
     if (prompt == null && completion == null) return "—";
-    const p = prompt == null ? "?" : String(prompt);
-    const c = cached ? " (" + cached + " cached)" : "";
-    const g = completion == null ? "?" : String(completion);
-    return p + c + " → " + g;
+    return (prompt == null ? "?" : String(prompt)) + (cached ? " (" + cached + " cached)" : "") +
+      " → " + (completion == null ? "?" : String(completion));
   }
 
   function numOr(v, fallback) {
     if (v == null || v === "") return fallback;
-    const n = Number(v);
-    return Number.isFinite(n) ? n : fallback;
-  }
-
-  function sumObjCounts(v) {
-    if (v == null) return 0;
-    if (typeof v === "number") return Number.isFinite(v) ? v : 0;
-    if (typeof v === "object" && !Array.isArray(v)) {
-      let sum = 0;
-      for (const val of Object.values(v)) {
-        const n = Number(val);
-        if (Number.isFinite(n)) sum += n;
-      }
-      return sum;
-    }
-    return 0;
+    return finOr(Number(v), fallback);
   }
 
   function fmtThroughput(gbps, mbps, bps) {
-    if (gbps != null && Number.isFinite(Number(gbps)) && Number(gbps) > 0) {
-      const g = Number(gbps);
-      return g >= 1 ? g.toFixed(2) + " GB/s" : (g * 1024).toFixed(1) + " MB/s";
-    }
-    if (mbps != null && Number.isFinite(Number(mbps)) && Number(mbps) > 0) {
-      const m = Number(mbps);
-      return m >= 1024 ? (m / 1024).toFixed(2) + " GB/s" : m.toFixed(1) + " MB/s";
-    }
-    if (bps != null && Number.isFinite(Number(bps)) && Number(bps) > 0) {
-      const g = Number(bps) / (1024 * 1024 * 1024);
-      return g >= 1 ? g.toFixed(2) + " GB/s" : (Number(bps) / (1024 * 1024)).toFixed(1) + " MB/s";
-    }
-    return "—";
+    const rates = [[gbps, 1024], [mbps, 1], [bps, 1 / 1048576]];
+    const hit = rates.find(([v]) => v != null && fin(Number(v)) && Number(v) > 0);
+    if (!hit) return "—";
+    const mb = Number(hit[0]) * hit[1];
+    return mb >= 1024 ? (mb / 1024).toFixed(2) + " GB/s" : mb.toFixed(1) + " MB/s";
   }
 
-  function cssVar(name, fallback) {
-    const val = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-    return val || fallback;
+  // ---- request speed math ----
+
+  function computeRequestSpeeds(r) {
+    const prompt = atLeast0(r.prompt_tokens);
+    const comp = atLeast0(r.completion_tokens);
+    const cachedKnown = prompt != null && fin(r.cached_tokens);
+    const cached = cachedKnown ? Math.min(Math.max(0, r.cached_tokens), prompt) : null;
+    const uncached = cachedKnown ? Math.max(0, prompt - cached) : null;
+    const ttftMs = finOr(r.ttft_ms, null);
+    const ttfbMs = finOr(r.ttfb_ms, null);
+    const durMs = finOr(r.dur_ms, null);
+    const heldMs = positive(r.held_ms) || 0;
+    const wallMs = fin(r.ts_start) && fin(r.ts_end) && r.ts_end >= r.ts_start ? (r.ts_end - r.ts_start) * 1000 : null;
+    let totalMs = heldMs > 0 ? heldMs : null;
+    if (fin(r.total_ms)) totalMs = r.total_ms;
+    else if (wallMs != null && heldMs > 0) totalMs = Math.max(wallMs, durMs != null ? durMs : 0);
+    else if (durMs != null) totalMs = durMs + heldMs;
+    const prefillTps = cachedKnown && uncached > 0 && ttftMs != null && ttftMs >= 5 ? uncached / (ttftMs / 1000) : null;
+    const decMs = durMs != null && ttftMs != null && durMs >= ttftMs ? durMs - ttftMs : null;
+    const decodeTps = comp != null && comp >= 2 && decMs != null && decMs >= 10 ? (comp - 1) / (decMs / 1000) : null;
+    const cachePct = cachedKnown && prompt > 0 ? Math.round((cached / prompt) * 100) : null;
+    return {
+      prompt, cached, cachedKnown, comp, uncached, ttftMs, ttfbMs, durMs, heldMs, totalMs,
+      prefillTps, decodeTps, cachePct,
+    };
   }
 
-  function pushHist(arr, val, limit) {
-    if (val == null || !Number.isFinite(val)) return;
+  function metaItem(tag, label, value, cls) {
+    if (value == null || value === "") return null;
+    return el(tag, "trace-meta-item" + (cls ? " " + cls : ""),
+      span("trace-meta-k", label), span("trace-meta-v", String(value)));
+  }
+
+  function buildTraceMetaGrid(r, sp) {
+    const join = (parts) => parts.filter(Boolean).join(" · ") || null;
+    const ts = r.ts_end || r.ts_start;
+    const tokens = sp.prompt == null && sp.comp == null ? null
+      : (sp.prompt != null ? fmtTokCompact(sp.prompt) : "?") +
+        (sp.cachePct != null ? " (" + sp.cachePct + "% cached)" : "") +
+        " → " + (sp.comp != null ? fmtTokCompact(sp.comp) : "?");
+    const rows = [
+      ["Time", ts != null ? fmtTime(ts) : null],
+      ["Model", r.model ? String(r.model) : null],
+      ["Swarm", r.swarm ? String(r.swarm) + (r.member ? " / " + String(r.member) : "") : null],
+      ["Energy", r.active_wh != null && fin(r.active_wh) ? "~" + fmtEnergy(r.active_wh) : null],
+      ["Timing", join([
+        sp.totalMs != null && fmtMs(sp.totalMs),
+        sp.ttftMs != null ? "TTFT " + fmtMs(sp.ttftMs) : sp.ttfbMs != null && "TTFB " + fmtMs(sp.ttfbMs),
+        (sp.totalMs != null || sp.ttftMs != null || sp.ttfbMs != null) && sp.heldMs > 0 && "held " + fmtMs(sp.heldMs),
+      ])],
+      ["Speed", join([
+        sp.decodeTps != null && "dec " + fmtRate(sp.decodeTps, "t/s"),
+        sp.prefillTps != null && "pre " + fmtRate(sp.prefillTps, "t/s"),
+      ])],
+      ["Tokens", tokens],
+      ["Size", r.bytes_in != null || r.bytes_out != null
+        ? fmtBytes(r.bytes_in || 0) + " in / " + fmtBytes(r.bytes_out || 0) + " out" : null],
+      ["Route", join([
+        (r.method || "POST") + " " + String(r.path || ""),
+        r.mode && String(r.mode).toUpperCase() + (r.N != null ? " N=" + r.N : ""),
+      ])],
+      ["Client", join([r.client && String(r.client), r.key && "key " + String(r.key).slice(0, 8)])],
+      ["KV Fetch", r.fetch && r.fetch !== "none"
+        ? r.fetch + (r.fetch_ms != null ? " (" + fmtMs(r.fetch_ms) + ")" : "") : null],
+      ["Reason", r.reason || null, "is-err"],
+    ];
+    return div("trace-meta-grid", rows.map(([label, value, cls]) => metaItem("div", label, value, cls)));
+  }
+
+  // ---- canvas primitives ----
+
+  function pushHist(arr, val) {
+    if (val == null || !fin(val)) return;
     arr.push(val);
-    if (arr.length > (limit || 24)) arr.shift();
+    if (arr.length > 24) arr.shift();
   }
 
   function setupCanvas(canvas, cssWidth, cssHeight) {
@@ -1053,69 +589,100 @@
     return { ctx, width, height };
   }
 
+  function plotBox(width, height, padL, padR, padT, padB) {
+    const plotW = Math.max(10, width - padL - padR);
+    const plotH = Math.max(10, height - padT - padB);
+    return { padL, padR, padT, padB, plotW, plotH, base: padT + plotH };
+  }
+
+  function segment(ctx, x1, y1, x2, y2) {
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+  }
+
+  // Appends points to the current path; a null point lifts the pen.
+  function tracePath(ctx, points) {
+    let penDown = false;
+    for (const p of points) {
+      if (p && penDown) ctx.lineTo(p[0], p[1]);
+      else if (p) ctx.moveTo(p[0], p[1]);
+      penDown = Boolean(p);
+    }
+  }
+
+  function strokePath(ctx, points) {
+    ctx.beginPath();
+    tracePath(ctx, points);
+    ctx.stroke();
+  }
+
+  function circle(ctx, x, y, r) {
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+  }
+
+  function gridRows(ctx, box, bands, label) {
+    for (let g = 0; g <= bands; g += 1) {
+      const y = Math.round(box.padT + (box.plotH / bands) * g) + 0.5;
+      segment(ctx, box.padL, y, box.padL + box.plotW, y);
+      if (label) ctx.fillText(label(g), box.padL - 6, y);
+    }
+  }
+
+  function axisStyle(ctx) {
+    ctx.strokeStyle = "#1d221f";
+    ctx.lineWidth = 1;
+    ctx.font = "9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = "#8b958f";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "middle";
+  }
+
+  function fillText(ctx, text, x, y, color, font) {
+    ctx.fillStyle = color;
+    if (font) ctx.font = font;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, x, y);
+  }
+
+  // ---- glyph canvases ----
+
   function drawMiniSpark(canvas, vals, color) {
     const view = setupCanvas(canvas, 46, 15);
     if (!view || !vals || vals.length < 2) return;
     const { ctx, width, height } = view;
-    ctx.clearRect(0, 0, width, height);
-    let min = Infinity;
-    let max = -Infinity;
-    for (const v of vals) {
-      if (v < min) min = v;
-      if (v > max) max = v;
-    }
-    const span = max - min || 1;
+    const min = Math.min(...vals);
+    const span = Math.max(...vals) - min || 1;
     ctx.strokeStyle = color;
     ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    for (let i = 0; i < vals.length; i += 1) {
-      const x = (i / (vals.length - 1)) * width;
-      const y = height - 2 - ((vals[i] - min) / span) * (height - 4);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
+    strokePath(ctx, vals.map((v, i) => [(i / (vals.length - 1)) * width, height - 2 - ((v - min) / span) * (height - 4)]));
   }
+
+  // [color, [x, y, w, h]...] rects on a 19x13 pixel grid.
+  const FACES = {
+    down: [["#ff6452", [4, 3, 1, 1], [6, 3, 1, 1], [5, 4, 1, 1], [4, 5, 1, 1], [6, 5, 1, 1], [12, 3, 1, 1],
+      [14, 3, 1, 1], [13, 4, 1, 1], [12, 5, 1, 1], [14, 5, 1, 1], [6, 9, 7, 1]]],
+    burst: [["#ffbe28", [3, 2, 3, 1], [6, 3, 2, 1]], ["#00e178", [4, 4, 3, 2]],
+      ["#ffbe28", [13, 2, 3, 1], [11, 3, 2, 1]], ["#00e178", [12, 4, 3, 2]],
+      ["#00c8ff", [4, 9, 2, 1], [6, 10, 2, 1], [8, 9, 3, 1], [11, 10, 2, 1], [13, 9, 2, 1]]],
+    busy: [["#00e178", [4, 4, 3, 2], [12, 4, 3, 2]], ["#f3f6f4", [6, 9, 7, 1]], ["#00c8ff", [8, 10, 3, 1]]],
+    sleep: [["#9ea8a2", [3, 6, 3, 1], [10, 6, 3, 1], [7, 9, 2, 1]], ["#00c8ff", [14, 2, 3, 1], [15, 3, 1, 1], [14, 4, 3, 1]]],
+  };
 
   function drawPixelFace(canvas, mood) {
     const view = setupCanvas(canvas, 38, 26);
     if (!view) return;
     const { ctx, width, height } = view;
-    ctx.clearRect(0, 0, width, height);
     const sx = width / 19;
     const sy = height / 13;
-    function px(x, y, w, h, color) {
+    for (const [color, ...rects] of FACES[mood] || FACES.sleep) {
       ctx.fillStyle = color;
-      ctx.fillRect(Math.round(x * sx), Math.round(y * sy), Math.ceil(w * sx), Math.ceil(h * sy));
-    }
-    if (mood === "down") {
-      px(4, 3, 1, 1, "#ff6452"); px(6, 3, 1, 1, "#ff6452");
-      px(5, 4, 1, 1, "#ff6452");
-      px(4, 5, 1, 1, "#ff6452"); px(6, 5, 1, 1, "#ff6452");
-      px(12, 3, 1, 1, "#ff6452"); px(14, 3, 1, 1, "#ff6452");
-      px(13, 4, 1, 1, "#ff6452");
-      px(12, 5, 1, 1, "#ff6452"); px(14, 5, 1, 1, "#ff6452");
-      px(6, 9, 7, 1, "#ff6452");
-    } else if (mood === "burst") {
-      px(3, 2, 3, 1, "#ffbe28"); px(6, 3, 2, 1, "#ffbe28");
-      px(4, 4, 3, 2, "#00e178");
-      px(13, 2, 3, 1, "#ffbe28"); px(11, 3, 2, 1, "#ffbe28");
-      px(12, 4, 3, 2, "#00e178");
-      px(4, 9, 2, 1, "#00c8ff"); px(6, 10, 2, 1, "#00c8ff");
-      px(8, 9, 3, 1, "#00c8ff"); px(11, 10, 2, 1, "#00c8ff");
-      px(13, 9, 2, 1, "#00c8ff");
-    } else if (mood === "busy") {
-      px(4, 4, 3, 2, "#00e178");
-      px(12, 4, 3, 2, "#00e178");
-      px(6, 9, 7, 1, "#f3f6f4");
-      px(8, 10, 3, 1, "#00c8ff");
-    } else {
-      px(3, 6, 3, 1, "#9ea8a2");
-      px(10, 6, 3, 1, "#9ea8a2");
-      px(7, 9, 2, 1, "#9ea8a2");
-      px(14, 2, 3, 1, "#00c8ff");
-      px(15, 3, 1, 1, "#00c8ff");
-      px(14, 4, 3, 1, "#00c8ff");
+      for (const [x, y, w, h] of rects) {
+        ctx.fillRect(Math.round(x * sx), Math.round(y * sy), Math.ceil(w * sx), Math.ceil(h * sy));
+      }
     }
   }
 
@@ -1123,627 +690,388 @@
     const view = setupCanvas(canvas, 0, 40);
     if (!view) return;
     const { ctx, width, height } = view;
-    ctx.clearRect(0, 0, width, height);
-    const dec = Array.isArray(decArr) ? decArr.slice(-36) : [];
-    const gpu = Array.isArray(gpuArr) ? gpuArr.slice(-36) : [];
-    const pre = Array.isArray(preArr) ? preArr.slice(-36) : [];
+    const [dec, gpu, pre] = [decArr, gpuArr, preArr].map((a) => (Array.isArray(a) ? a.slice(-36) : []));
     const count = Math.max(dec.length, gpu.length, 1);
-    let maxDec = 60;
-    for (const v of dec) {
-      if (v != null && Number.isFinite(v) && v > maxDec) maxDec = v;
-    }
-    let maxPre = 1000;
-    for (const pv of pre) {
-      if (pv != null && Number.isFinite(pv) && pv > maxPre) maxPre = pv;
-    }
+    const maxDec = Math.max(60, ...dec.filter(fin));
+    const maxPre = Math.max(1000, ...pre.filter(fin));
     const slotW = width / count;
     const barW = Math.max(2, slotW - 2);
+    const bar = (i, h, color) => {
+      ctx.fillStyle = color;
+      ctx.fillRect(i * slotW + 1, height - h.full, barW, h.drawn);
+    };
 
     for (let i = 0; i < count; i += 1) {
       const pv = pre[i];
-      if (pv != null && Number.isFinite(pv) && pv > 1) {
+      if (fin(pv) && pv > 1) {
         const ph = Math.max(2, (pv / maxPre) * (height - 8));
-        ctx.fillStyle = "rgba(255, 190, 40, 0.36)";
-        ctx.fillRect(i * slotW + 1, height - ph, barW, ph);
-        ctx.fillStyle = "#ffbe28";
-        ctx.fillRect(i * slotW + 1, height - ph, barW, Math.min(2, ph));
+        bar(i, { full: ph, drawn: ph }, "rgba(255, 190, 40, 0.36)");
+        bar(i, { full: ph, drawn: Math.min(2, ph) }, "#ffbe28");
       }
       const v = dec[i];
-      if (v != null && Number.isFinite(v) && v > 0) {
+      if (fin(v) && v > 0) {
         const bh = Math.max(1.5, (v / maxDec) * (height - 8));
-        ctx.fillStyle = "rgba(0, 225, 120, 0.30)";
-        ctx.fillRect(i * slotW + 1, height - bh, barW, bh);
+        bar(i, { full: bh, drawn: bh }, "rgba(0, 225, 120, 0.30)");
       }
     }
 
-    if (gpu.length > 0) {
-      ctx.strokeStyle = "#00c8ff";
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      let started = false;
-      for (let i = 0; i < gpu.length; i += 1) {
-        const g = gpu[i];
-        if (g == null || !Number.isFinite(g)) {
-          started = false;
-          continue;
-        }
-        const x = i * slotW + slotW / 2;
-        const y = height - 4 - (Math.min(100, Math.max(0, g)) / 100) * (height - 10);
-        if (!started) {
-          ctx.moveTo(x, y);
-          started = true;
-        } else {
-          ctx.lineTo(x, y);
-        }
-      }
-      ctx.stroke();
-    }
+    if (!gpu.length) return;
+    ctx.strokeStyle = "#00c8ff";
+    ctx.lineWidth = 1.6;
+    strokePath(ctx, gpu.map((g, i) => (fin(g)
+      ? [i * slotW + slotW / 2, height - 4 - (Math.min(100, Math.max(0, g)) / 100) * (height - 10)]
+      : null)));
   }
 
   function drawRing(canvas, frac, color) {
     const view = setupCanvas(canvas, 14, 14);
     if (!view) return;
     const { ctx } = view;
-    ctx.clearRect(0, 0, 14, 14);
     ctx.lineWidth = 2;
     ctx.strokeStyle = "#2b312e";
-    ctx.beginPath();
-    ctx.arc(7, 7, 5, 0, Math.PI * 2);
+    circle(ctx, 7, 7, 5);
     ctx.stroke();
-    if (frac != null && Number.isFinite(frac) && frac > 0) {
-      const clamped = Math.min(1, Math.max(0, frac));
-      ctx.strokeStyle = color || "#00e178";
-      ctx.beginPath();
-      ctx.arc(7, 7, 5, -Math.PI / 2, -Math.PI / 2 + clamped * Math.PI * 2);
-      ctx.stroke();
-    }
+    if (!positive(frac)) return;
+    ctx.strokeStyle = color || "#00e178";
+    ctx.beginPath();
+    ctx.arc(7, 7, 5, -Math.PI / 2, -Math.PI / 2 + Math.min(1, frac) * Math.PI * 2);
+    ctx.stroke();
   }
+
+  const LAYOUT_GLYPHS = {
+    rows: [[1, 1, 10, 1.5], [1, 4, 8, 1.5], [1, 7, 6, 1.5]],
+    cols: [[1, 2, 2, 7], [4, 4, 2, 5], [7, 1, 2, 8], [10, 5, 1.5, 4]],
+    quad: [[1, 1, 4.5, 3.5], [6.5, 1, 4.5, 3.5], [1, 5.5, 4.5, 3.5], [6.5, 5.5, 4.5, 3.5]],
+    focus: [[1, 1, 10, 4.5], [1, 7, 2.8, 2], [4.6, 7, 2.8, 2], [8.2, 7, 2.8, 2]],
+  };
 
   function drawLayoutGlyph(canvas, layout, color) {
     const view = setupCanvas(canvas, 12, 10);
     if (!view) return;
     const { ctx } = view;
-    ctx.clearRect(0, 0, 12, 10);
     const fill = color || "#9ba59f";
     ctx.fillStyle = fill;
-    if (layout === "rows") {
-      ctx.fillRect(1, 1, 10, 1.5);
-      ctx.fillRect(1, 4, 8, 1.5);
-      ctx.fillRect(1, 7, 6, 1.5);
-    } else if (layout === "cols") {
-      ctx.fillRect(1, 2, 2, 7);
-      ctx.fillRect(4, 4, 2, 5);
-      ctx.fillRect(7, 1, 2, 8);
-      ctx.fillRect(10, 5, 1.5, 4);
-    } else if (layout === "quad") {
-      ctx.fillRect(1, 1, 4.5, 3.5);
-      ctx.fillRect(6.5, 1, 4.5, 3.5);
-      ctx.fillRect(1, 5.5, 4.5, 3.5);
-      ctx.fillRect(6.5, 5.5, 4.5, 3.5);
-    } else if (layout === "spark") {
+    if (layout === "spark") {
       ctx.strokeStyle = fill;
       ctx.lineWidth = 1.4;
-      ctx.beginPath();
-      ctx.moveTo(1, 7);
-      ctx.lineTo(3.5, 4);
-      ctx.lineTo(6, 6);
-      ctx.lineTo(8.5, 2);
-      ctx.lineTo(11, 4.5);
-      ctx.stroke();
-    } else if (layout === "focus") {
-      ctx.fillRect(1, 1, 10, 4.5);
-      ctx.fillRect(1, 7, 2.8, 2);
-      ctx.fillRect(4.6, 7, 2.8, 2);
-      ctx.fillRect(8.2, 7, 2.8, 2);
+      strokePath(ctx, [[1, 7], [3.5, 4], [6, 6], [8.5, 2], [11, 4.5]]);
+      return;
     }
+    for (const rect of LAYOUT_GLYPHS[layout] || []) ctx.fillRect(...rect);
   }
+
+  // ---- cartesian charts ----
 
   function drawSeriesBars(canvas, series, heightPx) {
     const view = setupCanvas(canvas, 0, heightPx || 140);
     if (!view) return;
     const { ctx, width, height } = view;
-    ctx.clearRect(0, 0, width, height);
-
-    const reqs = (series && Array.isArray(series.requests) && series.requests.length) ? series.requests : new Array(60).fill(0);
-    const errs = (series && Array.isArray(series.errors) && series.errors.length) ? series.errors : new Array(60).fill(0);
-    const ttfbs = (series && Array.isArray(series.ttfb_p90_ms)) ? series.ttfb_p90_ms : null;
+    const arr = (v) => (series && Array.isArray(v(series)) && v(series).length ? v(series) : new Array(60).fill(0));
+    const reqs = arr((s) => s.requests);
+    const errs = arr((s) => s.errors);
+    const ttfbs = series && Array.isArray(series.ttfb_p90_ms) ? series.ttfb_p90_ms : null;
     const count = Math.max(reqs.length, errs.length, 1);
-
+    const total = (i) => Math.max(reqs[i] || 0, errs[i] || 0);
     let rawPeak = 0;
-    for (let i = 0; i < count; i += 1) {
-      const tot = Math.max(reqs[i] || 0, errs[i] || 0);
-      if (tot > rawPeak) rawPeak = tot;
-    }
+    for (let i = 0; i < count; i += 1) rawPeak = Math.max(rawPeak, total(i));
     const peak = Math.max(1, rawPeak);
+    const samples = ttfbs ? ttfbs.slice(0, count).filter((v) => fin(v) && v >= 0) : [];
+    const hasTtfb = samples.length > 0;
+    const maxTtfb = Math.max(0, ...samples);
 
-    let maxTtfb = 0;
-    let hasTtfb = false;
-    if (ttfbs) {
-      for (let i = 0; i < Math.min(count, ttfbs.length); i += 1) {
-        const v = ttfbs[i];
-        if (v != null && Number.isFinite(v) && v >= 0) {
-          hasTtfb = true;
-          if (v > maxTtfb) maxTtfb = v;
-        }
-      }
-    }
-
-    const lgTtfb = document.getElementById("overview-series-lg-ttfb");
-    if (lgTtfb) lgTtfb.hidden = !hasTtfb;
-
-    const padL = 42;
-    const padR = hasTtfb ? 44 : 8;
-    const padT = 10;
-    const padB = 10;
-    const axisEl = document.getElementById("overview-series-axis");
+    setHidden("overview-series-lg-ttfb", !hasTtfb);
+    const box = plotBox(width, height, 42, hasTtfb ? 44 : 8, 10, 10);
+    const { padL, padT, plotW, plotH, base } = box;
+    const axisEl = $("overview-series-axis");
     if (axisEl && canvas && canvas.id === "overview-cluster-canvas") {
-      axisEl.setAttribute("style", "padding-left:" + padL + "px;padding-right:" + padR + "px");
+      axisEl.setAttribute("style", "padding-left:" + padL + "px;padding-right:" + box.padR + "px");
     }
-
-    const plotW = Math.max(10, width - padL - padR);
-    const plotH = Math.max(10, height - padT - padB);
     const slotW = plotW / count;
     const barW = Math.max(2, slotW - 2);
 
-    ctx.strokeStyle = "#1d221f";
-    ctx.lineWidth = 1;
-    const gridBands = plotH < 64 ? 2 : 4;
-    for (let g = 0; g <= gridBands; g += 1) {
-      const gy = Math.round(padT + (plotH / gridBands) * g) + 0.5;
-      ctx.beginPath();
-      ctx.moveTo(padL, gy);
-      ctx.lineTo(padL + plotW, gy);
-      ctx.stroke();
-    }
-
+    axisStyle(ctx);
+    gridRows(ctx, box, plotH < 64 ? 2 : 4);
     // Left Y-axis labels (requests/min: peak, mid, 0)
-    ctx.font = "9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "#8b958f";
-    ctx.textAlign = "right";
-    ctx.textBaseline = "middle";
     if (rawPeak > 0) {
-      ctx.fillText([rawPeak, "m"].join("/"), padL - 6, padT + 2);
-      if (plotH >= 52) {
-        const midVal = Math.round(rawPeak / 2);
-        if (midVal > 0 && midVal < rawPeak) {
-          const midY = padT + plotH - (midVal / peak) * plotH;
-          ctx.fillText([midVal, "m"].join("/"), padL - 6, midY);
-        }
-      }
+      ctx.fillText(`${rawPeak}/m`, padL - 6, padT + 2);
+      const mid = Math.round(rawPeak / 2);
+      if (plotH >= 52 && mid > 0 && mid < rawPeak) ctx.fillText(`${mid}/m`, padL - 6, base - (mid / peak) * plotH);
     }
-    ctx.fillText("0", padL - 6, padT + plotH);
+    ctx.fillText("0", padL - 6, base);
 
     // Bars with stacked proportional red error segments at the base
     for (let i = 0; i < count; i += 1) {
-      const r = reqs[i] || 0;
       const e = errs[i] || 0;
-      const tot = Math.max(r, e);
+      const tot = total(i);
+      if (tot <= 0) continue;
       const x = padL + i * slotW + 1;
-      if (tot > 0) {
-        const rh = Math.max(2, (tot / peak) * plotH);
-        const yTop = padT + plotH - rh;
-        if (e < tot) {
-          ctx.fillStyle = tot / peak > 0.78 ? "#7c8a83" : "#45504a";
-          ctx.fillRect(x, yTop, barW, rh);
-        }
-        if (e > 0) {
-          const eh = e >= tot ? rh : Math.max(2, Math.min(rh, (e / tot) * rh));
-          ctx.fillStyle = "#ff6452";
-          ctx.fillRect(x, padT + plotH - eh, barW, eh);
-        }
+      const rh = Math.max(2, (tot / peak) * plotH);
+      if (e < tot) {
+        ctx.fillStyle = tot / peak > 0.78 ? "#7c8a83" : "#45504a";
+        ctx.fillRect(x, base - rh, barW, rh);
+      }
+      if (e > 0) {
+        const eh = e >= tot ? rh : Math.max(2, Math.min(rh, (e / tot) * rh));
+        ctx.fillStyle = "#ff6452";
+        ctx.fillRect(x, base - eh, barW, eh);
       }
     }
 
-    // Real per-minute p90 TTFB line (cyan) + right Y-axis when data is available
-    if (hasTtfb) {
-      const ttfbScale = maxTtfb <= 10 ? 10
-        : maxTtfb <= 50 ? 50
-        : maxTtfb <= 100 ? 100
-        : maxTtfb <= 200 ? 200
-        : Math.ceil(maxTtfb / 100) * 100;
+    // Per-minute p90 TTFB line (cyan) + right Y-axis
+    if (!hasTtfb) return;
+    const limit = [10, 50, 100, 200].find((v) => maxTtfb <= v);
+    const scale = limit || Math.ceil(maxTtfb / 100) * 100;
+    ctx.fillStyle = "rgba(0, 200, 255, 0.78)";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(fmtMs(scale), padL + plotW + 6, padT + 2);
+    if (plotH >= 52) ctx.fillText(fmtMs(Math.round(scale / 2)), padL + plotW + 6, padT + plotH / 2);
 
-      ctx.fillStyle = "rgba(0, 200, 255, 0.78)";
-      ctx.textAlign = "left";
-      ctx.textBaseline = "middle";
-      ctx.fillText(fmtMs(ttfbScale), padL + plotW + 6, padT + 2);
-      if (plotH >= 52) {
-        ctx.fillText(fmtMs(Math.round(ttfbScale / 2)), padL + plotW + 6, padT + plotH / 2);
+    ctx.strokeStyle = "#00c8ff";
+    ctx.fillStyle = "#00c8ff";
+    ctx.lineWidth = 1.6;
+    let run = [];
+    for (let i = 0; i <= count; i += 1) {
+      const v = i < count && i < ttfbs.length ? ttfbs[i] : null;
+      if (v != null && fin(v) && v >= 0) {
+        run.push([padL + i * slotW + 1 + barW / 2, base - Math.min(1, v / scale) * plotH]);
+        continue;
       }
-
-      ctx.strokeStyle = "#00c8ff";
-      ctx.fillStyle = "#00c8ff";
-      ctx.lineWidth = 1.6;
-      let run = [];
-      const flushRun = () => {
-        if (run.length === 1) {
-          ctx.beginPath();
-          ctx.arc(run[0][0], run[0][1], 1.8, 0, Math.PI * 2);
-          ctx.fill();
-        } else if (run.length > 1) {
-          ctx.beginPath();
-          for (let j = 0; j < run.length; j += 1) {
-            if (j === 0) ctx.moveTo(run[j][0], run[j][1]);
-            else ctx.lineTo(run[j][0], run[j][1]);
-          }
-          ctx.stroke();
-        }
-        run = [];
-      };
-      for (let i = 0; i < count; i += 1) {
-        const v = i < ttfbs.length ? ttfbs[i] : null;
-        if (v != null && Number.isFinite(v) && v >= 0) {
-          const x = padL + i * slotW + 1 + barW / 2;
-          const y = padT + plotH - Math.min(1, v / ttfbScale) * plotH;
-          run.push([x, y]);
-        } else {
-          flushRun();
-        }
-      }
-      flushRun();
+      if (run.length === 1) {
+        circle(ctx, run[0][0], run[0][1], 1.8);
+        ctx.fill();
+      } else if (run.length > 1) strokePath(ctx, run);
+      run = [];
     }
   }
 
   function drawLineChart(canvas, seriesList, options) {
-    const view = setupCanvas(canvas, 0, (options && options.height) || 88);
+    const opts = options || {};
+    const view = setupCanvas(canvas, 0, opts.height || 88);
     if (!view) return;
     const { ctx, width, height } = view;
-    ctx.clearRect(0, 0, width, height);
-
-    const padL = 34;
-    const padR = 8;
-    const padT = 8;
-    const padB = 12;
-    const plotW = Math.max(10, width - padL - padR);
-    const plotH = Math.max(10, height - padT - padB);
-
-    let minVal = options && options.min != null ? options.min : Infinity;
-    let maxVal = options && options.max != null ? options.max : -Infinity;
-    let maxLen = 0;
-
-    for (const s of seriesList) {
-      const arr = Array.isArray(s.data) ? s.data : [];
-      if (arr.length > maxLen) maxLen = arr.length;
-      for (const v of arr) {
-        if (v != null && Number.isFinite(v)) {
-          if (v < minVal) minVal = v;
-          if (v > maxVal) maxVal = v;
-        }
-      }
-    }
-
-    if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) {
-      minVal = 0;
-      maxVal = options && options.defaultMax != null ? options.defaultMax : 1;
-    }
-    if (options && options.min != null) minVal = Math.min(minVal, options.min);
-    if (maxVal <= minVal) {
-      maxVal = minVal + (options && options.defaultSpan != null ? options.defaultSpan : 1);
-    }
+    const { padL, padT, plotW, plotH } = plotBox(width, height, 34, 8, 8, 12);
+    const data = seriesList.map((s) => (Array.isArray(s.data) ? s.data : []));
+    const values = data.flat().filter(fin);
+    if (opts.min != null) values.push(opts.min);
+    if (opts.max != null) values.push(opts.max);
+    let minVal = values.length ? Math.min(...values) : 0;
+    let maxVal = values.length ? Math.max(...values) : null;
+    if (maxVal == null) maxVal = opts.defaultMax != null ? opts.defaultMax : 1;
+    if (opts.max != null) maxVal = Math.max(opts.max, ...data.flat().filter(fin));
+    if (opts.min != null) minVal = Math.min(minVal, opts.min);
+    if (!data.flat().some(fin) && opts.max == null) maxVal = opts.defaultMax != null ? opts.defaultMax : 1;
+    if (maxVal <= minVal) maxVal = minVal + (opts.defaultSpan != null ? opts.defaultSpan : 1);
 
     ctx.strokeStyle = "#222724";
     ctx.lineWidth = 1;
     ctx.fillStyle = "#8b958f";
     ctx.font = "10px ui-monospace, monospace";
     ctx.textBaseline = "middle";
-
     for (let g = 0; g <= 2; g += 1) {
-      const frac = g / 2;
-      const y = Math.round(padT + plotH * (1 - frac)) + 0.5;
-      ctx.beginPath();
-      ctx.moveTo(padL, y);
-      ctx.lineTo(padL + plotW, y);
-      ctx.stroke();
-
-      const labelVal = minVal + (maxVal - minVal) * frac;
-      const txt = labelVal >= 100 ? String(Math.round(labelVal)) : labelVal.toFixed(1).replace(/\.0$/, "");
-      ctx.fillText(txt, 4, y);
+      const y = Math.round(padT + plotH * (1 - g / 2)) + 0.5;
+      segment(ctx, padL, y, padL + plotW, y);
+      const v = minVal + (maxVal - minVal) * (g / 2);
+      ctx.fillText(v >= 100 ? String(Math.round(v)) : v.toFixed(1).replace(/\.0$/, ""), 4, y);
     }
 
-    if (maxLen === 0) return;
-
-    for (const s of seriesList) {
-      const arr = Array.isArray(s.data) ? s.data : [];
-      if (!arr.length) continue;
-      ctx.strokeStyle = s.color;
+    data.forEach((arr, idx) => {
+      if (!arr.length) return;
+      ctx.strokeStyle = seriesList[idx].color;
       ctx.lineWidth = 1.75;
+      const points = arr.map((v, i) => (v == null || !fin(v) ? null : [
+        padL + (arr.length === 1 ? plotW / 2 : (i / (arr.length - 1)) * plotW),
+        padT + (1 - (v - minVal) / (maxVal - minVal)) * plotH,
+      ]));
       ctx.beginPath();
-      let penDown = false;
-      const denom = Math.max(1, arr.length - 1);
-      for (let i = 0; i < arr.length; i += 1) {
-        const v = arr[i];
-        if (v == null || !Number.isFinite(v)) {
-          penDown = false;
-          continue;
-        }
-        const x = padL + (arr.length === 1 ? plotW / 2 : (i / denom) * plotW);
-        const y = padT + (1 - (v - minVal) / (maxVal - minVal)) * plotH;
-        if (!penDown) {
-          ctx.moveTo(x, y);
-          penDown = true;
-        } else {
-          ctx.lineTo(x, y);
-        }
-        if (arr.length === 1) {
-          ctx.arc(x, y, 2, 0, Math.PI * 2);
-        }
-      }
+      tracePath(ctx, points);
+      if (arr.length === 1 && points[0]) ctx.arc(points[0][0], points[0][1], 2, 0, Math.PI * 2);
       ctx.stroke();
-    }
+    });
   }
+
+  // ---- RDMA mesh canvas ----
 
   function isLastTxSuccess(tx) {
     if (!tx || typeof tx !== "object") return false;
-    if (tx.outcome != null && tx.outcome !== "") {
-      const out = String(tx.outcome).toLowerCase();
-      if (out !== "imported" && out !== "ok" && out !== "success") return false;
-    }
-    return true;
+    if (tx.outcome == null || tx.outcome === "") return true;
+    return ["imported", "ok", "success"].includes(String(tx.outcome).toLowerCase());
   }
 
-  function drawMeshCanvas(canvas, nodeNames, leader, lastTx, borrowedSet, drainingSet, tp4Active, rdmaEdges, rdmaLinkCount, formedGroups) {
-    const view = setupCanvas(canvas, 0, 170);
-    if (!view) return;
-    const { ctx, width, height } = view;
-    ctx.clearRect(0, 0, width, height);
-
-    const names = Array.isArray(nodeNames) && nodeNames.length ? nodeNames.slice() : [];
-    if (!names.length) {
-      ctx.fillStyle = "#859089";
-      ctx.font = "11px ui-monospace, monospace";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText("no cluster nodes", width / 2, height / 2);
-      return;
+  function meshCoords(count, width, height) {
+    if (count === 1) return [[width * 0.50, height * 0.50]];
+    if (count === 2) return [[width * 0.24, height * 0.50], [width * 0.76, height * 0.50]];
+    if (count <= 4) {
+      return [[0.20, 0.26], [0.80, 0.26], [0.20, 0.74], [0.80, 0.74]].slice(0, count).map(([x, y]) => [width * x, height * y]);
     }
+    return Array.from({ length: count }, (_, i) => {
+      const ang = -Math.PI / 2 + (i * Math.PI * 2) / count;
+      return [width * 0.50 + Math.cos(ang) * width * 0.36, height * 0.50 + Math.sin(ang) * height * 0.34];
+    });
+  }
 
-    const coords = [];
-    if (names.length === 1) {
-      coords.push([width * 0.50, height * 0.50]);
-    } else if (names.length === 2) {
-      coords.push([width * 0.24, height * 0.50], [width * 0.76, height * 0.50]);
-    } else if (names.length <= 4) {
-      const grid = [
-        [width * 0.20, height * 0.26],
-        [width * 0.80, height * 0.26],
-        [width * 0.20, height * 0.74],
-        [width * 0.80, height * 0.74],
-      ];
-      for (let i = 0; i < names.length; i += 1) coords.push(grid[i]);
-    } else {
-      const rx = width * 0.36;
-      const ry = height * 0.34;
-      for (let i = 0; i < names.length; i += 1) {
-        const ang = -Math.PI / 2 + (i * Math.PI * 2) / names.length;
-        coords.push([width * 0.50 + Math.cos(ang) * rx, height * 0.50 + Math.sin(ang) * ry]);
-      }
+  const pairKey = (a, b) => [a, b].sort().join("<>");
+
+  // Group parallel links between the same pair so multi-wire TB5 bundles render as offset lanes.
+  function meshEdges(rdmaEdges, pos) {
+    const buckets = new Map();
+    for (const pair of Array.isArray(rdmaEdges) ? rdmaEdges : []) {
+      if (!pair) continue;
+      const a = Array.isArray(pair) ? pair[0] : pair.a;
+      const b = Array.isArray(pair) ? pair[1] : pair.b;
+      if (!a || !b || a === b || !pos.has(a) || !pos.has(b)) continue;
+      const [lo, hi] = a < b ? [a, b] : [b, a];
+      const key = lo + "<>" + hi;
+      if (!buckets.has(key)) buckets.set(key, { a: pos.get(lo), b: pos.get(hi), key, links: [] });
+      buckets.get(key).links.push({
+        status: !Array.isArray(pair) && pair.status ? String(pair.status) : "unknown",
+        preferred: Boolean(!Array.isArray(pair) && pair.preferred),
+      });
     }
+    return buckets;
+  }
 
-    const pos = new Map();
-    for (let i = 0; i < names.length; i += 1) {
-      pos.set(names[i], coords[i]);
-    }
+  function edgeStroke(status, preferred, active) {
+    if (status === "down") return ["rgba(255, 93, 93, 0.80)", 2.0];
+    if (status === "degraded") return ["rgba(255, 190, 40, 0.55)", 1.7];
+    if (active) return [preferred ? "rgba(0, 240, 140, 0.78)" : "rgba(0, 225, 120, 0.58)", preferred ? 2.4 : 2.1];
+    if (status === "up") return ["rgba(0, 210, 125, 0.28)", preferred ? 1.9 : 1.5];
+    return ["#2f3632", 1.4];
+  }
 
-    // Track formed TP groups (TP2 pairs, TP4 ring, etc.) so active group links light up
-    const formedEdgeSet = new Set();
-    const formedNodeInfo = new Map();
-    if (Array.isArray(formedGroups)) {
-      for (const fg of formedGroups) {
-        if (!fg || !Array.isArray(fg.members) || fg.members.length < 2) continue;
-        const members = fg.members.map(String);
-        const gLeader = fg.leader != null ? String(fg.leader) : members[0];
-        for (const m of members) {
-          formedNodeInfo.set(m, { size: members.length, isLeader: m === gLeader });
-        }
-        for (let i = 0; i < members.length; i += 1) {
-          for (let j = i + 1; j < members.length; j += 1) {
-            formedEdgeSet.add([members[i], members[j]].sort().join("<>"));
-          }
-        }
-      }
-    }
-
-    // Draw only explicitly configured RDMA mesh edges (never invent edges from node count).
-    // Group parallel links between the same pair so multi-wire TB5 bundles render as offset lanes.
-    const edgesByKey = new Map();
-    const configuredEdgeSet = new Set();
-    if (Array.isArray(rdmaEdges) && rdmaEdges.length > 0) {
-      for (const pair of rdmaEdges) {
-        if (!pair) continue;
-        const aName = Array.isArray(pair) ? pair[0] : pair.a;
-        const bName = Array.isArray(pair) ? pair[1] : pair.b;
-        const status = (!Array.isArray(pair) && pair.status) ? String(pair.status) : "unknown";
-        const preferred = Boolean(!Array.isArray(pair) && pair.preferred);
-        if (aName && bName && aName !== bName && pos.has(aName) && pos.has(bName)) {
-          const ordered = aName < bName ? [aName, bName] : [bName, aName];
-          const edgeKey = ordered[0] + "<>" + ordered[1];
-          let bucket = edgesByKey.get(edgeKey);
-          if (!bucket) {
-            bucket = { a: pos.get(ordered[0]), b: pos.get(ordered[1]), edgeKey, links: [] };
-            edgesByKey.set(edgeKey, bucket);
-          }
-          bucket.links.push({ status, preferred });
-          configuredEdgeSet.add(edgeKey);
-        }
-      }
-    }
-
-    const edgesToDraw = [];
-    const multiWireBadges = [];
-    for (const bucket of edgesByKey.values()) {
+  function drawMeshEdges(ctx, buckets, isActive) {
+    const lanes = [];
+    for (const bucket of buckets.values()) {
       const count = bucket.links.length;
       const dx = bucket.b[0] - bucket.a[0];
       const dy = bucket.b[1] - bucket.a[1];
       const len = Math.hypot(dx, dy) || 1;
-      const nx = -dy / len;
-      const ny = dx / len;
       const spacing = count > 2 ? 4.0 : 5.0;
       bucket.links.sort((x, y) => Number(y.preferred) - Number(x.preferred));
-      for (let idx = 0; idx < count; idx += 1) {
+      bucket.links.forEach((link, idx) => {
         const offset = count > 1 ? (idx - (count - 1) / 2) * spacing : 0;
-        const aPt = [bucket.a[0] + nx * offset, bucket.a[1] + ny * offset];
-        const bPt = [bucket.b[0] + nx * offset, bucket.b[1] + ny * offset];
-        edgesToDraw.push([aPt, bPt, bucket.edgeKey, bucket.links[idx].status, bucket.links[idx].preferred]);
-      }
-      if (count > 1) {
-        const hasDown = bucket.links.some((l) => l.status === "down");
-        const hasDegraded = bucket.links.some((l) => l.status === "degraded");
-        const allUp = bucket.links.every((l) => l.status === "up");
-        multiWireBadges.push({
-          edgeKey: bucket.edgeKey,
-          mx: (bucket.a[0] + bucket.b[0]) / 2,
-          my: (bucket.a[1] + bucket.b[1]) / 2,
-          count,
-          status: hasDown ? "down" : (hasDegraded ? "degraded" : (allUp ? "up" : "unknown")),
-        });
-      }
+        const shift = (p) => [p[0] + (-dy / len) * offset, p[1] + (dx / len) * offset];
+        lanes.push({ a: shift(bucket.a), b: shift(bucket.b), key: bucket.key, status: link.status, preferred: link.preferred });
+      });
     }
-
-    // Paint healthy/unknown links underneath, then active TP/degraded, then down (red) on top so a broken diagonal is never hidden.
-    const edgeRank = (status, activeEdge) => {
-      if (status === "down") return 3;
-      if (status === "degraded") return 2;
-      if (activeEdge) return 1;
-      return 0;
-    };
-    edgesToDraw.sort((x, y) => edgeRank(x[3], tp4Active || formedEdgeSet.has(x[2])) - edgeRank(y[3], tp4Active || formedEdgeSet.has(y[2])));
-
-    for (const [a, b, edgeKey, status, preferred] of edgesToDraw) {
-      const activeEdge = tp4Active || formedEdgeSet.has(edgeKey);
-      if (status === "down") {
-        ctx.strokeStyle = "rgba(255, 93, 93, 0.80)";
-        ctx.lineWidth = 2.0;
-      } else if (status === "degraded") {
-        ctx.strokeStyle = "rgba(255, 190, 40, 0.55)";
-        ctx.lineWidth = 1.7;
-      } else if (activeEdge) {
-        ctx.strokeStyle = preferred ? "rgba(0, 240, 140, 0.78)" : "rgba(0, 225, 120, 0.58)";
-        ctx.lineWidth = preferred ? 2.4 : 2.1;
-      } else if (status === "up") {
-        ctx.strokeStyle = "rgba(0, 210, 125, 0.28)";
-        ctx.lineWidth = preferred ? 1.9 : 1.5;
-      } else {
-        ctx.strokeStyle = "#2f3632";
-        ctx.lineWidth = 1.4;
-      }
-      ctx.beginPath();
-      ctx.moveTo(a[0], a[1]);
-      ctx.lineTo(b[0], b[1]);
-      ctx.stroke();
-    }
-
-    // Highlight active/last successful transfer ONLY along a configured RDMA edge (never draw failed attempts or unconfigured relay links)
-    const txOk = isLastTxSuccess(lastTx);
-    const txEdgeKey = txOk && lastTx.src && lastTx.dst ? [lastTx.src, lastTx.dst].sort().join("<>") : null;
-    const isRdmaTx = txOk && String(lastTx.transport || "rdma").toLowerCase() !== "relay";
-
-    // Draw compact Nx badges on multi-wire pairs (yield midpoint to an active transfer pill on the same edge).
-    for (const badge of multiWireBadges) {
-      if (txEdgeKey && isRdmaTx && txEdgeKey === badge.edgeKey) continue;
-      const activeEdge = tp4Active || formedEdgeSet.has(badge.edgeKey);
-      const txt = badge.count + "×";
-      const bw = 22;
-      const bh = 14;
-      ctx.fillStyle = "#0e1513";
-      ctx.fillRect(badge.mx - bw / 2, badge.my - bh / 2, bw, bh);
-      ctx.strokeStyle = badge.status === "down"
-        ? "rgba(255, 93, 93, 0.85)"
-        : (badge.status === "degraded"
-          ? "rgba(255, 190, 40, 0.75)"
-          : (activeEdge ? "rgba(0, 225, 120, 0.80)" : "rgba(0, 210, 125, 0.45)"));
-      ctx.lineWidth = 1;
-      if (ctx.strokeRect) ctx.strokeRect(badge.mx - bw / 2, badge.my - bh / 2, bw, bh);
-      ctx.fillStyle = badge.status === "down"
-        ? "#ff8b8b"
-        : (badge.status === "degraded" ? "#ffd266" : "#6ff5b3");
-      ctx.font = "600 9px ui-monospace, monospace";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText(txt, badge.mx, badge.my + 0.5);
-    }
-
-    if (txEdgeKey && isRdmaTx && configuredEdgeSet.has(txEdgeKey)) {
-      const a = pos.get(lastTx.src);
-      const b = pos.get(lastTx.dst);
-      ctx.strokeStyle = "#00c8ff";
-      ctx.lineWidth = 2.6;
-      if (ctx.setLineDash) ctx.setLineDash([6, 3]);
-      ctx.beginPath();
-      ctx.moveTo(a[0], a[1]);
-      ctx.lineTo(b[0], b[1]);
-      ctx.stroke();
-      if (ctx.setLineDash) ctx.setLineDash([]);
-
-      const mx = (a[0] + b[0]) / 2;
-      const my = (a[1] + b[1]) / 2;
-      const rate = fmtThroughput(lastTx.gb_per_s, lastTx.mb_per_s, lastTx.bytes_per_s);
-      const dx = b[0] - a[0];
-      const dy = b[1] - a[1];
-      const flowLabel = dx < -1
-        ? lastTx.dst + "←" + lastTx.src
-        : (dx > 1
-          ? lastTx.src + "→" + lastTx.dst
-          : (dy > 1 ? lastTx.src + "↓" + lastTx.dst : (dy < -1 ? lastTx.src + "↑" + lastTx.dst : lastTx.src + "→" + lastTx.dst)));
-      const pillTxt = flowLabel + (rate !== "—" ? " · " + rate : "");
-      const pw = Math.min(width - 20, Math.max(96, pillTxt.length * 6.8 + 16));
-      ctx.fillStyle = "#0e1a20";
-      ctx.fillRect(mx - pw / 2, my - 11, pw, 22);
-      ctx.strokeStyle = "#00c8ff";
-      ctx.lineWidth = 1;
-      ctx.strokeRect ? ctx.strokeRect(mx - pw / 2, my - 11, pw, 22) : null;
-      ctx.fillStyle = "#7be5ff";
-      ctx.font = "600 10px ui-monospace, monospace";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText(pillTxt, mx, my);
-    }
-
-    // Draw nodes
-    for (let i = 0; i < names.length; i += 1) {
-      const nm = names[i];
-      const [cx, cy] = coords[i];
-      const fInfo = formedNodeInfo.get(nm) || null;
-      const isLeader = fInfo ? fInfo.isLeader : (leader && String(leader) === nm);
-      const isTx = txOk && (lastTx.src === nm || lastTx.dst === nm);
-      const isWarn = borrowedSet.has(nm) || drainingSet.has(nm);
-
-      ctx.beginPath();
-      ctx.arc(cx, cy, 22, 0, Math.PI * 2);
-      ctx.fillStyle = isLeader ? "#111b15" : isTx ? "#101a20" : "#151816";
-      if (ctx.fill) ctx.fill();
-      ctx.lineWidth = 1.8;
-      ctx.strokeStyle = isWarn ? "#ffbe28" : isLeader ? "#00e178" : isTx ? "#00c8ff" : fInfo ? "rgba(0, 225, 120, 0.55)" : "#444d47";
-      ctx.stroke();
-
-      ctx.fillStyle = "#ffffff";
-      ctx.font = "600 11px ui-monospace, monospace";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText(nm, cx, cy - 3);
-
-      let sub;
-      if (isWarn) {
-        sub = "DRAIN";
-      } else if (fInfo) {
-        sub = fInfo.size >= 4
-          ? (fInfo.isLeader ? "LEADER" : "TP" + fInfo.size)
-          : (fInfo.isLeader ? "TP" + fInfo.size + " LDR" : "TP" + fInfo.size);
-      } else if (isLeader) {
-        sub = "LEADER";
-      } else if (txOk && lastTx.src === nm) {
-        sub = "TX";
-      } else if (txOk && lastTx.dst === nm) {
-        sub = "RX";
-      } else {
-        sub = tp4Active ? "TP4" : "OK";
-      }
-      ctx.fillStyle = isWarn ? "#ffbe28" : isLeader ? "#00e178" : isTx ? "#7be5ff" : fInfo ? "#7fe8b0" : "#8e9791";
-      ctx.font = "500 8px ui-monospace, monospace";
-      ctx.fillText(sub, cx, cy + 9);
+    // Healthy links underneath, then active TP/degraded, then down (red) on top so a broken diagonal is never hidden.
+    const rank = (l) => (l.status === "down" ? 3 : l.status === "degraded" ? 2 : isActive(l.key) ? 1 : 0);
+    lanes.sort((x, y) => rank(x) - rank(y));
+    for (const lane of lanes) {
+      [ctx.strokeStyle, ctx.lineWidth] = edgeStroke(lane.status, lane.preferred, isActive(lane.key));
+      segment(ctx, lane.a[0], lane.a[1], lane.b[0], lane.b[1]);
     }
   }
 
+  function boxedLabel(ctx, x, y, w, h, fill, stroke) {
+    ctx.fillStyle = fill;
+    ctx.fillRect(x - w / 2, y - h / 2, w, h);
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 1;
+    if (ctx.strokeRect) ctx.strokeRect(x - w / 2, y - h / 2, w, h);
+  }
+
+  function drawMeshBadge(ctx, bucket, active) {
+    const has = (status) => bucket.links.some((l) => l.status === status);
+    const mx = (bucket.a[0] + bucket.b[0]) / 2;
+    const my = (bucket.a[1] + bucket.b[1]) / 2;
+    let stroke = active ? "rgba(0, 225, 120, 0.80)" : "rgba(0, 210, 125, 0.45)";
+    let ink = "#6ff5b3";
+    if (has("down")) [stroke, ink] = ["rgba(255, 93, 93, 0.85)", "#ff8b8b"];
+    else if (has("degraded")) [stroke, ink] = ["rgba(255, 190, 40, 0.75)", "#ffd266"];
+    boxedLabel(ctx, mx, my, 22, 14, "#0e1513", stroke);
+    fillText(ctx, bucket.links.length + "×", mx, my + 0.5, ink, "600 9px ui-monospace, monospace");
+  }
+
+  function drawMeshTransfer(ctx, a, b, tx, width) {
+    ctx.strokeStyle = "#00c8ff";
+    ctx.lineWidth = 2.6;
+    if (ctx.setLineDash) ctx.setLineDash([6, 3]);
+    segment(ctx, a[0], a[1], b[0], b[1]);
+    if (ctx.setLineDash) ctx.setLineDash([]);
+    const mx = (a[0] + b[0]) / 2;
+    const my = (a[1] + b[1]) / 2;
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    let flow = tx.src + "→" + tx.dst;
+    if (dx < -1) flow = tx.dst + "←" + tx.src;
+    else if (dx <= 1 && dy > 1) flow = tx.src + "↓" + tx.dst;
+    else if (dx <= 1 && dy < -1) flow = tx.src + "↑" + tx.dst;
+    const rate = fmtThroughput(tx.gb_per_s, tx.mb_per_s, tx.bytes_per_s);
+    const text = flow + (rate !== "—" ? " · " + rate : "");
+    boxedLabel(ctx, mx, my, Math.min(width - 20, Math.max(96, text.length * 6.8 + 16)), 22, "#0e1a20", "#00c8ff");
+    fillText(ctx, text, mx, my, "#7be5ff", "600 10px ui-monospace, monospace");
+  }
+
+  function drawMeshNode(ctx, name, [cx, cy], mesh) {
+    const { formed, leader, tx, warn, tp4 } = mesh;
+    const info = formed.get(name) || null;
+    const isLeader = info ? info.isLeader : (leader && String(leader) === name);
+    const isTx = tx && (tx.src === name || tx.dst === name);
+    const isWarn = warn(name);
+    circle(ctx, cx, cy, 22);
+    ctx.fillStyle = isLeader ? "#111b15" : isTx ? "#101a20" : "#151816";
+    if (ctx.fill) ctx.fill();
+    ctx.lineWidth = 1.8;
+    ctx.strokeStyle = isWarn ? "#ffbe28" : isLeader ? "#00e178" : isTx ? "#00c8ff" : info ? "rgba(0, 225, 120, 0.55)" : "#444d47";
+    ctx.stroke();
+    fillText(ctx, name, cx, cy - 3, "#ffffff", "600 11px ui-monospace, monospace");
+
+    let sub = tp4 ? "TP4" : "OK";
+    if (isWarn) sub = "DRAIN";
+    else if (info) sub = info.isLeader ? (info.size >= 4 ? "LEADER" : "TP" + info.size + " LDR") : "TP" + info.size;
+    else if (isLeader) sub = "LEADER";
+    else if (isTx) sub = tx.src === name ? "TX" : "RX";
+    const ink = isWarn ? "#ffbe28" : isLeader ? "#00e178" : isTx ? "#7be5ff" : info ? "#7fe8b0" : "#8e9791";
+    fillText(ctx, sub, cx, cy + 9, ink, "500 8px ui-monospace, monospace");
+  }
+
+  function drawMeshCanvas(canvas, mesh) {
+    const view = setupCanvas(canvas, 0, 170);
+    if (!view) return;
+    const { ctx, width, height } = view;
+    const names = mesh.names;
+    if (!names.length) {
+      fillText(ctx, "no cluster nodes", width / 2, height / 2, "#859089", "11px ui-monospace, monospace");
+      return;
+    }
+    const coords = meshCoords(names.length, width, height);
+    const pos = new Map(names.map((n, i) => [n, coords[i]]));
+
+    // Formed TP groups light up their links.
+    const formedEdges = new Set();
+    const formed = new Map();
+    for (const fg of mesh.formedGroups) {
+      if (!fg || !Array.isArray(fg.members) || fg.members.length < 2) continue;
+      const members = fg.members.map(String);
+      const lead = fg.leader != null ? String(fg.leader) : members[0];
+      members.forEach((m, i) => {
+        formed.set(m, { size: members.length, isLeader: m === lead });
+        for (const other of members.slice(i + 1)) formedEdges.add(pairKey(m, other));
+      });
+    }
+    const isActive = (key) => mesh.tp4 || formedEdges.has(key);
+    const buckets = meshEdges(mesh.edges, pos);
+    drawMeshEdges(ctx, buckets, isActive);
+
+    // Highlight the last successful transfer only along a configured RDMA edge.
+    const tx = isLastTxSuccess(mesh.lastTx) ? mesh.lastTx : null;
+    const txKey = tx && tx.src && tx.dst ? pairKey(tx.src, tx.dst) : null;
+    const isRdmaTx = tx && String(tx.transport || "rdma").toLowerCase() !== "relay";
+    for (const bucket of buckets.values()) {
+      if (bucket.links.length < 2 || (txKey && isRdmaTx && txKey === bucket.key)) continue;
+      drawMeshBadge(ctx, bucket, isActive(bucket.key));
+    }
+    if (txKey && isRdmaTx && buckets.has(txKey)) drawMeshTransfer(ctx, pos.get(tx.src), pos.get(tx.dst), tx, width);
+
+    const nodeInfo = { formed, tx, leader: mesh.leader, warn: mesh.warn, tp4: mesh.tp4 };
+    names.forEach((name, i) => drawMeshNode(ctx, name, coords[i], nodeInfo));
+  }
+
+  // ---- shared widgets ----
+
   function sessionChip(key) {
-    if (!key) return el("span", { className: "sess-chip", title: "No session key" });
+    if (!key) return span({ className: "sess-chip", title: "No session key" });
     const s = String(key);
     let h1 = 5381;
     let h2 = 33;
@@ -1753,432 +1081,269 @@
     }
     const c1 = CHIP_PALETTE[h1 % CHIP_PALETTE.length];
     const c2 = CHIP_PALETTE[h2 % CHIP_PALETTE.length];
-    return el("span", { className: "sess-chip", title: "sticky " + s }, [
-      el("span", { style: "background:" + c1 }),
-      el("span", { style: "background:" + c2 }),
-      el("span", { style: "background:" + c2 }),
-      el("span", { style: "background:" + c1 }),
-    ]);
+    return span({ className: "sess-chip", title: "sticky " + s },
+      [c1, c2, c2, c1].map((c) => span({ style: "background:" + c })));
   }
 
   function makeCell(label, value, sub) {
-    return el("div", { className: "cell" }, [
-      el("div", { className: "tile-label", textContent: label }),
-      el("div", { className: "tile-val", textContent: value }),
-      el("div", { className: "tile-sub", textContent: sub || "" }),
-    ]);
+    return div("cell", div("tile-label", label), div("tile-val", value), div("tile-sub", sub || ""));
   }
 
-  function buildTable(tableEl, headers, rowNodes, emptyMsg, colCount) {
-    const thead = el("thead", null, el("tr", null, headers.map((h) => el("th", { textContent: h }))));
-    const tbody = el("tbody");
-    if (rowNodes.length) {
-      for (const r of rowNodes) tbody.appendChild(r);
-    } else {
-      tbody.appendChild(
-        el("tr", null, el("td", { className: "empty-cell", colspan: colCount || headers.length, textContent: emptyMsg }))
-      );
-    }
-    tableEl.replaceChildren(thead, tbody);
+  function buildSegmentedMeter(pctVal, color, activeSegs, total) {
+    const active = Math.max(1, Math.min(total, activeSegs || total));
+    const pct = pctVal != null && fin(pctVal) ? Math.min(100, Math.max(0, pctVal)) : 0;
+    const filled = (pct / 100) * active;
+    return div("seg-meter", Array.from({ length: total }, (_, i) => {
+      if (i >= active) return span("seg-cell is-stop");
+      const frac = Math.min(1, Math.max(0, filled - i));
+      const style = "width:" + (frac * 100).toFixed(0) + "%;background:" + color;
+      return span("seg-cell", frac > 0.02 ? span({ className: "seg-cell-fill", style }) : null);
+    }));
   }
 
-  function clusterBadgeCls(val) {
-    const s = String(val || "").toLowerCase();
-    if (s === "tp4" || s === "tp2") return "st-tp4";
-    if (s === "rdma" || s === "serving" || s === "ok" || s === "active") return "st-ok";
-    if (s === "failed" || s === "stalled" || s === "down" || s === "err" || s === "error") return "st-err";
-    return "st-warn";
+  // ---- cluster facts ----
+
+  const obj = (v) => (v && typeof v === "object" ? v : {});
+  const switcherOf = (cl) => obj(cl.switcher && typeof cl.switcher === "object" ? cl.switcher : cl.switch);
+  const formedOf = (sw) => (Array.isArray(sw.formed) ? sw.formed : []);
+
+  const displayNodes = (state) => (state && Array.isArray(state.nodes) ? state.nodes.filter(Boolean) : []);
+
+  function findDisplayNode(name, boxName) {
+    return displayNodes(lastDisplay).find((n) => (boxName && n.name === boxName) || n.name === name) || null;
   }
 
-  function formatTpModeLabel(mode) {
-    const m = String(mode || "").toLowerCase();
-    if (m === "auto") return "Auto";
-    return m.toUpperCase();
-  }
+  // ---- telemetry strip ----
 
-  function formatLiveAllocation(modeRaw, formedGroups, liveSoloCount) {
-    const counts = new Map();
-    if (Array.isArray(formedGroups)) {
-      for (const fg of formedGroups) {
-        if (!fg || !Array.isArray(fg.members) || fg.members.length < 2) continue;
-        const sz = fg.members.length;
-        counts.set(sz, (counts.get(sz) || 0) + 1);
-      }
-    }
-    const solo = Math.max(0, liveSoloCount);
-    if (counts.size > 0) {
-      const sizes = Array.from(counts.keys()).sort((a, b) => b - a);
-      const parts = sizes.map((sz) => {
-        const cnt = counts.get(sz);
-        return cnt > 1 ? ("TP" + sz + "×" + cnt) : ("TP" + sz);
-      });
-      if (solo > 0) parts.push("TP1×" + solo);
-      return parts.join(" + ");
-    }
-    if (modeRaw === "tp1") return "TP1×" + solo;
-    return modeRaw.toUpperCase();
-  }
+  const numOf = (o, key) => (o && o[key] != null && fin(o[key]) ? o[key] : null);
 
-  function evaluatePinState(manualMode, modeRaw, formedGroups, sw) {
-    if (!manualMode || manualMode === "auto") return "reached";
-    if (manualMode === "tp1") {
-      const hasFormed = Array.isArray(formedGroups) && formedGroups.some((fg) => fg && Array.isArray(fg.members) && fg.members.length > 1);
-      return (modeRaw === "tp1" && !hasFormed) ? "reached" : "switching";
-    }
-    const width = parseInt(manualMode.slice(2), 10);
-    if (!Number.isFinite(width) || width < 2) {
-      return modeRaw === manualMode ? "reached" : "switching";
-    }
-    const swGroups = sw && sw.groups && typeof sw.groups === "object" ? sw.groups : null;
-    const desiredNames = sw && Array.isArray(sw.desired) ? sw.desired : null;
-    if (!swGroups || !desiredNames) {
-      return modeRaw === manualMode ? "reached" : "switching";
-    }
-    const desiredAtWidth = desiredNames.filter((nm) => swGroups[nm] && swGroups[nm].size === width);
-    if (desiredAtWidth.length === 0) {
-      return "degraded";
-    }
-    const desiredFormed = desiredAtWidth.filter((nm) => swGroups[nm].formed === true);
-    if (desiredFormed.length < desiredAtWidth.length) {
-      return "switching";
-    }
-    // Distinguish a fully formed single-pair cluster from a multi-pair cluster where a disjoint pair was blocked/omitted from desired.
-    const coveredMembers = new Set();
-    for (const nm of desiredFormed) {
-      for (const m of (swGroups[nm].members || [])) coveredMembers.add(String(m));
-    }
-    const hasBlockedDisjointPair = Object.keys(swGroups).some((nm) => {
-      const g = swGroups[nm];
-      if (!g || g.size !== width || g.formed === true) return false;
-      const members = Array.isArray(g.members) ? g.members : [];
-      return members.length > 0 && members.every((m) => !coveredMembers.has(String(m)));
-    });
-    return hasBlockedDisjointPair ? "partial" : "reached";
-  }
-
-  function collectLayoutBoxes(lay) {
-    const borrowed = new Set();
-    const draining = new Set();
-    if (!lay || typeof lay !== "object") return { borrowed: [], draining: [] };
-
-    if (Array.isArray(lay.borrowed)) {
-      for (const b of lay.borrowed) if (b) borrowed.add(String(b));
-    }
-    if (Array.isArray(lay.draining)) {
-      for (const b of lay.draining) if (b) draining.add(String(b));
-    }
-    if (Array.isArray(lay.drained)) {
-      for (const b of lay.drained) if (b) draining.add(String(b));
-    }
-
-    const mapObj = (lay.boxes && typeof lay.boxes === "object" && !Array.isArray(lay.boxes)) ? lay.boxes : lay;
-    for (const [k, v] of Object.entries(mapObj)) {
-      if (!v || typeof v !== "object" || Array.isArray(v)) continue;
-      if (v.borrowed) borrowed.add(k);
-      if (v.drained || v.draining) draining.add(k);
-    }
+  function newHost(name, b) {
+    const dn = findDisplayNode(name, b.box);
+    const dispMemPct = numOf(dn, "mem");
     return {
-      borrowed: Array.from(borrowed).sort(),
-      draining: Array.from(draining).sort(),
+      dn, gpu: numOf(dn, "gpu"), cpu: numOf(dn, "cpu"), watts: numOf(dn, "watts"), temp: numOf(dn, "temp"), dispMemPct,
+      dispMemFromAgent: Boolean(dn && dn.source === "agent" && dispMemPct != null),
+      memUsed: null, memCap: null, cpuCores: null, gpuCores: null, chip: null,
     };
   }
 
-  function findDisplayNode(name, boxName) {
-    if (!lastDisplay || !Array.isArray(lastDisplay.nodes)) return null;
-    for (const n of lastDisplay.nodes) {
-      if (boxName && n.name === boxName) return n;
-      if (n.name === name) return n;
-    }
-    return null;
+  function addBackendToHost(h, b, liveSampler) {
+    const l = b.latest || {};
+    const dn = h.dn;
+    if (liveSampler && h.gpu == null) h.gpu = numOf(l, "gpu_pct");
+    if (liveSampler && numOf(l, "memory_gb") != null) h.memUsed = (h.memUsed || 0) + l.memory_gb;
+    if (h.memCap == null) h.memCap = positive(b.mem_total_gb) || positive(dn && dn.mem_total_gb);
+    h.cpuCores = h.cpuCores || b.cpu_cores || (dn && dn.cpu_cores) || null;
+    h.gpuCores = h.gpuCores || b.gpu_cores || (dn && dn.gpu_cores) || null;
+    h.chip = h.chip || b.chip || (dn && dn.chip) || null;
   }
 
-  function buildSegmentedMeter(pctVal, color, activeSegs, maxSegs) {
-    const total = Math.max(1, maxSegs || 8);
-    const active = Math.max(1, Math.min(total, activeSegs || total));
-    const pct = pctVal != null && Number.isFinite(pctVal) ? Math.min(100, Math.max(0, pctVal)) : 0;
-    const filledUnits = (pct / 100) * active;
-    const cells = [];
-    for (let i = 0; i < total; i += 1) {
-      if (i >= active) {
-        cells.push(el("span", { className: "seg-cell is-stop" }));
-      } else {
-        const fillFrac = Math.min(1, Math.max(0, filledUnits - i));
-        const inner = fillFrac > 0.02
-          ? el("span", { className: "seg-cell-fill", style: "width:" + (fillFrac * 100).toFixed(0) + "%;background:" + color })
-          : null;
-        cells.push(el("span", { className: "seg-cell" }, inner));
-      }
-    }
-    return el("div", { className: "seg-meter" }, cells);
-  }
-
-  function renderTelemetryStrip(recordHistory) {
-    const strip = document.getElementById("overview-telemetry-strip");
-    const kpisWrap = document.getElementById("overview-cluster-kpis");
-    if (!kpisWrap) return;
-
+  // Host-level measurements are deduplicated by box so several backends on one host are never multiplied.
+  function aggregateTelemetry() {
     const hasDisplay = Boolean(lastDisplay && Array.isArray(lastDisplay.nodes));
-    if (strip) strip.classList.toggle("no-pixoticker", !hasDisplay);
-
     const backends = (lastBackends && lastBackends.backends) || {};
-    const bNames = Object.keys(backends).sort();
-    const dispNodes = hasDisplay ? lastDisplay.nodes : [];
-
-    // Deduplicate host-level measurements/capacities by box so multiple backends on one host are never multiplied
+    const dispNodes = displayNodes(lastDisplay);
     const hosts = new Map();
-    let decSum = 0, decN = 0;
-    let preSum = 0, preN = 0;
+    const countedDispHosts = new Set();
+    const dec = [];
+    const pre = [];
     let preBurstSum = 0;
-    let freshestPreLast = null;
-    let activeNodes = 0, prefillNodes = 0;
-    const countedDispDecHosts = new Set();
+    let preLast = null;
+    let activeNodes = 0;
+    let prefillNodes = 0;
 
-    for (const name of bNames) {
+    for (const name of Object.keys(backends).sort()) {
       const b = backends[name] || {};
       const l = b.latest || {};
       const liveSampler = Boolean(backendsPollOk && b.ok === true);
       const hostKey = b.box || name;
-      let h = hosts.get(hostKey);
-      if (!h) {
-        const dn = findDisplayNode(name, b.box);
-        h = {
-          dn,
-          backends: [],
-          gpu: dn && dn.gpu != null && Number.isFinite(dn.gpu) ? dn.gpu : null,
-          cpu: dn && dn.cpu != null && Number.isFinite(dn.cpu) ? dn.cpu : null,
-          watts: dn && dn.watts != null && Number.isFinite(dn.watts) ? dn.watts : null,
-          temp: dn && dn.temp != null && Number.isFinite(dn.temp) ? dn.temp : null,
-          dispMemPct: dn && dn.mem != null && Number.isFinite(dn.mem) ? dn.mem : null,
-          dispMemFromAgent: Boolean(dn && dn.source === "agent" && dn.mem != null && Number.isFinite(dn.mem)),
-          memUsed: 0,
-          hasMemUsed: false,
-          memCap: null,
-          cpuCores: null,
-          gpuCores: null,
-          chip: null,
-        };
-        hosts.set(hostKey, h);
-      }
-      h.backends.push(name);
-      if (liveSampler && h.gpu == null && l.gpu_pct != null && Number.isFinite(l.gpu_pct)) h.gpu = l.gpu_pct;
-      if (liveSampler && l.memory_gb != null && Number.isFinite(l.memory_gb)) {
-        h.memUsed += l.memory_gb;
-        h.hasMemUsed = true;
-      }
+      if (!hosts.has(hostKey)) hosts.set(hostKey, newHost(name, b));
+      const h = hosts.get(hostKey);
+      addBackendToHost(h, b, liveSampler);
       const dn = h.dn;
-      const bMemTotal = (b.mem_total_gb != null && Number.isFinite(b.mem_total_gb) && b.mem_total_gb > 0)
-        ? b.mem_total_gb
-        : (dn && dn.mem_total_gb != null && Number.isFinite(dn.mem_total_gb) && dn.mem_total_gb > 0 ? dn.mem_total_gb : null);
-      if (h.memCap == null && bMemTotal != null) {
-        h.memCap = bMemTotal;
+      let decRate = liveSampler ? numOf(l, "decode_tps") : null;
+      let preRate = liveSampler ? numOf(l, "prefill_tps") : null;
+      if ((decRate == null || preRate == null) && dn && !countedDispHosts.has(hostKey)) {
+        countedDispHosts.add(hostKey);
+        if (decRate == null) decRate = numOf(dn, "dec");
+        if (preRate == null) preRate = numOf(dn, "pre");
       }
-      if (h.cpuCores == null) h.cpuCores = b.cpu_cores || (dn && dn.cpu_cores) || null;
-      if (h.gpuCores == null) h.gpuCores = b.gpu_cores || (dn && dn.gpu_cores) || null;
-      if (h.chip == null) h.chip = b.chip || (dn && dn.chip) || null;
-      const isTpFollower = dn && dn.tp != null;
-      let decRate = liveSampler && l.decode_tps != null && Number.isFinite(l.decode_tps) ? l.decode_tps : null;
-      let preRate = liveSampler && l.prefill_tps != null && Number.isFinite(l.prefill_tps) ? l.prefill_tps : null;
-      if ((decRate == null || preRate == null) && dn && !countedDispDecHosts.has(hostKey)) {
-        countedDispDecHosts.add(hostKey);
-        if (decRate == null && dn.dec != null && Number.isFinite(dn.dec)) decRate = dn.dec;
-        if (preRate == null && dn.pre != null && Number.isFinite(dn.pre)) preRate = dn.pre;
-      }
-      if (!isTpFollower) {
-        if (decRate != null) { decSum += decRate; decN += 1; }
-        if (preRate != null) { preSum += preRate; preN += 1; }
-        if (liveSampler && l.prefill_last != null && Number.isFinite(l.prefill_last) && l.prefill_last > 0) {
-          const pAge = l.prefill_last_age != null && Number.isFinite(l.prefill_last_age) ? Math.max(0, l.prefill_last_age) : 0;
-          if (pAge <= 30 && (!freshestPreLast || pAge < freshestPreLast.age)) {
-            freshestPreLast = { val: l.prefill_last, age: pAge };
-          }
-          if ((preRate == null || preRate <= 0) && pAge <= 2.5) {
-            preBurstSum += l.prefill_last;
-          }
+      if (!(dn && dn.tp != null)) {
+        if (decRate != null) dec.push(decRate);
+        if (preRate != null) pre.push(preRate);
+        const last = liveSampler ? positive(l.prefill_last) : null;
+        if (last != null) {
+          const age = atLeast0(l.prefill_last_age) || 0;
+          if (age <= 30 && (!preLast || age < preLast.age)) preLast = { val: last, age };
+          if ((preRate == null || preRate <= 0) && age <= 2.5) preBurstSum += last;
         }
       }
-      const runningCount = liveSampler ? (l.running || 0) : 0;
-      const prefillCount = liveSampler ? (l.prefilling || 0) : 0;
-      if (runningCount > 0 || (decRate || 0) > 0.5) activeNodes += 1;
-      if (prefillCount > 0 || (preRate || 0) > 50) prefillNodes += 1;
+      if ((liveSampler && l.running > 0) || (decRate || 0) > 0.5) activeNodes += 1;
+      if ((liveSampler && l.prefilling > 0) || (preRate || 0) > 50) prefillNodes += 1;
     }
 
-    let gpuSum = 0, gpuN = 0;
-    let cpuSum = 0, cpuN = 0;
-    let memMatchedUsed = 0, memMatchedCap = 0, memAnyUsed = 0;
-    let dispMemPctSum = 0, dispMemPctN = 0;
-    let wattsSum = 0, wattsN = 0, tempSum = 0, tempN = 0;
-    let cpuCoresTot = 0, gpuCoresTot = 0;
-    const chipCounts = new Map();
-
-    if (hosts.size > 0) {
-      for (const h of hosts.values()) {
-        if (h.gpu != null) { gpuSum += h.gpu; gpuN += 1; }
-        if (h.cpu != null) { cpuSum += h.cpu; cpuN += 1; }
-        if (h.watts != null) { wattsSum += h.watts; wattsN += 1; }
-        if (h.temp != null) { tempSum += h.temp; tempN += 1; }
-        if (h.cpuCores) cpuCoresTot += h.cpuCores;
-        if (h.gpuCores) gpuCoresTot += h.gpuCores;
-        if (h.chip) chipCounts.set(h.chip, (chipCounts.get(h.chip) || 0) + 1);
-        const hostUsed = (h.dispMemFromAgent && h.memCap != null && h.memCap > 0)
-          ? (h.memCap * h.dispMemPct) / 100
-          : (h.hasMemUsed ? h.memUsed : null);
-        if (hostUsed != null) {
-          memAnyUsed += hostUsed;
-          if (h.memCap != null) {
-            memMatchedUsed += hostUsed;
-            memMatchedCap += h.memCap;
-          }
-        }
-      }
-    } else if (dispNodes.length) {
+    const list = hosts.size ? Array.from(hosts.values()) : dispNodes.map((dn) => ({
+      gpu: dn.gpu, cpu: dn.cpu, watts: dn.watts, temp: dn.temp,
+      cpuCores: dn.cpu_cores, gpuCores: dn.gpu_cores, chip: dn.chip,
+    }));
+    if (!hosts.size) {
       for (const dn of dispNodes) {
-        if (dn.gpu != null) { gpuSum += dn.gpu; gpuN += 1; }
-        if (dn.cpu != null) { cpuSum += dn.cpu; cpuN += 1; }
-        if (dn.mem != null) { dispMemPctSum += dn.mem; dispMemPctN += 1; }
-        if (dn.watts != null) { wattsSum += dn.watts; wattsN += 1; }
-        if (dn.temp != null) { tempSum += dn.temp; tempN += 1; }
-        if (dn.cpu_cores) cpuCoresTot += dn.cpu_cores;
-        if (dn.gpu_cores) gpuCoresTot += dn.gpu_cores;
-        if (dn.chip) chipCounts.set(dn.chip, (chipCounts.get(dn.chip) || 0) + 1);
-        if (!dn.tp && dn.dec != null && Number.isFinite(dn.dec)) { decSum += dn.dec; decN += 1; }
-        if (!dn.tp && dn.pre != null && Number.isFinite(dn.pre)) { preSum += dn.pre; preN += 1; }
+        if (!dn.tp && numOf(dn, "dec") != null) dec.push(dn.dec);
+        if (!dn.tp && numOf(dn, "pre") != null) pre.push(dn.pre);
       }
     }
 
-    const avgGpu = gpuN ? gpuSum / gpuN : null;
-    const avgCpu = cpuN ? cpuSum / cpuN : null;
-    // Match memory numerator & denominator strictly when backend hosts are present; only use display % in display-only mode
-    const avgMem = hosts.size > 0
-      ? (memMatchedCap > 0 ? Math.min(100, (100 * memMatchedUsed) / memMatchedCap) : null)
-      : (dispMemPctN > 0 ? dispMemPctSum / dispMemPctN : null);
-    const avgTemp = tempN ? tempSum / tempN : null;
-    const decTotal = decN > 0 ? decSum : null;
-    const preTotal = preN > 0 ? preSum : null;
-    const preHistSample = preTotal != null ? Math.max(preTotal, preBurstSum) : (preBurstSum > 0 ? preBurstSum : null);
+    const sum = (a) => (a.length ? a.reduce((x, y) => x + y, 0) : null);
+    const avg = (a) => (a.length ? sum(a) / a.length : null);
+    const column = (key) => list.map((h) => h[key]).filter((v) => v != null);
+    const chipCounts = new Map();
+    for (const chip of list.map((h) => h.chip).filter(Boolean)) chipCounts.set(chip, (chipCounts.get(chip) || 0) + 1);
 
-    if (recordHistory) {
-      pushHist(clusterHist.gpu, avgGpu);
-      pushHist(clusterHist.cpu, avgCpu);
-      pushHist(clusterHist.mem, avgMem);
-      pushHist(clusterHist.watts, wattsN ? wattsSum : null);
-      pushHist(clusterHist.dec, decTotal);
-      pushHist(clusterHist.pre, preHistSample);
+    // Memory numerator and denominator must come from the same hosts; display % is only for display-only mode.
+    let matchedUsed = 0;
+    let matchedCap = 0;
+    let anyUsed = 0;
+    for (const h of hosts.values()) {
+      const used = h.dispMemFromAgent && h.memCap > 0 ? (h.memCap * h.dispMemPct) / 100 : h.memUsed;
+      if (used == null) continue;
+      anyUsed += used;
+      if (h.memCap != null) {
+        matchedUsed += used;
+        matchedCap += h.memCap;
+      }
     }
+    const hostMem = matchedCap > 0 ? Math.min(100, (100 * matchedUsed) / matchedCap) : null;
+    const preTotal = sum(pre);
+    return {
+      hasDisplay,
+      hostCount: hosts.size || dispNodes.length,
+      gpu: avg(column("gpu")), cpu: avg(column("cpu")), watts: sum(column("watts")), temp: avg(column("temp")),
+      mem: hosts.size ? hostMem : avg(dispNodes.map((n) => n.mem).filter((v) => v != null)),
+      cpuSamples: column("cpu").length,
+      cpuCores: sum(column("cpuCores").filter(Boolean)) || 0,
+      gpuCores: sum(column("gpuCores").filter(Boolean)) || 0,
+      chips: Array.from(chipCounts, ([chip, cnt]) => cnt + "× " + chip).join(" + "),
+      matchedUsed, matchedCap, anyUsed,
+      dec: sum(dec), pre: preTotal,
+      preSample: preTotal != null ? Math.max(preTotal, preBurstSum) : (preBurstSum > 0 ? preBurstSum : null),
+      preLast, activeNodes, prefillNodes,
+    };
+  }
 
-    const hostCount = hosts.size || dispNodes.length;
-    const chipParts = Array.from(chipCounts.entries()).map(([ch, cnt]) => cnt + "× " + ch);
-    const chipSub = chipParts.length ? chipParts.join(" + ") : (hostCount ? hostCount + " nodes" : "—");
-    const coreSub = cpuCoresTot || gpuCoresTot ? (cpuCoresTot + "c / " + gpuCoresTot + "g") : (cpuN ? "host avg" : "agent off");
-    const memSub = memMatchedCap > 0
-      ? (Math.round(memMatchedUsed) + " / " + Math.round(memMatchedCap) + " GB")
-      : (memAnyUsed > 0 ? Math.round(memAnyUsed) + " GB" : "—");
-    const pwrSub = avgTemp != null ? ("avg " + avgTemp.toFixed(1) + "°C") : "agent off";
+  function recordTelemetry() {
+    const t = aggregateTelemetry();
+    for (const key of ["gpu", "cpu", "mem", "watts", "dec"]) pushHist(clusterHist[key], t[key]);
+    pushHist(clusterHist.pre, t.preSample);
+  }
 
-    const specs = [
-      { label: "GPU", val: avgGpu != null ? Math.round(avgGpu) : "—", unit: avgGpu != null ? "%" : "", sub: chipSub, color: "#00c8ff", hist: clusterHist.gpu },
-      { label: "CPU", val: avgCpu != null ? Math.round(avgCpu) : "—", unit: avgCpu != null ? "%" : "", sub: coreSub, color: "#95adff", hist: clusterHist.cpu },
-      { label: "Memory", val: avgMem != null ? Math.round(avgMem) : "—", unit: avgMem != null ? "%" : "", sub: memSub, color: "#c77dff", hist: clusterHist.mem },
-      { label: "Power", val: wattsN ? Math.round(wattsSum) : "—", unit: wattsN ? "W" : "", sub: pwrSub, color: "#cfd6e0", hist: clusterHist.watts },
-      { label: "Decode", val: decTotal != null ? fmtRateCompact(decTotal) : "—", unit: decTotal != null ? "tok/s" : "", sub: decTotal != null ? activeNodes + " active" : "no sample", color: "#00e178", valColor: "#00e178", hist: clusterHist.dec },
-      {
-        label: "Prefill",
-        val: (preTotal != null && preTotal > 0)
-          ? fmtRateCompact(preTotal)
-          : (freshestPreLast ? fmtRateCompact(freshestPreLast.val) : (preTotal != null ? fmtRateCompact(preTotal) : "—")),
-        unit: (preTotal != null || freshestPreLast) ? "tok/s" : "",
-        sub: (preTotal != null && preTotal > 0)
-          ? (prefillNodes ? prefillNodes + " burst" : "live")
-          : (freshestPreLast
-              ? ("last " + (freshestPreLast.age < 1 ? "now" : (Math.round(freshestPreLast.age) + "s ago")))
-              : (preTotal != null ? "quiet" : "no sample")),
-        color: "#ffbe28",
-        valColor: (preTotal != null && preTotal > 0) ? "#ffbe28" : (freshestPreLast ? "rgba(255, 190, 40, 0.72)" : "#ffbe28"),
-        hist: clusterHist.pre,
-      },
+  function prefillKpi(t) {
+    const live = t.pre != null && t.pre > 0;
+    const last = t.preLast;
+    let val = "—";
+    if (live) val = fmtRateCompact(t.pre);
+    else if (last) val = fmtRateCompact(last.val);
+    else if (t.pre != null) val = fmtRateCompact(t.pre);
+    let sub = t.pre != null ? "quiet" : "no sample";
+    if (live) sub = t.prefillNodes ? t.prefillNodes + " burst" : "live";
+    else if (last) sub = "last " + (last.age < 1 ? "now" : Math.round(last.age) + "s ago");
+    const valColor = !live && last ? "rgba(255, 190, 40, 0.72)" : "#ffbe28";
+    return ["Prefill", val, t.pre != null || last ? "tok/s" : "", sub, "#ffbe28", clusterHist.pre, valColor];
+  }
+
+  // [label, value, unit, sub, color, history, valueColor]
+  function telemetrySpecs(t) {
+    const rounded = (label, v, unit, sub, color, hist) =>
+      [label, v != null ? Math.round(v) : "—", v != null ? unit : "", sub, color, hist];
+    const chipSub = t.chips || (t.hostCount ? t.hostCount + " nodes" : "—");
+    const coreSub = t.cpuCores || t.gpuCores
+      ? t.cpuCores + "c / " + t.gpuCores + "g"
+      : (t.cpuSamples ? "host avg" : "agent off");
+    let memSub = t.anyUsed > 0 ? Math.round(t.anyUsed) + " GB" : "—";
+    if (t.matchedCap > 0) memSub = Math.round(t.matchedUsed) + " / " + Math.round(t.matchedCap) + " GB";
+    const pwrSub = t.temp != null ? "avg " + t.temp.toFixed(1) + "°C" : "agent off";
+    return [
+      rounded("GPU", t.gpu, "%", chipSub, "#00c8ff", clusterHist.gpu),
+      rounded("CPU", t.cpu, "%", coreSub, "#95adff", clusterHist.cpu),
+      rounded("Memory", t.mem, "%", memSub, "#c77dff", clusterHist.mem),
+      rounded("Power", t.watts, "W", pwrSub, "#cfd6e0", clusterHist.watts),
+      ["Decode", t.dec != null ? fmtRateCompact(t.dec) : "—", t.dec != null ? "tok/s" : "",
+        t.dec != null ? t.activeNodes + " active" : "no sample", "#00e178", clusterHist.dec, "#00e178"],
+      prefillKpi(t),
     ];
+  }
 
-    const items = [];
-    const sparkDraws = [];
-    for (const s of specs) {
-      const c = el("canvas", { className: "ckpi-spark", width: "46", height: "15" });
-      sparkDraws.push([c, s.hist, s.color]);
-      items.push(
-        el("div", { className: "ckpi" }, [
-          el("span", { className: "ckpi-label" }, [
-            el("span", { className: "ckpi-dot", style: "background:" + s.color }),
-            s.label,
-          ]),
-          el("span", { className: "ckpi-val", style: s.valColor ? "color:" + s.valColor : null }, [
-            String(s.val),
-            s.unit ? el("span", { className: "unit", textContent: s.unit }) : null,
-          ]),
-          el("div", { className: "ckpi-spark-row" }, [
-            el("span", { className: "ckpi-sub", textContent: s.sub }),
-            c,
-          ]),
-        ])
-      );
+  const displayLayouts = (state) =>
+    (Array.isArray(state.layouts) && state.layouts.length ? state.layouts : DEFAULT_LAYOUTS);
+  const frameUrl = (layout) => ROUTES.displayFrame + "?layout=" + encodeURIComponent(layout) + "&t=" + frameTick;
+
+  // Inline Pixoticker control strip inside the telemetry strip.
+  function renderPixoStrip() {
+    const enabled = Boolean(obj(lastDisplay.mirror).enabled);
+    const mirrorBtn = $("overview-mirror-btn");
+    if (mirrorBtn) {
+      mirrorBtn.classList.toggle("is-on", enabled);
+      mirrorBtn.textContent = enabled ? "● Mirror" : "○ Off";
+      mirrorBtn.dataset.enabled = enabled ? "1" : "0";
     }
+    const layouts = displayLayouts(lastDisplay);
+    const pinned = lastDisplay.layout || "auto";
+    const current = lastDisplay.current || layouts[0];
+    const modesWrap = $("overview-pixo-modes");
+    if (modesWrap) {
+      const glyphs = [];
+      const glyphButton = (cls, title, layout, content) => el("button",
+        { type: "button", className: "pixo-glyph-btn" + cls, title, dataset: { layout } }, content);
+      const btns = [glyphButton(pinned === "auto" ? " is-active" : "", "Auto rotate layouts", "auto", "A")];
+      for (const name of layouts) {
+        const isPinned = pinned === name;
+        const isAutoCur = pinned === "auto" && current === name;
+        const gc = el("canvas", { width: "12", height: "10" });
+        glyphs.push([gc, name, isPinned ? "#070908" : isAutoCur ? "#00c8ff" : "#9ba59f"]);
+        const cls = isPinned ? " is-active" : isAutoCur ? " is-current" : "";
+        btns.push(glyphButton(cls, "Layout: " + name + (isAutoCur ? " (auto active)" : ""), name, gc));
+      }
+      releaseCanvases(modesWrap);
+      modesWrap.replaceChildren(...btns);
+      scheduleDraw("glyphs", () => {
+        for (const args of glyphs) drawLayoutGlyph(...args);
+      });
+    }
+    refreshOverviewFrame();
+  }
+
+  function renderTelemetryStrip() {
+    const kpisWrap = $("overview-cluster-kpis");
+    if (!kpisWrap) return;
+    const t = aggregateTelemetry();
+    const strip = $("overview-telemetry-strip");
+    if (strip) strip.classList.toggle("no-pixoticker", !t.hasDisplay);
+    const sparks = [];
+    const items = telemetrySpecs(t).map(([label, val, unit, sub, color, hist, valColor]) => {
+      const canvas = el("canvas", { className: "ckpi-spark", width: "46", height: "15" });
+      sparks.push([canvas, hist, color]);
+      return div("ckpi",
+        span("ckpi-label", span({ className: "ckpi-dot", style: "background:" + color }), label),
+        span({ className: "ckpi-val", style: valColor ? "color:" + valColor : null },
+          String(val), unit ? span("unit", unit) : null),
+        div("ckpi-spark-row", span("ckpi-sub", sub), canvas));
+    });
     releaseCanvases(kpisWrap);
     kpisWrap.replaceChildren(...items);
     if (activeTab === "overview") {
       scheduleDraw("telemetry", () => {
-        for (const [c, hist, color] of sparkDraws) drawMiniSpark(c, hist, color);
+        for (const args of sparks) drawMiniSpark(...args);
       });
     }
-
-    // Optional Pixoticker inline control strip (Carbon #6: pixel-art layout glyphs)
-    if (hasDisplay) {
-      const mirror = lastDisplay.mirror || {};
-      const mBtn = document.getElementById("overview-mirror-btn");
-      if (mBtn) {
-        const on = Boolean(mirror.enabled);
-        mBtn.classList.toggle("is-on", on);
-        mBtn.textContent = on ? "● Mirror" : "○ Off";
-        mBtn.dataset.enabled = on ? "1" : "0";
-      }
-      const layouts = Array.isArray(lastDisplay.layouts) && lastDisplay.layouts.length ? lastDisplay.layouts : DEFAULT_LAYOUTS;
-      const pinned = lastDisplay.layout || "auto";
-      const current = lastDisplay.current || layouts[0];
-      const modesWrap = document.getElementById("overview-pixo-modes");
-      if (modesWrap) {
-        const btns = [];
-        const autoB = el("button", {
-          type: "button",
-          className: "pixo-glyph-btn" + (pinned === "auto" ? " is-active" : ""),
-          title: "Auto rotate layouts",
-          dataset: { layout: "auto" },
-          textContent: "A",
-        });
-        btns.push(autoB);
-        const glyphDraws = [];
-        for (const lName of layouts) {
-          const isPinned = pinned === lName;
-          const isAutoCur = pinned === "auto" && current === lName;
-          const gc = el("canvas", { width: "12", height: "10" });
-          const glyphColor = isPinned ? "#070908" : isAutoCur ? "#00c8ff" : "#9ba59f";
-          glyphDraws.push([gc, lName, glyphColor]);
-          btns.push(
-            el("button", {
-              type: "button",
-              className: "pixo-glyph-btn" + (isPinned ? " is-active" : isAutoCur ? " is-current" : ""),
-              title: "Layout: " + lName + (isAutoCur ? " (auto active)" : ""),
-              dataset: { layout: lName },
-            }, gc)
-          );
-        }
-        releaseCanvases(modesWrap);
-        modesWrap.replaceChildren(...btns);
-        scheduleDraw("glyphs", () => {
-          for (const [gc, lName, glyphColor] of glyphDraws) drawLayoutGlyph(gc, lName, glyphColor);
-        });
-      }
-      const img = document.getElementById("overview-pixo-img");
-      if (img && activeTab === "overview" && !document.hidden) {
-        img.src = ROUTES.displayFrame + "?layout=" + encodeURIComponent(current) + "&t=" + frameTick;
-      }
-    }
+    if (t.hasDisplay) renderPixoStrip();
   }
+
+  // ---- overview node cards ----
+
+  const statsLayoutMap = () => {
+    const cl = obj(lastStats && lastStats.cluster);
+    const top = lastStats && lastStats.layout;
+    return top && typeof top === "object" ? top : obj(cl.layout);
+  };
 
   function formatModelCounts(countsMap, limit) {
     const entries = Array.from(countsMap.entries()).sort((a, b) => b[1] - a[1]);
@@ -2189,2394 +1354,1834 @@
     return limit && entries.length > limit ? text + ", …" : text;
   }
 
-  function collectNodeRequestActivity(targetNode) {
+  const countInto = (map, value) => {
+    if (value) map.set(String(value), (map.get(String(value)) || 0) + 1);
+  };
+
+  function collectNodeRequestActivity(node) {
     const reqModels = new Map();
     const reqClients = new Map();
-    let recentModel = null;
-    if (!lastRequests || typeof lastRequests !== "object") {
-      return { reqModels, reqClients, recentModel };
+    const req = obj(lastRequests);
+    for (const r of Array.isArray(req.inflight) ? req.inflight : []) {
+      if (!r || r.group !== node) continue;
+      countInto(reqModels, r.model);
+      countInto(reqClients, r.ua || r.client);
     }
-    const inflight = Array.isArray(lastRequests.inflight) ? lastRequests.inflight : [];
-    for (const r of inflight) {
-      if (!r || r.group !== targetNode) continue;
-      if (r.model) {
-        const m = String(r.model);
-        reqModels.set(m, (reqModels.get(m) || 0) + 1);
-      }
-      const cl = [r.ua, r.client].filter(Boolean)[0];
-      if (cl) {
-        const cs = String(cl);
-        reqClients.set(cs, (reqClients.get(cs) || 0) + 1);
-      }
+    const hit = (Array.isArray(req.recent) ? req.recent : []).find((r) => r && r.group === node && r.model);
+    return { reqModels, reqClients, recentModel: hit ? String(hit.model) : null };
+  }
+
+  function latchState(g, lay, dn) {
+    const latch = dn && dn.latch && typeof dn.latch === "object" ? dn.latch : null;
+    const jobs = Array.isArray(latch && latch.jobs) ? latch.jobs.filter((j) => j && j.state !== "complete") : [];
+    const running = jobs.filter((j) => j.state === "running");
+    const gpuJob = running.find((j) => j.gpu !== false) || null;
+    const job = gpuJob || running[0] || jobs[0] || null;
+    const isBorrowed = Boolean((lay && lay.borrowed) || g.borrowed || g.state === "borrowed");
+    const gpuFlag = job && typeof job.gpu === "boolean" ? job.gpu : null;
+    const gpuReserved = Boolean(latch && latch.gpu_reserved);
+    const isLeased = isBorrowed || Boolean(latch && (latch.isolated || latch.gpu_reserved)) || Boolean(gpuJob);
+    const isCpuLatch = !isLeased && Boolean(job && job.state === "running") && gpuFlag === false;
+    const isQueuedLatch = !isLeased && !isCpuLatch && Boolean(job);
+    const hasAnyLatch = isLeased || isCpuLatch || isQueuedLatch;
+    const who = (lay && (lay.owner || lay.lessee)) || (job && (job.owner || job.name)) || (lay && lay.hold)
+      || (lay && lay.holder != null ? "pid " + lay.holder : null) || (hasAnyLatch ? "latch" : null);
+    const state = {
+      isBorrowed, isLeased, isCpuLatch, isQueuedLatch, hasAnyLatch, latchJobGpu: gpuFlag,
+      gpuLease: gpuFlag === true || gpuReserved, leaseWho: who, lay,
+    };
+    state.leaseDurText = leaseDuration(lay, job);
+    state.leaseTooltip = leaseTooltip(state, job);
+    return state;
+  }
+
+  function leaseDuration(lay, job) {
+    const elapsedSince = (s) => fmtLeaseDur(Math.max(0, Math.floor(s)));
+    if (lay && fin(lay.start)) {
+      const elapsed = elapsedSince(Date.now() / 1000 - lay.start);
+      return positive(lay.max_s) ? elapsed + " / " + fmtLeaseDur(lay.max_s) : elapsed;
     }
-    const recent = Array.isArray(lastRequests.recent) ? lastRequests.recent : [];
-    for (const r of recent) {
-      if (r && r.group === targetNode && r.model) {
-        recentModel = String(r.model);
-        break;
-      }
+    return job && fin(job.elapsed_s) ? elapsedSince(job.elapsed_s) : "";
+  }
+
+  function leaseTooltip(s, job) {
+    const { lay, leaseWho: who } = s;
+    const parts = [];
+    if (s.isLeased) {
+      if (who) parts.push((s.gpuLease ? "GPU Latch: " : "Leased by: ") + who);
+    } else if (s.isCpuLatch) {
+      parts.push("CPU-only Latch job: " + (who || "latch") + " (cluster inference unaffected)");
+    } else if (s.isQueuedLatch) {
+      parts.push((s.latchJobGpu === false ? "CPU-only" : "Latch") + " job queued: " + (who || "latch"));
     }
-    return { reqModels, reqClients, recentModel };
+    if (lay && lay.hold && lay.hold !== who) parts.push("hold: " + lay.hold);
+    if (lay && lay.phase) parts.push("phase: " + lay.phase);
+    if (lay && lay.holder != null) parts.push("pid: " + lay.holder);
+    if (s.leaseDurText) parts.push("elapsed: " + s.leaseDurText);
+    if (job) {
+      const res = [
+        job.gpu === true ? "GPU" : job.gpu === false ? "CPU-only" : null,
+        fin(job.cpu_cores) ? job.cpu_cores + "c" : null,
+        positive(job.memory_mib) ? Math.round(job.memory_mib / 1024) + "G" : null,
+        job.mode || null,
+      ].filter((v) => v != null);
+      if (res.length) parts.push(res.join(" · "));
+      if (job.blocked_by) parts.push("blocked: " + job.blocked_by);
+      if (job.name && job.name !== who) parts.push("latch job: " + job.name + " (" + job.state + ")");
+    }
+    if (lay && lay.cmd) parts.push("cmd: " + lay.cmd);
+    return parts.join(" · ");
+  }
+
+  function sidecarState(name) {
+    const sc = lastStats && lastStats.sidecar;
+    const box = sc && sc.enabled && sc.boxes ? sc.boxes[name] || null : null;
+    const scOwner = box && box.owner ? String(box.owner) : "primary";
+    const scLoaded = box && Array.isArray(box.loaded_models) ? box.loaded_models.filter(Boolean).map(String) : [];
+    const scInflight = finOr(box && box.sidecar_inflight, 0);
+    return {
+      scOwner, scLoaded, scInflight,
+      scIdleS: finOr(box && box.idle_s, null),
+      hasSidecar: Boolean(box && (scOwner !== "primary" || scLoaded.length > 0 || scInflight > 0)),
+    };
+  }
+
+  function hardwareFacts(b, dn) {
+    const pick = (key) => b[key] || (dn && dn[key]) || null;
+    return { chip: pick("chip"), cpuCores: pick("cpu_cores"), gpuCores: pick("gpu_cores"), memTotal: pick("mem_total_gb") };
+  }
+
+  function nodeMetrics(name, groups, backends, layoutMap) {
+    const g = groups[name] || {};
+    const b = backends[name] || {};
+    const l = b.latest || {};
+    const boxName = b.box || g.box || name;
+    const dn = findDisplayNode(name, boxName);
+    const latch = latchState(g, layoutMap[name] || layoutMap[boxName] || null, dn);
+    const isDown = Boolean(g.down || g.state === "down");
+    const liveSampler = Boolean(backendsPollOk && b.ok === true);
+    const live = (key) => (liveSampler ? l[key] : null);
+    const shared = (key, sampled) => (dn && dn[key] != null ? dn[key] : sampled);
+    const dec = shared("dec", live("decode_tps"));
+    const pre = shared("pre", live("prefill_tps"));
+    const preLastAge = liveSampler ? atLeast0(l.prefill_last_age) : null;
+    const preLast = liveSampler && (preLastAge == null || preLastAge <= 30) ? positive(l.prefill_last) : null;
+    const running = liveSampler && l.running != null ? l.running : (g.inflight || 0);
+    const waiting = liveSampler ? finOr(l.waiting, null) : null;
+    const prefilling = liveSampler ? (l.prefilling || 0) : 0;
+    const isBurst = !isDown && (prefilling > 0 || (pre != null && pre > 100));
+    const isActive = !isDown && (running > 0 || (waiting != null && waiting > 0) || isBurst || (dec != null && dec > 0.5));
+    let mood = isBurst ? "burst" : isActive ? "busy" : "sleep";
+    if (isDown) mood = latch.isLeased ? "sleep" : "down";
+    const hw = hardwareFacts(b, dn);
+    const memGb = liveSampler ? l.memory_gb : null;
+    const hostMemPct = numOf(dn, "mem");
+    const hostMemGb = hostMemPct != null && hw.memTotal > 0 ? (hw.memTotal * hostMemPct) / 100 : null;
+    let memPct = hostMemPct;
+    if (memPct == null && memGb != null && hw.memTotal) memPct = Math.min(100, (100 * memGb) / hw.memTotal);
+    const sessions = Array.isArray(b.sessions) ? b.sessions : [];
+    return Object.assign({
+      g, b, series: b.series || {}, boxName, isDown,
+      isHardDown: isDown && !latch.isLeased,
+      isLeasedOffline: isDown && latch.isLeased,
+      samplerDown: Boolean(!isDown && lastBackends && Object.prototype.hasOwnProperty.call(backends, name) && b.ok === false),
+      dec, pre, preLast, preLastAge, running, waiting, prefilling, isActive, mood, hw,
+      gpuPct: shared("gpu", live("gpu_pct")),
+      cpuPct: shared("cpu", null),
+      memGb, hostMemGb, hostMemPct, memPct,
+      dispMemGb: hostMemGb != null ? hostMemGb : memGb,
+      temp: shared("temp", null),
+      watts: shared("watts", null),
+      hitRate: obj(b.window_5m).cache_hit_rate != null ? b.window_5m.cache_hit_rate : null,
+      sessions,
+      stickyCount: g.sessions || sessions.length || 0,
+    }, latch, sidecarState(name));
+  }
+
+  // Formed TP2/TP4 groups render as one chassis and followers inherit their leader's activity.
+  function tpUnits(names, groups, cl) {
+    const sw = switcherOf(cl);
+    const units = [];
+    const memberToGroup = new Map();
+    const add = (groupName, members) => {
+      const info = { groupName, width: members.length, leaderName: members[0], members };
+      units.push(info);
+      for (const m of members) memberToGroup.set(m, info);
+    };
+    for (const fg of formedOf(sw)) {
+      const members = Array.isArray(fg && fg.members) ? fg.members.filter((m) => names.includes(m)) : [];
+      if (members.length >= 2) add(String((fg && (fg.group || fg.name)) || ("TP" + members.length)), members);
+    }
+    const leader = cl.leader || sw.leader || null;
+    const mode = String(cl.mode || sw.mode || "tp1").toLowerCase();
+    if (!units.length && mode === "tp4" && leader && names.includes(String(leader))) {
+      const live = names.filter((n) => !obj(groups[n]).down && obj(groups[n]).state !== "down");
+      if (live.length >= 2) add("TP4", [String(leader), ...live.filter((n) => n !== String(leader))]);
+    }
+    return { memberToGroup, leader };
+  }
+
+  // Requested inflight > active session > loaded backend > recent requested.
+  function modelSummary(rm, activity, sessions, loadedModel, isActive) {
+    const sessModels = new Map();
+    for (const s of sessions) countInto(sessModels, s.model);
+    const loaded = loadedModel ? String(loadedModel) : null;
+    const { reqModels, recentModel } = activity;
+    if (!rm.isDown && reqModels.size > 0) {
+      const other = loaded && (reqModels.size > 1 || !reqModels.has(loaded)) ? " · Loaded: " + loaded : "";
+      return ["active", formatModelCounts(reqModels, 2), "Requested: " + formatModelCounts(reqModels, 0) + other];
+    }
+    if (!rm.isDown && sessModels.size > 0) {
+      return ["active", formatModelCounts(sessModels, 2), "Active: " + formatModelCounts(sessModels, 0)];
+    }
+    if (loaded) {
+      const last = recentModel && recentModel !== loaded ? " · Last requested: " + recentModel : "";
+      return [!rm.isDown && isActive ? "active" : "idle", loaded, "Loaded: " + loaded + last];
+    }
+    return recentModel ? ["idle", recentModel, "Last requested: " + recentModel] : ["empty", "", ""];
+  }
+
+  function clientSummary(rm, tp, activity, sessions) {
+    const who = (prefix, name) => prefix + name + (rm.leaseDurText ? " · " + rm.leaseDurText : "");
+    if (rm.isLeasedOffline) return who("latch: ", rm.leaseWho || "latch");
+    if (rm.isDown) return rm.g.last_error || rm.b.note || "offline";
+    if (tp.isFollower) return "TP" + tp.info.width + " linked → " + tp.info.leaderName;
+    const counts = new Map();
+    for (const s of sessions) countInto(counts, s.client);
+    const clients = counts.size > 0 ? counts : activity.reqClients;
+    if (clients.size > 0) {
+      return Array.from(clients, ([c, n]) => (n > 1 ? c + " ×" + n : c)).slice(0, 2).join(", ");
+    }
+    if (rm.hasAnyLatch && rm.leaseWho) {
+      return who(rm.isCpuLatch ? "cpu: " : rm.isQueuedLatch ? "queued: " : "latch: ", rm.leaseWho);
+    }
+    return "";
+  }
+
+  function slotPips(running, waiting, prefilling, sticky) {
+    const count = Math.max(4, Math.min(8, Math.max(running + prefilling + waiting, sticky)));
+    const kinds = [
+      [waiting, "pip wait", "Queued (waiting)"],
+      [prefilling, "pip pre", "Prefilling"],
+      [Math.max(0, running - prefilling), "pip dec", "Decoding"],
+      [Math.max(0, sticky - running), "pip warm", "Warm sticky prefix"],
+    ];
+    const filled = kinds.flatMap(([n, cls, title]) => Array(Math.max(0, Math.ceil(n))).fill([cls, title]));
+    return Array.from({ length: count }, (_, i) => {
+      const [cls, title] = filled[i] || ["pip", "Free slot"];
+      return span({ className: cls, title });
+    });
+  }
+
+  const shortWho = (who) => (who && who.length > 18 ? who.slice(0, 16) + "…" : who);
+
+  function headBadges(name, rm, tp, live, clusterLeader) {
+    const { waiting, running, prefilling, isActive, samplerDown } = live;
+    const list = [];
+    if (tp.isLeader) list.push(badge("st-ok", "TP" + tp.info.width + " Leader"));
+    else if (tp.isFollower) {
+      list.push(badge(isActive ? "st-ok" : "st-info", "TP" + tp.info.width + " → " + tp.info.leaderName,
+        "Tensor-parallel rank linked to " + tp.info.leaderName));
+    } else if (clusterLeader && String(clusterLeader) === name) list.push(badge("st-ok", "Leader"));
+    if (!tp.isFollower && waiting != null && waiting > 0) {
+      list.push(badge(waiting >= 3 ? "st-err" : "st-warn", "Q " + waiting,
+        waiting + " queued · " + running + " running · " + prefilling + " prefilling"));
+    }
+    if (rm.isLeasedOffline) return list.concat(badge("st-lease", "LEASED", rm.leaseTooltip || "Node leased via Latch"));
+    if (rm.isHardDown) return list.concat(badge("st-err", "DOWN"));
+    const who = shortWho(rm.leaseWho);
+    const labelled = (prefix, fallback) => (who ? prefix + " · " + who : fallback);
+    if (rm.isLeased) {
+      const prefix = rm.gpuLease ? "LATCH GPU" : "LATCH";
+      list.push(badge("st-lease", labelled(prefix, prefix), rm.leaseTooltip || "Exclusive Latch lease on this node"));
+    } else if (rm.isCpuLatch) {
+      list.push(badge("st-latch-cpu", labelled("CPU", "LATCH CPU"), rm.leaseTooltip || "CPU-only Latch job on this node"));
+    } else if (rm.isQueuedLatch) {
+      const prefix = rm.latchJobGpu === false ? "CPU Q" : "LATCH Q";
+      list.push(badge("st-latch-queued", labelled(prefix, prefix), rm.leaseTooltip || "Queued Latch job on this node"));
+    }
+    if (rm.hasSidecar) {
+      let label = rm.scInflight > 0 ? "Sidecar · " + rm.scInflight + "r" : "Sidecar";
+      if (rm.scOwner === "switching_to_sidecar" || rm.scOwner === "switching_to_primary") label = "Switching";
+      const tips = ["Sidecar (" + rm.scOwner + ")"];
+      if (rm.scLoaded.length) tips.push("Loaded: " + rm.scLoaded.join(", "));
+      if (rm.scIdleS != null) tips.push("idle " + Math.round(rm.scIdleS) + "s");
+      list.push(badge("st-sidecar", label, tips.join(" · ")));
+    }
+    if (samplerDown) list.push(badge("st-warn", "metrics off", rm.b.note || "Metrics sampler unavailable"));
+    return list;
+  }
+
+  function memoryRowTitle(rm) {
+    const { memGb, hostMemGb, hostMemPct, scLoaded, hw: { memTotal } } = rm;
+    if (hostMemGb != null && memTotal != null) {
+      const parts = [
+        "Host RAM: " + Math.round(hostMemGb) + " / " + Math.round(memTotal) + " GB (" + Math.round(hostMemPct) + "%)",
+      ];
+      if (memGb != null) {
+        parts.push("Primary engine: " + Math.round(memGb) + " GB");
+        const other = Math.round(hostMemGb - memGb);
+        if (other >= 2) {
+          const models = scLoaded.length ? " (" + scLoaded.join(", ") + ")" : "";
+          parts.push((scLoaded.length ? "Sidecar + OS" : "Other / OS") + ": ~" + other + " GB" + models);
+        }
+      }
+      return parts.join(" · ");
+    }
+    if (memGb == null) return "Unified memory";
+    return "Primary engine: " + Math.round(memGb) + (memTotal ? " / " + Math.round(memTotal) + " GB" : " GB");
+  }
+
+  const leaseKey = (lay) => ({
+    holder: lay && lay.holder != null ? lay.holder : null,
+    start: lay && lay.start != null ? lay.start : null,
+    cmd: lay && lay.cmd != null ? lay.cmd : null,
+  });
+
+  // "Returning…" sticks only to the exact lease that was released, for at most 180 s.
+  function isReturningLease(name, rm) {
+    const entry = returningLeaseNodes.get(name);
+    if (!entry) return false;
+    const key = leaseKey(rm.lay);
+    const same = ["holder", "start", "cmd"].every((k) => entry[k] === key[k]);
+    const returning = rm.isBorrowed && Date.now() - entry.since <= 180000 && same;
+    if (!returning) returningLeaseNodes.delete(name);
+    return returning;
+  }
+
+  function borrowedLeaseRow(name, lay, pending, returning) {
+    const uiLease = Boolean(lay && lay.ui_lease);
+    const phase = lay && lay.phase ? String(lay.phase) : "leased";
+    const phaseText = { stopped: "unloaded · RAM free", drain: "draining…", hold: "holding Latch…" };
+    let status = phaseText[phase] || "leased";
+    if (!uiLease) status = "CLI lease (" + phase + ")";
+    if (returning) status = "returning to service…";
+    if (pending === "release") status = "releasing…";
+    const release = uiLease ? button({
+      className: "node-lease-btn is-release",
+      disabled: pending !== null || returning,
+      title: returning
+        ? "Reloading model and returning " + name + " to service"
+        : "Release Latch lease and return " + name + " to service",
+    }, () => { releaseNodeLease(name, lay); },
+    pending === "release" ? "Releasing…" : returning ? "Returning…" : "Release") : null;
+    return div("node-lease-row", span("node-lease-state mono", status), release);
+  }
+
+  function leaseForm(name, pending) {
+    const owner = el("input", {
+      type: "text", className: "node-lease-input mono", placeholder: "owner (optional)", maxlength: "48",
+      "aria-label": "Lease owner label", value: leaseOwnerDraft,
+    });
+    owner.value = leaseOwnerDraft;
+    on(owner, "input", () => { leaseOwnerDraft = owner.value; });
+    const durations = [["900", "15m"], ["3600", "1h"], ["14400", "4h"], ["0", "Manual (24h max)"]];
+    const duration = el("select", { className: "node-lease-select mono", "aria-label": "Lease duration" },
+      durations.map(([value, label]) => el("option", { value }, label)));
+    duration.value = leaseDurationDraft;
+    on(duration, "change", () => { leaseDurationDraft = duration.value; });
+    const disabled = pending !== null;
+    const submit = button({ className: "node-lease-btn is-primary", disabled },
+      () => { acquireNodeLease(name, leaseOwnerDraft, Number(leaseDurationDraft)); },
+      pending === "acquire" ? "Leasing…" : "Lease node");
+    const cancel = button({ className: "node-lease-btn", disabled }, () => {
+      leaseFormNode = null;
+      leaseErrors.delete(name);
+      renderOverviewNodes(true);
+    }, "Cancel");
+    return div("node-lease-form",
+      div("node-lease-fields", owner, duration),
+      div("node-lease-note", "Unloads sushi & sidecar models (frees RAM) and holds Latch until released or expired."),
+      div("node-lease-actions", submit, cancel));
+  }
+
+  function leaseBar(name, rm, leaseEnabled) {
+    const pending = pendingLeaseNodes.get(name) || null;
+    const returning = isReturningLease(name, rm);
+    const error = leaseErrors.get(name) || null;
+    const children = [];
+    if (leaseEnabled && rm.isBorrowed) children.push(borrowedLeaseRow(name, rm.lay, pending, returning));
+    else if (leaseEnabled && leaseFormNode === name) children.push(leaseForm(name, pending));
+    else if (leaseEnabled) {
+      const open = () => {
+        leaseFormNode = name;
+        leaseOwnerDraft = safeGetStorage(LEASE_OWNER_SLOT) || "";
+        leaseErrors.delete(name);
+        renderOverviewNodes(true);
+      };
+      const attrs = {
+        className: "node-lease-btn", disabled: pending !== null,
+        title: "Unload model to free RAM and hold Latch on " + name,
+      };
+      children.push(div("node-lease-row is-idle", button(attrs, open, pending === "acquire" ? "Leasing…" : "Lease")));
+    }
+    if (error) children.push(div("node-lease-err", error));
+    return children.length ? div("node-lease-bar", children) : null;
+  }
+
+  function hwRow(title, key, letter, pct, color, segs, value) {
+    return div({ className: "hw-row", title },
+      span("hw-key " + key, letter), buildSegmentedMeter(pct, color, segs, 8), span("hw-val", value));
+  }
+
+  function rateBlock(title, labelCls, label, numCls, ...value) {
+    return div({ className: "rate-block", title },
+      span("rate-label" + labelCls, label), span("rate-num" + numCls, ...value));
+  }
+
+  function leasedRates(rm) {
+    const tip = rm.leaseTooltip;
+    return [
+      rateBlock(tip || "Node leased via Latch", " pre", "Latch Lease", " is-lease", shortWho(rm.leaseWho) || "held"),
+      rateBlock(tip || "", "", rm.lay && rm.lay.phase ? rm.lay.phase : "Elapsed", " is-lease", rm.leaseDurText || "active"),
+    ];
+  }
+
+  function liveRates(isDown, live, isFollower) {
+    const { dec, pre, preLast, preLastAge } = live;
+    const useLast = !isDown && !(pre != null && pre > 0) && preLast != null;
+    const unit = (show) => (!isDown && show ? span("rate-unit", "t/s") : null);
+    const lastTip = useLast
+      ? "Last prefill: " + fmtInt(Math.round(preLast)) + " tok/s (" +
+        (preLastAge != null && preLastAge >= 1 ? Math.round(preLastAge) + "s ago" : "just now") + ")"
+      : "";
+    const preText = pre != null && pre > 0 ? pre : preLast != null ? preLast : pre;
+    return [
+      rateBlock(null, " dec", isFollower ? "TP Decode" : "Decode", "",
+        isDown ? "OFF" : fmtRateCompact(dec), unit(dec != null)),
+      rateBlock(lastTip, " pre", isFollower ? "TP Prefill" : "Prefill", useLast ? " is-last" : "",
+        isDown ? "—" : fmtRateCompact(preText), unit(pre != null || preLast != null)),
+    ];
+  }
+
+  function nodeHead(name, rm, model, badges) {
+    const { hw, boxName, b, g } = rm;
+    const { chip, cpuCores, gpuCores, memTotal } = hw;
+    const at = b.at || g.at;
+    const cores = cpuCores || gpuCores ? (cpuCores ? cpuCores + "c" : "?") + "/" + (gpuCores ? gpuCores + "g" : "?") : null;
+    const spec = [chip, cores, memTotal ? Math.round(memTotal) + "G" : null].filter(Boolean);
+    const specTitle = [
+      chip, cpuCores ? cpuCores + " CPU cores" : null, gpuCores ? gpuCores + " GPU cores" : null,
+      memTotal ? Math.round(memTotal) + " GB unified" : null, at,
+    ].filter(Boolean).join(" · ");
+    const [state, label, title] = model;
+    const loaded = rm.scLoaded.join(", ");
+    const primaryUnloaded = rm.scOwner === "sidecar" && rm.memGb != null && rm.memGb < 32;
+    const useSidecar = primaryUnloaded && rm.scLoaded.length;
+    const shownState = useSidecar ? (rm.scInflight > 0 ? "active" : "idle") : state;
+    return div({ className: "node-head", title: specTitle },
+      div("node-head-top",
+        div("node-ident", span("node-tag", name), span("node-host", boxName)),
+        badges.length ? div("panel-pills", badges) : null),
+      div("node-spec", spec.length ? spec.join(" · ") : (at || "—")),
+      div("node-model-row",
+        div({
+          className: "node-model" + (shownState === "empty" ? " is-empty" : shownState === "idle" ? " is-idle" : ""),
+          title: useSidecar ? "Sidecar loaded: " + loaded : (title || label || ""),
+        }, useSidecar ? rm.scLoaded.join(" + ") : (label || "—")),
+        rm.scLoaded.length && !primaryUnloaded
+          ? span({ className: "node-sidecar-tag", title: "Sidecar loaded: " + loaded },
+            "+ " + rm.scLoaded.map(fmtModelShort).join(", "))
+          : null));
+  }
+
+  function nodeFoot(rm, tp, live, clientLabel) {
+    const { running, waiting, prefilling, stickyCount } = live;
+    const { isDown, isLeased, isCpuLatch } = rm;
+    const queued = waiting != null ? " · " + waiting + " queued" : "";
+    const clientCls = isLeased ? " is-leased" : isCpuLatch ? " is-latch-cpu" : tp.isFollower ? " is-tp-link" : "";
+    let stat = null;
+    if (!isDown && (running > 0 || (waiting != null && waiting > 0))) {
+      const heat = waiting != null && waiting >= 3 ? " is-hot" : waiting != null && waiting > 0 ? " is-warm" : "";
+      stat = span({ className: "node-q-stat" + heat, title: running + " running" + queued },
+        waiting != null && waiting > 0 ? running + "r · " + waiting + "q" : running + "r");
+    }
+    return div("node-chassis-foot",
+      span({
+        className: "node-client" + (clientLabel ? "" : " is-empty") + clientCls,
+        title: rm.hasAnyLatch && rm.leaseTooltip ? rm.leaseTooltip : (clientLabel || ""),
+      }, clientLabel || "—"),
+      div("node-slots-wrap", stat,
+        div({ className: "slot-pips", title: running + " active" + queued + " · " + stickyCount + " sticky" },
+          slotPips(running, waiting != null ? waiting : 0, prefilling, stickyCount))));
+  }
+
+  function buildNodeCard(name, view) {
+    const rm = view.metrics.get(name);
+    const info = view.memberToGroup.get(name) || null;
+    const tp = {
+      info,
+      isFollower: Boolean(info && info.leaderName !== name && !rm.isDown),
+      isLeader: Boolean(info && info.leaderName === name && !rm.isDown),
+    };
+    const lead = tp.isFollower ? view.metrics.get(info.leaderName) : null;
+    const live = Object.assign({}, lead || rm);
+    live.samplerDown = tp.isFollower ? false : rm.samplerDown;
+    if (lead) live.mood = lead.isDown ? "sleep" : lead.mood;
+    const series = lead
+      ? { decode_tps: lead.series.decode_tps, prefill_tps: lead.series.prefill_tps, gpu_pct: rm.series.gpu_pct }
+      : rm.series;
+
+    const faceCanvas = el("canvas", { className: "pixel-face-canvas", width: "38", height: "26" });
+    const sparkCanvas = el("canvas", { className: "node-spark-canvas", height: "40" });
+    const ringCanvas = el("canvas", { className: "ring-canvas", width: "14", height: "14" });
+    view.draws.push(() => {
+      drawPixelFace(faceCanvas, live.mood);
+      drawNodeSpark(sparkCanvas, series.decode_tps, series.gpu_pct, series.prefill_tps);
+      drawRing(ringCanvas, live.hitRate, "#00e178");
+    });
+
+    const activity = collectNodeRequestActivity(tp.isFollower ? info.leaderName : name);
+    const model = modelSummary(rm, activity, live.sessions, (lead && lead.b.model) || rm.b.model || null, live.isActive);
+    const clientLabel = clientSummary(rm, tp, activity, live.sessions);
+    const badges = headBadges(name, rm, tp, live, view.leader);
+
+    const { hw, temp, watts, isDown, isLeased, isLeasedOffline, isHardDown, gpuPct, cpuPct, memPct } = rm;
+    const segs = (mine, max) => (max && mine ? Math.max(2, Math.round((mine / max) * 8)) : 8);
+    const pctText = (v) => (v != null ? Math.round(v) + "%" : "—");
+    const cardCls = "node-card"
+      + (isLeasedOffline ? " is-leased" : isHardDown ? " is-down" : !live.isActive ? " is-idle" : "")
+      + (isLeased && !isLeasedOffline ? " is-leased" : "")
+      + (info ? " is-tp-member" : "")
+      + (tp.isFollower ? " is-tp-follower" : "");
+
+    return el("article", cardCls,
+      nodeHead(name, rm, model, badges),
+      div("node-oled",
+        div("oled-hero",
+          div("oled-rates", isLeasedOffline ? leasedRates(rm) : liveRates(isDown, live, tp.isFollower)),
+          div({ className: "pixel-face-box " + live.mood, title: live.mood }, faceCanvas)),
+        div("node-spark-wrap", sparkCanvas),
+        div("hw-bars",
+          hwRow("GPU utilization", "gpu", "G", gpuPct, "#00c8ff", segs(hw.gpuCores, view.max.gpu), pctText(gpuPct)),
+          hwRow("CPU utilization", "cpu", "C", cpuPct, "#95adff", segs(hw.cpuCores, view.max.cpu), pctText(cpuPct)),
+          hwRow(memoryRowTitle(rm), "mem", "M", memPct, memPct != null && memPct > 90 ? "#ff6452" : "#c77dff",
+            segs(hw.memTotal, view.max.mem), [
+              memPct != null ? Math.round(memPct) + "% " : "",
+              span("dim", rm.dispMemGb != null ? Math.round(rm.dispMemGb) + "G" : "—"),
+            ])),
+        div("oled-foot",
+          div("oled-env",
+            span(temp != null ? (temp >= 85 ? "temp-hot" : temp >= 70 ? "temp-warm" : "") : "",
+              temp != null ? Math.round(temp) + "°C" : "—"),
+            span(null, watts != null ? Math.round(watts) + "W" : "—")),
+          div({ className: "cache-ring-wrap", title: "5m prefix cache hit rate" },
+            ringCanvas, span(null, live.hitRate != null ? (live.hitRate * 100).toFixed(1) + "%" : "—")))),
+      nodeFoot(rm, tp, live, clientLabel),
+      leaseBar(name, rm, view.leaseEnabled));
+  }
+
+  function tpChassis(grp, view) {
+    const lead = view.metrics.get(grp.leaderName);
+    const members = grp.members.map((m) => view.metrics.get(m)).filter(Boolean);
+    const watts = members.filter((rm) => rm.watts != null).map((rm) => rm.watts);
+    const gpu = members.filter((rm) => rm.gpuPct != null).map((rm) => rm.gpuPct);
+    const sum = (a) => a.reduce((x, y) => x + y, 0);
+    const meta = [];
+    if (lead && lead.dec != null && lead.dec > 0.5) meta.push(fmtRateCompact(lead.dec) + " t/s");
+    else if (lead && lead.pre != null && lead.pre > 10) meta.push("prefill " + fmtRateCompact(lead.pre) + " t/s");
+    if (gpu.length) meta.push(Math.round(sum(gpu) / gpu.length) + "% GPU");
+    if (watts.length) meta.push(Math.round(sum(watts)) + "W");
+    if (lead && lead.running > 0) meta.push(lead.running + " active");
+    const tag = "TP" + grp.width;
+    const title = tag + " LINKED" + (grp.groupName && grp.groupName !== tag ? " · " + grp.groupName : "")
+      + " · " + grp.members.join(" + ");
+    return div({
+      className: "tp-group-chassis is-tp" + grp.width + (lead && lead.isActive ? " is-active" : " is-quiet"),
+      dataset: { tpGroup: grp.groupName },
+    },
+    div("tp-group-rail mono",
+      span("tp-group-rail-left", span("tp-link-dot"), span(null, title)),
+      span("tp-group-rail-right", meta.length ? meta.join(" · ") : "formed · ready")),
+    div("tp-group-cards is-cols-" + grp.members.length, grp.members.map((m) => buildNodeCard(m, view))));
+  }
+
+  const nodeNamesOf = (groups, backends) => Array.from(new Set([...Object.keys(groups), ...Object.keys(backends)])).sort();
+
+  // Router health only; sampler failures never raise the header pill.
+  function renderAnomalyPill() {
+    const pill = $("header-anomaly");
+    const groups = (lastStats && lastStats.groups) || {};
+    const names = nodeNamesOf(groups, (lastBackends && lastBackends.backends) || {});
+    if (!pill) return;
+    const down = names.filter((n) => obj(groups[n]).down || obj(groups[n]).state === "down");
+    if (down.length) pill.textContent = (names.length - down.length) + "/" + names.length + " · " + down.join(", ") + " down";
+    pill.hidden = !down.length;
+  }
+
+  // Returns true when an open lease form must keep the current cards.
+  function leaseFormHolds(names, groups, backends) {
+    if (leaseFormNode === null) return false;
+    const g = groups[leaseFormNode] || {};
+    const b = backends[leaseFormNode] || {};
+    const map = statsLayoutMap();
+    const lay = map[leaseFormNode] || map[b.box || g.box || leaseFormNode] || null;
+    const borrowed = Boolean((lay && lay.borrowed) || g.borrowed || g.state === "borrowed");
+    if (names.includes(leaseFormNode) && !borrowed) return true;
+    leaseFormNode = null;
+    return false;
   }
 
   function renderOverviewNodes(force) {
-    const wrap = document.getElementById("overview-nodes");
+    const wrap = $("overview-nodes");
     if (!wrap) return;
-
     const groups = (lastStats && lastStats.groups) || {};
     const backends = (lastBackends && lastBackends.backends) || {};
-    const names = Array.from(new Set([...Object.keys(groups), ...Object.keys(backends)])).sort();
-
-    if (leaseFormNode !== null) {
-      const clCheck = (lastStats && lastStats.cluster) || {};
-      const layoutMapCheck = (lastStats && lastStats.layout && typeof lastStats.layout === "object")
-        ? lastStats.layout
-        : ((clCheck && clCheck.layout && typeof clCheck.layout === "object") ? clCheck.layout : {});
-      const formG = groups[leaseFormNode] || {};
-      const formB = backends[leaseFormNode] || {};
-      const formLay = layoutMapCheck[leaseFormNode] || layoutMapCheck[formB.box || formG.box || leaseFormNode] || null;
-      const formBorrowed = Boolean((formLay && formLay.borrowed) || formG.borrowed || formG.state === "borrowed");
-      if (!names.includes(leaseFormNode) || formBorrowed) {
-        leaseFormNode = null;
-      } else if (!force) {
-        return;
-      }
-    }
-
-    // Exception-only header anomaly pill (Carbon #7: router health only, never sampler failures)
-    const anomalyEl = document.getElementById("header-anomaly");
-    if (anomalyEl) {
-      const downNames = names.filter((n) => {
-        const g = groups[n] || {};
-        return Boolean(g.down || g.state === "down");
-      });
-      if (downNames.length > 0) {
-        anomalyEl.textContent = (names.length - downNames.length) + "/" + names.length + " · " + downNames.join(", ") + " down";
-        anomalyEl.hidden = false;
-      } else {
-        anomalyEl.hidden = true;
-      }
-    }
-
+    const names = nodeNamesOf(groups, backends);
+    renderAnomalyPill();
+    if (leaseFormHolds(names, groups, backends) && !force) return;
     if (!names.length) {
-      wrap.replaceChildren(el("div", { className: "panel empty-state", textContent: "No backends configured" }));
+      wrap.replaceChildren(div("panel empty-state", "No backends configured"));
       return;
     }
-
-    // Compute max hardware capacities across nodes for segmented tier geometry (Carbon #3)
-    let maxGpuCores = 0;
-    let maxCpuCores = 0;
-    let maxMemGb = 0;
-    for (const n of names) {
-      const b = backends[n] || {};
-      const g = groups[n] || {};
-      const dn = findDisplayNode(n, b.box || g.box || n);
-      const gc = b.gpu_cores || (dn && dn.gpu_cores) || 0;
-      const cc = b.cpu_cores || (dn && dn.cpu_cores) || 0;
-      const mt = b.mem_total_gb || (dn && dn.mem_total_gb) || 0;
-      if (gc > maxGpuCores) maxGpuCores = gc;
-      if (cc > maxCpuCores) maxCpuCores = cc;
-      if (mt > maxMemGb) maxMemGb = mt;
-    }
-
-    const cl = (lastStats && lastStats.cluster) || {};
-    const leaseEnabled = Boolean(cl.lease_enabled);
-    const sw = (cl.switcher && typeof cl.switcher === "object") ? cl.switcher : ((cl.switch && typeof cl.switch === "object") ? cl.switch : {});
-    const modeRaw = String(cl.mode || sw.mode || "tp1").toLowerCase();
-    const clusterLeader = cl.leader || sw.leader || null;
-
-    // Detect active formed TP2 / TP4 groups so linked studios render as a unified hardware unit
-    // and follower cards inherit live decode/prefill/mood state instead of looking idle.
-    const formedUnits = [];
-    const memberToGroup = new Map();
-    const formedList = Array.isArray(sw.formed) ? sw.formed : [];
-    for (const fg of formedList) {
-      const members = Array.isArray(fg && fg.members) ? fg.members.filter((m) => names.includes(m)) : [];
-      if (members.length < 2) continue;
-      const leaderName = members[0];
-      const info = {
-        groupName: String((fg && (fg.group || fg.name)) || ("TP" + members.length)),
-        width: members.length,
-        leaderName,
-        members,
-      };
-      formedUnits.push(info);
-      for (const m of members) memberToGroup.set(m, info);
-    }
-    if (formedUnits.length === 0 && modeRaw === "tp4" && clusterLeader && names.includes(String(clusterLeader))) {
-      const liveMembers = names.filter((n) => {
-        const g = groups[n] || {};
-        return !g.down && g.state !== "down";
-      });
-      if (liveMembers.length >= 2) {
-        const ordered = [String(clusterLeader), ...liveMembers.filter((n) => n !== String(clusterLeader))];
-        const info = {
-          groupName: "TP4",
-          width: ordered.length,
-          leaderName: String(clusterLeader),
-          members: ordered,
-        };
-        formedUnits.push(info);
-        for (const m of ordered) memberToGroup.set(m, info);
-      }
-    }
-
-    // Precompute per-node raw live metrics so TP followers can inherit their leader's live activity
-    const layoutMap = (lastStats && lastStats.layout && typeof lastStats.layout === "object")
-      ? lastStats.layout
-      : ((cl && cl.layout && typeof cl.layout === "object") ? cl.layout : {});
-    const fmtLeaseDur = (secs) => {
-      if (secs == null || !Number.isFinite(secs) || secs < 0) return "";
-      const s = Math.floor(secs);
-      if (s < 60) return s + "s";
-      if (s < 3600) return Math.floor(s / 60) + "m";
-      const h = Math.floor(s / 3600);
-      const m = Math.floor((s % 3600) / 60);
-      return m > 0 ? (h + "h" + m + "m") : (h + "h");
+    const cl = obj(lastStats && lastStats.cluster);
+    const layoutMap = statsLayoutMap();
+    const metrics = new Map(names.map((n) => [n, nodeMetrics(n, groups, backends, layoutMap)]));
+    // Max capacities across nodes scale the segmented meters.
+    const maxOf = (key) => Math.max(0, ...names.map((n) => metrics.get(n).hw[key] || 0));
+    const { memberToGroup, leader } = tpUnits(names, groups, cl);
+    const view = {
+      metrics, memberToGroup, leader, draws: [],
+      leaseEnabled: Boolean(cl.lease_enabled),
+      max: { gpu: maxOf("gpuCores"), cpu: maxOf("cpuCores"), mem: maxOf("memTotal") },
     };
-    const rawMetrics = new Map();
-    for (const name of names) {
-      const g = groups[name] || {};
-      const b = backends[name] || {};
-      const l = b.latest || {};
-      const s = b.series || {};
-      const w5 = b.window_5m || {};
-      const boxName = b.box || g.box || name;
-      const dn = findDisplayNode(name, boxName);
-      const lay = layoutMap[name] || layoutMap[boxName] || null;
-      const dnLatch = (dn && dn.latch && typeof dn.latch === "object") ? dn.latch : null;
-      const latchJobs = Array.isArray(dnLatch && dnLatch.jobs)
-        ? dnLatch.jobs.filter((j) => j && j.state !== "complete")
-        : [];
-      const runningGpuLatchJob = latchJobs.find((j) => j.state === "running" && j.gpu !== false) || null;
-      const runningLatchJob = latchJobs.find((j) => j.state === "running") || null;
-      const activeLatchJob = runningGpuLatchJob || runningLatchJob || latchJobs[0] || null;
-      const isBorrowed = Boolean((lay && lay.borrowed) || g.borrowed || g.state === "borrowed");
-      const latchJobRunning = Boolean(activeLatchJob && activeLatchJob.state === "running");
-      const latchJobGpu = activeLatchJob && typeof activeLatchJob.gpu === "boolean" ? activeLatchJob.gpu : null;
-      const isLeased = isBorrowed
-        || Boolean(dnLatch && (dnLatch.isolated || dnLatch.gpu_reserved))
-        || Boolean(runningGpuLatchJob);
-      const isCpuLatch = !isLeased && latchJobRunning && latchJobGpu === false;
-      const isQueuedLatch = !isLeased && !isCpuLatch && Boolean(activeLatchJob);
-      const hasAnyLatch = isLeased || isCpuLatch || isQueuedLatch;
-      const leaseWho = (lay && (lay.owner || lay.lessee))
-        || (activeLatchJob && (activeLatchJob.owner || activeLatchJob.name))
-        || (lay && lay.hold)
-        || (lay && lay.holder != null ? "pid " + lay.holder : null)
-        || (hasAnyLatch ? "latch" : null);
-      let leaseElapsed = null;
-      let leaseMax = null;
-      if (lay && Number.isFinite(lay.start)) {
-        leaseElapsed = Math.max(0, Math.floor(Date.now() / 1000 - lay.start));
-        if (Number.isFinite(lay.max_s) && lay.max_s > 0) leaseMax = lay.max_s;
-      } else if (activeLatchJob && Number.isFinite(activeLatchJob.elapsed_s)) {
-        leaseElapsed = Math.max(0, Math.floor(activeLatchJob.elapsed_s));
-      }
-      const leaseDurText = leaseElapsed != null
-        ? (leaseMax != null ? (fmtLeaseDur(leaseElapsed) + " / " + fmtLeaseDur(leaseMax)) : fmtLeaseDur(leaseElapsed))
-        : "";
-      const leaseTipParts = [];
-      if (isLeased) {
-        if (leaseWho) leaseTipParts.push((latchJobGpu === true || (dnLatch && dnLatch.gpu_reserved)) ? ("GPU Latch: " + leaseWho) : ("Leased by: " + leaseWho));
-      } else if (isCpuLatch) {
-        leaseTipParts.push("CPU-only Latch job: " + (leaseWho || "latch") + " (cluster inference unaffected)");
-      } else if (isQueuedLatch) {
-        leaseTipParts.push((latchJobGpu === false ? "CPU-only" : "Latch") + " job queued: " + (leaseWho || "latch"));
-      }
-      if (lay && lay.hold && lay.hold !== leaseWho) leaseTipParts.push("hold: " + lay.hold);
-      if (lay && lay.phase) leaseTipParts.push("phase: " + lay.phase);
-      if (lay && lay.holder != null) leaseTipParts.push("pid: " + lay.holder);
-      if (leaseDurText) leaseTipParts.push("elapsed: " + leaseDurText);
-      if (activeLatchJob) {
-        const resParts = [];
-        if (activeLatchJob.gpu === true) resParts.push("GPU");
-        else if (activeLatchJob.gpu === false) resParts.push("CPU-only");
-        if (Number.isFinite(activeLatchJob.cpu_cores)) resParts.push(activeLatchJob.cpu_cores + "c");
-        if (Number.isFinite(activeLatchJob.memory_mib) && activeLatchJob.memory_mib > 0) {
-          resParts.push(Math.round(activeLatchJob.memory_mib / 1024) + "G");
-        }
-        if (activeLatchJob.mode) resParts.push(activeLatchJob.mode);
-        if (resParts.length) leaseTipParts.push(resParts.join(" · "));
-        if (activeLatchJob.blocked_by) leaseTipParts.push("blocked: " + activeLatchJob.blocked_by);
-        if (activeLatchJob.name && activeLatchJob.name !== leaseWho) {
-          leaseTipParts.push("latch job: " + activeLatchJob.name + " (" + activeLatchJob.state + ")");
-        }
-      }
-      if (lay && lay.cmd) leaseTipParts.push("cmd: " + lay.cmd);
-      const leaseTooltip = leaseTipParts.join(" · ");
-
-      const isDown = Boolean(g.down || g.state === "down");
-      const isLeasedOffline = isDown && isLeased;
-      const isHardDown = isDown && !isLeased;
-      const samplerDown = Boolean(!isDown && lastBackends && Object.prototype.hasOwnProperty.call(backends, name) && b.ok === false);
-      const liveSampler = Boolean(backendsPollOk && b.ok === true);
-      const dec = dn && dn.dec != null ? dn.dec : (liveSampler ? l.decode_tps : null);
-      const pre = dn && dn.pre != null ? dn.pre : (liveSampler ? l.prefill_tps : null);
-      const preLastAge = liveSampler && l.prefill_last_age != null && Number.isFinite(l.prefill_last_age) ? Math.max(0, l.prefill_last_age) : null;
-      const preLast = liveSampler && l.prefill_last != null && Number.isFinite(l.prefill_last) && l.prefill_last > 0 && (preLastAge == null || preLastAge <= 30)
-        ? l.prefill_last
-        : null;
-      const running = liveSampler && l.running != null ? l.running : (g.inflight || 0);
-      const waiting = (liveSampler && Number.isFinite(l.waiting)) ? l.waiting : null;
-      const prefilling = liveSampler ? (l.prefilling || 0) : 0;
-      const isBurst = !isDown && (prefilling > 0 || (pre != null && pre > 100));
-      const isActive = !isDown && (running > 0 || (waiting != null && waiting > 0) || isBurst || (dec != null && dec > 0.5));
-      const mood = isHardDown ? "down" : isLeasedOffline ? "sleep" : isBurst ? "burst" : isActive ? "busy" : "sleep";
-      const gpuPct = dn && dn.gpu != null ? dn.gpu : (liveSampler ? l.gpu_pct : null);
-      const cpuPct = dn && dn.cpu != null ? dn.cpu : null;
-      const memGb = liveSampler ? l.memory_gb : null;
-      const memTotal = b.mem_total_gb || (dn && dn.mem_total_gb) || null;
-      const nodeChip = b.chip || (dn && dn.chip) || null;
-      const nodeCpuCores = b.cpu_cores || (dn && dn.cpu_cores) || null;
-      const nodeGpuCores = b.gpu_cores || (dn && dn.gpu_cores) || null;
-      const hostMemPct = (dn && dn.mem != null && Number.isFinite(dn.mem)) ? dn.mem : null;
-      const hostMemGb = (hostMemPct != null && memTotal != null && memTotal > 0) ? (memTotal * hostMemPct) / 100 : null;
-      const dispMemGb = hostMemGb != null ? hostMemGb : memGb;
-      const memPct = hostMemPct != null ? hostMemPct : (memGb != null && memTotal ? Math.min(100, (100 * memGb) / memTotal) : null);
-      const scBox = (lastStats && lastStats.sidecar && lastStats.sidecar.enabled && lastStats.sidecar.boxes)
-        ? lastStats.sidecar.boxes[name] || null
-        : null;
-      const scOwner = scBox && scBox.owner ? String(scBox.owner) : "primary";
-      const scLoaded = (scBox && Array.isArray(scBox.loaded_models)) ? scBox.loaded_models.filter(Boolean).map(String) : [];
-      const scInflight = (scBox && Number.isFinite(scBox.sidecar_inflight)) ? scBox.sidecar_inflight : 0;
-      const scIdleS = (scBox && Number.isFinite(scBox.idle_s)) ? scBox.idle_s : null;
-      const hasSidecar = Boolean(scBox && (scOwner !== "primary" || scLoaded.length > 0 || scInflight > 0));
-      const temp = dn && dn.temp != null ? dn.temp : null;
-      const watts = dn && dn.watts != null ? dn.watts : null;
-      const hitRate = w5.cache_hit_rate != null ? w5.cache_hit_rate : null;
-      const sessions = Array.isArray(b.sessions) ? b.sessions : [];
-      const stickyCount = g.sessions || sessions.length || 0;
-
-      rawMetrics.set(name, {
-        g, b, l, s, w5, boxName, dn, dnLatch,
-        isBorrowed, isDown, isHardDown, isLeased, isLeasedOffline, isCpuLatch, isQueuedLatch, hasAnyLatch, latchJobGpu,
-        leaseWho, leaseDurText, leaseTooltip, lay,
-        samplerDown, liveSampler,
-        dec, pre, preLast, preLastAge, running, waiting, prefilling, isBurst, isActive, mood,
-        gpuPct, cpuPct, memGb, hostMemGb, dispMemGb, hostMemPct, memTotal, memPct, nodeChip, nodeCpuCores, nodeGpuCores, temp, watts, hitRate,
-        scOwner, scLoaded, scInflight, scIdleS, hasSidecar,
-        sessions, stickyCount,
-      });
-    }
-
-    const draws = [];
-
-    const buildNodeCard = (name) => {
-      const rm = rawMetrics.get(name);
-      const tpInfo = memberToGroup.get(name) || null;
-      const isTpFollower = Boolean(tpInfo && tpInfo.leaderName !== name && !rm.isDown);
-      const isTpLeader = Boolean(tpInfo && tpInfo.leaderName === name && !rm.isDown);
-      const leadRm = isTpFollower ? rawMetrics.get(tpInfo.leaderName) : null;
-
-      const {
-        g, b, s, boxName, dnLatch, isBorrowed, isDown, isHardDown, isLeased, isLeasedOffline,
-        isCpuLatch, isQueuedLatch, hasAnyLatch, latchJobGpu,
-        leaseWho, leaseDurText, leaseTooltip, lay,
-        gpuPct, cpuPct, memGb, hostMemGb, dispMemGb, hostMemPct, memTotal, memPct, nodeChip, nodeCpuCores, nodeGpuCores, temp, watts,
-        scOwner, scLoaded, scInflight, scIdleS, hasSidecar,
-      } = rm;
-      const samplerDown = isTpFollower ? false : rm.samplerDown;
-      const dec = isTpFollower && leadRm ? leadRm.dec : rm.dec;
-      const pre = isTpFollower && leadRm ? leadRm.pre : rm.pre;
-      const preLast = isTpFollower && leadRm ? leadRm.preLast : rm.preLast;
-      const preLastAge = isTpFollower && leadRm ? leadRm.preLastAge : rm.preLastAge;
-      const running = isTpFollower && leadRm ? leadRm.running : rm.running;
-      const waiting = isTpFollower && leadRm ? leadRm.waiting : rm.waiting;
-      const prefilling = isTpFollower && leadRm ? leadRm.prefilling : rm.prefilling;
-      const isActive = isTpFollower && leadRm ? leadRm.isActive : rm.isActive;
-      const mood = isTpFollower && leadRm ? (leadRm.isDown ? "sleep" : leadRm.mood) : rm.mood;
-      const hitRate = isTpFollower && leadRm ? leadRm.hitRate : rm.hitRate;
-      const sparkSeries = isTpFollower && leadRm
-        ? { decode_tps: leadRm.s.decode_tps, prefill_tps: leadRm.s.prefill_tps, gpu_pct: s.gpu_pct }
-        : s;
-
-      // Compact silicon spec line (honoring user's explicit CPU/GPU core spec request!)
-      const specParts = [];
-      if (nodeChip) specParts.push(nodeChip);
-      if (nodeCpuCores || nodeGpuCores) {
-        specParts.push((nodeCpuCores ? nodeCpuCores + "c" : "?") + "/" + (nodeGpuCores ? nodeGpuCores + "g" : "?"));
-      }
-      if (memTotal) specParts.push(Math.round(memTotal) + "G");
-      const fullSpecTitle = [
-        nodeChip || null,
-        nodeCpuCores ? nodeCpuCores + " CPU cores" : null,
-        nodeGpuCores ? nodeGpuCores + " GPU cores" : null,
-        memTotal ? Math.round(memTotal) + " GB unified" : null,
-        b.at || g.at || null,
-      ].filter(Boolean).join(" · ");
-
-      const segMax = 8;
-      const gpuSegs = maxGpuCores && nodeGpuCores ? Math.max(2, Math.round((nodeGpuCores / maxGpuCores) * segMax)) : segMax;
-      const cpuSegs = maxCpuCores && nodeCpuCores ? Math.max(2, Math.round((nodeCpuCores / maxCpuCores) * segMax)) : segMax;
-      const memSegs = maxMemGb && memTotal ? Math.max(2, Math.round((memTotal / maxMemGb) * segMax)) : segMax;
-
-      const faceCanvas = el("canvas", { className: "pixel-face-canvas", width: "38", height: "26" });
-      const sparkCanvas = el("canvas", { className: "node-spark-canvas", height: "40" });
-      const ringCanvas = el("canvas", { className: "ring-canvas", width: "14", height: "14" });
-      draws.push({ faceCanvas, mood, sparkCanvas, s: sparkSeries, ringCanvas, hitRate });
-
-      // Model summary (requested inflight > active session > loaded backend > recent requested) + client summary
-      const targetNode = isTpFollower && tpInfo ? tpInfo.leaderName : name;
-      const reqAct = collectNodeRequestActivity(targetNode);
-      const sessions = isTpFollower && leadRm ? leadRm.sessions : rm.sessions;
-      const stickyCount = isTpFollower && leadRm ? leadRm.stickyCount : rm.stickyCount;
-      const sessModels = new Map();
-      const clientCounts = new Map();
-      for (const sess of sessions) {
-        if (sess.model) {
-          const sm = String(sess.model);
-          sessModels.set(sm, (sessModels.get(sm) || 0) + 1);
-        }
-        const cn = sess.client || "";
-        if (cn) clientCounts.set(cn, (clientCounts.get(cn) || 0) + 1);
-      }
-      const loadedModel = (isTpFollower && leadRm ? leadRm.b.model : null) || b.model || null;
-
-      let modelLabel = "";
-      let modelTitle = "";
-      let modelState = "empty";
-      if (!isDown && reqAct.reqModels.size > 0) {
-        modelLabel = formatModelCounts(reqAct.reqModels, 2);
-        modelState = "active";
-        modelTitle = "Requested: " + formatModelCounts(reqAct.reqModels, 0)
-          + (loadedModel && (reqAct.reqModels.size > 1 || !reqAct.reqModels.has(String(loadedModel)))
-            ? " · Loaded: " + String(loadedModel)
-            : "");
-      } else if (!isDown && sessModels.size > 0) {
-        modelLabel = formatModelCounts(sessModels, 2);
-        modelState = "active";
-        modelTitle = "Active: " + formatModelCounts(sessModels, 0);
-      } else if (loadedModel) {
-        modelLabel = String(loadedModel);
-        modelState = (!isDown && isActive) ? "active" : "idle";
-        modelTitle = "Loaded: " + String(loadedModel)
-          + (reqAct.recentModel && reqAct.recentModel !== String(loadedModel)
-            ? " · Last requested: " + reqAct.recentModel
-            : "");
-      } else if (reqAct.recentModel) {
-        modelLabel = reqAct.recentModel;
-        modelState = "idle";
-        modelTitle = "Last requested: " + reqAct.recentModel;
-      }
-
-      const activeClients = clientCounts.size > 0 ? clientCounts : reqAct.reqClients;
-      let clientLabel = "";
-      if (isLeasedOffline) {
-        const whoText = leaseWho || "latch";
-        clientLabel = "latch: " + whoText + (leaseDurText ? " · " + leaseDurText : "");
-      } else if (isDown) {
-        clientLabel = g.last_error || b.note || "offline";
-      } else if (isTpFollower && tpInfo) {
-        clientLabel = "TP" + tpInfo.width + " linked → " + tpInfo.leaderName;
-      } else if (activeClients.size > 0) {
-        clientLabel = Array.from(activeClients.entries())
-          .map(([c, n]) => (n > 1 ? c + " ×" + n : c))
-          .slice(0, 2)
-          .join(", ");
-      } else if (hasAnyLatch && leaseWho) {
-        const prefix = isCpuLatch ? "cpu: " : isQueuedLatch ? "queued: " : "latch: ";
-        clientLabel = prefix + leaseWho + (leaseDurText ? " · " + leaseDurText : "");
-      }
-
-      const waitingCount = waiting != null ? waiting : 0;
-      const pipCount = Math.max(4, Math.min(8, Math.max(running + prefilling + waitingCount, stickyCount)));
-      const pips = [];
-      let remWait = waitingCount;
-      let remPre = prefilling;
-      let remDec = Math.max(0, running - prefilling);
-      let remWarm = Math.max(0, stickyCount - running);
-      for (let p = 0; p < pipCount; p += 1) {
-        if (remWait > 0) { pips.push(el("span", { className: "pip wait", title: "Queued (waiting)" })); remWait -= 1; }
-        else if (remPre > 0) { pips.push(el("span", { className: "pip pre", title: "Prefilling" })); remPre -= 1; }
-        else if (remDec > 0) { pips.push(el("span", { className: "pip dec", title: "Decoding" })); remDec -= 1; }
-        else if (remWarm > 0) { pips.push(el("span", { className: "pip warm", title: "Warm sticky prefix" })); remWarm -= 1; }
-        else { pips.push(el("span", { className: "pip", title: "Free slot" })); }
-      }
-
-      const tempCls = temp != null ? (temp >= 85 ? "temp-hot" : temp >= 70 ? "temp-warm" : "") : "";
-      const headBadges = [];
-      if (isTpLeader && tpInfo) {
-        headBadges.push(el("span", { className: "badge st-ok", textContent: "TP" + tpInfo.width + " Leader" }));
-      } else if (isTpFollower && tpInfo) {
-        headBadges.push(el("span", {
-          className: "badge " + (isActive ? "st-ok" : "st-info"),
-          title: "Tensor-parallel rank linked to " + tpInfo.leaderName,
-          textContent: "TP" + tpInfo.width + " → " + tpInfo.leaderName,
-        }));
-      } else if (clusterLeader && String(clusterLeader) === name) {
-        headBadges.push(el("span", { className: "badge st-ok", textContent: "Leader" }));
-      }
-      if (!isTpFollower && waiting != null && waiting > 0) {
-        headBadges.push(
-          el("span", {
-            className: "badge " + (waiting >= 3 ? "st-err" : "st-warn"),
-            title: waiting + " queued · " + running + " running · " + prefilling + " prefilling",
-            textContent: "Q " + waiting,
-          })
-        );
-      }
-      const shortWho = leaseWho && leaseWho.length > 18 ? leaseWho.slice(0, 16) + "…" : leaseWho;
-      if (isLeasedOffline) {
-        headBadges.push(el("span", {
-          className: "badge st-lease",
-          title: leaseTooltip || "Node leased via Latch",
-          textContent: "LEASED",
-        }));
-      } else if (isHardDown) {
-        headBadges.push(el("span", { className: "badge st-err", textContent: "DOWN" }));
-      } else {
-        if (isLeased) {
-          const prefix = (latchJobGpu === true || (dnLatch && dnLatch.gpu_reserved)) ? "LATCH GPU" : "LATCH";
-          headBadges.push(el("span", {
-            className: "badge st-lease",
-            title: leaseTooltip || "Exclusive Latch lease on this node",
-            textContent: shortWho ? (prefix + " · " + shortWho) : prefix,
-          }));
-        } else if (isCpuLatch) {
-          headBadges.push(el("span", {
-            className: "badge st-latch-cpu",
-            title: leaseTooltip || "CPU-only Latch job on this node",
-            textContent: shortWho ? ("CPU · " + shortWho) : "LATCH CPU",
-          }));
-        } else if (isQueuedLatch) {
-          const prefix = latchJobGpu === false ? "CPU Q" : "LATCH Q";
-          headBadges.push(el("span", {
-            className: "badge st-latch-queued",
-            title: leaseTooltip || "Queued Latch job on this node",
-            textContent: shortWho ? (prefix + " · " + shortWho) : prefix,
-          }));
-        }
-        if (hasSidecar) {
-          const scLabel = (scOwner === "switching_to_sidecar" || scOwner === "switching_to_primary")
-            ? "Switching"
-            : (scInflight > 0 ? ("Sidecar · " + scInflight + "r") : "Sidecar");
-          const scTipParts = ["Sidecar (" + scOwner + ")"];
-          if (scLoaded.length) scTipParts.push("Loaded: " + scLoaded.join(", "));
-          if (scIdleS != null) scTipParts.push("idle " + Math.round(scIdleS) + "s");
-          headBadges.push(el("span", {
-            className: "badge st-sidecar",
-            title: scTipParts.join(" · "),
-            textContent: scLabel,
-          }));
-        }
-        if (samplerDown) {
-          headBadges.push(el("span", { className: "badge st-warn", title: b.note || "Metrics sampler unavailable", textContent: "metrics off" }));
-        }
-      }
-
-      const primaryUnloaded = scOwner === "sidecar" && memGb != null && memGb < 32;
-      const showSidecarChip = scLoaded.length > 0 && !primaryUnloaded;
-      const effectiveModelLabel = primaryUnloaded && scLoaded.length ? scLoaded.join(" + ") : (modelLabel || "—");
-      const effectiveModelTitle = primaryUnloaded && scLoaded.length
-        ? ("Sidecar loaded: " + scLoaded.join(", "))
-        : (modelTitle || modelLabel || "");
-      const effectiveModelState = primaryUnloaded && scLoaded.length
-        ? (scInflight > 0 ? "active" : "idle")
-        : modelState;
-
-      let memRowTitle = "Unified memory";
-      if (hostMemGb != null && memTotal != null) {
-        const parts = ["Host RAM: " + Math.round(hostMemGb) + " / " + Math.round(memTotal) + " GB (" + Math.round(hostMemPct) + "%)"];
-        if (memGb != null) {
-          parts.push("Primary engine: " + Math.round(memGb) + " GB");
-          const otherGb = Math.round(hostMemGb - memGb);
-          if (otherGb >= 2) {
-            parts.push((scLoaded.length ? "Sidecar + OS" : "Other / OS") + ": ~" + otherGb + " GB" + (scLoaded.length ? " (" + scLoaded.join(", ") + ")" : ""));
-          }
-        }
-        memRowTitle = parts.join(" · ");
-      } else if (memGb != null) {
-        memRowTitle = "Primary engine: " + Math.round(memGb) + (memTotal ? " / " + Math.round(memTotal) + " GB" : " GB");
-      }
-
-      const cardCls = "node-card"
-        + (isLeasedOffline ? " is-leased" : isHardDown ? " is-down" : !isActive ? " is-idle" : "")
-        + (isLeased && !isLeasedOffline ? " is-leased" : "")
-        + (tpInfo ? " is-tp-member" : "")
-        + (isTpFollower ? " is-tp-follower" : "");
-      const pendingLeaseAct = pendingLeaseNodes.get(name) || null;
-      const retEntry = returningLeaseNodes.get(name) || null;
-      const curKey = leaseKey(lay);
-      const isReturning = Boolean(
-        retEntry
-        && isBorrowed
-        && Date.now() - retEntry.since <= 180000
-        && retEntry.holder === curKey.holder
-        && retEntry.start === curKey.start
-        && retEntry.cmd === curKey.cmd
-      );
-      if (retEntry && !isReturning) returningLeaseNodes.delete(name);
-      const leaseErrMsg = leaseErrors.get(name) || null;
-      const leaseBarChildren = [];
-      if (leaseEnabled) {
-        const isUiLease = Boolean(lay && lay.ui_lease);
-        if (isBorrowed) {
-          const ph = lay && lay.phase ? String(lay.phase) : "leased";
-          const statusText = pendingLeaseAct === "release"
-            ? "releasing…"
-            : isReturning
-              ? "returning to service…"
-              : !isUiLease
-                ? "CLI lease (" + ph + ")"
-                : ph === "stopped"
-                  ? "unloaded · RAM free"
-                  : ph === "drain"
-                    ? "draining…"
-                    : ph === "hold"
-                      ? "holding Latch…"
-                      : "leased";
-          const relBtn = isUiLease ? el("button", {
-            type: "button",
-            className: "node-lease-btn is-release",
-            disabled: pendingLeaseAct !== null || isReturning,
-            textContent: pendingLeaseAct === "release"
-              ? "Releasing…"
-              : isReturning
-                ? "Returning…"
-                : "Release",
-            title: isReturning
-              ? "Reloading model and returning " + name + " to service"
-              : "Release Latch lease and return " + name + " to service",
-          }) : null;
-          if (relBtn) relBtn.addEventListener("click", () => { releaseNodeLease(name, lay); });
-          leaseBarChildren.push(el("div", { className: "node-lease-row" }, [
-            el("span", { className: "node-lease-state mono", textContent: statusText }),
-            relBtn,
-          ]));
-        } else if (leaseFormNode === name) {
-          const ownerInput = el("input", {
-            type: "text",
-            className: "node-lease-input mono",
-            placeholder: "owner (optional)",
-            maxlength: "48",
-            "aria-label": "Lease owner label",
-            value: leaseOwnerDraft,
-          });
-          ownerInput.value = leaseOwnerDraft;
-          ownerInput.addEventListener("input", () => { leaseOwnerDraft = ownerInput.value; });
-
-          const durSelect = el("select", {
-            className: "node-lease-select mono",
-            "aria-label": "Lease duration",
-          }, [
-            el("option", { value: "900", textContent: "15m" }),
-            el("option", { value: "3600", textContent: "1h" }),
-            el("option", { value: "14400", textContent: "4h" }),
-            el("option", { value: "0", textContent: "Manual (24h max)" }),
-          ]);
-          durSelect.value = leaseDurationDraft;
-          durSelect.addEventListener("change", () => { leaseDurationDraft = durSelect.value; });
-
-          const submitBtn = el("button", {
-            type: "button",
-            className: "node-lease-btn is-primary",
-            disabled: pendingLeaseAct !== null,
-            textContent: pendingLeaseAct === "acquire" ? "Leasing…" : "Lease node",
-          });
-          submitBtn.addEventListener("click", () => {
-            acquireNodeLease(name, leaseOwnerDraft, Number(leaseDurationDraft));
-          });
-
-          const cancelBtn = el("button", {
-            type: "button",
-            className: "node-lease-btn",
-            disabled: pendingLeaseAct !== null,
-            textContent: "Cancel",
-          });
-          cancelBtn.addEventListener("click", () => {
-            leaseFormNode = null;
-            leaseErrors.delete(name);
-            renderOverviewNodes(true);
-          });
-
-          leaseBarChildren.push(el("div", { className: "node-lease-form" }, [
-            el("div", { className: "node-lease-fields" }, [ownerInput, durSelect]),
-            el("div", {
-              className: "node-lease-note",
-              textContent: "Unloads sushi & sidecar models (frees RAM) and holds Latch until released or expired.",
-            }),
-            el("div", { className: "node-lease-actions" }, [submitBtn, cancelBtn]),
-          ]));
-        } else {
-          const leaseBtn = el("button", {
-            type: "button",
-            className: "node-lease-btn",
-            disabled: pendingLeaseAct !== null,
-            textContent: pendingLeaseAct === "acquire" ? "Leasing…" : "Lease",
-            title: "Unload model to free RAM and hold Latch on " + name,
-          });
-          leaseBtn.addEventListener("click", () => {
-            leaseFormNode = name;
-            leaseOwnerDraft = safeGetStorage(LEASE_OWNER_SLOT) || "";
-            leaseErrors.delete(name);
-            renderOverviewNodes(true);
-          });
-          leaseBarChildren.push(el("div", { className: "node-lease-row is-idle" }, [leaseBtn]));
-        }
-      }
-      if (leaseErrMsg) {
-        leaseBarChildren.push(el("div", { className: "node-lease-err", textContent: leaseErrMsg }));
-      }
-      const leaseBarNode = leaseBarChildren.length
-        ? el("div", { className: "node-lease-bar" }, leaseBarChildren)
-        : null;
-
-      return el("article", { className: cardCls }, [
-          el("div", { className: "node-head", title: fullSpecTitle }, [
-            el("div", { className: "node-head-top" }, [
-              el("div", { className: "node-ident" }, [
-                el("span", { className: "node-tag", textContent: name }),
-                el("span", { className: "node-host", textContent: boxName }),
-              ]),
-              headBadges.length ? el("div", { className: "panel-pills" }, headBadges) : null,
-            ]),
-            specParts.length
-              ? el("div", { className: "node-spec", textContent: specParts.join(" · ") })
-              : el("div", { className: "node-spec", textContent: b.at || g.at || "—" }),
-            el("div", { className: "node-model-row" }, [
-              el("div", {
-                className: "node-model" + (effectiveModelState === "empty" ? " is-empty" : effectiveModelState === "idle" ? " is-idle" : ""),
-                title: effectiveModelTitle,
-                textContent: effectiveModelLabel,
-              }),
-              showSidecarChip
-                ? el("span", {
-                    className: "node-sidecar-tag",
-                    title: "Sidecar loaded: " + scLoaded.join(", "),
-                    textContent: "+ " + scLoaded.map(fmtModelShort).join(", "),
-                  })
-                : null,
-            ]),
-          ]),
-
-          el("div", { className: "node-oled" }, [
-            el("div", { className: "oled-hero" }, [
-              el("div", { className: "oled-rates" }, isLeasedOffline ? [
-                el("div", { className: "rate-block", title: leaseTooltip || "Node leased via Latch" }, [
-                  el("span", { className: "rate-label pre", textContent: "Latch Lease" }),
-                  el("span", { className: "rate-num is-lease", textContent: shortWho || "held" }),
-                ]),
-                el("div", { className: "rate-block", title: leaseTooltip || "" }, [
-                  el("span", { className: "rate-label", textContent: lay && lay.phase ? lay.phase : "Elapsed" }),
-                  el("span", { className: "rate-num is-lease", textContent: leaseDurText || "active" }),
-                ]),
-              ] : [
-                el("div", { className: "rate-block" }, [
-                  el("span", { className: "rate-label dec", textContent: isTpFollower ? "TP Decode" : "Decode" }),
-                  el("span", { className: "rate-num" }, [
-                    isDown ? "OFF" : fmtRateCompact(dec),
-                    !isDown && dec != null ? el("span", { className: "rate-unit", textContent: "t/s" }) : null,
-                  ]),
-                ]),
-                el("div", {
-                  className: "rate-block",
-                  title: (!isDown && !(pre != null && pre > 0) && preLast != null)
-                    ? ("Last prefill: " + fmtInt(Math.round(preLast)) + " tok/s (" + (preLastAge != null && preLastAge >= 1 ? Math.round(preLastAge) + "s ago" : "just now") + ")")
-                    : "",
-                }, [
-                  el("span", { className: "rate-label pre", textContent: isTpFollower ? "TP Prefill" : "Prefill" }),
-                  el("span", { className: "rate-num" + (!isDown && !(pre != null && pre > 0) && preLast != null ? " is-last" : "") }, [
-                    isDown ? "—" : ((pre != null && pre > 0) ? fmtRateCompact(pre) : (preLast != null ? fmtRateCompact(preLast) : fmtRateCompact(pre))),
-                    !isDown && (pre != null || preLast != null) ? el("span", { className: "rate-unit", textContent: "t/s" }) : null,
-                  ]),
-                ]),
-              ]),
-              el("div", { className: "pixel-face-box " + mood, title: mood }, faceCanvas),
-            ]),
-
-            el("div", { className: "node-spark-wrap" }, sparkCanvas),
-
-            el("div", { className: "hw-bars" }, [
-              el("div", { className: "hw-row", title: "GPU utilization" }, [
-                el("span", { className: "hw-key gpu", textContent: "G" }),
-                buildSegmentedMeter(gpuPct, "#00c8ff", gpuSegs, segMax),
-                el("span", { className: "hw-val", textContent: gpuPct != null ? Math.round(gpuPct) + "%" : "—" }),
-              ]),
-              el("div", { className: "hw-row", title: "CPU utilization" }, [
-                el("span", { className: "hw-key cpu", textContent: "C" }),
-                buildSegmentedMeter(cpuPct, "#95adff", cpuSegs, segMax),
-                el("span", { className: "hw-val", textContent: cpuPct != null ? Math.round(cpuPct) + "%" : "—" }),
-              ]),
-              el("div", { className: "hw-row", title: memRowTitle }, [
-                el("span", { className: "hw-key mem", textContent: "M" }),
-                buildSegmentedMeter(memPct, memPct != null && memPct > 90 ? "#ff6452" : "#c77dff", memSegs, segMax),
-                el("span", { className: "hw-val" }, [
-                  memPct != null ? Math.round(memPct) + "% " : "",
-                  el("span", { className: "dim", textContent: dispMemGb != null ? Math.round(dispMemGb) + "G" : "—" }),
-                ]),
-              ]),
-            ]),
-
-            el("div", { className: "oled-foot" }, [
-              el("div", { className: "oled-env" }, [
-                el("span", { className: tempCls, textContent: temp != null ? Math.round(temp) + "°C" : "—" }),
-                el("span", { textContent: watts != null ? Math.round(watts) + "W" : "—" }),
-              ]),
-              el("div", { className: "cache-ring-wrap", title: "5m prefix cache hit rate" }, [
-                ringCanvas,
-                el("span", { textContent: hitRate != null ? (hitRate * 100).toFixed(1) + "%" : "—" }),
-              ]),
-            ]),
-          ]),
-
-          el("div", { className: "node-chassis-foot" }, [
-            el("span", {
-              className: "node-client" + (clientLabel ? "" : " is-empty") + (isLeased ? " is-leased" : isCpuLatch ? " is-latch-cpu" : isTpFollower ? " is-tp-link" : ""),
-              title: hasAnyLatch && leaseTooltip ? leaseTooltip : (clientLabel || ""),
-              textContent: clientLabel || "—",
-            }),
-            el("div", { className: "node-slots-wrap" }, [
-              (!isDown && (running > 0 || (waiting != null && waiting > 0)))
-                ? el("span", {
-                    className: "node-q-stat" + (waiting != null && waiting >= 3 ? " is-hot" : waiting != null && waiting > 0 ? " is-warm" : ""),
-                    title: running + " running" + (waiting != null ? " · " + waiting + " queued" : ""),
-                    textContent: waiting != null && waiting > 0 ? (running + "r · " + waiting + "q") : (running + "r"),
-                  })
-                : null,
-              el("div", { className: "slot-pips", title: running + " active" + (waiting != null ? " · " + waiting + " queued" : "") + " · " + stickyCount + " sticky" }, pips),
-            ]),
-          ]),
-          leaseBarNode,
-        ]);
-    };
-
-    const gridItems = [];
-    const emittedGroups = new Set();
+    const emitted = new Set();
+    const items = [];
     for (const name of names) {
       const grp = memberToGroup.get(name);
-      if (grp) {
-        if (emittedGroups.has(grp)) continue;
-        emittedGroups.add(grp);
-        const leadRm = rawMetrics.get(grp.leaderName);
-        const grpActive = Boolean(leadRm && leadRm.isActive);
-        const grpWatts = grp.members.reduce((acc, m) => {
-          const rm = rawMetrics.get(m);
-          return rm && rm.watts != null ? acc + rm.watts : acc;
-        }, 0);
-        const hasWatts = grp.members.some((m) => {
-          const rm = rawMetrics.get(m);
-          return rm && rm.watts != null;
-        });
-        const gpuVals = grp.members
-          .map((m) => rawMetrics.get(m))
-          .filter((rm) => rm && rm.gpuPct != null)
-          .map((rm) => rm.gpuPct);
-        const avgGpu = gpuVals.length ? Math.round(gpuVals.reduce((a, b) => a + b, 0) / gpuVals.length) : null;
-        const metaParts = [];
-        if (leadRm && leadRm.dec != null && leadRm.dec > 0.5) metaParts.push(fmtRateCompact(leadRm.dec) + " t/s");
-        else if (leadRm && leadRm.pre != null && leadRm.pre > 10) metaParts.push("prefill " + fmtRateCompact(leadRm.pre) + " t/s");
-        if (avgGpu != null) metaParts.push(avgGpu + "% GPU");
-        if (hasWatts) metaParts.push(Math.round(grpWatts) + "W");
-        if (leadRm && leadRm.running > 0) metaParts.push(leadRm.running + " active");
-
-        const railTitle = "TP" + grp.width + " LINKED"
-          + (grp.groupName && grp.groupName !== ("TP" + grp.width) ? " · " + grp.groupName : "")
-          + " · " + grp.members.join(" + ");
-
-        gridItems.push(
-          el("div", {
-            className: "tp-group-chassis is-tp" + grp.width + (grpActive ? " is-active" : " is-quiet"),
-            dataset: { tpGroup: grp.groupName },
-          }, [
-            el("div", { className: "tp-group-rail mono" }, [
-              el("span", { className: "tp-group-rail-left" }, [
-                el("span", { className: "tp-link-dot" }),
-                el("span", { textContent: railTitle }),
-              ]),
-              metaParts.length
-                ? el("span", { className: "tp-group-rail-right", textContent: metaParts.join(" · ") })
-                : el("span", { className: "tp-group-rail-right", textContent: "formed · ready" }),
-            ]),
-            el("div", { className: "tp-group-cards is-cols-" + grp.members.length }, grp.members.map(buildNodeCard)),
-          ])
-        );
-      } else {
-        gridItems.push(buildNodeCard(name));
+      if (!grp) items.push(buildNodeCard(name, view));
+      else if (!emitted.has(grp)) {
+        emitted.add(grp);
+        items.push(tpChassis(grp, view));
       }
     }
-
     releaseCanvases(wrap);
-    wrap.replaceChildren(...gridItems);
+    wrap.replaceChildren(...items);
     if (activeTab === "overview") {
       scheduleDraw("nodes", () => {
-        for (const d of draws) {
-          drawPixelFace(d.faceCanvas, d.mood);
-          drawNodeSpark(d.sparkCanvas, d.s.decode_tps, d.s.gpu_pct, d.s.prefill_tps);
-          drawRing(d.ringCanvas, d.hitRate, "#00e178");
-        }
+        for (const draw of view.draws) draw();
       });
     }
   }
 
-  function renderClusterStrip(d) {
-    const card = document.getElementById("overview-cluster-card");
-    if (!card) return;
-    const prevHidden = card.hidden;
-    const cl = d && typeof d.cluster === "object" ? d.cluster : null;
-    if (!cl || !cl.enabled) {
-      card.hidden = true;
-      if (!prevHidden) layoutOverviewGrid(false);
-      return;
+  // ---- cluster card ----
+
+  const clusterBadgeCls = (val) => {
+    const s = String(val || "").toLowerCase();
+    if (s === "tp4" || s === "tp2") return "st-tp4";
+    if (["rdma", "serving", "ok", "active"].includes(s)) return "st-ok";
+    return ["failed", "stalled", "down", "err", "error"].includes(s) ? "st-err" : "st-warn";
+  };
+
+  const formatTpModeLabel = (mode) => {
+    const m = String(mode || "").toLowerCase();
+    return m === "auto" ? "Auto" : m.toUpperCase();
+  };
+
+  const isMultiGroup = (fg) => Boolean(fg && Array.isArray(fg.members) && fg.members.length > 1);
+
+  function formatLiveAllocation(modeRaw, formedGroups, liveSoloCount) {
+    const counts = new Map();
+    for (const fg of formedGroups.filter(isMultiGroup)) {
+      counts.set(fg.members.length, (counts.get(fg.members.length) || 0) + 1);
     }
-    card.hidden = false;
-    if (prevHidden) layoutOverviewGrid(false);
+    const solo = Math.max(0, liveSoloCount);
+    if (!counts.size) return modeRaw === "tp1" ? "TP1×" + solo : modeRaw.toUpperCase();
+    const parts = Array.from(counts.keys()).sort((a, b) => b - a)
+      .map((sz) => "TP" + sz + (counts.get(sz) > 1 ? "×" + counts.get(sz) : ""));
+    if (solo > 0) parts.push("TP1×" + solo);
+    return parts.join(" + ");
+  }
 
-    const sw = (cl.switcher && typeof cl.switcher === "object") ? cl.switcher : ((cl.switch && typeof cl.switch === "object") ? cl.switch : {});
-    const adm = (cl.admission && typeof cl.admission === "object") ? cl.admission : null;
-    const pf = (cl.peer_fetch && typeof cl.peer_fetch === "object") ? cl.peer_fetch : {};
-    const mv = (cl.mover && typeof cl.mover === "object") ? cl.mover : {};
-    const wd = (cl.watchdog && typeof cl.watchdog === "object") ? cl.watchdog : {};
-    const lay = (cl.layout && typeof cl.layout === "object") ? cl.layout : ((d.layout && typeof d.layout === "object") ? d.layout : {});
+  function evaluatePinState(manualMode, modeRaw, formedGroups, sw) {
+    if (!manualMode || manualMode === "auto") return "reached";
+    const matches = modeRaw === manualMode ? "reached" : "switching";
+    if (manualMode === "tp1") return modeRaw === "tp1" && !formedGroups.some(isMultiGroup) ? "reached" : "switching";
+    const width = parseInt(manualMode.slice(2), 10);
+    if (!fin(width) || width < 2) return matches;
+    const groups = sw.groups && typeof sw.groups === "object" ? sw.groups : null;
+    const desired = Array.isArray(sw.desired) ? sw.desired : null;
+    if (!groups || !desired) return matches;
+    const atWidth = desired.filter((nm) => groups[nm] && groups[nm].size === width);
+    if (!atWidth.length) return "degraded";
+    const formed = atWidth.filter((nm) => groups[nm].formed === true);
+    if (formed.length < atWidth.length) return "switching";
+    // A disjoint pair that was blocked or omitted from desired leaves the allocation partial.
+    const covered = new Set(formed.flatMap((nm) => (groups[nm].members || []).map(String)));
+    const blocked = Object.values(groups).some((g) => {
+      if (!g || g.size !== width || g.formed === true) return false;
+      const members = Array.isArray(g.members) ? g.members : [];
+      return members.length > 0 && members.every((m) => !covered.has(String(m)));
+    });
+    return blocked ? "partial" : "reached";
+  }
 
+  function collectLayoutBoxes(lay) {
+    const borrowed = new Set();
+    const draining = new Set();
+    if (lay && typeof lay === "object") {
+      const addAll = (set, list) => {
+        if (Array.isArray(list)) for (const b of list) if (b) set.add(String(b));
+      };
+      addAll(borrowed, lay.borrowed);
+      addAll(draining, lay.draining);
+      addAll(draining, lay.drained);
+      const boxes = lay.boxes && typeof lay.boxes === "object" && !Array.isArray(lay.boxes) ? lay.boxes : lay;
+      for (const [k, v] of Object.entries(boxes)) {
+        if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+        if (v.borrowed) borrowed.add(k);
+        if (v.drained || v.draining) draining.add(k);
+      }
+    }
+    return { borrowed: Array.from(borrowed).sort(), draining: Array.from(draining).sort() };
+  }
+
+  const firstDefined = (...values) => values.find((v) => v != null);
+
+  function watchdogCounts(wd, sw) {
+    return {
+      stalled: numOr(firstDefined(wd.stalled, wd.stalls, wd.stall_count), 0),
+      restarted: numOr(firstDefined(wd.restarted, wd.restarts, wd.restarts_ordered, sw.restarts_ordered), 0),
+    };
+  }
+
+  function lastTransfer(pf) {
+    if (pf.last && typeof pf.last === "object") return pf.last;
+    if (pf.last_transfer && typeof pf.last_transfer === "object") return pf.last_transfer;
+    return Array.isArray(pf.recent) && pf.recent.length && typeof pf.recent[0] === "object" ? pf.recent[0] : null;
+  }
+
+  const segPart = (width, background, title) =>
+    div({ className: "seg-part", style: "width:" + width + ";background:" + background, title });
+
+  // Proportional offer/transfer/attach bar for the last KV transfer.
+  function transferBlock(tx) {
+    if (!tx) return null;
+    const stages = tx.stage_ms && typeof tx.stage_ms === "object" ? tx.stage_ms : null;
+    const off = stages ? numOr(stages.offer, null) : null;
+    const xfer = stages ? numOr(stages.transfer, null) : null;
+    const att = stages ? numOr(stages.attach, null) : null;
+    const flat = tx.stage_ms != null ? tx.stage_ms : tx.total_ms;
+    const total = numOr(stages ? firstDefined(stages.total, tx.total_ms) : flat, null);
+    const rate = fmtThroughput(tx.gb_per_s, tx.mb_per_s, tx.bytes_per_s);
+    const stageStr = [off, xfer, att].some((v) => v != null)
+      ? "off " + fmtMs(off) + "/xfer " + fmtMs(xfer) + "/att " + fmtMs(att)
+      : "";
+    const summary = [
+      (tx.src || "?") + "→" + (tx.dst || "?"),
+      tx.bytes != null ? fmtBytes(numOr(tx.bytes, 0)) : "",
+      rate !== "—" ? rate : null,
+      total != null ? fmtMs(total) : null,
+      tx.outcome || null,
+    ].filter(Boolean).join(" · ");
+
+    const sum = (off || 0) + (xfer || 0) + (att || 0);
+    let bar = [segPart("100%", "#00c8ff", "transfer " + fmtMs(total))];
+    if (!isLastTxSuccess(tx)) bar = [segPart("100%", "rgba(255,93,93,0.55)", String(tx.outcome || "failed"))];
+    else if (sum > 0) {
+      const wOff = Math.max(4, ((off || 0) / sum) * 100);
+      const wAtt = Math.max(4, ((att || 0) / sum) * 100);
+      bar = [
+        segPart(wOff.toFixed(1) + "%", "#ffbe28", "offer " + fmtMs(off)),
+        segPart(Math.max(10, 100 - wOff - wAtt).toFixed(1) + "%", "#00c8ff", "transfer " + fmtMs(xfer)),
+        segPart(wAtt.toFixed(1) + "%", "#00e178", "attach " + fmtMs(att)),
+      ];
+    }
+    return div({ className: "phase-block", title: stageStr || String(tx.outcome || "") },
+      div("micro-head", span(null, "Last KV"), el("strong", { title: summary }, summary)),
+      div("seg-bar", bar),
+      stageStr ? div("cluster-inline-stats", span(null, stageStr)) : null);
+  }
+
+  function portsByNode(boxToNode) {
+    const ports = new Map();
+    for (const dn of displayNodes(lastDisplay)) {
+      if (!dn || !dn.name || !dn.rdma_ports || typeof dn.rdma_ports !== "object") continue;
+      if (!["live", "idle"].includes(String(dn.state || "").toLowerCase())) continue;
+      const box = String(dn.name);
+      ports.set(box, dn.rdma_ports);
+      if (boxToNode.get(box)) ports.set(boxToNode.get(box), dn.rdma_ports);
+    }
+    return ports;
+  }
+
+  function parseLinkSpec(item) {
+    if (Array.isArray(item) && item.length >= 2) return { aBox: String(item[0]), bBox: String(item[1]) };
+    if (!item || typeof item !== "object" || !item.a || !item.b) return null;
+    return {
+      aBox: String(item.a), bBox: String(item.b), preferred: Boolean(item.preferred),
+      aDev: item.a_dev ? String(item.a_dev) : null, bDev: item.b_dev ? String(item.b_dev) : null,
+      noIp: !item.a_ip || !item.b_ip,
+    };
+  }
+
+  function linkStatus(aState, bState) {
+    if (aState === "down" || bState === "down") return "down";
+    if (aState === "active" && bState === "active") return "up";
+    return (aState && aState !== "active") || (bState && bState !== "active") ? "degraded" : "unknown";
+  }
+
+  // Resolves configured links to node names with per-wire port health and tooltip lines.
+  function resolveRdmaLinks(specs, boxToNode, discovered) {
+    const links = { edges: null, known: 0, up: 0, down: 0, tooltip: "" };
+    if (!specs) return links;
+    links.edges = [];
+    const ports = portsByNode(boxToNode);
+    const downLines = [];
+    const otherLines = [];
+    for (const spec of specs.map(parseLinkSpec).filter(Boolean)) {
+      const { aBox, bBox, aDev, bDev, preferred = false } = spec;
+      const a = boxToNode.get(aBox) || aBox;
+      const b = boxToNode.get(bBox) || bBox;
+      const portState = (box, node, dev) => {
+        const p = ports.get(box) || ports.get(node);
+        return p && typeof p[dev] === "string" ? p[dev].toLowerCase() : null;
+      };
+      const aState = aDev && bDev ? portState(aBox, a, aDev) : null;
+      const bState = aDev && bDev ? portState(bBox, b, bDev) : null;
+      const status = linkStatus(aState, bState);
+      links.edges.push({ a, b, status, preferred });
+      if (status === "unknown") continue;
+      links.known += 1;
+      if (status === "up") links.up += 1;
+      const prefTag = preferred ? " [preferred]" : "";
+      if (status === "down") {
+        links.down += 1;
+        downLines.push(a + "↔" + b + prefTag + ": DOWN (" + aBox + ":" + aDev + "=" + (aState || "?") + ", " +
+          bBox + ":" + bDev + "=" + (bState || "?") + ")");
+      } else {
+        const devs = aDev && bDev ? " (" + aDev + "↔" + bDev + ")" : "";
+        const noIp = discovered && spec.noIp ? " [no IPv4]" : "";
+        otherLines.push(a + "↔" + b + devs + prefTag + noIp + ": " + status);
+      }
+    }
+    if (otherLines.length) downLines.push(otherLines.join(" · "));
+    links.tooltip = downLines.join("\n");
+    return links;
+  }
+
+  function liveSoloCount(nodeNames, groups, covered, boxes) {
+    if (!nodeNames.length) return Math.max(0, 4 - covered.size);
+    const borrowed = new Set(boxes.borrowed);
+    const draining = new Set(boxes.draining);
+    return nodeNames.filter((nm) => {
+      if (covered.has(nm)) return false;
+      const g = groups[nm] || {};
+      const bx = g.box ? String(g.box) : null;
+      const isDown = g.down || g.state === "down";
+      const isBorrowed = g.borrowed || g.state === "borrowed" || borrowed.has(nm) || (bx && borrowed.has(bx));
+      const isDrained = g.drained || g.draining || g.state === "drained" || g.state === "draining"
+        || draining.has(nm) || (bx && draining.has(bx));
+      return !isDown && !isBorrowed && !isDrained;
+    }).length;
+  }
+
+  // Interactive TP allocation selector when the switcher supports modes, else a read-only rocker.
+  function modeControl(f) {
+    if (!f.canControl) {
+      const side = (on, text) => span("tp-side" + (on ? " is-on" : ""), text);
+      return div("tp-rocker",
+        side(!f.isTp4, "TP1 ×" + f.nodeCount),
+        div("tp-track", div("tp-knob" + (f.isTp4 ? " is-tp4" : ""))),
+        side(f.isTp4, "TP4 ×1"));
+    }
+    const { manualMode, modeRaw } = f;
+    const pinState = pendingClusterMode ? "requesting" : evaluatePinState(manualMode, modeRaw, f.formed, f.sw);
+    const pending = pinState === "requesting" || pinState === "switching";
+    const target = formatTpModeLabel(manualMode);
+    let status = "Live " + f.liveLabel;
+    if (pinState === "requesting") status = "Requesting " + formatTpModeLabel(pendingClusterMode) + "…";
+    else if (pinState === "switching") status += " → " + target;
+    else if (pinState === "partial") status += " (partial " + target + ")";
+    else if (pinState === "degraded") status += " (" + target + " unavailable)";
+    const selected = pendingClusterMode || manualMode || "auto";
+    const buttons = f.availModes.map((m) => {
+      const isSelected = selected === m;
+      return button({
+        className: "tp-seg-btn" + (isSelected ? " is-selected" : "") + (isSelected && pending ? " is-pending" : ""),
+        disabled: pendingClusterMode !== null,
+        title: m === "auto"
+          ? "Return to automatic demand-driven TP switching"
+          : "Reallocate cluster to " + formatTpModeLabel(m) + " (resets to Auto on router restart)",
+        "aria-pressed": isSelected ? "true" : "false",
+      }, () => setClusterMode(m),
+      span(null, formatTpModeLabel(m)),
+      m !== "auto" && m === modeRaw ? el("i", { className: "tp-live-dot", title: "Currently active on cluster" }) : null);
+    });
+    const liveCls = pending || pinState === "degraded" || pinState === "partial" ? " is-pending" : "";
+    return div("tp-mode-block",
+      div("tp-mode-head",
+        span("tp-mode-label", manualMode === "auto" ? "Allocation · Auto" : "Allocation · Manual"),
+        span("tp-mode-live" + liveCls, status)),
+      div({ className: "tp-seg-group", role: "group", "aria-label": "Cluster TP mode" }, buttons));
+  }
+
+  function clusterFacts(d, cl) {
+    const sw = switcherOf(cl);
+    const pf = obj(cl.peer_fetch);
+    const mv = obj(cl.mover);
+    const wd = obj(cl.watchdog);
+    const lay = cl.layout && typeof cl.layout === "object" ? cl.layout : obj(d.layout);
     const modeRaw = String(cl.mode || sw.mode || "tp1").toLowerCase();
-    const manualMode = String(sw.manual_mode || "auto").toLowerCase();
     const availModes = Array.isArray(sw.available_modes)
       ? sw.available_modes.map((m) => String(m).toLowerCase()).filter(Boolean)
       : [];
-    const formedGroups = Array.isArray(sw.formed) ? sw.formed : [];
-    const modeLabel = modeRaw.toUpperCase();
-    const isTp4 = modeRaw === "tp4";
-    const canControlMode = sw.enabled !== false && availModes.length > 1;
-    const nVal = cl.N != null ? cl.N : (sw.N != null ? sw.N : (cl.n != null ? cl.n : sw.n));
-    const swState = String(cl.state || sw.state || "idle");
-    const leader = cl.leader != null ? cl.leader : sw.leader;
-    const upBlocker = cl.up_blocker != null ? cl.up_blocker : sw.up_blocker;
-    const switchesUp = numOr(sw.switches_up != null ? sw.switches_up : cl.switches_up, 0);
-    const switchesDown = numOr(sw.switches_down != null ? sw.switches_down : cl.switches_down, 0);
-    const aborts = numOr(sw.aborts != null ? sw.aborts : cl.aborts, 0);
-    const transport = String(pf.transport || cl.transport || "auto");
+    return {
+      d, cl, sw, pf, mv, wd, modeRaw, availModes,
+      manualMode: String(sw.manual_mode || "auto").toLowerCase(),
+      formed: formedOf(sw),
+      isTp4: modeRaw === "tp4",
+      canControl: sw.enabled !== false && availModes.length > 1,
+      leader: cl.leader != null ? cl.leader : sw.leader,
+      swState: String(cl.state || sw.state || "idle"),
+      layBoxes: collectLayoutBoxes(lay),
+      lastTx: lastTransfer(pf),
+      watchdog: watchdogCounts(wd, sw),
+    };
+  }
 
-    const wdStalled = numOr(wd.stalled != null ? wd.stalled : (wd.stalls != null ? wd.stalls : wd.stall_count), 0);
-    const wdRestarted = numOr(
-      wd.restarted != null ? wd.restarted
-        : (wd.restarts != null ? wd.restarts
-          : (wd.restarts_ordered != null ? wd.restarts_ordered : sw.restarts_ordered)),
-      0
-    );
-
-    const wdDot = document.getElementById("overview-wd-dot");
-    if (wdDot) {
-      wdDot.className = "wd-dot" + (wdStalled > 0 ? " is-err" : (mv.enabled === false && wd.enabled === false ? " is-warn" : ""));
-      wdDot.title = "Watchdog: " + wdStalled + " stalled · " + wdRestarted + " restarted";
+  function renderClusterHead(f) {
+    const { cl, sw, mv, wd, modeRaw, manualMode, swState, leader } = f;
+    const { stalled, restarted } = f.watchdog;
+    const dot = $("overview-wd-dot");
+    if (dot) {
+      const off = mv.enabled === false && wd.enabled === false;
+      dot.className = "wd-dot" + (stalled > 0 ? " is-err" : off ? " is-warn" : "");
+      dot.title = "Watchdog: " + stalled + " stalled · " + restarted + " restarted";
     }
+    const n = firstDefined(cl.N, sw.N, cl.n, sw.n);
+    setText("overview-cluster-meta", "N=" + (n != null ? n : 0) + (leader ? " · leader " + String(leader) : ""));
+    const badges = $("overview-cluster-badges");
+    if (!badges) return;
+    badges.replaceChildren(...[
+      badge(clusterBadgeCls(modeRaw), modeRaw.toUpperCase()),
+      manualMode !== "auto" ? badge("st-warn", "PIN " + manualMode.toUpperCase()) : null,
+      swState !== "idle" && swState !== "ok" ? badge(clusterBadgeCls(swState), swState) : null,
+      stalled > 0 ? badge("st-err", stalled + " stalled") : null,
+    ].filter(Boolean));
+  }
 
-    const metaEl = document.getElementById("overview-cluster-meta");
-    if (metaEl) {
-      const parts = ["N=" + (nVal != null ? nVal : 0)];
-      if (leader) parts.push("leader " + String(leader));
-      metaEl.textContent = parts.join(" · ");
+  function admissionText(adm) {
+    if (!adm) return "Admission Queue: —";
+    const holding = adm.holding === true || adm.holding === "yes" || adm.holding === "true";
+    return "Admission Queue: holding " + (holding ? (adm.down_draining ? "yes (draining)" : "yes") : "no") +
+      " · " + numOr(adm.waiters, 0) + " waiters · " + numOr(adm.recovery_waiters, 0) + " recovery";
+  }
+
+  function transferStats(f, rdmaLinks, links) {
+    const { cl, pf } = f;
+    const rdma = numOr(pf.rdma, 0);
+    const relay = numOr(pf.relay, 0);
+    const fallback = numOr(pf.fallback, 0);
+    const bytes = numOr(firstDefined(pf.bytes_total, pf.bytes), 0);
+    const active = numOr(firstDefined(pf.active, pf.inflight, pf.in_flight), 0);
+    const rate = fmtThroughput(pf.gb_per_s, pf.mb_per_s, firstDefined(pf.bytes_per_s, pf.throughput_bps));
+    let head = "";
+    if (rdmaLinks != null) {
+      const auto = cl.rdma_topology_source === "discovered" ? " (auto)" : "";
+      const count = links.known > 0 ? links.up + "/" + rdmaLinks : rdmaLinks;
+      const down = links.known > 0 && links.down > 0 ? " (" + links.down + " down)" : "";
+      head = count + " RDMA links" + auto + down + " · ";
     }
+    const pct = rdma + relay > 0 ? Math.round((rdma / (rdma + relay)) * 100) : 100;
+    return head + pct + "% (rdma " + rdma + " · relay " + relay + (fallback ? " · fb " + fallback : "") + ")" +
+      (bytes > 0 ? " · " + fmtBytes(bytes) : "") + (rate !== "—" ? " · " + rate : "") +
+      (active ? " · " + active + " active" : "");
+  }
 
-    const badgesEl = document.getElementById("overview-cluster-badges");
-    if (badgesEl) {
-      const bList = [
-        el("span", { className: "badge " + clusterBadgeCls(modeRaw), textContent: modeLabel }),
-      ];
-      if (manualMode && manualMode !== "auto") {
-        bList.push(el("span", { className: "badge st-warn", textContent: "PIN " + manualMode.toUpperCase() }));
-      }
-      if (swState !== "idle" && swState !== "ok") {
-        bList.push(el("span", { className: "badge " + clusterBadgeCls(swState), textContent: swState }));
-      }
-      if (wdStalled > 0) {
-        bList.push(el("span", { className: "badge st-err", textContent: wdStalled + " stalled" }));
-      }
-      badgesEl.replaceChildren(...bList);
-    }
+  function moverStats(f) {
+    const { mv, pf, watchdog } = f;
+    const evac = numOr(mv.evacuations, 0);
+    const failed = numOr(firstDefined(pf.failed, pf.failures), 0);
+    return numOr(firstDefined(mv.active, mv.queued), 0) + " queued · " +
+      numOr(firstDefined(mv.moved, mv.completed), 0) + " moved" + (evac ? " · " + evac + " evac" : "") +
+      " · " + watchdog.stalled + " stalled · " + watchdog.restarted + " restarted" + (failed ? " · " + failed + " fail" : "");
+  }
 
-    const admHolding = adm ? (adm.holding === true || adm.holding === "yes" || adm.holding === "true") : false;
-    const admText = adm
-      ? ("Admission Queue: holding " + (admHolding ? (adm.down_draining ? "yes (draining)" : "yes") : "no") +
-        " · " + numOr(adm.waiters, 0) + " waiters · " + numOr(adm.recovery_waiters, 0) + " recovery")
-      : "Admission Queue: —";
-
-    const rdmaLinksRaw = pf.rdma_links != null ? pf.rdma_links : cl.rdma_links;
-    const rdmaLinks = Array.isArray(rdmaLinksRaw) ? rdmaLinksRaw.length : (rdmaLinksRaw != null ? numOr(rdmaLinksRaw, null) : null);
-    const rdmaCount = numOr(pf.rdma, 0);
-    const relayCount = numOr(pf.relay, 0);
-    const fallbackPf = numOr(pf.fallback, 0);
-    const bytesPf = numOr(pf.bytes_total != null ? pf.bytes_total : pf.bytes, 0);
-    const activePf = numOr(pf.active != null ? pf.active : (pf.inflight != null ? pf.inflight : pf.in_flight), 0);
-    const failedPf = numOr(pf.failed != null ? pf.failed : pf.failures, 0);
-    const lastTx = (pf.last && typeof pf.last === "object") ? pf.last
-      : (pf.last_transfer && typeof pf.last_transfer === "object") ? pf.last_transfer
-      : (Array.isArray(pf.recent) && pf.recent.length && typeof pf.recent[0] === "object" ? pf.recent[0] : null);
-
-    const avgRateStr = fmtThroughput(pf.gb_per_s, pf.mb_per_s, pf.bytes_per_s != null ? pf.bytes_per_s : pf.throughput_bps);
-
-    // Build proportional 3-segment phase bar for last KV transfer (Carbon #4)
-    let phaseNodes = [];
-    if (lastTx) {
-      const route = (lastTx.src || "?") + "→" + (lastTx.dst || "?");
-      const txRate = fmtThroughput(lastTx.gb_per_s, lastTx.mb_per_s, lastTx.bytes_per_s);
-      const txBytes = lastTx.bytes != null ? fmtBytes(numOr(lastTx.bytes, 0)) : "";
-      let offMs = null, xferMs = null, attMs = null, totalMs = null;
-      if (lastTx.stage_ms && typeof lastTx.stage_ms === "object") {
-        offMs = numOr(lastTx.stage_ms.offer, null);
-        xferMs = numOr(lastTx.stage_ms.transfer, null);
-        attMs = numOr(lastTx.stage_ms.attach, null);
-        totalMs = numOr(lastTx.stage_ms.total != null ? lastTx.stage_ms.total : lastTx.total_ms, null);
-      } else {
-        totalMs = numOr(lastTx.stage_ms != null ? lastTx.stage_ms : lastTx.total_ms, null);
-      }
-      const txOk = isLastTxSuccess(lastTx);
-      const sumStages = (offMs || 0) + (xferMs || 0) + (attMs || 0);
-      const stageStr = (offMs != null || xferMs != null || attMs != null)
-        ? ("off " + fmtMs(offMs) + "/xfer " + fmtMs(xferMs) + "/att " + fmtMs(attMs))
-        : "";
-      const summaryLine = [route, txBytes, txRate !== "—" ? txRate : null, totalMs != null ? fmtMs(totalMs) : null, lastTx.outcome || null].filter(Boolean).join(" · ");
-
-      let barParts;
-      if (!txOk) {
-        barParts = [
-          el("div", { className: "seg-part", style: "width:100%;background:rgba(255,93,93,0.55)", title: String(lastTx.outcome || "failed") }),
-        ];
-      } else if (sumStages > 0) {
-        const wOff = Math.max(4, ((offMs || 0) / sumStages) * 100);
-        const wAtt = Math.max(4, ((attMs || 0) / sumStages) * 100);
-        const wXfer = Math.max(10, 100 - wOff - wAtt);
-        barParts = [
-          el("div", { className: "seg-part", style: "width:" + wOff.toFixed(1) + "%;background:#ffbe28", title: "offer " + fmtMs(offMs) }),
-          el("div", { className: "seg-part", style: "width:" + wXfer.toFixed(1) + "%;background:#00c8ff", title: "transfer " + fmtMs(xferMs) }),
-          el("div", { className: "seg-part", style: "width:" + wAtt.toFixed(1) + "%;background:#00e178", title: "attach " + fmtMs(attMs) }),
-        ];
-      } else {
-        barParts = [
-          el("div", { className: "seg-part", style: "width:100%;background:#00c8ff", title: "transfer " + fmtMs(totalMs) }),
-        ];
-      }
-
-      phaseNodes = [
-        el("div", { className: "phase-block", title: stageStr || String(lastTx.outcome || "") }, [
-          el("div", { className: "micro-head" }, [
-            el("span", { textContent: "Last KV" }),
-            el("strong", { textContent: summaryLine, title: summaryLine }),
-          ]),
-          el("div", { className: "seg-bar" }, barParts),
-          stageStr ? el("div", { className: "cluster-inline-stats" }, [el("span", { textContent: stageStr })]) : null,
-        ]),
-      ];
-    }
-
-    const mvActive = numOr(mv.active != null ? mv.active : mv.queued, 0);
-    const mvCompleted = numOr(mv.moved != null ? mv.moved : mv.completed, 0);
-    const mvEvac = numOr(mv.evacuations, 0);
-    const layBoxes = collectLayoutBoxes(lay);
-    const borrowedSet = new Set(layBoxes.borrowed);
-    const drainingSet = new Set(layBoxes.draining);
-
-    const totalTx = rdmaCount + relayCount;
-    const rdmaPct = totalTx > 0 ? Math.round((rdmaCount / totalTx) * 100) : 100;
-
-    const meshCanvas = el("canvas", { className: "mesh-canvas", height: "170" });
-    const groupsObj = (d && d.groups) || {};
-    const nodeNames = Object.keys(groupsObj).sort();
+  function renderClusterBody(f) {
+    const { d, cl, sw, pf, formed, layBoxes } = f;
+    const linksRaw = pf.rdma_links != null ? pf.rdma_links : cl.rdma_links;
+    const rdmaLinks = Array.isArray(linksRaw) ? linksRaw.length : (linksRaw != null ? numOr(linksRaw, null) : null);
+    const groups = (d && d.groups) || {};
+    const nodeNames = Object.keys(groups).sort();
     const boxToNode = new Map();
     for (const nm of nodeNames) {
       boxToNode.set(nm, nm);
-      const bx = groupsObj[nm] && groupsObj[nm].box;
-      if (bx) boxToNode.set(String(bx), nm);
+      if (groups[nm] && groups[nm].box) boxToNode.set(String(groups[nm].box), nm);
     }
-    const rdmaPortsByNode = new Map();
-    if (lastDisplay && Array.isArray(lastDisplay.nodes)) {
-      for (const dn of lastDisplay.nodes) {
-        if (!dn || !dn.name || !dn.rdma_ports || typeof dn.rdma_ports !== "object") continue;
-        const st = String(dn.state || "").toLowerCase();
-        if (st !== "live" && st !== "idle") continue;
-        const boxName = String(dn.name);
-        rdmaPortsByNode.set(boxName, dn.rdma_ports);
-        const mapped = boxToNode.get(boxName);
-        if (mapped) rdmaPortsByNode.set(mapped, dn.rdma_ports);
-      }
-    }
-    const rawSpecs = Array.isArray(cl.rdma_link_specs) && cl.rdma_link_specs.length > 0
-      ? cl.rdma_link_specs
-      : (Array.isArray(cl.rdma_pairs)
-        ? cl.rdma_pairs
-        : (Array.isArray(rdmaLinksRaw) ? rdmaLinksRaw : null));
-    let resolvedEdges = null;
-    let knownLinkCount = 0;
-    let upLinkCount = 0;
-    let downLinkCount = 0;
-    const meshTooltipDown = [];
-    const meshTooltipOther = [];
-    if (rawSpecs) {
-      resolvedEdges = [];
-      for (const item of rawSpecs) {
-        let a = null, b = null, aBox = null, bBox = null, aDev = null, bDev = null, preferred = false;
-        if (Array.isArray(item) && item.length >= 2) {
-          aBox = String(item[0]);
-          bBox = String(item[1]);
-          a = boxToNode.get(aBox) || aBox;
-          b = boxToNode.get(bBox) || bBox;
-        } else if (item && typeof item === "object" && item.a && item.b) {
-          aBox = String(item.a);
-          bBox = String(item.b);
-          a = boxToNode.get(aBox) || aBox;
-          b = boxToNode.get(bBox) || bBox;
-          aDev = item.a_dev ? String(item.a_dev) : null;
-          bDev = item.b_dev ? String(item.b_dev) : null;
-          preferred = Boolean(item.preferred);
-        }
-        if (!a || !b) continue;
-        let status = "unknown";
-        let aState = null, bState = null;
-        if (aDev && bDev) {
-          const aPorts = rdmaPortsByNode.get(aBox) || rdmaPortsByNode.get(a);
-          const bPorts = rdmaPortsByNode.get(bBox) || rdmaPortsByNode.get(b);
-          aState = aPorts && typeof aPorts[aDev] === "string" ? aPorts[aDev].toLowerCase() : null;
-          bState = bPorts && typeof bPorts[bDev] === "string" ? bPorts[bDev].toLowerCase() : null;
-          if (aState === "down" || bState === "down") {
-            status = "down";
-          } else if (aState === "active" && bState === "active") {
-            status = "up";
-          } else if ((aState && aState !== "active") || (bState && bState !== "active")) {
-            status = "degraded";
-          }
-        }
-        let prefTag = preferred ? " [preferred]" : "";
-        const missingIpTag = (cl.rdma_topology_source === "discovered" && item && typeof item === "object" && (!item.a_ip || !item.b_ip))
-          ? " [no IPv4]"
-          : "";
-        const devLabel = aDev && bDev ? " (" + aDev + "↔" + bDev + ")" : "";
-        if (status !== "unknown") {
-          knownLinkCount += 1;
-          if (status === "up") upLinkCount += 1;
-          if (status === "down") {
-            downLinkCount += 1;
-            meshTooltipDown.push(
-              a + "↔" + b + prefTag + ": DOWN (" +
-              aBox + ":" + aDev + "=" + (aState || "?") + ", " +
-              bBox + ":" + bDev + "=" + (bState || "?") + ")"
-            );
-          } else {
-            meshTooltipOther.push(a + "↔" + b + devLabel + prefTag + missingIpTag + ": " + status);
-          }
-        }
-        resolvedEdges.push({ a, b, status, preferred });
-      }
-    }
-    if (knownLinkCount > 0) {
-      const tipLines = meshTooltipDown.slice();
-      if (meshTooltipOther.length) tipLines.push(meshTooltipOther.join(" · "));
-      meshCanvas.title = tipLines.join("\n");
-    }
+    const toNode = (m) => boxToNode.get(String(m)) || String(m);
+    const specs = [cl.rdma_link_specs, cl.rdma_pairs, linksRaw].find((s, i) => Array.isArray(s) && (i > 0 || s.length > 0));
+    const links = resolveRdmaLinks(specs || null, boxToNode, cl.rdma_topology_source === "discovered");
+    const meshCanvas = el("canvas", { className: "mesh-canvas", height: "170" });
+    if (links.known > 0) meshCanvas.title = links.tooltip;
 
-    // Interactive TP allocation selector (Auto | TP1 | TP2 | TP4) when switcher supports modes, else read-only rocker
-    const selectedMode = pendingClusterMode || manualMode || "auto";
-    const nodeCount = nodeNames.length || 4;
-    const coveredMembers = new Set();
-    for (const fg of formedGroups) {
-      if (!fg || !Array.isArray(fg.members) || fg.members.length < 2) continue;
-      for (const m of fg.members) {
-        coveredMembers.add(boxToNode.get(String(m)) || String(m));
-      }
-    }
-    let liveSoloCount = 0;
-    if (nodeNames.length > 0) {
-      for (const nm of nodeNames) {
-        if (coveredMembers.has(nm)) continue;
-        const g = groupsObj[nm] || {};
-        const bx = g.box ? String(g.box) : null;
-        const isDown = Boolean(g.down || g.state === "down");
-        const isBorrowed = Boolean(g.borrowed || g.state === "borrowed" || borrowedSet.has(nm) || (bx && borrowedSet.has(bx)));
-        const isDrained = Boolean(g.drained || g.draining || g.state === "drained" || g.state === "draining" || drainingSet.has(nm) || (bx && drainingSet.has(bx)));
-        if (!isDown && !isBorrowed && !isDrained) {
-          liveSoloCount += 1;
-        }
-      }
-    } else {
-      liveSoloCount = Math.max(0, nodeCount - coveredMembers.size);
-    }
-    const pinState = pendingClusterMode
-      ? "requesting"
-      : evaluatePinState(manualMode, modeRaw, formedGroups, sw);
-    const isPendingVisual = pinState === "requesting" || pinState === "switching";
-    const liveLabel = formatLiveAllocation(modeRaw, formedGroups, liveSoloCount);
-    let modeControlNode;
-    if (canControlMode) {
-      let statusText;
-      if (pinState === "requesting") {
-        statusText = "Requesting " + formatTpModeLabel(pendingClusterMode) + "…";
-      } else if (pinState === "switching") {
-        statusText = "Live " + liveLabel + " → " + formatTpModeLabel(manualMode);
-      } else if (pinState === "partial") {
-        statusText = "Live " + liveLabel + " (partial " + formatTpModeLabel(manualMode) + ")";
-      } else if (pinState === "degraded") {
-        statusText = "Live " + liveLabel + " (" + formatTpModeLabel(manualMode) + " unavailable)";
-      } else {
-        statusText = "Live " + liveLabel;
-      }
-      modeControlNode = el("div", { className: "tp-mode-block" }, [
-        el("div", { className: "tp-mode-head" }, [
-          el("span", { className: "tp-mode-label", textContent: manualMode === "auto" ? "Allocation · Auto" : "Allocation · Manual" }),
-          el("span", { className: "tp-mode-live" + (isPendingVisual || pinState === "degraded" || pinState === "partial" ? " is-pending" : ""), textContent: statusText }),
-        ]),
-        el("div", { className: "tp-seg-group", role: "group", "aria-label": "Cluster TP mode" }, availModes.map((m) => {
-          const isSelected = selectedMode === m;
-          const isLive = m !== "auto" && m === modeRaw;
-          const isPending = isSelected && isPendingVisual;
-          const cls = "tp-seg-btn" +
-            (isSelected ? " is-selected" : "") +
-            (isPending ? " is-pending" : "");
-          const btnTitle = m === "auto"
-            ? "Return to automatic demand-driven TP switching"
-            : ("Reallocate cluster to " + formatTpModeLabel(m) + " (resets to Auto on router restart)");
-          const btn = el("button", {
-            type: "button",
-            className: cls,
-            disabled: pendingClusterMode !== null,
-            title: btnTitle,
-            "aria-pressed": isSelected ? "true" : "false",
-          }, [
-            el("span", { textContent: formatTpModeLabel(m) }),
-            isLive ? el("i", { className: "tp-live-dot", title: "Currently active on cluster" }) : null,
-          ]);
-          btn.addEventListener("click", () => setClusterMode(m));
-          return btn;
-        })),
-      ]);
-    } else {
-      modeControlNode = el("div", { className: "tp-rocker" }, [
-        el("span", { className: "tp-side" + (!isTp4 ? " is-on" : ""), textContent: "TP1 ×" + nodeCount }),
-        el("div", { className: "tp-track" }, el("div", { className: "tp-knob" + (isTp4 ? " is-tp4" : "") })),
-        el("span", { className: "tp-side" + (isTp4 ? " is-on" : ""), textContent: "TP4 ×1" }),
-      ]);
-    }
+    const covered = new Set(formed.filter(isMultiGroup).flatMap((fg) => fg.members.map(toNode)));
+    const solo = liveSoloCount(nodeNames, groups, covered, layBoxes);
+    const upBlocker = cl.up_blocker != null ? cl.up_blocker : sw.up_blocker;
+    const count = (key) => numOr(firstDefined(sw[key], cl[key]), 0);
+    const adm = cl.admission && typeof cl.admission === "object" ? cl.admission : null;
+    const control = modeControl(Object.assign({
+      nodeCount: nodeNames.length || 4, liveLabel: formatLiveAllocation(f.modeRaw, formed, solo),
+    }, f));
+    const controls = div("mesh-controls",
+      div("tp-rocker-wrap",
+        control,
+        clusterModeErr ? div("cluster-mode-err", clusterModeErr) : null,
+        div("tp-meta-line",
+          span(null, "up " + count("switches_up") + " · down " + count("switches_down") + " · abort " + count("aborts")),
+          span(null, admissionText(adm))),
+        upBlocker ? div("cluster-blocker", String(upBlocker)) : null),
+      transferBlock(f.lastTx),
+      div("cluster-inline-stats", span(null, transferStats(f, rdmaLinks, links)), span(null, moverStats(f))));
 
-    const controlsCol = el("div", { className: "mesh-controls" }, [
-      el("div", { className: "tp-rocker-wrap" }, [
-        modeControlNode,
-        clusterModeErr ? el("div", { className: "cluster-mode-err", textContent: clusterModeErr }) : null,
-        el("div", { className: "tp-meta-line" }, [
-          el("span", { textContent: "up " + switchesUp + " · down " + switchesDown + " · abort " + aborts }),
-          el("span", { textContent: admText }),
-        ]),
-        upBlocker ? el("div", { className: "cluster-blocker", textContent: String(upBlocker) }) : null,
-      ]),
-      ...phaseNodes,
-      el("div", { className: "cluster-inline-stats" }, [
-        el("span", {
-          textContent:
-            (rdmaLinks != null
-              ? (knownLinkCount > 0
-                ? (upLinkCount + "/" + rdmaLinks + " RDMA links" + (cl.rdma_topology_source === "discovered" ? " (auto)" : "") + (downLinkCount > 0 ? " (" + downLinkCount + " down)" : "") + " · ")
-                : (rdmaLinks + " RDMA links" + (cl.rdma_topology_source === "discovered" ? " (auto)" : "") + " · "))
-              : "") +
-            rdmaPct + "% (" + "rdma " + rdmaCount + " · relay " + relayCount + (fallbackPf ? " · fb " + fallbackPf : "") + ")" +
-            (bytesPf > 0 ? " · " + fmtBytes(bytesPf) : "") +
-            (avgRateStr !== "—" ? " · " + avgRateStr : "") +
-            (activePf ? " · " + activePf + " active" : ""),
-        }),
-        el("span", {
-          textContent:
-            mvActive + " queued · " + mvCompleted + " moved" +
-            (mvEvac ? " · " + mvEvac + " evac" : "") +
-            " · " + wdStalled + " stalled · " + wdRestarted + " restarted" +
-            (failedPf ? " · " + failedPf + " fail" : ""),
-        }),
-      ]),
-    ]);
-
-    const resolvedFormed = formedGroups.map((fg) => {
-      if (!fg || !Array.isArray(fg.members)) return fg;
-      return {
-        members: fg.members.map((m) => boxToNode.get(String(m)) || String(m)),
-        leader: fg.leader != null ? (boxToNode.get(String(fg.leader)) || String(fg.leader)) : null,
-      };
-    });
-
-    const bodyEl = document.getElementById("overview-cluster-body");
-    if (bodyEl) {
-      releaseCanvases(bodyEl);
-      bodyEl.replaceChildren(
-        el("div", { className: "mesh-split" }, [
-          el("div", { className: "mesh-stage" }, meshCanvas),
-          controlsCol,
-        ])
-      );
-      if (activeTab === "overview") {
-        scheduleDraw("mesh", () => drawMeshCanvas(meshCanvas, nodeNames, leader, lastTx, borrowedSet, drainingSet, isTp4, resolvedEdges, rdmaLinks, resolvedFormed));
-      }
-    }
-
-    const footEl = document.getElementById("overview-cluster-foot");
-    if (footEl) {
-      const boxes = (sw.boxes && typeof sw.boxes === "object") ? sw.boxes : ((cl.boxes && typeof cl.boxes === "object") ? cl.boxes : null);
-      const boxEntries = boxes ? Object.entries(boxes).sort((a, b) => a[0].localeCompare(b[0])) : [];
-      if (boxEntries.length) {
-        const boxSummaries = boxEntries.map(([name, info]) => {
-          const b = info && typeof info === "object" ? info : {};
-          return name + ": " + (b.mode || "?") + "/" + (b.state || (b.poll_ok === false ? "unreachable" : "?"));
-        });
-        const extra = [];
-        if (layBoxes.borrowed.length) extra.push("Borrowed: " + layBoxes.borrowed.join(", "));
-        if (layBoxes.draining.length) extra.push("Draining: " + layBoxes.draining.join(", "));
-        const footNodes = [el("span", { textContent: boxSummaries.join(" · ") })];
-        if (extra.length) footNodes.push(el("span", { textContent: extra.join(" · ") }));
-        footEl.replaceChildren(...footNodes);
-        footEl.hidden = false;
-      } else {
-        footEl.replaceChildren();
-        footEl.hidden = true;
-      }
-    }
+    const body = $("overview-cluster-body");
+    if (!body) return;
+    releaseCanvases(body);
+    body.replaceChildren(div("mesh-split", div("mesh-stage", meshCanvas), controls));
+    if (activeTab !== "overview") return;
+    const warn = new Set([...layBoxes.borrowed, ...layBoxes.draining]);
+    const mesh = {
+      names: nodeNames, leader: f.leader, lastTx: f.lastTx, warn: (n) => warn.has(n), tp4: f.isTp4, edges: links.edges,
+      formedGroups: formed.map((fg) => (!fg || !Array.isArray(fg.members) ? fg : {
+        members: fg.members.map(toNode),
+        leader: fg.leader != null ? toNode(fg.leader) : null,
+      })),
+    };
+    scheduleDraw("mesh", () => drawMeshCanvas(meshCanvas, mesh));
   }
+
+  function renderClusterFoot(f) {
+    const foot = $("overview-cluster-foot");
+    if (!foot) return;
+    const { sw, cl, layBoxes } = f;
+    const boxes = sw.boxes && typeof sw.boxes === "object" ? sw.boxes : obj(cl.boxes);
+    const entries = Object.entries(boxes).sort((a, b) => a[0].localeCompare(b[0]));
+    foot.hidden = !entries.length;
+    if (!entries.length) {
+      foot.replaceChildren();
+      return;
+    }
+    const summaries = entries.map(([name, info]) => {
+      const b = obj(info);
+      return name + ": " + (b.mode || "?") + "/" + (b.state || (b.poll_ok === false ? "unreachable" : "?"));
+    });
+    const extra = ["borrowed", "draining"].filter((k) => layBoxes[k].length)
+      .map((k) => (k === "borrowed" ? "Borrowed: " : "Draining: ") + layBoxes[k].join(", "));
+    foot.replaceChildren(...[summaries, extra].filter((p) => p.length).map((p) => span(null, p.join(" · "))));
+  }
+
+  function renderClusterStrip(d) {
+    const card = $("overview-cluster-card");
+    if (!card) return;
+    const prevHidden = card.hidden;
+    const cl = d && typeof d.cluster === "object" ? d.cluster : null;
+    const show = Boolean(cl && cl.enabled);
+    card.hidden = !show;
+    if (prevHidden === show) layoutOverviewGrid(false);
+    if (!show) return;
+    const facts = clusterFacts(d, cl);
+    renderClusterHead(facts);
+    renderClusterBody(facts);
+    renderClusterFoot(facts);
+  }
+
+  // ---- traffic summary and whiskers ----
 
   function renderWhiskers(wins) {
-    const wrap = document.getElementById("overview-whiskers");
+    const wrap = $("overview-whiskers");
     if (!wrap) return;
-
     const labels = ["1m", "5m", "1h"];
-    let maxMs = 200;
-    for (const k of labels) {
-      const t = (wins[k] || {}).ttfb_ms || {};
-      for (const v of [t.p50, t.p90, t.p99]) {
-        if (v != null && Number.isFinite(v) && v > maxMs) maxMs = v;
-      }
-    }
+    const percentiles = ["p50", "p90", "p99"];
+    const ttfb = (k) => (wins[k] || {}).ttfb_ms || {};
+    const maxMs = Math.max(200, ...labels.flatMap((k) => percentiles.map((p) => ttfb(k)[p])).filter(fin));
     const scaleMax = maxMs <= 200 ? 200 : maxMs <= 500 ? 500 : Math.ceil(maxMs / 250) * 250;
-    const ticks = scaleMax === 200 ? [50, 100, 200] : [Math.round(scaleMax * 0.25), Math.round(scaleMax * 0.5), scaleMax];
+    const ticks = scaleMax === 200 ? [50, 100, 200] : [0.25, 0.5, 1].map((f) => Math.round(scaleMax * f));
+    const pos = (v, cap) => Math.min(cap, (v / scaleMax) * 100);
+    const at = (cls, pct) => span({ className: cls, style: "left:" + pct.toFixed(1) + "%" });
 
-    const nodes = [
-      el("div", { className: "whisker-legend-row" }, [
-        el("span", { textContent: "TTFB percentiles" }),
-        el("span", { className: "whisker-legend-items" }, [
-          el("span", { className: "whisker-lg-item" }, [el("i", { className: "w-lg-dot w-lg-p50" }), "p50"]),
-          el("span", { className: "whisker-lg-item" }, [el("i", { className: "w-lg-dot w-lg-p90" }), "p90"]),
-          el("span", { className: "whisker-lg-item" }, [el("i", { className: "w-lg-dot w-lg-p99" }), "p99"]),
-        ]),
-      ]),
-      el("div", { className: "whisker-axis-row" }, [
-        el("span", { textContent: "TTFB" }),
-        el("div", { className: "whisker-axis-ticks" }, ticks.map((t) => {
-          const pct = Math.min(98, (t / scaleMax) * 100);
-          return el("span", { className: "whisker-tick-label", style: "left:" + pct.toFixed(1) + "%", textContent: fmtMs(t) });
-        })),
-        el("span", { style: "text-align:right", textContent: "p90" }),
-      ]),
-    ];
-
-    for (const k of labels) {
-      const w = wins[k] || {};
-      const t = w.ttfb_ms || {};
-      const p50 = t.p50 != null && Number.isFinite(t.p50) ? t.p50 : null;
-      const p90 = t.p90 != null && Number.isFinite(t.p90) ? t.p90 : null;
-      const p99 = t.p99 != null && Number.isFinite(t.p99) ? t.p99 : null;
-      const tip = k + ": " + (w.requests || 0) + " req · p50 " + fmtMs(p50) + " · p90 " + fmtMs(p90) + " · p99 " + fmtMs(p99);
-
-      const trackChildren = ticks.map((tk) =>
-        el("span", { className: "w-grid-tick", style: "left:" + ((tk / scaleMax) * 100).toFixed(1) + "%" })
-      );
+    const rows = labels.map((k) => {
+      const [p50, p90, p99] = percentiles.map((p) => numOf(ttfb(k), p));
+      const tip = k + ": " + ((wins[k] || {}).requests || 0) + " req · p50 " + fmtMs(p50) + " · p90 " + fmtMs(p90) +
+        " · p99 " + fmtMs(p99);
+      const track = ticks.map((t) => at("w-grid-tick", (t / scaleMax) * 100));
       if (p50 != null && (p99 != null || p90 != null)) {
-        const leftPct = Math.min(98, (p50 / scaleMax) * 100);
-        const rightVal = p99 != null ? p99 : p90;
-        const widthPct = Math.max(1, Math.min(99 - leftPct, ((rightVal - p50) / scaleMax) * 100));
-        trackChildren.push(el("span", { className: "w-range", style: "left:" + leftPct.toFixed(1) + "%;width:" + widthPct.toFixed(1) + "%" }));
+        const left = pos(p50, 98);
+        const width = Math.max(1, Math.min(99 - left, (((p99 != null ? p99 : p90) - p50) / scaleMax) * 100));
+        const style = "left:" + left.toFixed(1) + "%;width:" + width.toFixed(1) + "%";
+        track.push(span({ className: "w-range", style }));
       }
-      if (p50 != null) trackChildren.push(el("span", { className: "w-p50", style: "left:" + Math.min(97, (p50 / scaleMax) * 100).toFixed(1) + "%" }));
-      if (p90 != null) trackChildren.push(el("span", { className: "w-p90", style: "left:" + Math.min(97, (p90 / scaleMax) * 100).toFixed(1) + "%" }));
-      if (p99 != null) trackChildren.push(el("span", { className: "w-p99", style: "left:" + Math.min(98, (p99 / scaleMax) * 100).toFixed(1) + "%" }));
+      if (p50 != null) track.push(at("w-p50", pos(p50, 97)));
+      if (p90 != null) track.push(at("w-p90", pos(p90, 97)));
+      if (p99 != null) track.push(at("w-p99", pos(p99, 98)));
+      return div({ className: "whisker-row", title: tip },
+        span("w-win", k), div("w-track", track), span("w-p90-val", fmtMs(p90)));
+    });
 
-      nodes.push(
-        el("div", { className: "whisker-row", title: tip }, [
-          el("span", { className: "w-win", textContent: k }),
-          el("div", { className: "w-track" }, trackChildren),
-          el("span", { className: "w-p90-val", textContent: fmtMs(p90) }),
-        ])
-      );
-    }
-
-    wrap.replaceChildren(...nodes);
+    const legend = percentiles.map((p) => span("whisker-lg-item", el("i", "w-lg-dot w-lg-" + p), p));
+    wrap.replaceChildren(
+      div("whisker-legend-row", span(null, "TTFB percentiles"), span("whisker-legend-items", legend)),
+      div("whisker-axis-row",
+        span(null, "TTFB"),
+        div("whisker-axis-ticks", ticks.map((t) =>
+          span({ className: "whisker-tick-label", style: "left:" + pos(t, 98).toFixed(1) + "%" }, fmtMs(t)))),
+        span({ style: "text-align:right" }, "p90")),
+      ...rows);
   }
 
-  function renderOverview(d) {
-    lastStats = d;
+  function renderHeader(d) {
     const title = d.title || "mlx-router";
     document.title = title;
-    const h1 = document.getElementById("router-title");
-    if (h1) h1.textContent = title;
-    const sub = document.getElementById("router-sub");
-    if (sub) sub.hidden = title.toLowerCase() === "mlx-router";
-    const meta = document.getElementById("header-meta");
-    if (meta) {
-      meta.textContent = "Up " + fmtDur(d.uptime_s);
-    }
-
-    const t = d.total || {};
-    const wins = t.windows || {};
-    const series = t.series_1h || {};
-    const reqSum = (series.requests || []).reduce((a, b) => a + (b || 0), 0);
-    const errSum = (series.errors || []).reduce((a, b) => a + (b || 0), 0);
-    const peak = Math.max(0, ...(series.requests || [0]));
-    const errPct = reqSum > 0 ? ((errSum / reqSum) * 100).toFixed(1) + "%" : "0.0%";
-
-    // Carbon #5: Compact directional summary line
-    const sMeta = document.getElementById("overview-series-meta");
-    if (sMeta) {
-      sMeta.textContent =
-        reqSum + " req (↑" + peak + "/m) · " +
-        errSum + " err (" + errPct + ") · " +
-        "↑" + fmtBytes(t.bytes_out || 0) + " ↓" + fmtBytes(t.bytes_in || 0);
-    }
-
-    if (activeTab === "overview") {
-      const c = document.getElementById("overview-cluster-canvas");
-      drawSeriesBars(c, series, measureGrowCanvasHeight(c, 140));
-    }
-
-    renderWhiskers(wins);
-    renderClusterStrip(d);
-    renderOverviewNodes();
-    renderTelemetryStrip(false);
-    renderGenSpeedChart();
-    renderPromptSpeedChart();
-    renderActiveRequests();
+    setText("router-title", title);
+    setHidden("router-sub", title.toLowerCase() === "mlx-router");
+    setText("header-meta", "Up " + fmtDur(d.uptime_s));
   }
+
+  function drawTrafficChart() {
+    const canvas = $("overview-cluster-canvas");
+    drawSeriesBars(canvas, (lastStats.total || {}).series_1h, measureGrowCanvasHeight(canvas, 140));
+  }
+
+  function renderTrafficPanel(d) {
+    const t = d.total || {};
+    const series = t.series_1h || {};
+    const sum = (a) => (a || []).reduce((x, y) => x + (y || 0), 0);
+    const reqs = sum(series.requests);
+    const errs = sum(series.errors);
+    const peak = Math.max(0, ...(series.requests || [0]));
+    const errPct = reqs > 0 ? ((errs / reqs) * 100).toFixed(1) + "%" : "0.0%";
+    setText("overview-series-meta", reqs + " req (↑" + peak + "/m) · " + errs + " err (" + errPct + ") · " +
+      "↑" + fmtBytes(t.bytes_out || 0) + " ↓" + fmtBytes(t.bytes_in || 0));
+    drawTrafficChart();
+    renderWhiskers(t.windows || {});
+  }
+
+  // ---- active requests ----
+
+  const STEPS = [
+    [["generating", "decode", "decoding", "streaming"], { label: "Generating", short: "Gen", cls: "is-gen" }],
+    [["prefilling", "prefill", "prompt"], { label: "Prefilling", short: "Pre", cls: "is-pre" }],
+    [["queued", "waiting", "hold"], { label: "Queued", short: "Q", cls: "is-queued" }],
+  ];
 
   function normalizeActiveStep(phase) {
     const p = String(phase || "").trim().toLowerCase();
-    if (p === "generating" || p === "decode" || p === "decoding" || p === "streaming") {
-      return { label: "Generating", short: "Gen", cls: "is-gen" };
-    }
-    if (p === "prefilling" || p === "prefill" || p === "prompt") {
-      return { label: "Prefilling", short: "Pre", cls: "is-pre" };
-    }
-    if (p === "queued" || p === "waiting" || p === "hold") {
-      return { label: "Queued", short: "Q", cls: "is-queued" };
-    }
-    return { label: "Routing", short: "Rte", cls: "is-route" };
+    const hit = STEPS.find(([names]) => names.includes(p));
+    return hit ? hit[1] : { label: "Routing", short: "Rte", cls: "is-route" };
   }
 
   function shortReqId(raw) {
     const s = String(raw || "").trim();
     if (!s) return "—";
-    if (s.length <= 8) return s;
-    return s.slice(0, 6);
+    return s.length <= 8 ? s : s.slice(0, 6);
+  }
+
+  const idText = (v) => (v != null ? String(v) : "");
+
+  // Live backend sessions indexed by router id / session id, so matching stays linear.
+  function sessionPool(backendsData) {
+    const backends = backendsPollOk && backendsData && backendsData.backends && typeof backendsData.backends === "object"
+      ? backendsData.backends
+      : {};
+    const pool = { backends, all: [], byBackend: new Map(), byId: new Map() };
+    for (const [backendName, backend] of Object.entries(backends)) {
+      if (!backend || backend.ok !== true || !Array.isArray(backend.sessions)) continue;
+      backend.sessions.forEach((sess, idx) => {
+        // Idle cached KV entries reported by mlx-serve are not in-flight requests.
+        if (!sess || typeof sess !== "object" || String(sess.phase || "").trim().toLowerCase() === "cached") return;
+        const entry = { backendName, backend, sess, used: false, idx };
+        pool.all.push(entry);
+        if (!pool.byBackend.has(backendName)) pool.byBackend.set(backendName, []);
+        pool.byBackend.get(backendName).push(entry);
+        for (const id of new Set([idText(sess.router_id), idText(sess.id)])) {
+          if (!id) continue;
+          if (!pool.byId.has(id)) pool.byId.set(id, []);
+          pool.byId.get(id).push(entry);
+        }
+      });
+    }
+    return pool;
+  }
+
+  function matchSession(pool, r) {
+    const rid = r && r.id != null ? String(r.id) : "";
+    const grp = r && r.group ? String(r.group) : "";
+    const take = (entry) => {
+      if (entry) entry.used = true;
+      return entry || null;
+    };
+    const exact = rid && (pool.byId.get(rid) || []).find((c) => !c.used && (!grp || c.backendName === grp));
+    if (exact) return take(exact);
+    if (!grp) return null;
+    // Same backend, scored by matching phase, model, then client.
+    const model = r.model ? String(r.model) : "";
+    const clients = [r.ua, r.client].filter(Boolean).map(String);
+    const stepCls = normalizeActiveStep(r.phase || "").cls;
+    let best = null;
+    let bestScore = -1;
+    for (const c of pool.byBackend.get(grp) || []) {
+      if (c.used) continue;
+      let score = 0;
+      if (stepCls !== "is-route" && normalizeActiveStep(c.sess.phase || "").cls === stepCls) score += 3;
+      if (model && c.sess.model && String(c.sess.model) === model) score += 2;
+      if (c.sess.client && clients.includes(String(c.sess.client))) score += 1;
+      if (score > bestScore) [best, bestScore] = [c, score];
+    }
+    return take(best);
+  }
+
+  function prefillGauges(latest) {
+    return {
+      live: latest && latest.prefill_tokens_live >= 0 ? finOr(latest.prefill_tokens_live, null) : null,
+      expected: latest ? positive(latest.prefill_tokens_expected) : null,
+    };
+  }
+
+  function sessionPrefill(sess) {
+    return {
+      done: sess && fin(sess.prefill_done) && sess.prefill_done >= 0 ? sess.prefill_done : null,
+      total: positive(sess && sess.prefill_total),
+    };
+  }
+
+  function contextCounts(sess, r) {
+    let contextTokens = positive(sess && sess.context_tokens);
+    const fromSession = contextTokens != null;
+    let contextApprox = false;
+    if (contextTokens == null) contextTokens = positive(r.prompt_tokens);
+    if (contextTokens == null) {
+      contextTokens = positive(r.prompt_tokens_est);
+      contextApprox = contextTokens != null;
+    }
+    let reusedTokens = null;
+    if (fromSession && fin(sess.cached_tokens)) {
+      reusedTokens = Math.max(0, Math.min(sess.cached_tokens, contextTokens));
+    } else if (fin(r.cached_tokens) && r.cached_tokens >= 0) {
+      reusedTokens = contextTokens != null ? Math.min(r.cached_tokens, contextTokens) : r.cached_tokens;
+    }
+    const newTokens = contextTokens != null && reusedTokens != null ? Math.max(0, contextTokens - reusedTokens) : null;
+    return { contextTokens, contextApprox, reusedTokens, newTokens };
+  }
+
+  function routedRow(r, pool, inflightByNode) {
+    const matched = matchSession(pool, r);
+    const sess = matched ? matched.sess : null;
+    const b = matched ? matched.backend : (r.group ? pool.backends[r.group] : null);
+    const requestedModel = r.model ? String(r.model) : "";
+    const loadedModel = sess && sess.model ? String(sess.model) : (b && b.model ? String(b.model) : "");
+    const rPhase = r.phase ? String(r.phase) : "";
+    const sPhase = sess && sess.phase ? String(sess.phase) : "";
+    const phase = rPhase === "generating" || !sPhase ? (rPhase || (r.group ? "prefilling" : "routing")) : sPhase;
+    let step = normalizeActiveStep(phase);
+    let stepNote = "";
+    let elapsedS = fin(r.age_s) ? Math.max(0, r.age_s) : null;
+    if (elapsedS == null && sess) elapsedS = atLeast0(sess.elapsed_s);
+
+    const latest = backendsPollOk && b && b.ok === true && b.latest ? b.latest : null;
+    const gauge = prefillGauges(latest);
+    const soleOnNode = !r.group || (inflightByNode.get(r.group) || 0) <= 1;
+    const activelyPrefilling = Boolean(
+      (sess && normalizeActiveStep(sPhase).cls === "is-pre")
+      || (soleOnNode && latest && ((latest.prefilling || 0) > 0 || gauge.live > 0 || gauge.expected != null)));
+    const backendName = r.group || "backend";
+    if (step.cls === "is-pre" && latest && !activelyPrefilling) {
+      if ((latest.waiting || 0) > 0) {
+        step = { label: "Queued", short: "Q", cls: "is-queued" };
+        stepNote = "Queued on " + backendName + " (" + latest.waiting + " waiting)";
+      } else if (elapsedS != null && elapsedS >= 2.0) {
+        step = { label: "Waiting", short: "Wait", cls: "is-route" };
+        stepNote = "Waiting on " + backendName +
+          " — backend reports 0 active prefills (loading model, restoring cache, or stalled)";
+      }
+    }
+
+    const counts = contextCounts(sess, r);
+    const { contextTokens, contextApprox, newTokens } = counts;
+    const sGen = sess ? atLeast0(sess.generated_tokens) || 0 : 0;
+    const generatedTokens = sGen > 0 ? sGen : atLeast0(r.generated_tokens) || 0;
+    let speedTps = positive(sess && sess.speed_tps) || positive(r.decode_tps);
+    if (speedTps == null && generatedTokens >= 2 && elapsedS != null && fin(r.ttft_ms)) {
+      const decS = elapsedS - (r.ttft_ms / 1000);
+      if (decS >= 0.1) speedTps = Math.round((generatedTokens / decS) * 10) / 10;
+    }
+
+    let { done, total } = sessionPrefill(sess);
+    if (step.cls === "is-pre") {
+      if (soleOnNode) {
+        if (total == null) total = gauge.expected;
+        if (done == null) done = gauge.live;
+      }
+      // Never fabricate "0/N" from a byte-estimated prompt before prefill starts or cache reuse is reported.
+      let fallback = newTokens > 0 ? newTokens : null;
+      if (fallback == null && !contextApprox && activelyPrefilling) fallback = contextTokens;
+      if (total == null && fallback != null) {
+        total = fallback;
+        if (done == null) done = soleOnNode && gauge.live != null ? gauge.live : 0;
+      }
+    }
+
+    return Object.assign({
+      id: sess && sess.id ? String(sess.id) : shortReqId(r.id),
+      fullId: r.id != null ? String(r.id) : (sess && sess.id ? String(sess.id) : ""),
+      node: r.group || (matched ? matched.backendName : "…"),
+      requestedModel, loadedModel, displayModel: requestedModel || loadedModel,
+      step, stepNote, prefillDone: done, prefillTotal: total, generatedTokens, elapsedS, speedTps,
+      maxContext: positive(sess && sess.max_context) || positive(b && b.max_context),
+      maxTokens: positive(sess && sess.max_tokens) || positive(r.max_tokens),
+      memoryBytes: positive(sess && sess.memory_bytes),
+      client: r.ua || r.client || (sess && sess.client) || "client",
+      key: r.key || null, swarm: r.swarm || null, member: r.member || null, repo: r.repo || null,
+      convTitle: r.conv_title || null, turns: positive(r.turns),
+      bytesIn: finOr(r.bytes_in, 0), method: r.method || "POST", path: r.path || "",
+      tsStart: r.ts_start, promptTail: r.prompt_tail || null, isDirect: false,
+    }, counts);
+  }
+
+  // A backend session with no router request: direct-to-mlx-serve traffic.
+  function directSessionRow(c) {
+    const { sess: s, backend: b } = c;
+    const loadedModel = (s.model ? String(s.model) : "") || (b && b.model ? String(b.model) : "");
+    const counts = contextCounts(s, {});
+    const { contextTokens: ctx, newTokens } = counts;
+    const step = normalizeActiveStep(s.phase || "generating");
+    let { done, total } = sessionPrefill(s);
+    if (step.cls === "is-pre") {
+      const gauge = prefillGauges(b && b.latest ? b.latest : null);
+      if (total == null) total = gauge.expected;
+      if (done == null) done = gauge.live;
+      const fallback = newTokens > 0 ? newTokens : ctx;
+      if (total == null && fallback != null) {
+        total = fallback;
+        if (done == null) done = gauge.live != null ? gauge.live : 0;
+      }
+    }
+    return Object.assign({
+      id: s.id ? String(s.id) : "s" + (c.idx + 1),
+      fullId: s.id ? String(s.id) : c.backendName + ":session-" + (c.idx + 1),
+      node: c.backendName, requestedModel: "", loadedModel, displayModel: loadedModel,
+      step, prefillDone: done, prefillTotal: total,
+      generatedTokens: positive(s.generated_tokens) || 0,
+      maxContext: positive(s.max_context) || positive(b && b.max_context),
+      maxTokens: positive(s.max_tokens),
+      elapsedS: fin(s.elapsed_s) && s.elapsed_s >= 0 ? s.elapsed_s : null,
+      speedTps: positive(s.speed_tps),
+      memoryBytes: positive(s.memory_bytes),
+      client: s.client || "direct", key: null, bytesIn: 0, method: "POST", path: "", tsStart: null,
+      promptTail: null, isDirect: true,
+    }, counts);
   }
 
   function collectActiveRequests(reqData, backendsData) {
-    const inflight = (reqData && Array.isArray(reqData.inflight)) ? reqData.inflight : [];
-    const backends = (backendsPollOk && backendsData && backendsData.backends && typeof backendsData.backends === "object")
-      ? backendsData.backends
-      : {};
-
-    const poolByBackend = new Map();
-    const allPool = [];
-    for (const [bName, b] of Object.entries(backends)) {
-      if (!b || b.ok !== true || !Array.isArray(b.sessions) || !b.sessions.length) continue;
-      const list = [];
-      for (let i = 0; i < b.sessions.length; i += 1) {
-        const s = b.sessions[i];
-        if (!s || typeof s !== "object") continue;
-        // Skip idle cached KV entries reported by mlx-serve (not active in-flight requests)
-        if (String(s.phase || "").trim().toLowerCase() === "cached") continue;
-        const entry = { backendName: bName, backend: b, sess: s, used: false, idx: i };
-        list.push(entry);
-        allPool.push(entry);
-      }
-      if (list.length) poolByBackend.set(bName, list);
-    }
-
-    const matchSession = (r) => {
-      const rid = r && r.id != null ? String(r.id) : "";
-      const grp = r && r.group ? String(r.group) : "";
-      const candidates = grp ? (poolByBackend.get(grp) || []) : allPool;
-      // 1) Exact match by router_id or id
-      if (rid) {
-        for (const c of candidates) {
-          if (c.used) continue;
-          const sRid = c.sess.router_id != null ? String(c.sess.router_id) : "";
-          const sId = c.sess.id != null ? String(c.sess.id) : "";
-          if ((sRid && sRid === rid) || (sId && sId === rid)) {
-            c.used = true;
-            return c;
-          }
-        }
-      }
-      if (!grp || !candidates.length) return null;
-      const rModel = r.model ? String(r.model) : "";
-      const rClients = [r.ua, r.client].filter(Boolean).map(String);
-      const rStepCls = normalizeActiveStep(r.phase || "").cls;
-      // 2) Same backend + matching phase, model, or client
-      let best = null;
-      let bestScore = -1;
-      for (const c of candidates) {
-        if (c.used) continue;
-        let score = 0;
-        if (rStepCls !== "is-route" && normalizeActiveStep(c.sess.phase || "").cls === rStepCls) score += 3;
-        if (rModel && c.sess.model && String(c.sess.model) === rModel) score += 2;
-        if (c.sess.client && rClients.some((rc) => rc === String(c.sess.client))) score += 1;
-        if (score > bestScore) {
-          bestScore = score;
-          best = c;
-        }
-      }
-      if (best) {
-        best.used = true;
-        return best;
-      }
-      return null;
-    };
-
+    const inflight = reqData && Array.isArray(reqData.inflight) ? reqData.inflight : [];
+    const pool = sessionPool(backendsData);
     const inflightByNode = new Map();
     for (const r of inflight) {
       if (r.group) inflightByNode.set(r.group, (inflightByNode.get(r.group) || 0) + 1);
     }
+    const routed = inflight.map((r) => routedRow(r, pool, inflightByNode));
+    return routed.concat(pool.all.filter((c) => !c.used).map(directSessionRow));
+  }
 
-    const rows = [];
-    for (const r of inflight) {
-      const matched = matchSession(r);
-      const sess = matched ? matched.sess : null;
-      const b = matched ? matched.backend : (r.group ? backends[r.group] : null);
-      const requestedModel = r.model ? String(r.model) : "";
-      const loadedModel = (sess && sess.model) ? String(sess.model) : (b && b.model ? String(b.model) : "");
-      const displayModel = requestedModel || loadedModel;
-
-      const rPhase = r.phase ? String(r.phase) : "";
-      const sPhase = sess && sess.phase ? String(sess.phase) : "";
-      const effectivePhase = (rPhase === "generating" || !sPhase) ? (rPhase || (r.group ? "prefilling" : "routing")) : sPhase;
-      let step = normalizeActiveStep(effectivePhase);
-      let stepNote = "";
-
-      const elapsedS = Number.isFinite(r.age_s)
-        ? Math.max(0, r.age_s)
-        : (sess && Number.isFinite(sess.elapsed_s) ? Math.max(0, sess.elapsed_s) : null);
-
-      const bLatest = (backendsPollOk && b && b.ok === true && b.latest) ? b.latest : null;
-      const bLivePre = (bLatest && Number.isFinite(bLatest.prefill_tokens_live) && bLatest.prefill_tokens_live >= 0)
-        ? bLatest.prefill_tokens_live
-        : null;
-      const bExpPre = (bLatest && Number.isFinite(bLatest.prefill_tokens_expected) && bLatest.prefill_tokens_expected > 0)
-        ? bLatest.prefill_tokens_expected
-        : null;
-      const soleInflightOnNode = !r.group || (inflightByNode.get(r.group) || 0) <= 1;
-      const backendActivelyPrefilling = Boolean(
-        (sess && normalizeActiveStep(sPhase).cls === "is-pre")
-        || (soleInflightOnNode && bLatest && ((bLatest.prefilling || 0) > 0 || (bLivePre != null && bLivePre > 0) || bExpPre != null))
-      );
-
-      if (step.cls === "is-pre" && bLatest && !backendActivelyPrefilling) {
-        if ((bLatest.waiting || 0) > 0) {
-          step = { label: "Queued", short: "Q", cls: "is-queued" };
-          stepNote = "Queued on " + (r.group || "backend") + " (" + bLatest.waiting + " waiting)";
-        } else if (elapsedS != null && elapsedS >= 2.0) {
-          step = { label: "Waiting", short: "Wait", cls: "is-route" };
-          stepNote = "Waiting on " + (r.group || "backend") + " — backend reports 0 active prefills (loading model, restoring cache, or stalled)";
-        }
-      }
-
-      let contextTokens = null;
-      let contextApprox = false;
-      if (sess && Number.isFinite(sess.context_tokens) && sess.context_tokens > 0) {
-        contextTokens = sess.context_tokens;
-      } else if (Number.isFinite(r.prompt_tokens) && r.prompt_tokens > 0) {
-        contextTokens = r.prompt_tokens;
-      } else if (Number.isFinite(r.prompt_tokens_est) && r.prompt_tokens_est > 0) {
-        contextTokens = r.prompt_tokens_est;
-        contextApprox = true;
-      }
-
-      let reusedTokens = null;
-      if (sess && Number.isFinite(sess.context_tokens) && sess.context_tokens > 0 && Number.isFinite(sess.cached_tokens)) {
-        reusedTokens = Math.max(0, Math.min(sess.cached_tokens, sess.context_tokens));
-      } else if (Number.isFinite(r.cached_tokens) && r.cached_tokens >= 0) {
-        reusedTokens = contextTokens != null ? Math.min(r.cached_tokens, contextTokens) : r.cached_tokens;
-      }
-
-      const newTokens = (contextTokens != null && reusedTokens != null)
-        ? Math.max(0, contextTokens - reusedTokens)
-        : null;
-
-      const sGen = sess && Number.isFinite(sess.generated_tokens) ? Math.max(0, sess.generated_tokens) : 0;
-      const rGen = Number.isFinite(r.generated_tokens) ? Math.max(0, r.generated_tokens) : 0;
-      const generatedTokens = sGen > 0 ? sGen : rGen;
-
-      const maxContext = (sess && Number.isFinite(sess.max_context) && sess.max_context > 0)
-        ? sess.max_context
-        : (b && Number.isFinite(b.max_context) && b.max_context > 0 ? b.max_context : null);
-      const maxTokens = (sess && Number.isFinite(sess.max_tokens) && sess.max_tokens > 0)
-        ? sess.max_tokens
-        : (Number.isFinite(r.max_tokens) && r.max_tokens > 0 ? r.max_tokens : null);
-
-      let speedTps = null;
-      if (sess && Number.isFinite(sess.speed_tps) && sess.speed_tps > 0) {
-        speedTps = sess.speed_tps;
-      } else if (Number.isFinite(r.decode_tps) && r.decode_tps > 0) {
-        speedTps = r.decode_tps;
-      } else if (generatedTokens >= 2 && elapsedS != null && Number.isFinite(r.ttft_ms)) {
-        const decS = elapsedS - (r.ttft_ms / 1000);
-        if (decS >= 0.1) speedTps = Math.round((generatedTokens / decS) * 10) / 10;
-      }
-
-      const memoryBytes = (sess && Number.isFinite(sess.memory_bytes) && sess.memory_bytes > 0)
-        ? sess.memory_bytes
-        : null;
-
-      let prefillDone = (sess && Number.isFinite(sess.prefill_done) && sess.prefill_done >= 0) ? sess.prefill_done : null;
-      let prefillTotal = (sess && Number.isFinite(sess.prefill_total) && sess.prefill_total > 0) ? sess.prefill_total : null;
-      if (step.cls === "is-pre") {
-        if (soleInflightOnNode) {
-          if (prefillTotal == null && bExpPre != null) prefillTotal = bExpPre;
-          if (prefillDone == null && bLivePre != null) prefillDone = bLivePre;
-        }
-        // Only fall back to uncached newTokens (when backend reported cached_tokens) or exact prompt tokens while actively prefilling.
-        // Never fabricate "0/N" from bytes_in prompt_tokens_est when the backend hasn't started prefilling or reported cache reuse.
-        if (prefillTotal == null && newTokens != null && newTokens > 0) {
-          prefillTotal = newTokens;
-          if (prefillDone == null) prefillDone = (soleInflightOnNode && bLivePre != null) ? bLivePre : 0;
-        } else if (prefillTotal == null && !contextApprox && backendActivelyPrefilling && contextTokens != null && contextTokens > 0) {
-          prefillTotal = contextTokens;
-          if (prefillDone == null) prefillDone = (soleInflightOnNode && bLivePre != null) ? bLivePre : 0;
-        }
-      }
-
-      rows.push({
-        id: (sess && sess.id) ? String(sess.id) : shortReqId(r.id),
-        fullId: r.id != null ? String(r.id) : (sess && sess.id ? String(sess.id) : ""),
-        node: r.group || (matched ? matched.backendName : "…"),
-        requestedModel,
-        loadedModel,
-        displayModel,
-        step,
-        stepNote,
-        prefillDone,
-        prefillTotal,
-        contextTokens,
-        contextApprox,
-        reusedTokens,
-        newTokens,
-        generatedTokens,
-        maxContext,
-        maxTokens,
-        elapsedS,
-        speedTps,
-        memoryBytes,
-        client: [r.ua, r.client, sess && sess.client].filter(Boolean)[0] || "client",
-        key: r.key || null,
-        swarm: r.swarm || null,
-        member: r.member || null,
-        repo: r.repo || null,
-        convTitle: r.conv_title || null,
-        turns: Number.isFinite(r.turns) && r.turns > 0 ? r.turns : null,
-        bytesIn: Number.isFinite(r.bytes_in) ? r.bytes_in : 0,
-        method: r.method || "POST",
-        path: r.path || "",
-        tsStart: r.ts_start,
-        promptTail: r.prompt_tail || null,
-        isDirect: false,
-      });
+  // Computed once per (requests, backends) snapshot and shared by every panel.
+  function activeRequests() {
+    const key = [lastRequests, lastBackends, backendsPollOk];
+    if (!activeCache || activeCache.key.some((v, i) => v !== key[i])) {
+      activeCache = { key, rows: collectActiveRequests(lastRequests, lastBackends) };
     }
-
-    // Include any unmatched backend sessions (direct-to-mlx-serve live requests)
-    for (const c of allPool) {
-      if (c.used) continue;
-      const s = c.sess;
-      const b = c.backend;
-      const loadedModel = (s.model ? String(s.model) : "") || (b && b.model ? String(b.model) : "");
-      const ctx = Number.isFinite(s.context_tokens) && s.context_tokens > 0 ? s.context_tokens : null;
-      const reused = (ctx != null && Number.isFinite(s.cached_tokens)) ? Math.max(0, Math.min(s.cached_tokens, ctx)) : null;
-      const newTok = (ctx != null && reused != null) ? Math.max(0, ctx - reused) : null;
-      const gen = Number.isFinite(s.generated_tokens) && s.generated_tokens > 0 ? s.generated_tokens : 0;
-      const sStep = normalizeActiveStep(s.phase || "generating");
-      let sPreDone = Number.isFinite(s.prefill_done) && s.prefill_done >= 0 ? s.prefill_done : null;
-      let sPreTot = Number.isFinite(s.prefill_total) && s.prefill_total > 0 ? s.prefill_total : null;
-      if (sStep.cls === "is-pre") {
-        const bLatest = b && b.latest ? b.latest : null;
-        const bLive = (bLatest && Number.isFinite(bLatest.prefill_tokens_live) && bLatest.prefill_tokens_live >= 0)
-          ? bLatest.prefill_tokens_live
-          : null;
-        const bExp = (bLatest && Number.isFinite(bLatest.prefill_tokens_expected) && bLatest.prefill_tokens_expected > 0)
-          ? bLatest.prefill_tokens_expected
-          : null;
-        if (sPreTot == null && bExp != null) sPreTot = bExp;
-        if (sPreDone == null && bLive != null) sPreDone = bLive;
-        if (sPreTot == null && newTok != null && newTok > 0) {
-          sPreTot = newTok;
-          if (sPreDone == null) sPreDone = bLive != null ? bLive : 0;
-        } else if (sPreTot == null && ctx != null && ctx > 0) {
-          sPreTot = ctx;
-          if (sPreDone == null) sPreDone = bLive != null ? bLive : 0;
-        }
-      }
-      rows.push({
-        id: s.id ? String(s.id) : ("s" + (c.idx + 1)),
-        fullId: s.id ? String(s.id) : (c.backendName + ":session-" + (c.idx + 1)),
-        node: c.backendName,
-        requestedModel: "",
-        loadedModel,
-        displayModel: loadedModel,
-        step: sStep,
-        prefillDone: sPreDone,
-        prefillTotal: sPreTot,
-        contextTokens: ctx,
-        contextApprox: false,
-        reusedTokens: reused,
-        newTokens: newTok,
-        generatedTokens: gen,
-        maxContext: (Number.isFinite(s.max_context) && s.max_context > 0) ? s.max_context : (b && Number.isFinite(b.max_context) && b.max_context > 0 ? b.max_context : null),
-        maxTokens: Number.isFinite(s.max_tokens) && s.max_tokens > 0 ? s.max_tokens : null,
-        elapsedS: Number.isFinite(s.elapsed_s) && s.elapsed_s >= 0 ? s.elapsed_s : null,
-        speedTps: Number.isFinite(s.speed_tps) && s.speed_tps > 0 ? s.speed_tps : null,
-        memoryBytes: Number.isFinite(s.memory_bytes) && s.memory_bytes > 0 ? s.memory_bytes : null,
-        client: s.client || "direct",
-        key: null,
-        bytesIn: 0,
-        method: "POST",
-        path: "",
-        tsStart: null,
-        promptTail: null,
-        isDirect: true,
-      });
-    }
-
-    return rows;
+    return activeCache.rows;
   }
 
   function buildActiveContextBar(item, barClass, segPrefix) {
-    const segs = [];
     const ctx = item.contextTokens || 0;
     const gen = item.generatedTokens || 0;
-    const hasTokens = ctx > 0 || gen > 0;
-    const unconfirmedWait = (item.step.cls === "is-route" || item.step.cls === "is-queued" || item.step.cls === "is-pre") && item.reusedTokens == null && gen === 0;
-    if (!hasTokens || unconfirmedWait) {
-      const pulseW = item.step.cls === "is-queued" ? 18 : 28;
-      return el("div", { className: barClass, title: item.stepNote || (unconfirmedWait ? "Checking cache…" : item.step.label) }, [
-        el("div", { className: "tb-live", style: "width:" + pulseW + "%" }),
-      ]);
+    const cls = item.step.cls;
+    const unconfirmed = ["is-route", "is-queued", "is-pre"].includes(cls) && item.reusedTokens == null && gen === 0;
+    if (!(ctx > 0 || gen > 0) || unconfirmed) {
+      const title = item.stepNote || (unconfirmed ? "Checking cache…" : item.step.label);
+      return div({ className: barClass, title },
+        div({ className: "tb-live", style: "width:" + (cls === "is-queued" ? 18 : 28) + "%" }));
     }
     const denom = item.maxContext ? Math.max(item.maxContext, ctx + gen) : Math.max(1, ctx + gen);
-    if (item.reusedTokens != null && item.newTokens != null) {
-      const wReused = (item.reusedTokens / denom) * 100;
-      const wNew = (item.newTokens / denom) * 100;
-      const wGen = (gen / denom) * 100;
-      if (item.reusedTokens > 0) segs.push(el("div", { className: segPrefix + "reused", style: "width:" + wReused.toFixed(2) + "%" }));
-      if (item.newTokens > 0) segs.push(el("div", { className: segPrefix + "new", style: "width:" + wNew.toFixed(2) + "%" }));
-      if (gen > 0) segs.push(el("div", { className: segPrefix + "gen", style: "width:" + wGen.toFixed(2) + "%" }));
-    } else {
-      const wCtx = (ctx / denom) * 100;
-      const wGen = (gen / denom) * 100;
-      if (ctx > 0) segs.push(el("div", { className: segPrefix + "new", style: "width:" + wCtx.toFixed(2) + "%" }));
-      if (gen > 0) segs.push(el("div", { className: segPrefix + "gen", style: "width:" + wGen.toFixed(2) + "%" }));
-    }
-    const barTitle = [
+    const split = item.reusedTokens != null && item.newTokens != null;
+    const parts = split
+      ? [["reused", item.reusedTokens], ["new", item.newTokens], ["gen", gen]]
+      : [["new", ctx], ["gen", gen]];
+    const title = [
       item.reusedTokens != null ? "reused " + fmtInt(item.reusedTokens) : null,
-      item.newTokens != null ? "new " + fmtInt(item.newTokens) : (ctx > 0 ? (item.contextApprox ? "~" : "") + fmtInt(ctx) + " prompt" : null),
+      item.newTokens != null
+        ? "new " + fmtInt(item.newTokens)
+        : (ctx > 0 ? (item.contextApprox ? "~" : "") + fmtInt(ctx) + " prompt" : null),
       gen > 0 ? "generated " + fmtInt(gen) : null,
       item.maxContext ? "max " + fmtContextLimit(item.maxContext) : null,
     ].filter(Boolean).join(" · ");
-    return el("div", { className: barClass, title: barTitle }, segs);
+    return div({ className: barClass, title },
+      parts.filter(([, n]) => n > 0).map(([name, n]) => widthSeg(segPrefix + name, (n / denom) * 100, 2)));
   }
+
+  const prefillProgress = (item) =>
+    (item.step.cls === "is-pre" && item.prefillDone != null && item.prefillTotal > 0
+      ? Math.min(item.prefillDone, item.prefillTotal)
+      : null);
 
   function fmtStepBoxLabel(item) {
-    if (item && item.step && item.step.cls === "is-pre" && item.prefillDone != null && item.prefillTotal != null && item.prefillTotal > 0) {
-      const done = Math.min(item.prefillDone, item.prefillTotal);
-      return "Prefilling " + fmtTokCompact(done) + "/" + fmtTokCompact(item.prefillTotal);
-    }
-    if (item && item.step && item.step.cls === "is-gen") {
-      const n = item.generatedTokens != null && item.generatedTokens > 0 ? fmtTokCompact(item.generatedTokens) : "—";
-      return "Generating " + n;
-    }
-    return item && item.step ? item.step.label : "Routing";
-  }
-
-  function buildStepPillNode(item, baseCls) {
-    const cls = baseCls + " " + (item && item.step ? item.step.cls : "is-route");
-    const title = fmtStepBoxTitle(item);
-    if (item && item.step && item.step.cls === "is-pre" && item.prefillDone != null && item.prefillTotal != null && item.prefillTotal > 0) {
-      const done = Math.min(item.prefillDone, item.prefillTotal);
-      return el("span", { className: cls + " has-num", title }, [
-        el("span", { className: "step-lbl", textContent: "Prefilling" }),
-        " ",
-        el("span", { className: "step-num is-pre-num", textContent: fmtTokCompact(done) + "/" + fmtTokCompact(item.prefillTotal) }),
-      ]);
-    }
-    if (item && item.step && item.step.cls === "is-gen") {
-      const numTxt = item.generatedTokens != null && item.generatedTokens > 0
-        ? (fmtTokCompact(item.generatedTokens) + " tok")
-        : "— tok";
-      return el("span", { className: cls + " has-num", title }, [
-        el("span", { className: "step-lbl", textContent: "Generating" }),
-        " ",
-        el("span", { className: "step-num is-gen-num", textContent: numTxt }),
-      ]);
-    }
-    return el("span", { className: cls, title, textContent: item && item.step ? item.step.label : "Routing" });
+    const done = prefillProgress(item);
+    if (done != null) return "Prefilling " + fmtTokCompact(done) + "/" + fmtTokCompact(item.prefillTotal);
+    if (item.step.cls !== "is-gen") return item.step.label;
+    return "Generating " + (item.generatedTokens > 0 ? fmtTokCompact(item.generatedTokens) : "—");
   }
 
   function fmtStepBoxTitle(item) {
-    if (item && item.stepNote) return item.stepNote;
-    if (item && item.step && item.step.cls === "is-pre" && item.prefillDone != null && item.prefillTotal != null && item.prefillTotal > 0) {
-      const done = Math.min(item.prefillDone, item.prefillTotal);
+    if (item.stepNote) return item.stepNote;
+    const done = prefillProgress(item);
+    if (done != null) {
       const pct = Math.round((done / item.prefillTotal) * 100);
       return "Prefilling " + fmtInt(done) + " / " + fmtInt(item.prefillTotal) + " tokens (" + pct + "%)";
     }
-    if (item && item.step && item.step.cls === "is-gen" && item.generatedTokens != null && item.generatedTokens > 0) {
+    if (item.step.cls === "is-gen" && item.generatedTokens > 0) {
       return "Generating (" + fmtInt(item.generatedTokens) + " tokens)";
     }
-    return item && item.step ? item.step.label : "";
+    return item.step.label;
+  }
+
+  function buildStepPillNode(item, baseCls) {
+    const cls = baseCls + " " + item.step.cls;
+    const title = fmtStepBoxTitle(item);
+    const numbered = (label, numCls, text) => span({ className: cls + " has-num", title },
+      span("step-lbl", label), " ", span("step-num " + numCls, text));
+    const done = prefillProgress(item);
+    if (done != null) {
+      return numbered("Prefilling", "is-pre-num", fmtTokCompact(done) + "/" + fmtTokCompact(item.prefillTotal));
+    }
+    if (item.step.cls !== "is-gen") return span({ className: cls, title }, item.step.label);
+    const n = item.generatedTokens > 0 ? fmtTokCompact(item.generatedTokens) : "—";
+    return numbered("Generating", "is-gen-num", n + " tok");
+  }
+
+  // ---- conversation labels ----
+
+  function resolveConvLabel(key, src) {
+    const cached = (key && convLabelCache.get(key)) || {};
+    return {
+      swarm: src.swarm || cached.swarm || null,
+      member: src.member || cached.member || null,
+      repo: src.repo || cached.repo || null,
+      convTitle: src.convTitle || src.conv_title || cached.convTitle || null,
+      turns: positive(src.turns),
+    };
   }
 
   function recordConvLabel(key, src) {
     if (!key || !src) return;
-    const prev = convLabelCache.get(key) || {};
-    const swarm = src.swarm || prev.swarm || null;
-    const member = src.member || prev.member || null;
-    const repo = src.repo || prev.repo || null;
-    const convTitle = src.convTitle || src.conv_title || prev.convTitle || null;
-    if (swarm || member || repo || convTitle) {
-      convLabelCache.set(key, { swarm, member, repo, convTitle });
-      if (convLabelCache.size > 512) {
-        const firstKey = convLabelCache.keys().next().value;
-        if (firstKey !== undefined) convLabelCache.delete(firstKey);
-      }
-    }
-  }
-
-  function resolveConvLabel(key, src) {
-    const cached = (key && convLabelCache.get(key)) || {};
-    const swarm = (src && src.swarm) || cached.swarm || null;
-    const member = (src && src.member) || cached.member || null;
-    const repo = (src && src.repo) || cached.repo || null;
-    const convTitle = (src && (src.convTitle || src.conv_title)) || cached.convTitle || null;
-    const turns = (src && Number.isFinite(src.turns) && src.turns > 0) ? src.turns : null;
-    return { swarm, member, repo, convTitle, turns };
+    const { swarm, member, repo, convTitle } = resolveConvLabel(key, src);
+    if (!(swarm || member || repo || convTitle)) return;
+    convLabelCache.set(key, { swarm, member, repo, convTitle });
+    if (convLabelCache.size > 512) convLabelCache.delete(convLabelCache.keys().next().value);
   }
 
   function buildConvSummaryNode(info, clsName) {
-    const parts = [];
-    const swarmTag = info.swarm && info.member
-      ? (info.swarm + "/" + info.member)
-      : (info.swarm || info.member || null);
-    if (swarmTag) {
-      parts.push(el("span", { className: "conv-tag is-swarm", title: "Swarm: " + swarmTag, textContent: swarmTag }));
-    }
-    if (info.repo) {
-      parts.push(el("span", { className: "conv-tag is-repo", title: "Repo: " + info.repo, textContent: info.repo }));
-    }
-    if (info.convTitle) {
-      parts.push(el("span", { className: "conv-title", title: info.convTitle, textContent: info.convTitle }));
-    }
-    if (info.turns != null) {
-      parts.push(el("span", { className: "conv-turns", title: info.turns + " messages in conversation", textContent: info.turns + "t" }));
-    }
-    const fullTitle = [swarmTag, info.repo, info.convTitle, info.turns != null ? (info.turns + " turns") : null].filter(Boolean).join(" · ");
-    return el("span", { className: clsName, title: fullTitle }, parts);
+    const swarmTag = info.swarm && info.member ? info.swarm + "/" + info.member : (info.swarm || info.member || null);
+    const turns = info.turns != null ? info.turns : null;
+    const parts = [
+      swarmTag ? span({ className: "conv-tag is-swarm", title: "Swarm: " + swarmTag }, swarmTag) : null,
+      info.repo ? span({ className: "conv-tag is-repo", title: "Repo: " + info.repo }, info.repo) : null,
+      info.convTitle ? span({ className: "conv-title", title: info.convTitle }, info.convTitle) : null,
+      turns != null ? span({ className: "conv-turns", title: turns + " messages in conversation" }, turns + "t") : null,
+    ];
+    const title = [swarmTag, info.repo, info.convTitle, turns != null ? turns + " turns" : null].filter(Boolean).join(" · ");
+    return span({ className: clsName, title }, parts);
+  }
+
+  // ---- requests tab: active table ----
+
+  function activeRequestRow(item, showMemory) {
+    const modelTitle = item.requestedModel && item.loadedModel && item.requestedModel !== item.loadedModel
+      ? item.requestedModel + " (Loaded: " + item.loadedModel + ")"
+      : (item.displayModel || "");
+    let ctxText = item.bytesIn > 0 ? fmtBytes(item.bytesIn) : "—";
+    if (item.contextTokens != null) ctxText = (item.contextApprox ? "~" : "") + fmtInt(item.contextTokens);
+    const denom = (text) => span("ar-denom", " / " + text);
+    const reused = item.reusedTokens != null ? fmtInt(item.reusedTokens) : "—";
+    const pct = item.reusedTokens != null && item.contextTokens > 0
+      ? Math.round((item.reusedTokens / item.contextTokens) * 100)
+      : null;
+    const td = (attrs, ...children) => el("td", attrs, ...children);
+    return el("tr", "ar-row",
+      td(null, span({ className: "ar-id-pill", title: item.fullId }, item.id)),
+      td(null, span("ar-node-wrap",
+        span("trace-node", item.node), item.isDirect ? span("ar-direct-tag", "direct") : null)),
+      td({ className: "ar-model-cell" + (item.displayModel ? "" : " is-empty"), title: modelTitle },
+        fmtModelShort(item.displayModel) || "—"),
+      td(null, buildStepPillNode(item, "ar-step-pill")),
+      td(null, div("ar-ctx-cell",
+        span("ar-ctx-nums", ctxText, item.maxContext ? denom(fmtContextLimit(item.maxContext)) : null),
+        buildActiveContextBar(item, "ar-ctx-bar", "ar-seg-"))),
+      td({ title: pct != null ? reused + " cached (" + pct + "%)" : "" }, reused),
+      td(null, el("span", null,
+        item.generatedTokens > 0 || item.step.cls === "is-gen" ? fmtInt(item.generatedTokens) : "—",
+        item.maxTokens ? denom(fmtInt(item.maxTokens)) : null)),
+      td(null, fmtElapsedActive(item.elapsedS)),
+      td("ar-speed" + (item.speedTps != null ? "" : " is-empty"),
+        item.speedTps != null ? item.speedTps.toFixed(1) + " tok/s" : "—"),
+      showMemory ? td("ar-mem", fmtMemBinary(item.memoryBytes)) : null);
   }
 
   function renderActiveRequests() {
-    const tbl = document.getElementById("req-active-table");
-    const pill = document.getElementById("req-active-pill");
-    const served = document.getElementById("req-active-served");
-    if (!tbl) return;
-
-    const active = collectActiveRequests(lastRequests, lastBackends);
+    const table = $("req-active-table");
+    if (!table) return;
+    const active = activeRequests();
+    const pill = $("req-active-pill");
     if (pill) {
       pill.textContent = active.length + " running";
       pill.classList.toggle("is-idle", active.length === 0);
     }
-    if (served) {
-      const routed = lastStats && lastStats.total && Number.isFinite(lastStats.total.routed)
-        ? lastStats.total.routed
-        : null;
-      served.textContent = routed != null ? fmtInt(routed) + " served" : "";
-    }
-
+    const routed = lastStats && lastStats.total ? finOr(lastStats.total.routed, null) : null;
+    setText("req-active-served", routed != null ? fmtInt(routed) + " served" : "");
     const showMemory = active.some((item) => item.memoryBytes != null);
     const headers = ["ID", "Node", "Model", "Step", "Context", "Reused", "Generated", "Elapsed", "Speed"];
     if (showMemory) headers.push("Memory");
-
-    const trs = active.map((item) => {
-      const modelTitle = item.requestedModel && item.loadedModel && item.requestedModel !== item.loadedModel
-        ? (item.requestedModel + " (Loaded: " + item.loadedModel + ")")
-        : (item.displayModel || "");
-      const ctxNumStr = item.contextTokens != null
-        ? ((item.contextApprox ? "~" : "") + fmtInt(item.contextTokens))
-        : (item.bytesIn > 0 ? fmtBytes(item.bytesIn) : "—");
-      const ctxNums = el("span", { className: "ar-ctx-nums" }, [
-        ctxNumStr,
-        item.maxContext ? el("span", { className: "ar-denom", textContent: " / " + fmtContextLimit(item.maxContext) }) : null,
-      ]);
-      const ctxCell = el("div", { className: "ar-ctx-cell" }, [
-        ctxNums,
-        buildActiveContextBar(item, "ar-ctx-bar", "ar-seg-"),
-      ]);
-
-      const reusedPct = (item.reusedTokens != null && item.contextTokens > 0)
-        ? Math.round((item.reusedTokens / item.contextTokens) * 100)
-        : null;
-      const reusedTxt = item.reusedTokens != null ? fmtInt(item.reusedTokens) : "—";
-      const reusedTitle = reusedPct != null ? (reusedTxt + " cached (" + reusedPct + "%)") : "";
-
-      const genCell = el("span", null, [
-        item.generatedTokens > 0 || item.step.cls === "is-gen" ? fmtInt(item.generatedTokens) : "—",
-        item.maxTokens ? el("span", { className: "ar-denom", textContent: " / " + fmtInt(item.maxTokens) }) : null,
-      ]);
-
-      const speedTxt = item.speedTps != null ? (item.speedTps.toFixed(1) + " tok/s") : "—";
-      const cells = [
-        el("td", null, el("span", { className: "ar-id-pill", title: item.fullId, textContent: item.id })),
-        el("td", null, el("span", { className: "ar-node-wrap" }, [
-          el("span", { className: "trace-node", textContent: item.node }),
-          item.isDirect ? el("span", { className: "ar-direct-tag", textContent: "direct" }) : null,
-        ])),
-        el("td", { className: "ar-model-cell" + (item.displayModel ? "" : " is-empty"), title: modelTitle, textContent: fmtModelShort(item.displayModel) || "—" }),
-        el("td", null, buildStepPillNode(item, "ar-step-pill")),
-        el("td", null, ctxCell),
-        el("td", { title: reusedTitle, textContent: reusedTxt }),
-        el("td", null, genCell),
-        el("td", { textContent: fmtElapsedActive(item.elapsedS) }),
-        el("td", { className: "ar-speed" + (item.speedTps != null ? "" : " is-empty"), textContent: speedTxt }),
-      ];
-      if (showMemory) {
-        cells.push(el("td", { className: "ar-mem", textContent: fmtMemBinary(item.memoryBytes) }));
-      }
-      return el("tr", { className: "ar-row" }, cells);
-    });
-
-    buildTable(tbl, headers, trs, "Idle — no active requests", headers.length);
+    buildTable(table, headers, active.map((item) => activeRequestRow(item, showMemory)), "Idle — no active requests");
   }
+
+  // ---- overview speed charts ----
 
   function measureGrowCanvasHeight(canvas, fallback) {
     if (!canvas) return fallback;
-    const grid = document.getElementById("overview-rgl-grid");
-    const slot = canvas.parentNode && canvas.parentNode.classList && canvas.parentNode.classList.contains("rgl-canvas-slot")
-      ? canvas.parentNode
-      : null;
-    if (grid && grid.classList.contains("is-rgl-ready") && slot && slot.clientHeight && slot.clientHeight >= 40) {
+    const grid = $("overview-rgl-grid");
+    const parent = canvas.parentNode;
+    const slot = parent && parent.classList && parent.classList.contains("rgl-canvas-slot") ? parent : null;
+    if (grid && grid.classList.contains("is-rgl-ready") && slot && slot.clientHeight >= 40) {
       return Math.max(44, Math.min(520, Math.round(slot.clientHeight)));
     }
     return fallback;
   }
 
-  function redrawOverviewChartCanvasesOnly() {
-    if (activeTab !== "overview") return;
-    if (lastStats) {
-      const c = document.getElementById("overview-cluster-canvas");
-      drawSeriesBars(c, (lastStats.total || {}).series_1h, measureGrowCanvasHeight(c, 140));
-    }
-    renderGenSpeedChart();
-    renderPromptSpeedChart();
+  function setSpanAxis(axis, spanS) {
+    if (axis) axis.replaceChildren(span(null, fmtWindowAgoLabel(spanS)), span(null, "now"));
   }
 
-  function collectFormedFollowersMap() {
+  // Shared frame for the two speed charts: canvas, axis padding, gridlines and Y labels.
+  function speedChartFrame(canvas, axis, rawMax, floor, plotStart, spanS) {
+    const view = setupCanvas(canvas, 0, measureGrowCanvasHeight(canvas, 146));
+    if (!view) return null;
+    const { ctx, width, height } = view;
+    const box = plotBox(width, height, 42, 10, 10, 10);
+    if (axis) axis.setAttribute("style", "padding-left:" + box.padL + "px;padding-right:" + box.padR + "px");
+    const yMax = niceAxisMax(rawMax, floor);
+    axisStyle(ctx);
+    const bands = box.plotH < 72 ? 2 : 4;
+    gridRows(ctx, box, bands, (g) => fmtTokAxis(yMax * (1 - g / bands)));
+    const clamp = (v) => Math.max(0, Math.min(1, v));
+    return Object.assign({
+      ctx,
+      toX: (t) => box.padL + clamp((t - plotStart) / spanS) * box.plotW,
+      toY: (v) => box.base - clamp(v / yMax) * box.plotH,
+    }, box);
+  }
+
+  function formedFollowers() {
     const leaderOf = new Map();
     const groups = [];
-    const clusterObj = lastStats && lastStats.cluster;
-    const formedList = (clusterObj && clusterObj.switcher && Array.isArray(clusterObj.switcher.formed))
-      ? clusterObj.switcher.formed
-      : [];
-    for (const fg of formedList) {
-      if (!fg || !Array.isArray(fg.members) || fg.members.length < 2) continue;
-      const leader = fg.leader ? String(fg.leader) : String(fg.members[0]);
+    const cl = lastStats && lastStats.cluster;
+    const formed = cl && cl.switcher && Array.isArray(cl.switcher.formed) ? cl.switcher.formed : [];
+    for (const fg of formed.filter(isMultiGroup)) {
+      const leader = String(fg.leader || fg.members[0]);
       groups.push(leader + "×" + fg.members.length);
       for (const m of fg.members) {
-        const ms = String(m || "");
-        if (ms && ms !== leader) leaderOf.set(ms, leader);
+        if (m && String(m) !== leader) leaderOf.set(String(m), leader);
       }
     }
     return { leaderOf, groups };
   }
 
-  function renderGenSpeedChart() {
-    const canvas = document.getElementById("overview-gen-canvas");
-    const pill = document.getElementById("overview-gen-pill");
-    const sub = document.getElementById("overview-gen-sub");
-    const axis = document.getElementById("overview-gen-axis");
-    const legend = document.getElementById("overview-gen-legend");
-    const modeWrap = document.getElementById("overview-gen-mode");
-    const modeBtns = (modeWrap && modeWrap.querySelectorAll(".seg-btn[data-gen-mode]").length)
-      ? modeWrap.querySelectorAll(".seg-btn[data-gen-mode]")
-      : document.querySelectorAll(".seg-btn[data-gen-mode]");
-    for (const btn of modeBtns) {
-      btn.classList.toggle("is-active", btn.dataset.genMode === genSpeedMode);
-    }
+  const NODE_COLORS = ["#f59e78", "#60a5fa", "#00e178", "#c77dff", "#ffbe28", "#38bdf8"];
 
+  // Per-node timestamped decode series inside the trailing window. Followers keep their history so TP
+  // transitions do not erase past curves, but are excluded from the live total to avoid double counting.
+  function decodeSeries(tStart, tEnd) {
     const backends = (lastBackends && lastBackends.backends) || {};
-    const { leaderOf, groups: tpGroups } = collectFormedFollowersMap();
-    const allBNames = Object.keys(backends).sort();
-
-    const NODE_COLORS = ["#f59e78", "#60a5fa", "#00e178", "#c77dff", "#ffbe28", "#38bdf8"];
-    const colorByNode = new Map();
-    for (let i = 0; i < allBNames.length; i += 1) {
-      const name = allBNames[i];
-      const match = /^S(\d+)$/i.exec(name);
-      const colorIdx = match ? (Math.max(0, Number(match[1]) - 1)) : i;
-      colorByNode.set(name, NODE_COLORS[colorIdx % NODE_COLORS.length]);
-    }
-
-    const nowTs = (lastBackends && Number.isFinite(lastBackends.now))
-      ? lastBackends.now
-      : (Date.now() / 1000);
-    const windowS = 300;
-    const tEnd = nowTs;
-    const tStart = tEnd - windowS;
-    const stepS = Math.max(1, Math.round((lastBackends && Number.isFinite(lastBackends.interval_s)) ? lastBackends.interval_s : 1));
-    const gapThresholdS = Math.max(10, stepS * 4);
-
-    // Collect per-node timestamped series inside the trailing 5m window.
-    // Keep followers that still have trailing history so TP transitions do not erase their past curve,
-    // but exclude active followers from liveTotal so TP group throughput is never double-counted.
-    const perNode = [];
-    let liveTotal = 0;
-    let liveAny = false;
-    let minSampleTs = tEnd;
-    for (let idx = 0; idx < allBNames.length; idx += 1) {
-      const name = allBNames[idx];
+    const { leaderOf, groups } = formedFollowers();
+    const out = { nodes: [], tpGroups: groups, liveTotal: 0, liveAny: false, minSampleTs: tEnd };
+    Object.keys(backends).sort().forEach((name, idx) => {
       const b = backends[name] || {};
-      const dn = findDisplayNode(name, b && b.box);
+      const dn = findDisplayNode(name, b.box);
       const tpLeader = leaderOf.get(name) || null;
       const isFollower = Boolean(tpLeader || (dn && dn.tp != null));
-      const l = b.latest || {};
-      const liveDec = (!isFollower && backendsPollOk && b.ok === true && Number.isFinite(l.decode_tps))
-        ? l.decode_tps
-        : null;
+      const sampled = !isFollower && backendsPollOk && b.ok === true;
+      const liveDec = sampled ? finOr((b.latest || {}).decode_tps, null) : null;
       if (liveDec != null) {
-        liveTotal += liveDec;
-        liveAny = true;
+        out.liveTotal += liveDec;
+        out.liveAny = true;
       }
       const s = b.series || {};
-      const tsArr = Array.isArray(s.t) ? s.t : [];
-      const decArr = Array.isArray(s.decode_tps) ? s.decode_tps : [];
+      const ts = Array.isArray(s.t) ? s.t : [];
+      const dec = Array.isArray(s.decode_tps) ? s.decode_tps : [];
       const pts = [];
-      const len = Math.min(tsArr.length, decArr.length);
-      for (let i = 0; i < len; i += 1) {
-        const ts = tsArr[i];
-        const v = decArr[i];
-        if (!Number.isFinite(ts) || ts < tStart - 15) continue;
-        if (ts < minSampleTs) minSampleTs = ts;
-        pts.push({ t: ts, v: (v != null && Number.isFinite(v) && v >= 0) ? v : null });
+      for (let i = 0; i < Math.min(ts.length, dec.length); i += 1) {
+        if (!fin(ts[i]) || ts[i] < tStart - 15) continue;
+        out.minSampleTs = Math.min(out.minSampleTs, ts[i]);
+        pts.push({ t: ts[i], v: fin(dec[i]) && dec[i] >= 0 ? dec[i] : null });
       }
-      const hasHistory = pts.some((p) => p.v != null && p.t >= tStart);
-      if (isFollower && !hasHistory) continue;
-      perNode.push({
-        name,
-        color: colorByNode.get(name) || NODE_COLORS[idx % NODE_COLORS.length],
-        liveDec,
-        isFollower,
-        tpLeader,
-        pts,
-      });
-    }
+      if (isFollower && !pts.some((p) => p.v != null && p.t >= tStart)) return;
+      const match = /^S(\d+)$/i.exec(name);
+      const color = NODE_COLORS[(match ? Math.max(0, Number(match[1]) - 1) : idx) % NODE_COLORS.length];
+      out.nodes.push({ name, color, liveDec, isFollower, tpLeader, pts });
+    });
+    return out;
+  }
 
-    // Build aggregate time buckets from backend series (per-node averaged inside each bucket so 1Hz samples are never double-counted)
-    const bucketMap = new Map();
-    for (const node of perNode) {
+  // Per-node samples are averaged inside each bucket before summing, so 1 Hz samples never double count.
+  function aggregateDecode(nodes, tStart, tEnd, stepS) {
+    const buckets = new Map();
+    for (const node of nodes) {
       for (const p of node.pts) {
         if (p.t < tStart || p.v == null) continue;
-        const bk = Math.round(p.t / stepS) * stepS;
-        let entry = bucketMap.get(bk);
-        if (!entry) {
-          entry = { t: bk, nodeSums: new Map(), nodeCounts: new Map() };
-          bucketMap.set(bk, entry);
-        }
-        entry.nodeSums.set(node.name, (entry.nodeSums.get(node.name) || 0) + p.v);
-        entry.nodeCounts.set(node.name, (entry.nodeCounts.get(node.name) || 0) + 1);
+        const t = Math.round(p.t / stepS) * stepS;
+        if (!buckets.has(t)) buckets.set(t, new Map());
+        const sums = buckets.get(t);
+        const acc = sums.get(node.name) || [0, 0];
+        sums.set(node.name, [acc[0] + p.v, acc[1] + 1]);
       }
     }
-    let aggPts = Array.from(bucketMap.values())
-      .filter((e) => e.nodeSums.size > 0)
-      .sort((a, b) => a.t - b.t)
-      .map((e) => {
-        let sum = 0;
-        const byNode = {};
-        for (const [nName, nSum] of e.nodeSums.entries()) {
-          const avg = nSum / (e.nodeCounts.get(nName) || 1);
-          byNode[nName] = Math.round(avg * 10) / 10;
-          sum += avg;
-        }
-        return { t: e.t, v: Math.round(sum * 10) / 10, byNode };
-      });
-
-    if (!aggPts.length && clusterHist.dec.length) {
-      const step = POLL_MS / 1000;
-      const n = clusterHist.dec.length;
-      aggPts = [];
-      for (let i = 0; i < n; i += 1) {
-        const v = clusterHist.dec[i];
-        if (v != null && Number.isFinite(v)) {
-          aggPts.push({ t: tEnd - (n - 1 - i) * step, v, byNode: {} });
-        }
+    const round1 = (v) => Math.round(v * 10) / 10;
+    const points = Array.from(buckets).sort((a, b) => a[0] - b[0]).map(([t, sums]) => {
+      let total = 0;
+      const byNode = {};
+      for (const [name, [s, n]] of sums) {
+        byNode[name] = round1(s / n);
+        total += s / n;
       }
-    }
+      return { t, v: round1(total), byNode };
+    });
+    if (points.length) return points;
+    const hist = clusterHist.dec;
+    return hist.map((v, i) => ({ t: tEnd - (hist.length - 1 - i) * (POLL_MS / 1000), v, byNode: {} }));
+  }
 
-    const isLive = liveAny && liveTotal > 0.1;
+  function renderGenHeader(series) {
+    const isLive = series.liveAny && series.liveTotal > 0.1;
+    const pill = $("overview-gen-pill");
     if (pill) {
-      pill.textContent = liveAny ? (liveTotal.toFixed(1) + " tok/s") : "—";
+      pill.textContent = series.liveAny ? series.liveTotal.toFixed(1) + " tok/s" : "—";
       pill.classList.toggle("is-live", isLive);
     }
-    if (sub) {
-      if (isLive) {
-        const base = "cluster total";
-        sub.textContent = tpGroups.length ? (base + " · TP " + tpGroups.join(",")) : base;
-      } else {
-        sub.textContent = tpGroups.length ? ("idle · TP " + tpGroups.join(",")) : "idle";
+    const base = isLive ? "cluster total" : "idle";
+    setText("overview-gen-sub", series.tpGroups.length ? base + " · TP " + series.tpGroups.join(",") : base);
+    const legend = $("overview-gen-legend");
+    if (!legend) return;
+    legend.hidden = !(genSpeedMode === "node" && series.nodes.length);
+    if (legend.hidden) return;
+    legend.replaceChildren(...series.nodes.map((n) => {
+      let suffix = n.liveDec != null ? " " + n.liveDec.toFixed(0) : "";
+      if (n.isFollower) suffix = n.tpLeader ? " (TP→" + n.tpLeader + ")" : " (TP)";
+      const style = "background:" + n.color + (n.isFollower ? ";opacity:0.5" : "");
+      return span("hist-lg-item", el("i", { className: "lg-sq", style }), n.name + suffix);
+    }));
+  }
+
+  function splitByGap(pts, gapS) {
+    const segs = [];
+    for (const p of pts) {
+      const cur = segs[segs.length - 1];
+      if (cur && p.t - cur[cur.length - 1].t <= gapS) cur.push(p);
+      else segs.push([p]);
+    }
+    return segs;
+  }
+
+  function dotAt(frame, p, r) {
+    circle(frame.ctx, frame.toX(p.t), frame.toY(p.v), r);
+    frame.ctx.fill();
+  }
+
+  function drawNodeCurves(frame, nodes, gapS, plotStart) {
+    const { ctx } = frame;
+    const dash = (pattern) => {
+      if (typeof ctx.setLineDash === "function") ctx.setLineDash(pattern);
+    };
+    for (const n of nodes) {
+      const pts = n.pts.filter((p) => p.t >= plotStart && p.v != null);
+      if (!pts.length) continue;
+      ctx.strokeStyle = n.color;
+      ctx.fillStyle = n.color;
+      ctx.lineWidth = 1.6;
+      if (n.isFollower) dash([4, 3]);
+      for (const seg of splitByGap(pts, gapS)) {
+        if (seg.length === 1) dotAt(frame, seg[0], 2.5);
+        else strokePath(ctx, seg.map((p) => [frame.toX(p.t), frame.toY(p.v)]));
       }
+      if (n.isFollower) dash([]);
     }
-    if (legend) {
-      if (genSpeedMode === "node" && perNode.length) {
-        legend.hidden = false;
-        const items = perNode.map((n) => {
-          const suffix = n.isFollower
-            ? (n.tpLeader ? " (TP→" + n.tpLeader + ")" : " (TP)")
-            : (n.liveDec != null ? " " + n.liveDec.toFixed(0) : "");
-          return el("span", { className: "hist-lg-item" }, [
-            el("i", { className: "lg-sq", style: "background:" + n.color + (n.isFollower ? ";opacity:0.5" : "") }),
-            n.name + suffix,
-          ]);
-        });
-        legend.replaceChildren(...items);
-      } else {
-        legend.hidden = true;
+  }
+
+  function areaFill(ctx, top, bottom) {
+    if (typeof ctx.createLinearGradient !== "function") return "rgba(245, 158, 120, 0.14)";
+    const g = ctx.createLinearGradient(0, top, 0, bottom);
+    g.addColorStop(0, "rgba(245, 158, 120, 0.24)");
+    g.addColorStop(1, "rgba(245, 158, 120, 0.01)");
+    return g;
+  }
+
+  function drawAggregateArea(frame, pts, gapS) {
+    const { ctx, toX, toY, padT, base } = frame;
+    const fill = areaFill(ctx, padT, base);
+    for (const seg of splitByGap(pts, gapS)) {
+      if (seg.length === 1) {
+        ctx.fillStyle = "#f59e78";
+        dotAt(frame, seg[0], 3);
+        continue;
       }
-    }
-
-    const spanS = Math.max(60, Math.min(windowS, Math.max(windowS, tEnd - minSampleTs)));
-    const plotStart = tEnd - spanS;
-    if (axis) {
-      axis.replaceChildren(
-        el("span", { textContent: fmtWindowAgoLabel(spanS) }),
-        el("span", { textContent: "now" })
-      );
-    }
-
-    if (!canvas || activeTab !== "overview") return;
-    const view = setupCanvas(canvas, 0, measureGrowCanvasHeight(canvas, 146));
-    if (!view) return;
-    const { ctx, width, height } = view;
-    ctx.clearRect(0, 0, width, height);
-
-    const padL = 42;
-    const padR = 10;
-    const padT = 10;
-    const padB = 10;
-    if (axis) {
-      axis.setAttribute("style", "padding-left:" + padL + "px;padding-right:" + padR + "px");
-    }
-    const plotW = Math.max(10, width - padL - padR);
-    const plotH = Math.max(10, height - padT - padB);
-
-    let rawMax = 0;
-    if (genSpeedMode === "node") {
-      for (const n of perNode) {
-        for (const p of n.pts) {
-          if (p.t >= plotStart && p.v != null && p.v > rawMax) rawMax = p.v;
-        }
-      }
-    } else {
-      for (const p of aggPts) {
-        if (p.t >= plotStart && p.v > rawMax) rawMax = p.v;
-      }
-    }
-    const yMax = niceAxisMax(rawMax, 40);
-
-    // Gridlines + Y-axis labels
-    ctx.strokeStyle = "#1d221f";
-    ctx.lineWidth = 1;
-    ctx.font = "9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "#8b958f";
-    ctx.textAlign = "right";
-    ctx.textBaseline = "middle";
-    const gridSteps = plotH < 72 ? 2 : 4;
-    for (let g = 0; g <= gridSteps; g += 1) {
-      const gy = Math.round(padT + (plotH / gridSteps) * g) + 0.5;
+      const line = seg.map((p) => [toX(p.t), toY(p.v)]);
       ctx.beginPath();
-      ctx.moveTo(padL, gy);
-      ctx.lineTo(padL + plotW, gy);
-      ctx.stroke();
-      const labelVal = yMax * (1 - g / gridSteps);
-      ctx.fillText(fmtTokAxis(labelVal), padL - 6, gy);
+      ctx.moveTo(toX(seg[0].t), base);
+      for (const [x, y] of line) ctx.lineTo(x, y);
+      ctx.lineTo(toX(seg[seg.length - 1].t), base);
+      if (typeof ctx.closePath === "function") ctx.closePath();
+      ctx.fillStyle = fill;
+      ctx.fill();
+      ctx.strokeStyle = "#f59e78";
+      ctx.lineWidth = 1.8;
+      strokePath(ctx, line);
     }
+  }
 
-    const toX = (t) => padL + Math.max(0, Math.min(1, (t - plotStart) / spanS)) * plotW;
-    const toY = (v) => padT + plotH - Math.max(0, Math.min(1, v / yMax)) * plotH;
-
-    const splitByGap = (pts) => {
-      const segs = [];
-      let cur = [];
-      for (const p of pts) {
-        if (cur.length && (p.t - cur[cur.length - 1].t) > gapThresholdS) {
-          segs.push(cur);
-          cur = [p];
-        } else {
-          cur.push(p);
-        }
-      }
-      if (cur.length) segs.push(cur);
-      return segs;
-    };
-
-    if (genSpeedMode === "node") {
-      for (const n of perNode) {
-        const pts = n.pts.filter((p) => p.t >= plotStart && p.v != null);
-        if (!pts.length) continue;
-        ctx.strokeStyle = n.color;
-        ctx.fillStyle = n.color;
-        ctx.lineWidth = 1.6;
-        if (n.isFollower && typeof ctx.setLineDash === "function") {
-          ctx.setLineDash([4, 3]);
-        }
-        const segs = splitByGap(pts);
-        for (const seg of segs) {
-          if (seg.length === 1) {
-            ctx.beginPath();
-            ctx.arc(toX(seg[0].t), toY(seg[0].v), 2.5, 0, Math.PI * 2);
-            ctx.fill();
-          } else {
-            ctx.beginPath();
-            for (let i = 0; i < seg.length; i += 1) {
-              const px = toX(seg[i].t);
-              const py = toY(seg[i].v);
-              if (i === 0) ctx.moveTo(px, py);
-              else ctx.lineTo(px, py);
-            }
-            ctx.stroke();
-          }
-        }
-        if (n.isFollower && typeof ctx.setLineDash === "function") {
-          ctx.setLineDash([]);
-        }
-      }
-    } else {
-      const pts = aggPts.filter((p) => p.t >= plotStart);
-      const segs = splitByGap(pts);
-      const grad = (typeof ctx.createLinearGradient === "function")
-        ? (() => {
-          const g = ctx.createLinearGradient(0, padT, 0, padT + plotH);
-          g.addColorStop(0, "rgba(245, 158, 120, 0.24)");
-          g.addColorStop(1, "rgba(245, 158, 120, 0.01)");
-          return g;
-        })()
-        : "rgba(245, 158, 120, 0.14)";
-      for (const seg of segs) {
-        if (seg.length === 1) {
-          ctx.fillStyle = "#f59e78";
-          ctx.beginPath();
-          ctx.arc(toX(seg[0].t), toY(seg[0].v), 3, 0, Math.PI * 2);
-          ctx.fill();
-          continue;
-        }
-        ctx.beginPath();
-        ctx.moveTo(toX(seg[0].t), padT + plotH);
-        for (let i = 0; i < seg.length; i += 1) {
-          ctx.lineTo(toX(seg[i].t), toY(seg[i].v));
-        }
-        ctx.lineTo(toX(seg[seg.length - 1].t), padT + plotH);
-        if (typeof ctx.closePath === "function") ctx.closePath();
-        ctx.fillStyle = grad;
-        ctx.fill();
-
-        ctx.strokeStyle = "#f59e78";
-        ctx.lineWidth = 1.8;
-        ctx.beginPath();
-        for (let i = 0; i < seg.length; i += 1) {
-          const px = toX(seg[i].t);
-          const py = toY(seg[i].v);
-          if (i === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
-        }
-        ctx.stroke();
-      }
+  function renderGenSpeedChart() {
+    const wrap = $("overview-gen-mode");
+    const scoped = wrap && wrap.querySelectorAll(".seg-btn[data-gen-mode]");
+    for (const btn of scoped && scoped.length ? scoped : document.querySelectorAll(".seg-btn[data-gen-mode]")) {
+      btn.classList.toggle("is-active", btn.dataset.genMode === genSpeedMode);
     }
+    const backends = lastBackends || {};
+    const tEnd = finOr(backends.now, Date.now() / 1000);
+    const windowS = 300;
+    const tStart = tEnd - windowS;
+    const stepS = Math.max(1, Math.round(finOr(backends.interval_s, 1)));
+    const gapS = Math.max(10, stepS * 4);
+    const series = decodeSeries(tStart, tEnd);
+    const aggPts = aggregateDecode(series.nodes, tStart, tEnd, stepS);
+    renderGenHeader(series);
 
-    genChartState = {
-      mode: genSpeedMode,
-      padL,
-      plotW,
-      plotStart,
-      spanS,
-      aggPts: aggPts.filter((p) => p.t >= plotStart),
-      perNode,
-    };
+    const spanS = Math.max(60, windowS, tEnd - series.minSampleTs) > windowS ? windowS : windowS;
+    const plotStart = tEnd - spanS;
+    const axis = $("overview-gen-axis");
+    setSpanAxis(axis, spanS);
+    const canvas = $("overview-gen-canvas");
+    if (!canvas || activeTab !== "overview") return;
+    const byNode = genSpeedMode === "node";
+    const shown = (byNode ? series.nodes.flatMap((n) => n.pts) : aggPts).filter((p) => p.t >= plotStart && p.v != null);
+    const rawMax = Math.max(0, ...shown.map((p) => p.v));
+    const frame = speedChartFrame(canvas, axis, rawMax, 40, plotStart, spanS);
+    if (!frame) return;
+    const visible = aggPts.filter((p) => p.t >= plotStart);
+    if (byNode) drawNodeCurves(frame, series.nodes, gapS, plotStart);
+    else drawAggregateArea(frame, visible, gapS);
+    genChartState = { mode: genSpeedMode, padL: frame.padL, plotW: frame.plotW, plotStart, spanS, aggPts: visible };
+  }
+
+  function prefillPoints() {
+    const recent = lastRequests && Array.isArray(lastRequests.recent) ? lastRequests.recent : [];
+    const pts = [];
+    for (const r of recent) {
+      const sp = computeRequestSpeeds(r);
+      const t = r.ts_end || r.ts_start;
+      if (!positive(sp.prefillTps) || !fin(t)) continue;
+      pts.push({
+        t, tps: sp.prefillTps, uncached: sp.uncached || 0, ttftMs: sp.ttftMs,
+        node: r.group || "—", model: r.model || "",
+      });
+    }
+    return pts.sort((a, b) => a.t - b.t);
+  }
+
+  // Tightest trailing window that contains points (5m, 15m, 1h, 6h, 1d, then the actual span).
+  function prefillWindow(all, now) {
+    if (!all.length) return { spanS: 300, pts: [] };
+    for (const spanS of [300, 900, 3600, 21600, 86400]) {
+      const pts = all.filter((p) => p.t >= now - spanS);
+      if (pts.length) return { spanS, pts };
+    }
+    return { spanS: Math.max(300, now - all[0].t), pts: all };
+  }
+
+  // Token-weighted average prompt speed over the plotted points.
+  function weightedTps(pts) {
+    if (!pts.length) return null;
+    const timed = pts.filter((p) => p.uncached > 0 && p.ttftMs > 0);
+    const secs = timed.reduce((a, p) => a + p.ttftMs / 1000, 0);
+    if (secs > 0) return timed.reduce((a, p) => a + p.uncached, 0) / secs;
+    return pts.reduce((a, p) => a + p.tps, 0) / pts.length;
+  }
+
+  function drawLollipop(ctx, x, y, baseY, hover) {
+    const radius = hover ? 4.8 : 3.6;
+    ctx.strokeStyle = hover ? "#93c5fd" : "rgba(96, 165, 250, 0.55)";
+    ctx.lineWidth = hover ? 2 : 1.5;
+    segment(ctx, x, baseY, x, Math.min(baseY, y + radius));
+    ctx.fillStyle = "#070908";
+    circle(ctx, x, y, radius);
+    ctx.fill();
+    ctx.strokeStyle = hover ? "#bfdbfe" : "#60a5fa";
+    ctx.lineWidth = hover ? 2.2 : 1.7;
+    circle(ctx, x, y, radius);
+    ctx.stroke();
   }
 
   function renderPromptSpeedChart() {
-    const canvas = document.getElementById("overview-pre-canvas");
-    const pill = document.getElementById("overview-pre-pill");
-    const sub = document.getElementById("overview-pre-sub");
-    const axis = document.getElementById("overview-pre-axis");
-
-    const recent = (lastRequests && Array.isArray(lastRequests.recent)) ? lastRequests.recent : [];
-    const allPts = [];
-    for (const r of recent) {
-      const sp = computeRequestSpeeds(r);
-      const ts = r.ts_end || r.ts_start;
-      if (sp.prefillTps != null && Number.isFinite(sp.prefillTps) && sp.prefillTps > 0 && Number.isFinite(ts)) {
-        allPts.push({
-          t: ts,
-          tps: sp.prefillTps,
-          uncached: sp.uncached || 0,
-          ttftMs: sp.ttftMs,
-          node: r.group || "—",
-          model: r.model || "",
-        });
-      }
-    }
-    allPts.sort((a, b) => a.t - b.t);
-
-    const nowTs = (lastRequests && Number.isFinite(lastRequests.now))
-      ? lastRequests.now
-      : (allPts.length ? Math.max(Date.now() / 1000, allPts[allPts.length - 1].t) : (Date.now() / 1000));
-
-    // Pick tightest trailing window that contains points (5m -> 15m -> 1h -> actual span)
-    const candidateSpans = [300, 900, 3600, 21600, 86400];
-    let spanS = 300;
-    let pts = [];
-    if (allPts.length) {
-      for (const s of candidateSpans) {
-        const filtered = allPts.filter((p) => p.t >= nowTs - s);
-        if (filtered.length > 0) {
-          spanS = s;
-          pts = filtered;
-          break;
-        }
-      }
-      if (!pts.length) {
-        pts = allPts;
-        spanS = Math.max(300, nowTs - allPts[0].t);
-      }
-    }
-    const plotStart = nowTs - spanS;
-
-    // Token-weighted average prompt speed over plotted points
-    let avgTps = null;
-    if (pts.length) {
-      let tokSum = 0;
-      let secSum = 0;
-      for (const p of pts) {
-        if (p.uncached > 0 && p.ttftMs > 0) {
-          tokSum += p.uncached;
-          secSum += p.ttftMs / 1000;
-        }
-      }
-      avgTps = secSum > 0
-        ? (tokSum / secSum)
-        : (pts.reduce((a, p) => a + p.tps, 0) / pts.length);
-    }
-
+    const all = prefillPoints();
+    const latest = all.length ? Math.max(Date.now() / 1000, all[all.length - 1].t) : Date.now() / 1000;
+    const now = finOr(lastRequests && lastRequests.now, latest);
+    const { spanS, pts } = prefillWindow(all, now);
+    const avg = weightedTps(pts);
+    const pill = $("overview-pre-pill");
     if (pill) {
-      pill.textContent = avgTps != null ? (fmtInt(Math.round(avgTps)) + " tok/s") : "—";
-      pill.classList.toggle("is-live", avgTps != null);
+      pill.textContent = avg != null ? fmtInt(Math.round(avg)) + " tok/s" : "—";
+      pill.classList.toggle("is-live", avg != null);
     }
-    if (sub) {
-      sub.textContent = pts.length
-        ? (pts.length + " req" + (pts.length === 1 ? "" : "s") + " · one point per finished request")
-        : "one point per finished request";
-    }
-    if (axis) {
-      axis.replaceChildren(
-        el("span", { textContent: fmtWindowAgoLabel(spanS) }),
-        el("span", { textContent: "now" })
-      );
-    }
-
+    const count = pts.length ? pts.length + " req" + (pts.length === 1 ? "" : "s") + " · " : "";
+    setText("overview-pre-sub", count + "one point per finished request");
+    const axis = $("overview-pre-axis");
+    setSpanAxis(axis, spanS);
+    const canvas = $("overview-pre-canvas");
     if (!canvas || activeTab !== "overview") return;
-    const view = setupCanvas(canvas, 0, measureGrowCanvasHeight(canvas, 146));
-    if (!view) return;
-    const { ctx, width, height } = view;
-    ctx.clearRect(0, 0, width, height);
-
-    const padL = 42;
-    const padR = 10;
-    const padT = 10;
-    const padB = 10;
-    if (axis) {
-      axis.setAttribute("style", "padding-left:" + padL + "px;padding-right:" + padR + "px");
-    }
-    const plotW = Math.max(10, width - padL - padR);
-    const plotH = Math.max(10, height - padT - padB);
-
-    let rawMax = 0;
-    for (const p of pts) {
-      if (p.tps > rawMax) rawMax = p.tps;
-    }
-    const yMax = niceAxisMax(rawMax, 1000);
-
-    // Gridlines + Y-axis labels
-    ctx.strokeStyle = "#1d221f";
-    ctx.lineWidth = 1;
-    ctx.font = "9.5px ui-monospace, SFMono-Regular, Menlo, monospace";
-    ctx.fillStyle = "#8b958f";
-    ctx.textAlign = "right";
-    ctx.textBaseline = "middle";
-    const gridSteps = plotH < 72 ? 2 : 4;
-    for (let g = 0; g <= gridSteps; g += 1) {
-      const gy = Math.round(padT + (plotH / gridSteps) * g) + 0.5;
-      ctx.beginPath();
-      ctx.moveTo(padL, gy);
-      ctx.lineTo(padL + plotW, gy);
-      ctx.stroke();
-      const labelVal = yMax * (1 - g / gridSteps);
-      ctx.fillText(fmtTokAxis(labelVal), padL - 6, gy);
-    }
-
-    const baseY = padT + plotH;
-    const screenPts = [];
-    for (let i = 0; i < pts.length; i += 1) {
-      const p = pts[i];
-      const x = padL + Math.max(0, Math.min(1, (p.t - plotStart) / spanS)) * plotW;
-      const y = padT + plotH - Math.max(0, Math.min(1, p.tps / yMax)) * plotH;
-      const isHover = i === promptHoverIdx;
-      const radius = isHover ? 4.8 : 3.6;
-
-      // Stem
-      ctx.strokeStyle = isHover ? "#93c5fd" : "rgba(96, 165, 250, 0.55)";
-      ctx.lineWidth = isHover ? 2 : 1.5;
-      ctx.beginPath();
-      ctx.moveTo(x, baseY);
-      ctx.lineTo(x, Math.min(baseY, y + radius));
-      ctx.stroke();
-
-      // Hollow circle marker
-      ctx.fillStyle = "#070908";
-      ctx.beginPath();
-      ctx.arc(x, y, radius, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.strokeStyle = isHover ? "#bfdbfe" : "#60a5fa";
-      ctx.lineWidth = isHover ? 2.2 : 1.7;
-      ctx.beginPath();
-      ctx.arc(x, y, radius, 0, Math.PI * 2);
-      ctx.stroke();
-
-      screenPts.push({ x, y, pt: p });
-    }
-
-    promptChartState = {
-      padL,
-      plotW,
-      screenPts,
-    };
+    const rawMax = Math.max(0, ...pts.map((p) => p.tps));
+    const frame = speedChartFrame(canvas, axis, rawMax, 1000, now - spanS, spanS);
+    if (!frame) return;
+    const screenPts = pts.map((pt, i) => {
+      const x = frame.toX(pt.t);
+      const y = frame.toY(pt.tps);
+      drawLollipop(frame.ctx, x, y, frame.base, i === promptHoverIdx);
+      return { x, y, pt };
+    });
+    promptChartState = { padL: frame.padL, plotW: frame.plotW, screenPts };
   }
 
+  function redrawOverviewChartCanvasesOnly() {
+    if (activeTab !== "overview") return;
+    if (lastStats) drawTrafficChart();
+    renderGenSpeedChart();
+    renderPromptSpeedChart();
+  }
+
+  // ---- follow conversation ----
+
+  const rerenderOverviewRequests = () => {
+    if (lastRequests) renderOverviewRequests(lastRequests);
+  };
+
   function renderFollowPill() {
-    const pill = document.getElementById("overview-follow-pill");
+    const pill = $("overview-follow-pill");
     if (!pill) return;
+    pill.hidden = !followedConv;
     if (!followedConv) {
-      pill.hidden = true;
       pill.replaceChildren();
       return;
     }
-    pill.hidden = false;
-    const statusTxt = followedConv.activeId ? "Following" : "Following · waiting";
-    const closeBtn = el("button", {
-      type: "button",
-      className: "follow-pill-x",
-      title: "Stop following conversation",
-      textContent: "×",
-    });
-    closeBtn.addEventListener("click", (ev) => {
+    const close = button({ className: "follow-pill-x", title: "Stop following conversation" }, (ev) => {
       ev.stopPropagation();
       followedConv = null;
       renderFollowPill();
-      if (lastRequests) renderOverviewRequests(lastRequests);
-    });
-    pill.replaceChildren(
-      sessionChip(followedConv.key),
-      el("span", { textContent: statusTxt }),
-      closeBtn
-    );
+      rerenderOverviewRequests();
+    }, "×");
+    const status = followedConv.activeId ? "Following" : "Following · waiting";
+    pill.replaceChildren(sessionChip(followedConv.key), span(null, status), close);
   }
 
   function buildFollowControl(convKey, reqId, isLive) {
@@ -4584,661 +3189,494 @@
     const checked = Boolean(followedConv && followedConv.key === convKey);
     const cb = el("input", { type: "checkbox", className: "follow-cb" });
     cb.checked = checked;
-    const lbl = el("label", {
-      className: "trace-meta-item follow-inline" + (checked ? " is-checked" : ""),
-      title: "Close when this turn completes and auto-open the next continuation (" + String(convKey).slice(0, 8) + ")",
-    }, [
-      cb,
-      el("span", { textContent: "Follow" }),
-    ]);
-    cb.addEventListener("change", () => {
+    on(cb, "change", () => {
       if (cb.checked) {
         followedConv = {
           key: convKey,
           activeId: isLive ? reqId : null,
-          sourceTailKey: isLive ? null : ("ov:" + reqId),
+          sourceTailKey: isLive ? null : "ov:" + reqId,
           completedIds: new Set(isLive ? [] : [reqId]),
         };
       } else if (followedConv && followedConv.key === convKey) {
         followedConv = null;
       }
       renderFollowPill();
-      if (lastRequests) renderOverviewRequests(lastRequests);
+      rerenderOverviewRequests();
     });
-    return lbl;
+    const title = "Close when this turn completes and auto-open the next continuation (" + String(convKey).slice(0, 8) + ")";
+    return el("label", { className: "trace-meta-item follow-inline" + (checked ? " is-checked" : ""), title },
+      cb, span(null, "Follow"));
   }
 
+  function setTailOpen(wrap, key, open) {
+    if (open) openTails.set(key, true);
+    else openTails.delete(key);
+    if (!wrap || typeof wrap.querySelectorAll !== "function") return;
+    for (const d of wrap.querySelectorAll("details[data-tail]")) {
+      if (d.dataset && d.dataset.tail === key) d.open = open;
+    }
+  }
+
+  // Closes the followed turn once it finishes, then opens the earliest continuation of the same conversation.
   function syncFollowedConversation(activeLive, wrap) {
-    if (!followedConv) {
+    const f = followedConv;
+    if (!f) {
       renderFollowPill();
       return;
     }
-    const liveIds = new Set(activeLive.map((it) => String(it.fullId || it.id || "")));
-    // 1) If the actively followed request just finished (left inflight), close its expanded view!
-    if (followedConv.activeId && !liveIds.has(followedConv.activeId)) {
-      const doneTailKey = "ov:" + followedConv.activeId;
-      followedConv.completedIds.add(followedConv.activeId);
-      openTails.delete(doneTailKey);
-      if (wrap && typeof wrap.querySelectorAll === "function") {
-        for (const d of wrap.querySelectorAll("details[data-tail]")) {
-          if (d.dataset && d.dataset.tail === doneTailKey) d.open = false;
-        }
-      }
-      followedConv.activeId = null;
+    const idOf = (it) => String(it.fullId || it.id || "");
+    if (f.activeId && !activeLive.some((it) => idOf(it) === f.activeId)) {
+      f.completedIds.add(f.activeId);
+      setTailOpen(wrap, "ov:" + f.activeId, false);
+      f.activeId = null;
     }
-    // 2) If waiting for next continuation with same shared-cache conversation key, pick the first one (even on fork) and auto-open it!
-    if (!followedConv.activeId) {
-      const candidates = activeLive
-        .filter((it) => {
-          const id = String(it.fullId || it.id || "");
-          return it.key && it.key === followedConv.key && id && !followedConv.completedIds.has(id);
-        })
+    if (!f.activeId) {
+      const [next] = activeLive
+        .filter((it) => it.key && it.key === f.key && idOf(it) && !f.completedIds.has(idOf(it)))
         .sort((a, b) => ((a.tsStart || 0) - (b.tsStart || 0)) || String(a.fullId || "").localeCompare(String(b.fullId || "")));
-      if (candidates.length > 0) {
-        const next = candidates[0];
-        const nextId = String(next.fullId || next.id);
-        // Close the previous recent row where Follow was ticked, if still open
-        if (followedConv.sourceTailKey) {
-          openTails.delete(followedConv.sourceTailKey);
-          if (wrap && typeof wrap.querySelectorAll === "function") {
-            for (const d of wrap.querySelectorAll("details[data-tail]")) {
-              if (d.dataset && d.dataset.tail === followedConv.sourceTailKey) d.open = false;
-            }
-          }
-          followedConv.sourceTailKey = null;
-        }
-        followedConv.activeId = nextId;
-        const nextTailKey = "ov:" + nextId;
-        openTails.set(nextTailKey, true);
-        if (wrap && typeof wrap.querySelectorAll === "function") {
-          for (const d of wrap.querySelectorAll("details[data-tail]")) {
-            if (d.dataset && d.dataset.tail === nextTailKey) d.open = true;
-          }
-        }
+      if (next) {
+        if (f.sourceTailKey) setTailOpen(wrap, f.sourceTailKey, false);
+        f.sourceTailKey = null;
+        f.activeId = idOf(next);
+        setTailOpen(wrap, "ov:" + f.activeId, true);
       }
     }
     renderFollowPill();
   }
 
-  function renderOverviewRequests(d) {
-    const wrap = document.getElementById("overview-req-stream");
-    const pillsEl = document.getElementById("overview-req-pills");
-    const countEl = document.getElementById("overview-req-count");
-    if (!wrap) return;
+  // ---- overview request stream ----
 
+  function formedFollowerSet(cl) {
+    const out = new Set();
+    const formed = cl && cl.switcher && Array.isArray(cl.switcher.formed) ? cl.switcher.formed : [];
+    for (const fg of formed) {
+      if (!fg || !Array.isArray(fg.members)) continue;
+      for (const m of fg.members) if (m && m !== fg.leader) out.add(String(m));
+    }
+    return out;
+  }
+
+  // Backend queues plus router hold waiters; "+" marks partial telemetry and "—" none at all.
+  function queuePill() {
+    const statsLive = Boolean(statsPollOk && lastStats && typeof lastStats === "object");
+    const groups = (statsLive && lastStats.groups) || {};
+    const cl = statsLive ? lastStats.cluster : null;
+    const layout = (cl && typeof cl.layout === "object" && cl.layout) || {};
+    const followers = formedFollowerSet(cl);
+    const backends = (backendsPollOk && lastBackends && lastBackends.backends) || {};
+    let queued = 0;
+    let known = 0;
+    let missing = 0;
+    const hot = [];
+    for (const name of nodeNamesOf(groups, backends)) {
+      const g = groups[name] || {};
+      const b = backends[name];
+      const w = b && b.ok === true && b.latest ? finOr(b.latest.waiting, null) : null;
+      if (w != null) {
+        known += 1;
+        if (w > 0) {
+          queued += w;
+          hot.push(name + ":" + w);
+        }
+      } else if (!(obj(layout[name]).borrowed || g.borrowed || g.state === "borrowed" || followers.has(name))) {
+        missing += 1;
+      }
+    }
+    const adm = cl && typeof cl.admission === "object" ? cl.admission : null;
+    const sw = cl && typeof cl.switcher === "object" ? cl.switcher : null;
+    const grouped = Boolean(sw && sw.enabled && sw.groups && Object.keys(sw.groups).length > 0);
+    const admWaiters = adm ? finOr(adm.waiters, null) : null;
+    const swWaiters = grouped ? [sw.member_waiters, sw.prompt_waiters].filter(fin) : [];
+    const hold = (admWaiters || 0) + swWaiters.reduce((a, b) => a + b, 0);
+    const holdKnown = admWaiters != null || swWaiters.length > 0;
+    const admDisabled = Boolean(statsLive && !(cl && cl.enabled));
+    const admComplete = admDisabled || (admWaiters != null && (!grouped || swWaiters.length === 2));
+    if (holdKnown && hold > 0) hot.push("hold:" + hold);
+    const anyKnown = known > 0 || holdKnown;
+    const allKnown = statsLive && missing === 0 && admComplete && (anyKnown || admDisabled);
+    const total = anyKnown ? queued + hold : (allKnown ? 0 : null);
+    if (total > 0) {
+      return badge(total >= 3 ? "st-err" : "st-warn",
+        total + (allKnown ? " queued" : "+ queued") + (hot.length ? " (" + hot.join(" ") + ")" : ""),
+        "Queued: " + hot.join(" · ") + (allKnown ? "" : " (partial telemetry)"));
+    }
+    if (allKnown && total === 0) return badge("", "0 queued", "No requests waiting in backend or admission queues");
+    return badge("", "queue —", "Queue telemetry unavailable or partial");
+  }
+
+  function renderRequestPills(inflight) {
+    const pills = $("overview-req-pills");
+    if (!pills) return;
+    const routed = lastStats && lastStats.total ? lastStats.total.routed : null;
+    pills.replaceChildren(...[
+      inflight ? badge("st-ok", "● " + inflight + " streaming") : null,
+      queuePill(),
+      routed != null ? badge("", routed + " routed") : null,
+    ].filter(Boolean));
+  }
+
+  function sectionHead(existing, key, left, right, extraCls, rightBtn) {
+    const prev = existing.get(key);
+    if (!prev) {
+      const rightNode = rightBtn
+        ? span("req-sec-right", span(null, right), rightBtn)
+        : span("req-sec-sub", right);
+      return div({ className: "req-sec-head " + extraCls, dataset: { rowKey: key } },
+        span("req-sec-title", left), rightNode);
+    }
+    existing.delete(key);
+    const [title, wrap] = prev.children || [];
+    if (title && title.textContent !== left) title.textContent = left;
+    if (wrap && rightBtn) {
+      const hasBtn = typeof wrap.querySelector === "function" ? wrap.querySelector(".req-stop-all-btn") : null;
+      const label = wrap.children && wrap.children[0];
+      if (!hasBtn || !label) wrap.replaceChildren(span(null, right), rightBtn);
+      else if (label.textContent !== right) label.textContent = right;
+    } else if (wrap && wrap.textContent !== right) {
+      wrap.textContent = right;
+    }
+    return prev;
+  }
+
+  // Disables itself while the cancel request is in flight.
+  function stopButton(attrs, label, busyLabel, body) {
+    const btn = button(attrs, async (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      if (btn.disabled) return;
+      btn.disabled = true;
+      if (busyLabel) btn.textContent = busyLabel;
+      try {
+        await cancelRequests(body);
+      } finally {
+        btn.disabled = false;
+        if (busyLabel) btn.textContent = label;
+      }
+    }, label);
+    return btn;
+  }
+
+  function traceDetails(tailKey, summary, metaGrid, tail) {
+    const det = el("details", { className: "trace-details", dataset: { tail: tailKey }, open: openTails.has(tailKey) },
+      el("summary", null, summary), metaGrid, tail ? el("pre", null, String(tail)) : null);
+    on(det, "toggle", () => {
+      if (det.open) openTails.set(tailKey, true);
+      else openTails.delete(tailKey);
+    });
+    return det;
+  }
+
+  const tokenArrow = (item, fmt) =>
+    (item.contextApprox ? "~" : "") + fmt(item.contextTokens);
+
+  const reusedPct = (item) => (item.reusedTokens != null && item.contextTokens > 0
+    ? Math.round((item.reusedTokens / item.contextTokens) * 100)
+    : null);
+
+  function liveMetaItems(item, modelFull, conv) {
+    const hit = reusedPct(item);
+    const done = prefillProgress(item);
+    let tokens = null;
+    if (item.contextTokens != null) {
+      tokens = tokenArrow(item, fmtInt) + (hit != null ? " (" + hit + "% reused)" : "") +
+        (item.generatedTokens > 0 ? " → " + fmtInt(item.generatedTokens) : "");
+    }
+    return [
+      ["Started", fmtTime(item.tsStart)],
+      ["Node", item.node],
+      ["Model", modelFull],
+      ["Loaded", item.loadedModel !== modelFull ? item.loadedModel : null],
+      ["Repo", conv.repo],
+      ["Task", conv.convTitle],
+      ["Turns", conv.turns],
+      ["Client", item.client],
+      ["Route", item.method + " " + String(item.path || "")],
+      ["Prefill", done != null ? fmtInt(done) + " / " + fmtInt(item.prefillTotal) : null],
+      ["Tokens", tokens],
+      ["Input", item.contextTokens == null && item.bytesIn > 0 ? fmtBytes(item.bytesIn) : null],
+    ].map(([k, v]) => metaItem("span", k, v)).filter(Boolean);
+  }
+
+  function liveCard(item, view) {
+    const { modelFull, conv, tokens, speed, latency } = view;
+    const hit = reusedPct(item);
+    const loaded = item.loadedModel && item.loadedModel !== modelFull ? " · Loaded: " + item.loadedModel : "";
+    const stop = item.fullId
+      ? stopButton({ className: "req-stop-btn", title: "Force-close request", "aria-label": "Force-close request" },
+        "×", null, { id: String(item.fullId) })
+      : null;
+    return div("live-card",
+      div("live-card-top",
+        div("live-card-id",
+          span("trace-node", item.node || "…"),
+          span({
+            className: "trace-model" + (modelFull ? "" : " is-empty"),
+            title: modelFull ? "Model: " + modelFull + loaded : "",
+          }, fmtModelShort(modelFull) || "—"),
+          sessionChip(item.key),
+          span({ className: "live-client", title: item.client }, item.client),
+          buildConvSummaryNode(conv, "live-conv")),
+        div("live-card-stats",
+          buildStepPillNode(item, "trace-step"),
+          span("trace-speed live-speed" + (item.speedTps != null ? "" : " is-empty"), speed),
+          span("live-elapsed", latency),
+          stop)),
+      div("live-card-bot",
+        buildActiveContextBar(item, "trace-bar is-live-bar", "tb-"),
+        span("trace-toks", tokens),
+        hit != null ? span("live-cache-pct", hit + "% hit") : null));
+  }
+
+  // Reuses the previous row when nothing visible changed, else patches it in place to keep scroll and open state.
+  function liveRow(item, existing) {
+    const stableId = String(item.fullId || [item.tsStart || 0, item.node || "", String(item.path || "")].join("|"));
+    const rowKey = "live:" + stableId;
+    // Shares "ov:<id>" with completed rows so an open preview stays open when the request finishes.
+    const tailKey = "ov:" + stableId;
+    const modelFull = item.requestedModel || item.displayModel || "";
+    let tokens = item.bytesIn > 0 ? fmtBytes(item.bytesIn) : "—";
+    if (item.contextTokens != null) {
+      tokens = tokenArrow(item, fmtTokCompact) +
+        (item.generatedTokens > 0 ? " → " + fmtTokCompact(item.generatedTokens) : "");
+    }
+    const view = {
+      modelFull, tokens,
+      conv: resolveConvLabel(item.key, item),
+      speed: item.speedTps != null ? fmtRateCompact(item.speedTps) + " t/s" : "—",
+      latency: item.elapsedS != null ? fmtElapsedActive(item.elapsedS) : "—",
+    };
+    const sig = [
+      item.node, modelFull, item.loadedModel, fmtStepBoxLabel(item), tokens, reusedPct(item), view.speed, view.latency,
+      item.reusedTokens, item.generatedTokens || 0, item.promptTail,
+      view.conv.swarm, view.conv.member, view.conv.repo, view.conv.convTitle, view.conv.turns,
+      followedConv && item.key && followedConv.key === item.key ? 1 : 0,
+      openTails.has(tailKey) ? "o" : "c",
+    ].join("|");
+
+    const prev = existing.get(rowKey);
+    existing.delete(rowKey);
+    if (prev && prev.dataset && prev.dataset.rowSig === sig) return prev;
+    const meta = () => [...liveMetaItems(item, modelFull, view.conv), buildFollowControl(item.key, stableId, true)]
+      .filter(Boolean);
+    const card = liveCard(item, view);
+    const det = prev && prev.querySelector("details.trace-details");
+    if (det) {
+      prev.dataset.rowSig = sig;
+      patchLiveDetails(det, tailKey, card, meta(), item.promptTail);
+      return prev;
+    }
+    return div({ className: "trace-row is-live", dataset: { rowKey, rowSig: sig } },
+      traceDetails(tailKey, card, div("trace-meta-grid", meta()), item.promptTail));
+  }
+
+  function patchLiveDetails(det, tailKey, card, meta, promptTail) {
+    det.open = openTails.has(tailKey);
+    const summary = det.querySelector("summary");
+    if (summary) summary.replaceChildren(card);
+    const grid = det.querySelector(".trace-meta-grid");
+    if (grid) grid.replaceChildren(...meta);
+    const pre = det.querySelector("pre");
+    const tail = promptTail ? String(promptTail) : "";
+    if (tail && !pre) det.appendChild(el("pre", null, tail));
+    else if (tail && pre.textContent !== tail) pre.textContent = tail;
+    else if (!tail && pre && typeof det.removeChild === "function") det.removeChild(pre);
+  }
+
+  const recentId = (r) => String(r.id || [r.ts_start || 0, r.group || "", String(r.path || "")].join("|"));
+
+  const ROW_SIG_KEYS = [
+    "ts_start", "ts_end", "group", "model", "status", "error", "prompt_tokens", "cached_tokens", "completion_tokens",
+    "bytes_in", "bytes_out", "ttfb_ms", "ttft_ms", "dur_ms", "total_ms", "held_ms", "mode", "N", "fetch", "reason",
+    "moved_from", "prompt_tail",
+  ];
+
+  // [className, title, text] for the speed column: decode, else prefill, else total time on failures.
+  function recentSpeed(sp, failed) {
+    if (sp.decodeTps != null) {
+      const prefill = sp.prefillTps != null ? " · Prefill " + fmtRate(sp.prefillTps, "t/s") : "";
+      return ["trace-speed is-dec", "Decode " + fmtRate(sp.decodeTps, "t/s") + prefill, fmtRateCompact(sp.decodeTps) + " t/s"];
+    }
+    if (sp.prefillTps != null) {
+      return ["trace-speed is-pre", "Prefill " + fmtRate(sp.prefillTps, "t/s"), fmtRateCompact(sp.prefillTps) + " p/s"];
+    }
+    if (!failed || sp.totalMs == null) return ["trace-speed", "", ""];
+    const held = sp.heldMs > 0 ? " · Held " + fmtMs(sp.heldMs) : "";
+    return ["trace-speed", "Total " + fmtMs(sp.totalMs) + held, fmtMs(sp.totalMs)];
+  }
+
+  function recentBar(sp) {
+    const prompt = sp.prompt != null ? sp.prompt : 0;
+    const comp = sp.comp != null ? sp.comp : 0;
+    const total = Math.max(1, prompt + comp);
+    const out = sp.comp != null ? sp.comp : "?";
+    const title = sp.cachedKnown
+      ? "reused " + sp.cached + " · new " + sp.uncached + " · out " + out
+      : "prompt " + (sp.prompt != null ? sp.prompt : "?") + " · out " + out;
+    const parts = [
+      ["tb-hit", sp.cachedKnown ? sp.cached : 0],
+      ["tb-pre", sp.cachedKnown ? sp.uncached : 0],
+      ["tb-prompt", sp.cachedKnown ? 0 : prompt],
+      ["tb-dec", comp],
+    ];
+    return div({ className: "trace-bar", title },
+      parts.map(([cls, n]) => ((n / total) * 100 > 0.5 ? widthSeg(cls, (n / total) * 100, 1) : null)));
+  }
+
+  // [text, title] for the token column, falling back to byte sizes when no token counts exist.
+  function recentTokens(r, sp) {
+    const hasBytes = (r.bytes_in || 0) > 0 || (r.bytes_out || 0) > 0;
+    const sizes = fmtBytes(r.bytes_in || 0) + " in / " + fmtBytes(r.bytes_out || 0) + " out";
+    if (sp.prompt == null && sp.comp == null) {
+      return hasBytes ? [fmtBytes(r.bytes_in || r.bytes_out || 0), sizes] : ["—", ""];
+    }
+    const label = (v) => (v != null ? fmtTokCompact(v) : "?");
+    const title = "prompt " + (sp.prompt != null ? sp.prompt : "?") +
+      (sp.cachedKnown ? " (reused " + sp.cached + ")" : "") +
+      " → out " + (sp.comp != null ? sp.comp : "?") + (hasBytes ? " · " + sizes : "");
+    return [label(sp.prompt) + " → " + label(sp.comp), title];
+  }
+
+  function recentLine(r, conv, sp) {
+    const path = String(r.path || "");
+    const client = r.ua || r.client || "client";
+    const ts = r.ts_end || r.ts_start;
+    const model = r.model ? String(r.model) : "";
+    const badges = [];
+    if (r.moved_from) badges.push(badge("st-rdma", r.moved_from + "→" + (r.group || "?")));
+    if (r.error || r.status >= 400) badges.push(badge("st-err", r.status != null ? String(r.status) : "err"));
+    const [tokens, tokensTitle] = recentTokens(r, sp);
+    const [speedCls, speedTitle, speed] = recentSpeed(sp, badges.length > 0);
+    const latencyTitle = [
+      sp.totalMs != null ? "Total " + fmtMs(sp.totalMs) : null,
+      sp.heldMs > 0 ? "Held " + fmtMs(sp.heldMs) : null,
+      sp.ttftMs != null ? "TTFT " + fmtMs(sp.ttftMs) : (sp.ttfbMs != null ? "TTFB " + fmtMs(sp.ttfbMs) : null),
+    ].filter(Boolean).join(" · ");
+    return div("trace-line",
+      span({ className: "trace-time", title: fmtTime(ts) + " · " + client }, fmtClock(ts)),
+      span("trace-node", r.group || "—"),
+      span({
+        className: "trace-model" + (model ? "" : " is-empty"),
+        title: [model ? "Model: " + model : null, "Client: " + client, (r.method || "POST") + " " + path]
+          .filter(Boolean).join(" · "),
+      }, fmtModelShort(model) || "—"),
+      span({ className: "trace-client", title: client }, client),
+      buildConvSummaryNode(conv, "trace-conv"),
+      sessionChip(r.key),
+      recentBar(sp),
+      span({ className: "trace-toks", title: tokensTitle }, tokens),
+      span({ className: speedCls, title: speedTitle }, speed),
+      badges.length
+        ? span("trace-badges", badges)
+        : span({ className: "trace-lat", title: latencyTitle }, fmtMs(sp.totalMs != null ? sp.totalMs : sp.ttfbMs)));
+  }
+
+  function recentRow(r, existing) {
+    const id = recentId(r);
+    const rowKey = "rec:" + id;
+    const tailKey = "ov:" + id;
+    const conv = resolveConvLabel(r.key, r);
+    const sig = ROW_SIG_KEYS.map((k) => r[k]).concat(
+      conv.swarm, conv.member, conv.repo, conv.convTitle, conv.turns,
+      followedConv && r.key && followedConv.key === r.key ? 1 : 0,
+      openTails.has(tailKey) ? "o" : "c",
+    ).join("|");
+    const prev = existing.get(rowKey);
+    if (prev && prev.dataset && prev.dataset.rowSig === sig) {
+      existing.delete(rowKey);
+      return prev;
+    }
+    const sp = computeRequestSpeeds(r);
+    const line = recentLine(r, conv, sp);
+    const meta = buildTraceMetaGrid(r, sp);
+    const follow = buildFollowControl(r.key, id, false);
+    if (follow) meta.appendChild(follow);
+    return div({ className: "trace-row is-compact", dataset: { rowKey, rowSig: sig } },
+      traceDetails(tailKey, line, meta, r.prompt_tail));
+  }
+
+  // One recent direct-bypass row per backend, surfaced while the list is short.
+  function directRow(backend, dr) {
+    const prompt = dr.prompt_tokens || 0;
+    const hit = prompt > 0 ? (Math.min(dr.cached_tokens || 0, prompt) / prompt) * 100 : 0;
+    const ts = dr.ts_end || dr.ts_start;
+    const model = dr.model ? String(dr.model) : "";
+    const who = dr.client || dr.peer || "direct";
+    return div("trace-row is-compact", div("trace-line",
+      span({ className: "trace-time", title: fmtTime(ts) }, fmtClock(ts)),
+      span({ className: "trace-node", style: "color:var(--led-prefill)" }, backend),
+      span({
+        className: "trace-model" + (model ? "" : " is-empty"),
+        title: [model ? "Model: " + model : null, who].filter(Boolean).join(" · "),
+      }, fmtModelShort(model) || "—"),
+      span("trace-client", who),
+      span("trace-conv"),
+      span("sess-chip"),
+      div("trace-bar",
+        hit > 0 ? widthSeg("tb-hit", hit, 1) : null,
+        widthSeg("tb-pre", Math.max(0, 100 - hit), 1)),
+      span("trace-toks", fmtTokCompact(prompt)),
+      span("trace-speed", ""),
+      span("trace-badges", badge("st-warn", "Direct"))));
+  }
+
+  // Indexes rendered rows by stable key and records which previews are open before updating.
+  function indexStreamRows(wrap) {
+    const byKey = new Map();
+    for (const row of Array.from(wrap.children || []).filter(Boolean)) {
+      if (row.dataset && row.dataset.rowKey) byKey.set(row.dataset.rowKey, row);
+      const det = typeof row.querySelector === "function" ? row.querySelector("details[data-tail]") : null;
+      if (!det || !det.dataset || !det.dataset.tail) continue;
+      if (det.open) {
+        const pre = det.querySelector("pre");
+        openTails.set(det.dataset.tail, pre ? pre.scrollTop : true);
+      } else openTails.delete(det.dataset.tail);
+    }
+    return byKey;
+  }
+
+  function renderOverviewRequests(d) {
+    const wrap = $("overview-req-stream");
+    if (!wrap) return;
     const inflight = d.inflight || [];
     const recent = d.recent || [];
-    const direct = d.direct || {};
-
-    if (pillsEl) {
-      const pills = [];
-      if (inflight.length > 0) {
-        pills.push(el("span", { className: "badge st-ok", textContent: "● " + inflight.length + " streaming" }));
-      }
-      let backendQueued = 0;
-      let knownBackends = 0;
-      let missingBackends = 0;
-      const hotParts = [];
-      const statsLive = Boolean(statsPollOk && lastStats && typeof lastStats === "object");
-      const gMap = (statsLive && lastStats.groups) || {};
-      const clusterObj = statsLive ? lastStats.cluster : null;
-      const layoutObj = (clusterObj && typeof clusterObj.layout === "object" && clusterObj.layout) || {};
-      const formedFollowers = new Set();
-      const formedList = (clusterObj && clusterObj.switcher && Array.isArray(clusterObj.switcher.formed))
-        ? clusterObj.switcher.formed
-        : [];
-      for (const fg of formedList) {
-        if (!fg || !Array.isArray(fg.members)) continue;
-        for (const m of fg.members) {
-          if (m && m !== fg.leader) formedFollowers.add(String(m));
-        }
-      }
-      const bMap = (backendsPollOk && lastBackends && lastBackends.backends) || {};
-      const allNodeNames = Array.from(new Set([...Object.keys(gMap), ...Object.keys(bMap)])).sort();
-      for (const name of allNodeNames) {
-        const g = gMap[name] || {};
-        const lay = layoutObj[name] || {};
-        const b = bMap[name];
-        const w = b && b.ok === true && b.latest && Number.isFinite(b.latest.waiting) ? b.latest.waiting : null;
-        if (w != null) {
-          knownBackends += 1;
-          if (w > 0) {
-            backendQueued += w;
-            hotParts.push(name + ":" + w);
-          }
-        } else if (!(lay.borrowed || g.borrowed || g.state === "borrowed" || formedFollowers.has(name))) {
-          missingBackends += 1;
-        }
-      }
-      const admObj = clusterObj && typeof clusterObj.admission === "object" ? clusterObj.admission : null;
-      const swObj = clusterObj && typeof clusterObj.switcher === "object" ? clusterObj.switcher : null;
-      const swGrouped = Boolean(swObj && swObj.enabled && swObj.groups && Object.keys(swObj.groups).length > 0);
-      const admQueueWaiters = admObj && Number.isFinite(admObj.waiters) ? admObj.waiters : null;
-      const swMemberWaiters = swObj && Number.isFinite(swObj.member_waiters) ? swObj.member_waiters : null;
-      const swPromptWaiters = swObj && Number.isFinite(swObj.prompt_waiters) ? swObj.prompt_waiters : null;
-      const groupedHoldWaiters = swGrouped
-        ? ((swMemberWaiters != null && swPromptWaiters != null) ? (swMemberWaiters + swPromptWaiters) : null)
-        : 0;
-      const groupedKnownPartial = swGrouped
-        ? ((swMemberWaiters != null ? swMemberWaiters : 0) + (swPromptWaiters != null ? swPromptWaiters : 0))
-        : 0;
-      const groupedAnyKnown = swGrouped && (swMemberWaiters != null || swPromptWaiters != null);
-      const holdWaitersKnown = (admQueueWaiters != null ? admQueueWaiters : 0) + groupedKnownPartial;
-      const holdAnyKnown = admQueueWaiters != null || groupedAnyKnown;
-      const admDisabled = Boolean(statsLive && !(clusterObj && clusterObj.enabled));
-      const admComplete = admDisabled || (admQueueWaiters != null && (!swGrouped || groupedHoldWaiters != null));
-      if (holdAnyKnown && holdWaitersKnown > 0) hotParts.push("hold:" + holdWaitersKnown);
-      const anyKnown = knownBackends > 0 || holdAnyKnown;
-      const backendsComplete = statsLive && missingBackends === 0;
-      const allKnown = backendsComplete && admComplete && (anyKnown || admDisabled);
-      const queuedTotal = anyKnown ? (backendQueued + holdWaitersKnown) : (allKnown ? 0 : null);
-      if (queuedTotal != null && queuedTotal > 0) {
-        const qCls = queuedTotal >= 3 ? "badge st-err" : "badge st-warn";
-        const qTxt = queuedTotal + (allKnown ? " queued" : "+ queued") + (hotParts.length ? " (" + hotParts.join(" ") + ")" : "");
-        pills.push(el("span", {
-          className: qCls,
-          title: "Queued: " + hotParts.join(" · ") + (allKnown ? "" : " (partial telemetry)"),
-          textContent: qTxt,
-        }));
-      } else if (allKnown && queuedTotal === 0) {
-        pills.push(el("span", {
-          className: "badge",
-          title: "No requests waiting in backend or admission queues",
-          textContent: "0 queued",
-        }));
-      } else {
-        pills.push(el("span", {
-          className: "badge",
-          title: "Queue telemetry unavailable or partial",
-          textContent: "queue —",
-        }));
-      }
-      const routed = lastStats && lastStats.total ? lastStats.total.routed : null;
-      if (routed != null) {
-        pills.push(el("span", { className: "badge", textContent: routed + " routed" }));
-      }
-      pillsEl.replaceChildren(...pills);
-    }
-
-    const rows = [];
-
-    // Index existing overview rows & section headers by stable key, and preserve live open state before updating
-    const existingByKey = new Map();
-    const curChildren = wrap.children || [];
-    for (let i = 0; i < curChildren.length; i += 1) {
-      const ch = curChildren[i];
-      if (!ch) continue;
-      if (ch.dataset && ch.dataset.rowKey) {
-        existingByKey.set(ch.dataset.rowKey, ch);
-      }
-      const det = typeof ch.querySelector === "function" ? ch.querySelector("details[data-tail]") : null;
-      if (det && det.dataset && det.dataset.tail) {
-        if (det.open) {
-          const pre = det.querySelector("pre");
-          openTails.set(det.dataset.tail, pre ? pre.scrollTop : true);
-        } else {
-          openTails.delete(det.dataset.tail);
-        }
-      }
-    }
-
-    const activeLive = collectActiveRequests(d, lastBackends).filter((item) => !item.isDirect);
-    for (const item of activeLive) recordConvLabel(item.key, item);
+    renderRequestPills(inflight.length);
+    const existing = indexStreamRows(wrap);
+    const active = activeRequests().filter((item) => !item.isDirect);
+    for (const item of active) recordConvLabel(item.key, item);
     for (const r of recent) recordConvLabel(r.key, r);
-    syncFollowedConversation(activeLive, wrap);
-    const maxRecent = Math.max(12, 18 - activeLive.length * 2);
-    const recentTailKey = (r) => "ov:" + String(r.id || [r.ts_start || 0, r.group || "", String(r.path || "")].join("|"));
-    const shownRecent = recent.slice(0, maxRecent);
-    // Keep any currently-open recent preview visible even if new traffic pushes it past maxRecent
-    if (recent.length > maxRecent) {
-      for (let i = maxRecent; i < recent.length; i += 1) {
-        if (openTails.has(recentTailKey(recent[i]))) {
-          shownRecent.push(recent[i]);
-        }
-      }
+    syncFollowedConversation(active, wrap);
+    const maxRecent = Math.max(12, 18 - active.length * 2);
+    // An open preview stays visible even when new traffic pushes it past the cap.
+    const shown = recent.filter((r, i) => i < maxRecent || openTails.has("ov:" + recentId(r)));
+    const knownTails = new Set(recent.map((r) => "ov:" + recentId(r)));
+    const rows = [];
+    if (active.length) {
+      const stopAll = stopButton({ className: "req-stop-all-btn", title: "Force-close all live requests" },
+        "Stop all", "Stopping…", { all: true });
+      rows.push(sectionHead(existing, "hdr:live", "LIVE · " + active.length, "click row for preview",
+        "is-live-head", stopAll));
     }
-    const seenOvTails = new Set();
-    // Keep openTails alive for any request still present in inflight or the full recent ring
-    const knownOvTails = new Set();
-    for (const r of recent) {
-      knownOvTails.add(recentTailKey(r));
+    for (const item of active) {
+      knownTails.add("ov:" + String(item.fullId || [item.tsStart || 0, item.node || "", String(item.path || "")].join("|")));
+      rows.push(liveRow(item, existing));
     }
-
-    const reuseSecHead = (key, leftTxt, rightTxt, extraCls, rightBtn) => {
-      const prev = existingByKey.get(key);
-      if (prev) {
-        existingByKey.delete(key);
-        const spans = prev.children || [];
-        if (spans[0] && spans[0].textContent !== leftTxt) spans[0].textContent = leftTxt;
-        const rightWrap = spans[1];
-        if (rightWrap && rightBtn) {
-          const existingBtn = typeof rightWrap.querySelector === "function"
-            ? rightWrap.querySelector(".req-stop-all-btn")
-            : null;
-          const labelSpan = rightWrap.children && rightWrap.children[0];
-          if (existingBtn && labelSpan) {
-            if (labelSpan.textContent !== rightTxt) labelSpan.textContent = rightTxt;
-          } else {
-            rightWrap.replaceChildren(el("span", { textContent: rightTxt }), rightBtn);
-          }
-        } else if (rightWrap && rightWrap.textContent !== rightTxt) {
-          rightWrap.textContent = rightTxt;
-        }
-        return prev;
-      }
-      const rightNode = rightBtn
-        ? el("span", { className: "req-sec-right" }, [el("span", { textContent: rightTxt }), rightBtn])
-        : el("span", { className: "req-sec-sub", textContent: rightTxt });
-      return el("div", { className: "req-sec-head" + (extraCls ? " " + extraCls : ""), dataset: { rowKey: key } }, [
-        el("span", { className: "req-sec-title", textContent: leftTxt }),
-        rightNode,
-      ]);
-    };
-
-    // Option A: 2-line structured Live cards with click-to-expand prompt preview & metadata
-    if (activeLive.length > 0) {
-      const stopAllBtn = el("button", {
-        type: "button",
-        className: "req-stop-all-btn",
-        title: "Force-close all live requests",
-        textContent: "Stop all",
-      });
-      stopAllBtn.addEventListener("click", async (ev) => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        if (stopAllBtn.disabled) return;
-        stopAllBtn.disabled = true;
-        stopAllBtn.textContent = "Stopping…";
-        try {
-          await cancelRequests({ all: true });
-        } finally {
-          stopAllBtn.disabled = false;
-          stopAllBtn.textContent = "Stop all";
-        }
-      });
-      rows.push(reuseSecHead("hdr:live", "LIVE · " + activeLive.length, "click row for preview", "is-live-head", stopAllBtn));
+    if (shown.length) {
+      rows.push(sectionHead(existing, "hdr:recent", "RECENT", shown.length + " of " + recent.length, "is-recent-head"));
     }
-    for (const item of activeLive) {
-      const pathStr = String(item.path || "");
-      const modelFull = item.requestedModel || item.displayModel || "";
-      const modelShort = fmtModelShort(modelFull);
-      const tokSummary = item.contextTokens != null
-        ? ((item.contextApprox ? "~" : "") + fmtTokCompact(item.contextTokens) + (item.generatedTokens > 0 ? " → " + fmtTokCompact(item.generatedTokens) : ""))
-        : (item.bytesIn > 0 ? fmtBytes(item.bytesIn) : "—");
-      const hitPct = (item.reusedTokens != null && item.contextTokens > 0)
-        ? Math.round((item.reusedTokens / item.contextTokens) * 100)
-        : null;
-      const speedTxt = item.speedTps != null ? (fmtRateCompact(item.speedTps) + " t/s") : "—";
-      const latTxt = item.elapsedS != null ? fmtElapsedActive(item.elapsedS) : "—";
-      const stableId = String(item.fullId || [item.tsStart || 0, item.node || "", pathStr].join("|"));
-      const rowKey = "live:" + stableId;
-      // Share exact same tailKey ("ov:<id>") with completed recent rows so an open preview stays open when the request finishes!
-      const tailKey = "ov:" + stableId;
-      seenOvTails.add(tailKey);
-      knownOvTails.add(tailKey);
-      const isFollowed = Boolean(followedConv && item.key && followedConv.key === item.key);
-      const convInfo = resolveConvLabel(item.key, item);
-      const stepLabel = fmtStepBoxLabel(item);
-      const liveSig = [
-        item.node || "",
-        modelFull,
-        item.loadedModel || "",
-        stepLabel,
-        tokSummary,
-        hitPct == null ? "" : hitPct,
-        speedTxt,
-        latTxt,
-        item.reusedTokens == null ? "" : item.reusedTokens,
-        item.generatedTokens || 0,
-        item.promptTail || "",
-        convInfo.swarm || "",
-        convInfo.member || "",
-        convInfo.repo || "",
-        convInfo.convTitle || "",
-        convInfo.turns || "",
-        isFollowed ? "1" : "0",
-        openTails.has(tailKey) ? "o" : "c",
-      ].join("|");
-
-      const prevLiveRow = existingByKey.get(rowKey);
-      if (prevLiveRow && prevLiveRow.dataset && prevLiveRow.dataset.rowSig === liveSig) {
-        existingByKey.delete(rowKey);
-        rows.push(prevLiveRow);
-        continue;
-      }
-
-      const liveMetaItems = [];
-      const addMeta = (k, v) => {
-        if (v == null || v === "") return;
-        liveMetaItems.push(el("span", { className: "trace-meta-item" }, [
-          el("span", { className: "trace-meta-k", textContent: k }),
-          el("span", { className: "trace-meta-v", textContent: v }),
-        ]));
-      };
-      addMeta("Started", fmtTime(item.tsStart));
-      addMeta("Node", item.node);
-      if (modelFull) addMeta("Model", modelFull);
-      if (item.loadedModel && item.loadedModel !== modelFull) addMeta("Loaded", item.loadedModel);
-      if (convInfo.repo) addMeta("Repo", convInfo.repo);
-      if (convInfo.convTitle) addMeta("Task", convInfo.convTitle);
-      if (convInfo.turns != null) addMeta("Turns", String(convInfo.turns));
-      addMeta("Client", item.client);
-      addMeta("Route", (item.method || "POST") + " " + pathStr);
-      if (item.step.cls === "is-pre" && item.prefillDone != null && item.prefillTotal > 0) {
-        addMeta("Prefill", fmtInt(Math.min(item.prefillDone, item.prefillTotal)) + " / " + fmtInt(item.prefillTotal));
-      }
-      if (item.contextTokens != null) {
-        addMeta(
-          "Tokens",
-          (item.contextApprox ? "~" : "") + fmtInt(item.contextTokens) +
-          (hitPct != null ? " (" + hitPct + "% reused)" : "") +
-          (item.generatedTokens > 0 ? " → " + fmtInt(item.generatedTokens) : "")
-        );
-      } else if (item.bytesIn > 0) {
-        addMeta("Input", fmtBytes(item.bytesIn));
-      }
-
-      const stopBtn = item.fullId ? el("button", {
-        type: "button",
-        className: "req-stop-btn",
-        title: "Force-close request",
-        "aria-label": "Force-close request",
-        textContent: "×",
-      }) : null;
-      if (stopBtn) {
-        stopBtn.addEventListener("click", async (ev) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          if (stopBtn.disabled) return;
-          stopBtn.disabled = true;
-          try {
-            await cancelRequests({ id: String(item.fullId) });
-          } finally {
-            stopBtn.disabled = false;
-          }
-        });
-      }
-
-      const summaryCard = el("div", { className: "live-card" }, [
-        el("div", { className: "live-card-top" }, [
-          el("div", { className: "live-card-id" }, [
-            el("span", { className: "trace-node", textContent: item.node || "…" }),
-            el("span", {
-              className: "trace-model" + (modelFull ? "" : " is-empty"),
-              title: modelFull ? ("Model: " + modelFull + (item.loadedModel && item.loadedModel !== modelFull ? " · Loaded: " + item.loadedModel : "")) : "",
-              textContent: modelShort || "—",
-            }),
-            sessionChip(item.key),
-            el("span", { className: "live-client", title: item.client, textContent: item.client }),
-            buildConvSummaryNode(convInfo, "live-conv"),
-          ]),
-          el("div", { className: "live-card-stats" }, [
-            buildStepPillNode(item, "trace-step"),
-            el("span", { className: "trace-speed live-speed" + (item.speedTps != null ? "" : " is-empty"), textContent: speedTxt }),
-            el("span", { className: "live-elapsed", textContent: latTxt }),
-            stopBtn,
-          ]),
-        ]),
-        el("div", { className: "live-card-bot" }, [
-          buildActiveContextBar(item, "trace-bar is-live-bar", "tb-"),
-          el("span", { className: "trace-toks", textContent: tokSummary }),
-          hitPct != null ? el("span", { className: "live-cache-pct", textContent: hitPct + "% hit" }) : null,
-        ]),
-      ]);
-
-      if (prevLiveRow) {
-        existingByKey.delete(rowKey);
-        prevLiveRow.dataset.rowSig = liveSig;
-        const det = prevLiveRow.querySelector("details.trace-details");
-        if (det) {
-          det.open = openTails.has(tailKey);
-          const sumEl = det.querySelector("summary");
-          if (sumEl) sumEl.replaceChildren(summaryCard);
-          const metaEl = det.querySelector(".trace-meta-grid");
-          if (metaEl) {
-            const followCtrl = buildFollowControl(item.key, stableId, true);
-            metaEl.replaceChildren(...(followCtrl ? [...liveMetaItems, followCtrl] : liveMetaItems));
-          }
-          const preEl = det.querySelector("pre");
-          const nextTail = item.promptTail ? String(item.promptTail) : "";
-          if (nextTail) {
-            if (preEl) {
-              if (preEl.textContent !== nextTail) preEl.textContent = nextTail;
-            } else {
-              det.appendChild(el("pre", { textContent: nextTail }));
-            }
-          } else if (preEl && typeof det.removeChild === "function") {
-            det.removeChild(preEl);
-          }
-          rows.push(prevLiveRow);
-          continue;
-        }
-      }
-
-      const liveFollowCtrl = buildFollowControl(item.key, stableId, true);
-      const detChildren = [
-        el("summary", null, summaryCard),
-        el("div", { className: "trace-meta-grid" }, liveFollowCtrl ? [...liveMetaItems, liveFollowCtrl] : liveMetaItems),
-      ];
-      if (item.promptTail) {
-        detChildren.push(el("pre", { textContent: String(item.promptTail) }));
-      }
-      const det = el("details", { className: "trace-details", dataset: { tail: tailKey }, open: openTails.has(tailKey) }, detChildren);
-      det.addEventListener("toggle", () => {
-        if (det.open) openTails.set(tailKey, true);
-        else openTails.delete(tailKey);
-      });
-      rows.push(el("div", { className: "trace-row is-live", dataset: { rowKey, rowSig: liveSig } }, [det]));
-    }
-
-    if (shownRecent.length > 0) {
-      rows.push(reuseSecHead("hdr:recent", "RECENT", shownRecent.length + " of " + recent.length, "is-recent-head"));
-    }
-
-    // Completed rows: crisp fixed-width aligned 1-line strips with expandable detail & preview drawer
-    for (const r of shownRecent) {
-      const pathStr = String(r.path || "");
-      const rowKey = "rec:" + String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"));
-      const recConvInfo = resolveConvLabel(r.key, r);
-      const rowSig = [
-        r.ts_start || 0,
-        r.ts_end || 0,
-        r.group || "",
-        r.model || "",
-        r.status || "",
-        r.error ? 1 : 0,
-        r.prompt_tokens == null ? "" : r.prompt_tokens,
-        r.cached_tokens == null ? "" : r.cached_tokens,
-        r.completion_tokens == null ? "" : r.completion_tokens,
-        r.bytes_in || 0,
-        r.bytes_out || 0,
-        r.ttfb_ms == null ? "" : r.ttfb_ms,
-        r.ttft_ms == null ? "" : r.ttft_ms,
-        r.dur_ms == null ? "" : r.dur_ms,
-        r.total_ms == null ? "" : r.total_ms,
-        r.held_ms || 0,
-        r.mode || "",
-        r.N || "",
-        r.fetch || "",
-        r.reason || "",
-        r.moved_from || "",
-        r.prompt_tail || "",
-        recConvInfo.swarm || "",
-        recConvInfo.member || "",
-        recConvInfo.repo || "",
-        recConvInfo.convTitle || "",
-        recConvInfo.turns || "",
-        (followedConv && r.key && followedConv.key === r.key) ? "1" : "0",
-        openTails.has("ov:" + String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"))) ? "o" : "c",
-      ].join("|");
-      const tailKey = "ov:" + String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"));
-      seenOvTails.add(tailKey);
-
-      const prevRow = existingByKey.get(rowKey);
-      if (prevRow && prevRow.dataset && prevRow.dataset.rowSig === rowSig) {
-        existingByKey.delete(rowKey);
-        rows.push(prevRow);
-        continue;
-      }
-
-      const client = [r.ua, r.client].filter(Boolean)[0] || "client";
-      const sp = computeRequestSpeeds(r);
-      const promptNum = sp.prompt != null ? sp.prompt : 0;
-      const compNum = sp.comp != null ? sp.comp : 0;
-      const total = Math.max(1, promptNum + compNum);
-      const wHit = sp.cachedKnown ? (sp.cached / total) * 100 : 0;
-      const wPre = sp.cachedKnown ? (sp.uncached / total) * 100 : 0;
-      const wPromptUnknown = !sp.cachedKnown && promptNum > 0 ? (promptNum / total) * 100 : 0;
-      const wDec = (compNum / total) * 100;
-
-      const badges = [];
-      if (r.moved_from) {
-        badges.push(el("span", { className: "badge st-rdma", textContent: r.moved_from + "→" + (r.group || "?") }));
-      }
-      if (r.error || (r.status != null && r.status >= 400)) {
-        badges.push(el("span", { className: "badge st-err", textContent: r.status != null ? String(r.status) : "err" }));
-      }
-
-      const hasTokens = sp.prompt != null || sp.comp != null;
-      const hasBytes = (r.bytes_in || 0) > 0 || (r.bytes_out || 0) > 0;
-      const promptLabel = sp.prompt != null ? fmtTokCompact(sp.prompt) : "?";
-      const compLabel = sp.comp != null ? fmtTokCompact(sp.comp) : "?";
-      const tokTxt = hasTokens
-        ? (promptLabel + " → " + compLabel)
-        : (hasBytes ? fmtBytes(r.bytes_in || r.bytes_out || 0) : "—");
-      const tokTitle = hasTokens
-        ? (
-          "prompt " + (sp.prompt != null ? sp.prompt : "?") +
-          (sp.cachedKnown ? " (reused " + sp.cached + ")" : "") +
-          " → out " + (sp.comp != null ? sp.comp : "?") +
-          (hasBytes ? " · " + fmtBytes(r.bytes_in || 0) + " in / " + fmtBytes(r.bytes_out || 0) + " out" : "")
-        )
-        : (hasBytes ? (fmtBytes(r.bytes_in || 0) + " in / " + fmtBytes(r.bytes_out || 0) + " out") : "");
-
-      let speedTxt = "";
-      let speedCls = "trace-speed";
-      let speedTitle = "";
-      if (sp.decodeTps != null) {
-        speedTxt = fmtRateCompact(sp.decodeTps) + " t/s";
-        speedCls += " is-dec";
-        speedTitle = "Decode " + fmtRate(sp.decodeTps, "t/s") + (sp.prefillTps != null ? " · Prefill " + fmtRate(sp.prefillTps, "t/s") : "");
-      } else if (sp.prefillTps != null) {
-        speedTxt = fmtRateCompact(sp.prefillTps) + " p/s";
-        speedCls += " is-pre";
-        speedTitle = "Prefill " + fmtRate(sp.prefillTps, "t/s");
-      } else if (badges.length && sp.totalMs != null) {
-        speedTxt = fmtMs(sp.totalMs);
-        speedTitle = "Total " + fmtMs(sp.totalMs) + (sp.heldMs > 0 ? " · Held " + fmtMs(sp.heldMs) : "");
-      }
-
-      const latTxt = sp.totalMs != null ? fmtMs(sp.totalMs) : fmtMs(sp.ttfbMs);
-      const latTitle = [
-        sp.totalMs != null ? "Total " + fmtMs(sp.totalMs) : null,
-        sp.heldMs > 0 ? "Held " + fmtMs(sp.heldMs) : null,
-        sp.ttftMs != null ? "TTFT " + fmtMs(sp.ttftMs) : (sp.ttfbMs != null ? "TTFB " + fmtMs(sp.ttfbMs) : null),
-      ].filter(Boolean).join(" · ");
-      const ts = r.ts_end || r.ts_start;
-      const barTitle = sp.cachedKnown
-        ? ("reused " + sp.cached + " · new " + sp.uncached + " · out " + (sp.comp != null ? sp.comp : "?"))
-        : ("prompt " + (sp.prompt != null ? sp.prompt : "?") + " · out " + (sp.comp != null ? sp.comp : "?"));
-
-      const modelStr = r.model ? String(r.model) : "";
-      const modelShort = fmtModelShort(modelStr);
-      const line = el("div", { className: "trace-line" }, [
-        el("span", { className: "trace-time", title: fmtTime(ts) + " · " + client, textContent: fmtClock(ts) }),
-        el("span", { className: "trace-node", textContent: r.group || "—" }),
-        el("span", {
-          className: "trace-model" + (modelStr ? "" : " is-empty"),
-          title: [modelStr ? ("Model: " + modelStr) : null, client ? ("Client: " + client) : null, (r.method || "POST") + " " + pathStr].filter(Boolean).join(" · "),
-          textContent: modelShort || "—",
-        }),
-        el("span", { className: "trace-client", title: client, textContent: client }),
-        buildConvSummaryNode(recConvInfo, "trace-conv"),
-        sessionChip(r.key),
-        el("div", { className: "trace-bar", title: barTitle }, [
-          wHit > 0.5 ? el("div", { className: "tb-hit", style: "width:" + wHit.toFixed(1) + "%" }) : null,
-          wPre > 0.5 ? el("div", { className: "tb-pre", style: "width:" + wPre.toFixed(1) + "%" }) : null,
-          wPromptUnknown > 0.5 ? el("div", { className: "tb-prompt", style: "width:" + wPromptUnknown.toFixed(1) + "%" }) : null,
-          wDec > 0.5 ? el("div", { className: "tb-dec", style: "width:" + wDec.toFixed(1) + "%" }) : null,
-        ]),
-        el("span", { className: "trace-toks", title: tokTitle, textContent: tokTxt }),
-        el("span", { className: speedCls, title: speedTitle, textContent: speedTxt }),
-        badges.length
-          ? el("span", { className: "trace-badges" }, badges)
-          : el("span", { className: "trace-lat", title: latTitle, textContent: latTxt }),
-      ]);
-
-      const recStableId = String(r.id || [r.ts_start || 0, r.group || "", pathStr].join("|"));
-      const recMetaGrid = buildTraceMetaGrid(r, sp);
-      const recFollowCtrl = buildFollowControl(r.key, recStableId, false);
-      if (recFollowCtrl) recMetaGrid.appendChild(recFollowCtrl);
-      const detChildren = [
-        el("summary", null, line),
-        recMetaGrid,
-      ];
-      if (r.prompt_tail) {
-        detChildren.push(el("pre", { textContent: String(r.prompt_tail) }));
-      }
-      const det = el("details", { className: "trace-details", dataset: { tail: tailKey }, open: openTails.has(tailKey) }, detChildren);
-      det.addEventListener("toggle", () => {
-        if (det.open) openTails.set(tailKey, true);
-        else openTails.delete(tailKey);
-      });
-      rows.push(el("div", { className: "trace-row is-compact", dataset: { rowKey, rowSig } }, [det]));
-    }
+    for (const r of shown) rows.push(recentRow(r, existing));
     for (const k of Array.from(openTails.keys())) {
-      if (k.startsWith("ov:") && !knownOvTails.has(k)) openTails.delete(k);
+      if (k.startsWith("ov:") && !knownTails.has(k)) openTails.delete(k);
     }
-
-    // Surface up to 1 recent direct bypass anomaly row
     let directCount = 0;
-    for (const [bName, g] of Object.entries(direct)) {
-      const dRows = (g && g.available && Array.isArray(g.rows)) ? g.rows : [];
-      directCount += dRows.length;
-      if (dRows.length > 0 && rows.length < 11) {
-        const dr = dRows[0];
-        const p = dr.prompt_tokens || 0;
-        const c = dr.cached_tokens || 0;
-        const hitW = p > 0 ? (Math.min(c, p) / p) * 100 : 0;
-        const dTs = dr.ts_end || dr.ts_start;
-        const dModelStr = dr.model ? String(dr.model) : "";
-        rows.push(
-          el("div", { className: "trace-row is-compact" }, [
-            el("div", { className: "trace-line" }, [
-              el("span", { className: "trace-time", title: fmtTime(dTs), textContent: fmtClock(dTs) }),
-              el("span", { className: "trace-node", style: "color:var(--led-prefill)", textContent: bName }),
-              el("span", {
-                className: "trace-model" + (dModelStr ? "" : " is-empty"),
-                title: [dModelStr ? ("Model: " + dModelStr) : null, dr.client || dr.peer || "direct"].filter(Boolean).join(" · "),
-                textContent: fmtModelShort(dModelStr) || "—",
-              }),
-              el("span", { className: "trace-client", textContent: dr.client || dr.peer || "direct" }),
-              el("span", { className: "trace-conv" }),
-              el("span", { className: "sess-chip" }),
-              el("div", { className: "trace-bar" }, [
-                hitW > 0 ? el("div", { className: "tb-hit", style: "width:" + hitW.toFixed(1) + "%" }) : null,
-                el("div", { className: "tb-pre", style: "width:" + Math.max(0, 100 - hitW).toFixed(1) + "%" }),
-              ]),
-              el("span", { className: "trace-toks", textContent: fmtTokCompact(p) }),
-              el("span", { className: "trace-speed", textContent: "" }),
-              el("span", { className: "trace-badges" }, el("span", { className: "badge st-warn", textContent: "Direct" })),
-            ]),
-          ])
-        );
-      }
+    for (const [backend, g] of Object.entries(d.direct || {})) {
+      const list = g && g.available && Array.isArray(g.rows) ? g.rows : [];
+      directCount += list.length;
+      if (list.length && rows.length < 11) rows.push(directRow(backend, list[0]));
     }
-
-    if (!rows.length) {
-      rows.push(el("div", { className: "empty-state", textContent: "No requests yet" }));
-    }
-
+    if (!rows.length) rows.push(div("empty-state", "No requests yet"));
     reconcileListChildren(wrap, rows);
-    if (countEl) {
-      countEl.textContent =
-        (inflight.length ? inflight.length + " live · " : "") +
-        shownRecent.length + "/" + recent.length + " recent" +
-        (directCount ? " · " + directCount + " direct" : "");
-    }
+    setText("overview-req-count", (inflight.length ? inflight.length + " live · " : "") +
+      shown.length + "/" + recent.length + " recent" + (directCount ? " · " + directCount + " direct" : ""));
   }
 
   function reconcileListChildren(container, nextNodes) {
@@ -5247,699 +3685,595 @@
       return;
     }
     const desired = new Set(nextNodes);
-    for (let i = container.children.length - 1; i >= 0; i -= 1) {
-      const ch = container.children[i];
-      if (!desired.has(ch)) {
-        container.removeChild(ch);
-      }
+    for (const child of Array.from(container.children)) {
+      if (!desired.has(child)) container.removeChild(child);
     }
-    for (let i = 0; i < nextNodes.length; i += 1) {
-      const want = nextNodes[i];
+    nextNodes.forEach((want, i) => {
       const cur = container.children[i] || null;
-      if (cur !== want) {
-        container.insertBefore(want, cur);
-      }
-    }
+      if (cur !== want) container.insertBefore(want, cur);
+    });
+  }
+
+  // ---- backends tab ----
+
+  const BACKEND_CHARTS = [
+    {
+      id: "speed", title: "Decode & Prefill (tok/s)", opts: { min: 0, defaultMax: 10, height: 88 },
+      series: [["decode_tps", "#00e178"], ["prefill_tps", "#ffbe28"]],
+      val: (l) => "dec " + fmtRate(l.decode_tps) + " · pre " + fmtRate(l.prefill_tps),
+    },
+    {
+      id: "queue", title: "Running & Waiting", opts: { min: 0, defaultMax: 2, height: 88 },
+      series: [["running", "#00e178"], ["waiting", "#ff6452"]],
+      val: (l) => (l.running || 0) + " run · " + (l.waiting || 0) + " wait",
+    },
+    {
+      id: "gpu", title: "GPU Utilization (%)", opts: { min: 0, max: 100, height: 88 },
+      series: [["gpu_pct", "#00c8ff"]], val: (l) => fmtPctVal(l.gpu_pct),
+    },
+    {
+      id: "mem", title: "Memory (GB)", opts: { min: 0, defaultMax: 16, height: 88 },
+      series: [["memory_gb", "#c77dff"]], val: (l) => fmtRate(l.memory_gb, "GB"),
+    },
+  ];
+
+  function drawBackendCharts(series, canvases) {
+    const s = series || {};
+    BACKEND_CHARTS.forEach((chart, i) => {
+      drawLineChart(canvases[i], chart.series.map(([key, color]) => ({ data: s[key] || [], color })), chart.opts);
+    });
+  }
+
+  function backendCard(name, b, now, canvases) {
+    const latest = b.latest || {};
+    const w5 = b.window_5m || {};
+    const age = b.fetched_at && now ? fmtAge(Math.max(0, now - b.fetched_at)) + " ago" : "never";
+    const hw = hardwareFacts(b, findDisplayNode(name, b.box || name));
+    const specs = [
+      hw.chip, hw.cpuCores && hw.gpuCores ? hw.cpuCores + "c/" + hw.gpuCores + "g" : null,
+      hw.memTotal ? Math.round(hw.memTotal) + "GB" : null,
+    ].filter(Boolean);
+    const zero = (v) => (v != null ? v : 0);
+    const title = name + (b.box ? " · " + b.box : "") + (specs.length ? " (" + specs.join(" · ") + ")" : "");
+    const sub = (b.model ? b.model + " · " : "") + (b.at || "—") + " · fetched " + age + (b.note ? " · " + b.note : "");
+    return el("section", "panel",
+      div("panel-head",
+        el("div", null, el("h2", "panel-title", title), div("panel-sub mono", sub)),
+        badge(b.ok ? "st-ok" : "st-err", b.ok ? "OK" : "DOWN")),
+      div("panel-body",
+        div("group-metrics",
+          makeCell("Decode / Prefill", fmtRate(latest.decode_tps) + " / " + fmtRate(latest.prefill_tps), "tok/s live"),
+          makeCell("Running / Waiting", zero(latest.running) + " / " + zero(latest.waiting),
+            "prefilling " + zero(latest.prefilling)),
+          makeCell("TTFT p50 / p90 (5m)", fmtMs(w5.ttft_p50_ms) + " / " + fmtMs(w5.ttft_p90_ms),
+            (w5.requests || 0) + " req in 5m"),
+          makeCell("Cache Hit Rate (5m)", fmtRatioPct(w5.cache_hit_rate),
+            "GPU " + fmtPctVal(latest.gpu_pct) + " · Mem " + fmtRate(latest.memory_gb, "GB"))),
+        div("charts-grid", BACKEND_CHARTS.map((chart, i) => div("chart-box",
+          div("chart-head", span("chart-title", chart.title), span("chart-val", chart.val(latest))),
+          canvases[i])))));
+  }
+
+  function sessionRow(name, b, sess) {
+    const model = sess.model || b.model || "";
+    const td = (text) => el("td", null, text);
+    const count = (v) => td(v != null ? String(v) : "—");
+    return el("tr", null, td(name), el("td", { className: "req-model", title: model }, model || "—"),
+      td(sess.phase || "—"), count(sess.context_tokens), count(sess.cached_tokens), count(sess.generated_tokens),
+      td(sess.client || "—"));
   }
 
   function renderBackends(d) {
-    lastBackends = d;
-    const meta = document.getElementById("backends-meta");
-    if (meta) {
-      meta.textContent = "Sampler interval " + (d.interval_s != null ? d.interval_s + "s" : "—") + " · Updated " + fmtTime(d.now);
-    }
-
-    const cardsWrap = document.getElementById("backends-cards");
+    setText("backends-meta", "Sampler interval " + (d.interval_s != null ? d.interval_s + "s" : "—") +
+      " · Updated " + fmtTime(d.now));
     const backends = d.backends || {};
-    const names = Object.keys(backends).sort();
     const cards = [];
     const sessionRows = [];
-
-    for (const name of names) {
+    for (const name of Object.keys(backends).sort()) {
       const b = backends[name] || {};
-      const latest = b.latest || {};
-      const series = b.series || {};
-      const w5 = b.window_5m || {};
-      const ok = Boolean(b.ok);
-
-      const cSpeed = el("canvas", { className: "chart-canvas", height: "88" });
-      const cQueue = el("canvas", { className: "chart-canvas", height: "88" });
-      const cGpu = el("canvas", { className: "chart-canvas", height: "88" });
-      const cMem = el("canvas", { className: "chart-canvas", height: "88" });
-
-      cSpeed.dataset.backendChart = name + ":speed";
-      cQueue.dataset.backendChart = name + ":queue";
-      cGpu.dataset.backendChart = name + ":gpu";
-      cMem.dataset.backendChart = name + ":mem";
-
-      const ageText = b.fetched_at && d.now ? fmtAge(Math.max(0, d.now - b.fetched_at)) + " ago" : "never";
-      const bDn = findDisplayNode(name, b.box || name);
-      const bChip = b.chip || (bDn && bDn.chip) || null;
-      const bCpu = b.cpu_cores || (bDn && bDn.cpu_cores) || null;
-      const bGpu = b.gpu_cores || (bDn && bDn.gpu_cores) || null;
-      const bMem = b.mem_total_gb || (bDn && bDn.mem_total_gb) || null;
-      const specBits = [bChip, bCpu && bGpu ? bCpu + "c/" + bGpu + "g" : null, bMem ? Math.round(bMem) + "GB" : null].filter(Boolean);
-      const card = el("section", { className: "panel" }, [
-        el("div", { className: "panel-head" }, [
-          el("div", null, [
-            el("h2", { className: "panel-title", textContent: name + (b.box ? " · " + b.box : "") + (specBits.length ? " (" + specBits.join(" · ") + ")" : "") }),
-            el("div", { className: "panel-sub mono", textContent: (b.model ? b.model + " · " : "") + (b.at || "—") + " · fetched " + ageText + (b.note ? " · " + b.note : "") }),
-          ]),
-          el("span", { className: "badge " + (ok ? "st-ok" : "st-err"), textContent: ok ? "OK" : "DOWN" }),
-        ]),
-        el("div", { className: "panel-body" }, [
-          el("div", { className: "group-metrics" }, [
-            makeCell("Decode / Prefill", fmtRate(latest.decode_tps) + " / " + fmtRate(latest.prefill_tps), "tok/s live"),
-            makeCell("Running / Waiting", (latest.running != null ? latest.running : 0) + " / " + (latest.waiting != null ? latest.waiting : 0), "prefilling " + (latest.prefilling != null ? latest.prefilling : 0)),
-            makeCell("TTFT p50 / p90 (5m)", fmtMs(w5.ttft_p50_ms) + " / " + fmtMs(w5.ttft_p90_ms), (w5.requests || 0) + " req in 5m"),
-            makeCell("Cache Hit Rate (5m)", fmtRatioPct(w5.cache_hit_rate), "GPU " + fmtPctVal(latest.gpu_pct) + " · Mem " + fmtRate(latest.memory_gb, "GB")),
-          ]),
-          el("div", { className: "charts-grid" }, [
-            el("div", { className: "chart-box" }, [
-              el("div", { className: "chart-head" }, [
-                el("span", { className: "chart-title", textContent: "Decode & Prefill (tok/s)" }),
-                el("span", { className: "chart-val", textContent: "dec " + fmtRate(latest.decode_tps) + " · pre " + fmtRate(latest.prefill_tps) }),
-              ]),
-              cSpeed,
-            ]),
-            el("div", { className: "chart-box" }, [
-              el("div", { className: "chart-head" }, [
-                el("span", { className: "chart-title", textContent: "Running & Waiting" }),
-                el("span", { className: "chart-val", textContent: (latest.running || 0) + " run · " + (latest.waiting || 0) + " wait" }),
-              ]),
-              cQueue,
-            ]),
-            el("div", { className: "chart-box" }, [
-              el("div", { className: "chart-head" }, [
-                el("span", { className: "chart-title", textContent: "GPU Utilization (%)" }),
-                el("span", { className: "chart-val", textContent: fmtPctVal(latest.gpu_pct) }),
-              ]),
-              cGpu,
-            ]),
-            el("div", { className: "chart-box" }, [
-              el("div", { className: "chart-head" }, [
-                el("span", { className: "chart-title", textContent: "Memory (GB)" }),
-                el("span", { className: "chart-val", textContent: fmtRate(latest.memory_gb, "GB") }),
-              ]),
-              cMem,
-            ]),
-          ]),
-        ]),
-      ]);
-      cards.push(card);
-
-      if (activeTab === "backends") {
-        scheduleDraw("backend:" + name, () => drawBackendCharts(name, series, cSpeed, cQueue, cGpu, cMem));
-      }
-
-      for (const sess of b.sessions || []) {
-        const sModel = sess.model || b.model || "";
-        sessionRows.push(
-          el("tr", null, [
-            el("td", { textContent: name }),
-            el("td", { className: "req-model", title: sModel, textContent: sModel || "—" }),
-            el("td", { textContent: sess.phase || "—" }),
-            el("td", { textContent: sess.context_tokens != null ? String(sess.context_tokens) : "—" }),
-            el("td", { textContent: sess.cached_tokens != null ? String(sess.cached_tokens) : "—" }),
-            el("td", { textContent: sess.generated_tokens != null ? String(sess.generated_tokens) : "—" }),
-            el("td", { textContent: sess.client || "—" }),
-          ])
-        );
-      }
+      const canvases = BACKEND_CHARTS.map((chart) => {
+        const canvas = el("canvas", { className: "chart-canvas", height: "88" });
+        canvas.dataset.backendChart = name + ":" + chart.id;
+        return canvas;
+      });
+      cards.push(backendCard(name, b, d.now, canvases));
+      if (activeTab === "backends") scheduleDraw("backend:" + name, () => drawBackendCharts(b.series, canvases));
+      for (const sess of b.sessions || []) sessionRows.push(sessionRow(name, b, sess));
     }
-
-    if (cardsWrap) {
-      if (!cards.length) {
-        cards.push(el("section", { className: "panel" }, el("div", { className: "empty-state meta", textContent: "No backends reported" })));
-      }
-      releaseCanvases(cardsWrap);
-      cardsWrap.replaceChildren(...cards);
+    const wrap = $("backends-cards");
+    if (wrap) {
+      if (!cards.length) cards.push(el("section", "panel", div("empty-state meta", "No backends reported")));
+      releaseCanvases(wrap);
+      wrap.replaceChildren(...cards);
     }
-
-    const sessMeta = document.getElementById("backends-sessions-meta");
-    if (sessMeta) {
-      sessMeta.textContent = sessionRows.length + " active session" + (sessionRows.length === 1 ? "" : "s");
+    setText("backends-sessions-meta", sessionRows.length + " active session" + (sessionRows.length === 1 ? "" : "s"));
+    const table = $("backends-sessions-table");
+    if (table) {
+      buildTable(table, ["Backend", "Model", "Phase", "Context Tokens", "Cached Tokens", "Generated Tokens", "Client"],
+        sessionRows, "No active sessions");
     }
-    const sessTbl = document.getElementById("backends-sessions-table");
-    if (sessTbl) {
-      buildTable(
-        sessTbl,
-        ["Backend", "Model", "Phase", "Context Tokens", "Cached Tokens", "Generated Tokens", "Client"],
-        sessionRows,
-        "No active sessions"
-      );
-    }
-
-    renderOverviewNodes();
-    renderTelemetryStrip(false);
-    renderGenSpeedChart();
-    renderActiveRequests();
-    if (lastRequests) renderOverviewRequests(lastRequests);
   }
 
-  function drawBackendCharts(name, series, cSpeed, cQueue, cGpu, cMem) {
-    const s = series || {};
-    drawLineChart(
-      cSpeed,
-      [
-        { data: s.decode_tps || [], color: "#00e178" },
-        { data: s.prefill_tps || [], color: "#ffbe28" },
-      ],
-      { min: 0, defaultMax: 10, height: 88 }
-    );
-    drawLineChart(
-      cQueue,
-      [
-        { data: s.running || [], color: "#00e178" },
-        { data: s.waiting || [], color: "#ff6452" },
-      ],
-      { min: 0, defaultMax: 2, height: 88 }
-    );
-    drawLineChart(
-      cGpu,
-      [{ data: s.gpu_pct || [], color: "#00c8ff" }],
-      { min: 0, max: 100, height: 88 }
-    );
-    drawLineChart(
-      cMem,
-      [{ data: s.memory_gb || [], color: "#c77dff" }],
-      { min: 0, defaultMax: 16, height: 88 }
-    );
-  }
+  // ---- requests tab: router and direct tables ----
 
-  function rowId(r) {
-    return r.id || (String(r.ts_start || "") + ":" + String(r.key || ""));
-  }
+  const rowId = (r) => r.id || (String(r.ts_start || "") + ":" + String(r.key || ""));
 
   function captureOpenTails() {
     for (const d of document.querySelectorAll("details[data-tail]")) {
       const pre = d.querySelector("pre");
-      if (d.open) {
-        openTails.set(d.dataset.tail, pre ? pre.scrollTop : 0);
-      } else {
-        openTails.delete(d.dataset.tail);
-      }
+      if (d.open) openTails.set(d.dataset.tail, pre ? pre.scrollTop : 0);
+      else openTails.delete(d.dataset.tail);
     }
   }
 
   function restoreOpenTails() {
     for (const d of document.querySelectorAll("details[data-tail]")) {
-      if (openTails.has(d.dataset.tail)) {
-        d.open = true;
-        const pre = d.querySelector("pre");
-        if (pre) pre.scrollTop = openTails.get(d.dataset.tail) || 0;
-      }
+      if (!openTails.has(d.dataset.tail)) continue;
+      d.open = true;
+      const pre = d.querySelector("pre");
+      if (pre) pre.scrollTop = openTails.get(d.dataset.tail) || 0;
     }
   }
 
   function buildTailCell(promptTail, id) {
-    if (!promptTail) {
-      return el("td", { className: "tail", textContent: "—" });
-    }
+    if (!promptTail) return el("td", "tail", "—");
     const flat = String(promptTail).replace(/\s+/g, " ").trim();
     const preview = flat.length > 72 ? "…" + flat.slice(-72) : flat;
-    const isOpen = openTails.has(id);
-    const pre = el("pre", { textContent: String(promptTail) });
-    const details = el(
-      "details",
-      { dataset: { tail: id }, open: isOpen },
-      [
-        el("summary", { textContent: preview || "(prompt tail)" }),
-        pre,
-      ]
-    );
-    return el("td", { className: "tail" }, details);
+    return el("td", "tail", el("details", { dataset: { tail: id }, open: openTails.has(id) },
+      el("summary", null, preview || "(prompt tail)"), el("pre", null, String(promptTail))));
   }
 
   function routerNotes(r) {
-    const notes = [];
-    if (r.moved_from) notes.push("moved from " + r.moved_from);
-    if (r.fetch && r.fetch !== "none") notes.push("fetch " + r.fetch);
-    if (r.held_ms) notes.push("held " + fmtMs(r.held_ms));
-    if (r.mode === "tp4") notes.push("tp4");
-    if (r.cut) notes.push("cut");
-    if (r.refused) notes.push("refused");
-    if (r.client_gone) notes.push("client left");
-    if (r.reason) notes.push(r.reason);
-    return notes.join(" · ");
+    return [
+      r.moved_from && "moved from " + r.moved_from,
+      r.fetch && r.fetch !== "none" && "fetch " + r.fetch,
+      r.held_ms && "held " + fmtMs(r.held_ms),
+      r.mode === "tp4" && "tp4",
+      r.cut && "cut",
+      r.refused && "refused",
+      r.client_gone && "client left",
+      r.reason,
+    ].filter(Boolean).join(" · ");
+  }
+
+  const cell = (text, cls) => el("td", cls || null, text);
+
+  function modelCell(model) {
+    const m = model ? String(model) : "";
+    return el("td", { className: "req-model" + (m ? "" : " is-empty"), title: m }, m || "—");
+  }
+
+  function routerRow(r, live) {
+    const sp = live ? null : computeRequestSpeeds(r);
+    const outcome = live
+      ? ["◐ " + fmtDur(r.age_s), "—", "—", "—"]
+      : [r.status == null ? "none" : String(r.status), fmtTok(r.prompt_tokens, r.cached_tokens, r.completion_tokens),
+        fmtMs(r.ttfb_ms), fmtMs(sp.totalMs)];
+    const bad = !live && Boolean(r.error || r.status == null || r.status >= 400);
+    return el("tr", live ? "live" : bad ? "bad" : "",
+      cell(fmtTime(r.ts_start)),
+      cell(r.group || (live ? "routing" : "—")),
+      modelCell(r.model),
+      cell((r.method || "POST") + " " + (r.path || "")),
+      cell(outcome[0], "st"),
+      outcome.slice(1).map((text) => cell(text)),
+      cell([r.client, r.ua].filter(Boolean).join(" ") || "—", "sans"),
+      cell(r.key || "—"),
+      cell(live ? "" : routerNotes(r), "sans"),
+      buildTailCell(r.prompt_tail, rowId(r)));
+  }
+
+  function directGroup(name, g) {
+    const rows = g.rows || [];
+    const summary = g.available
+      ? rows.length + " direct · " + (g.via_router || 0) + " via router (last " + (g.total || 0) + " on server)"
+      : (g.note || "unavailable");
+    const group = div("direct-group", div("direct-head",
+      el("span", null, name + " ", span("meta mono", g.at || "")), span("meta mono", summary)));
+    if (!g.available) return group;
+    const table = el("table", "data-table req-table");
+    const trs = rows.map((r) => el("tr", r.outcome && r.outcome !== "success" ? "bad" : "",
+      cell(fmtTime(r.ts_end)),
+      modelCell(r.model),
+      cell((r.path || "") + (r.stream ? " (stream)" : "")),
+      cell(r.outcome || "—", "st"),
+      cell(fmtTok(r.prompt_tokens, r.cached_tokens, r.generation_tokens)),
+      cell(fmtMs(r.ttft_ms)),
+      cell(fmtMs(r.dur_ms)),
+      cell(r.client || "—", "sans"),
+      cell(r.peer || "—"),
+      buildTailCell(r.prompt_tail, "direct:" + name + ":" + String(r.id || r.ts_end || ""))));
+    buildTable(table, ["Ended", "Model", "Request", "Outcome", "Tokens in → out", "TTFT", "Duration", "Client", "Peer",
+      "Prompt tail"], trs, "No direct requests in server ring");
+    group.appendChild(div("tbl-wrap", table));
+    return group;
   }
 
   function renderRequests(d) {
-    lastRequests = d;
     captureOpenTails();
-
-    const routerTbl = document.getElementById("req-router-table");
-    const routerMeta = document.getElementById("req-router-meta");
     const inflight = d.inflight || [];
     const recent = d.recent || [];
-
-    if (routerMeta) {
-      routerMeta.textContent =
-        inflight.length + " in flight · newest " + recent.length + " finished" +
-        (d.seeded ? " · " + d.seeded + " seeded from log" : "");
+    setText("req-router-meta", inflight.length + " in flight · newest " + recent.length + " finished" +
+      (d.seeded ? " · " + d.seeded + " seeded from log" : ""));
+    const table = $("req-router-table");
+    if (table) {
+      const rows = inflight.map((r) => routerRow(r, true)).concat(recent.map((r) => routerRow(r, false)));
+      buildTable(table, ["Started", "Group", "Model", "Request", "Status", "Tokens in → out", "TTFB", "Duration",
+        "Client", "Session", "Notes", "Prompt tail"], rows, "No requests yet");
     }
-
-    if (routerTbl) {
-      const rows = [];
-      for (const r of inflight) {
-        const mStr = r.model ? String(r.model) : "";
-        rows.push(
-          el("tr", { className: "live" }, [
-            el("td", { textContent: fmtTime(r.ts_start) }),
-            el("td", { textContent: r.group || "routing" }),
-            el("td", { className: "req-model" + (mStr ? "" : " is-empty"), title: mStr, textContent: mStr || "—" }),
-            el("td", { textContent: (r.method || "POST") + " " + (r.path || "") }),
-            el("td", { className: "st", textContent: "◐ " + fmtDur(r.age_s) }),
-            el("td", { textContent: "—" }),
-            el("td", { textContent: "—" }),
-            el("td", { textContent: "—" }),
-            el("td", { className: "sans", textContent: [r.client, r.ua].filter(Boolean).join(" ") || "—" }),
-            el("td", { textContent: r.key || "—" }),
-            el("td", { className: "sans", textContent: "" }),
-            buildTailCell(r.prompt_tail, rowId(r)),
-          ])
-        );
-      }
-      for (const r of recent) {
-        const bad = Boolean(r.error || r.status == null || r.status >= 400);
-        const sp = computeRequestSpeeds(r);
-        const mStr = r.model ? String(r.model) : "";
-        rows.push(
-          el("tr", { className: bad ? "bad" : "" }, [
-            el("td", { textContent: fmtTime(r.ts_start) }),
-            el("td", { textContent: r.group || "—" }),
-            el("td", { className: "req-model" + (mStr ? "" : " is-empty"), title: mStr, textContent: mStr || "—" }),
-            el("td", { textContent: (r.method || "POST") + " " + (r.path || "") }),
-            el("td", { className: "st", textContent: r.status == null ? "none" : String(r.status) }),
-            el("td", { textContent: fmtTok(r.prompt_tokens, r.cached_tokens, r.completion_tokens) }),
-            el("td", { textContent: fmtMs(r.ttfb_ms) }),
-            el("td", { textContent: fmtMs(sp.totalMs) }),
-            el("td", { className: "sans", textContent: [r.client, r.ua].filter(Boolean).join(" ") || "—" }),
-            el("td", { textContent: r.key || "—" }),
-            el("td", { className: "sans", textContent: routerNotes(r) }),
-            buildTailCell(r.prompt_tail, rowId(r)),
-          ])
-        );
-      }
-      buildTable(
-        routerTbl,
-        ["Started", "Group", "Model", "Request", "Status", "Tokens in → out", "TTFB", "Duration", "Client", "Session", "Notes", "Prompt tail"],
-        rows,
-        "No requests yet"
-      );
+    const direct = $("req-direct-container");
+    if (direct) {
+      const blocks = Object.keys(d.direct || {}).sort().map((name) => directGroup(name, d.direct[name] || {}));
+      direct.replaceChildren(...(blocks.length ? blocks : [div("meta", "No backends configured")]));
     }
-
-    const directWrap = document.getElementById("req-direct-container");
-    if (directWrap) {
-      const direct = d.direct || {};
-      const names = Object.keys(direct).sort();
-      const blocks = [];
-      for (const name of names) {
-        const g = direct[name] || {};
-        const rows = g.rows || [];
-        const summary = g.available
-          ? rows.length + " direct · " + (g.via_router || 0) + " via router (last " + (g.total || 0) + " on server)"
-          : (g.note || "unavailable");
-        const groupEl = el("div", { className: "direct-group" }, [
-          el("div", { className: "direct-head" }, [
-            el("span", null, [name + " ", el("span", { className: "meta mono", textContent: g.at || "" })]),
-            el("span", { className: "meta mono", textContent: summary }),
-          ]),
-        ]);
-        if (g.available) {
-          const tbl = el("table", { className: "data-table req-table" });
-          const trs = rows.map((r) => {
-            const bad = r.outcome && r.outcome !== "success";
-            const mStr = r.model ? String(r.model) : "";
-            return el("tr", { className: bad ? "bad" : "" }, [
-              el("td", { textContent: fmtTime(r.ts_end) }),
-              el("td", { className: "req-model" + (mStr ? "" : " is-empty"), title: mStr, textContent: mStr || "—" }),
-              el("td", { textContent: (r.path || "") + (r.stream ? " (stream)" : "") }),
-              el("td", { className: "st", textContent: r.outcome || "—" }),
-              el("td", { textContent: fmtTok(r.prompt_tokens, r.cached_tokens, r.generation_tokens) }),
-              el("td", { textContent: fmtMs(r.ttft_ms) }),
-              el("td", { textContent: fmtMs(r.dur_ms) }),
-              el("td", { className: "sans", textContent: r.client || "—" }),
-              el("td", { textContent: r.peer || "—" }),
-              buildTailCell(r.prompt_tail, "direct:" + name + ":" + String(r.id || r.ts_end || "")),
-            ]);
-          });
-          buildTable(
-            tbl,
-            ["Ended", "Model", "Request", "Outcome", "Tokens in → out", "TTFT", "Duration", "Client", "Peer", "Prompt tail"],
-            trs,
-            "No direct requests in server ring"
-          );
-          groupEl.appendChild(el("div", { className: "tbl-wrap" }, tbl));
-        }
-        blocks.push(groupEl);
-      }
-      if (!blocks.length) {
-        blocks.push(el("div", { className: "meta", textContent: "No backends configured" }));
-      }
-      directWrap.replaceChildren(...blocks);
-    }
-
-    renderActiveRequests();
-    renderOverviewRequests(d);
-    renderPromptSpeedChart();
-    renderOverviewNodes();
     restoreOpenTails();
   }
 
-  function showKeyDrawer(show) {
-    const drawer = document.getElementById("key-drawer");
-    if (!drawer) return;
-    drawer.hidden = !show;
-    if (show) {
-      const inp = document.getElementById("key-input");
-      if (inp) inp.focus();
+  // ---- display tab ----
+
+  function refreshGalleryFrames() {
+    const gallery = $("display-gallery");
+    if (!gallery || activeTab !== "display" || document.hidden) return;
+    for (const tile of gallery.querySelectorAll(".gallery-tile")) {
+      const img = tile.querySelector("img.pixel-frame");
+      if (img && tile.dataset.layout) img.src = frameUrl(tile.dataset.layout);
     }
+  }
+
+  function refreshOverviewFrame() {
+    const img = $("overview-pixo-img");
+    if (!img || !lastDisplay || activeTab !== "overview" || document.hidden) return;
+    img.src = frameUrl(lastDisplay.current || displayLayouts(lastDisplay)[0]);
+  }
+
+  // Frame pixels change while the state JSON does not, so every good poll advances the cache-buster.
+  function advanceFrame() {
+    frameTick = (frameTick + 1) % 64;
+  }
+
+  function renderDisplayGallery(state) {
+    const gallery = $("display-gallery");
+    if (!gallery) return;
+    const layouts = displayLayouts(state);
+    const pinned = state.layout || "auto";
+    const current = state.current || layouts[0];
+    const tiles = () => gallery.querySelectorAll(".gallery-tile");
+    if ((gallery.dataset.layouts || "") !== layouts.join(",")) {
+      gallery.dataset.layouts = layouts.join(",");
+      gallery.replaceChildren(...layouts.map((name) => el(
+        "button", { type: "button", className: "gallery-tile", dataset: { layout: name } },
+        div("gallery-head", span("gallery-name", name), div("gallery-badges")),
+        el("img", { className: "pixel-frame", alt: "Display layout " + name, src: frameUrl(name) }))));
+    } else {
+      refreshGalleryFrames();
+    }
+    for (const tile of tiles()) {
+      const isCur = tile.dataset.layout === current;
+      const isPin = tile.dataset.layout === pinned;
+      tile.classList.toggle("is-current", isCur);
+      tile.classList.toggle("is-pinned", isPin);
+      const badges = tile.querySelector(".gallery-badges");
+      if (badges) {
+        badges.replaceChildren(...[isCur ? badge("st-ok", "active") : null, isPin ? badge("st-warn", "pinned") : null]
+          .filter(Boolean));
+      }
+    }
+  }
+
+  function renderMirrorControls(mirror) {
+    const btn = $("display-mirror-btn");
+    if (btn) {
+      const enabled = Boolean(mirror.enabled);
+      btn.textContent = enabled ? "Mirror: On" : "Mirror: Off";
+      setPressed(btn, enabled);
+      btn.dataset.enabled = enabled ? "1" : "0";
+    }
+    setText("display-mirror-meta", [
+      "sent " + (mirror.sent != null ? mirror.sent : 0),
+      mirror.last_ok != null ? "last_ok: " + (mirror.last_ok ? "true" : "false") : null,
+      mirror.last_sent_at != null ? "at " + fmtTime(mirror.last_sent_at) : null,
+      mirror.url ? "url: " + mirror.url : null,
+      mirror.last_error ? "error: " + mirror.last_error : null,
+    ].filter(Boolean).join(" · "));
+  }
+
+  function displayNodeRow(n) {
+    const state = String(n.state || "ABSENT").toUpperCase();
+    const cls = state === "LIVE" ? "st-live" : state === "IDLE" || state === "STALE" ? "st-idle" : "st-absent";
+    return el("tr", null, [
+      n.name || "—", badge(cls, state), n.source || "—", fmtAge(n.age), fmtPctVal(n.gpu), fmtPctVal(n.mem),
+      fmtRate(n.dec), fmtRate(n.pre), n.temp != null ? Math.round(n.temp) + "C" : "—",
+      n.watts != null ? Math.round(n.watts) + "W" : "—", fmtPctVal(n.cpu), n.tp != null ? String(n.tp) : "—",
+    ].map((v) => el("td", null, v)));
+  }
+
+  function renderDisplayAvailability(available) {
+    setHidden("display-disabled", available);
+    setHidden("display-active", !available);
   }
 
   function renderDisplay(state) {
-    lastDisplay = state;
-    const disabledCard = document.getElementById("display-disabled");
-    const activeWrap = document.getElementById("display-active");
-    if (disabledCard) disabledCard.hidden = true;
-    if (activeWrap) activeWrap.hidden = false;
-
-    const layouts = Array.isArray(state.layouts) && state.layouts.length ? state.layouts : DEFAULT_LAYOUTS;
+    const current = state.current || displayLayouts(state)[0];
     const pinned = state.layout || "auto";
-    const current = state.current || layouts[0];
-
-    const autoBtn = document.getElementById("display-auto-btn");
-    if (autoBtn) {
-      autoBtn.classList.toggle("is-active", pinned === "auto");
-      autoBtn.setAttribute("aria-pressed", pinned === "auto" ? "true" : "false");
-    }
-
-    const layoutMeta = document.getElementById("display-layout-meta");
-    if (layoutMeta) {
-      const dim = state.dim_factor != null ? " · dim " + Math.round(state.dim_factor * 100) + "%" : "";
-      const rot = state.rotate_s != null ? " · rotate " + state.rotate_s + "s" : "";
-      layoutMeta.textContent = "active: " + current + " · mode: " + pinned + rot + dim;
-    }
-
-    const mirror = state.mirror || {};
-    const mirrorBtn = document.getElementById("display-mirror-btn");
-    if (mirrorBtn) {
-      const enabled = Boolean(mirror.enabled);
-      mirrorBtn.textContent = enabled ? "Mirror: On" : "Mirror: Off";
-      mirrorBtn.classList.toggle("is-active", enabled);
-      mirrorBtn.setAttribute("aria-pressed", enabled ? "true" : "false");
-      mirrorBtn.dataset.enabled = enabled ? "1" : "0";
-    }
-
-    const mirrorMeta = document.getElementById("display-mirror-meta");
-    if (mirrorMeta) {
-      const parts = ["sent " + (mirror.sent != null ? mirror.sent : 0)];
-      if (mirror.last_ok !== undefined && mirror.last_ok !== null) {
-        parts.push("last_ok: " + (mirror.last_ok ? "true" : "false"));
-      }
-      if (mirror.last_sent_at != null) {
-        parts.push("at " + fmtTime(mirror.last_sent_at));
-      }
-      if (mirror.url) {
-        parts.push("url: " + mirror.url);
-      }
-      if (mirror.last_error) {
-        parts.push("error: " + mirror.last_error);
-      }
-      mirrorMeta.textContent = parts.join(" · ");
-    }
-
-    renderDisplayGallery(layouts, pinned, current);
-
-    const nodesTbl = document.getElementById("display-nodes-table");
-    if (nodesTbl) {
-      const nodeRows = (state.nodes || []).map((n) => {
-        const st = String(n.state || "ABSENT").toUpperCase();
-        const stCls = st === "LIVE" ? "st-live" : st === "IDLE" || st === "STALE" ? "st-idle" : "st-absent";
-        return el("tr", null, [
-          el("td", { textContent: n.name || "—" }),
-          el("td", null, el("span", { className: "badge " + stCls, textContent: st })),
-          el("td", { textContent: n.source || "—" }),
-          el("td", { textContent: fmtAge(n.age) }),
-          el("td", { textContent: fmtPctVal(n.gpu) }),
-          el("td", { textContent: fmtPctVal(n.mem) }),
-          el("td", { textContent: fmtRate(n.dec) }),
-          el("td", { textContent: fmtRate(n.pre) }),
-          el("td", { textContent: n.temp != null ? Math.round(n.temp) + "C" : "—" }),
-          el("td", { textContent: n.watts != null ? Math.round(n.watts) + "W" : "—" }),
-          el("td", { textContent: fmtPctVal(n.cpu) }),
-          el("td", { textContent: n.tp != null ? String(n.tp) : "—" }),
-        ]);
-      });
-      buildTable(
-        nodesTbl,
-        ["Node", "State", "Source", "Age", "GPU", "Mem", "Decode", "Prefill", "Temp", "Watts", "CPU", "TP"],
-        nodeRows,
-        "No display nodes configured"
-      );
-    }
-
-    renderTelemetryStrip(false);
-    renderOverviewNodes();
-    const rdmaSig = Array.isArray(state.nodes)
-      ? state.nodes.map((n) => (n && n.name ? n.name : "") + ":" + (n && n.state ? n.state : "") + ":" + JSON.stringify((n && n.rdma_ports) || null)).join("|")
-      : "";
-    if (rdmaSig !== lastRdmaPortsSig) {
-      lastRdmaPortsSig = rdmaSig;
-      if (lastStats) renderClusterStrip(lastStats);
+    setPressed($("display-auto-btn"), pinned === "auto");
+    const dim = state.dim_factor != null ? " · dim " + Math.round(state.dim_factor * 100) + "%" : "";
+    const rotate = state.rotate_s != null ? " · rotate " + state.rotate_s + "s" : "";
+    setText("display-layout-meta", "active: " + current + " · mode: " + pinned + rotate + dim);
+    renderMirrorControls(state.mirror || {});
+    renderDisplayGallery(state);
+    const table = $("display-nodes-table");
+    if (table) {
+      buildTable(table, ["Node", "State", "Source", "Age", "GPU", "Mem", "Decode", "Prefill", "Temp", "Watts", "CPU", "TP"],
+        displayNodes(state).map(displayNodeRow), "No display nodes configured");
     }
   }
 
-  function renderDisplayGallery(layouts, pinned, current) {
-    const gallery = document.getElementById("display-gallery");
-    if (!gallery) return;
-
-    const existingKey = gallery.dataset.layouts || "";
-    const nextKey = layouts.join(",");
-    frameTick = (frameTick + 1) % 64;
-
-    if (existingKey !== nextKey) {
-      gallery.dataset.layouts = nextKey;
-      const tiles = layouts.map((name) => {
-        const img = el("img", {
-          className: "pixel-frame",
-          alt: "Display layout " + name,
-          src: ROUTES.displayFrame + "?layout=" + encodeURIComponent(name) + "&t=" + frameTick,
-        });
-        const badgeWrap = el("div", { className: "gallery-badges" });
-        return el(
-          "button",
-          {
-            type: "button",
-            className: "gallery-tile",
-            dataset: { layout: name },
-          },
-          [
-            el("div", { className: "gallery-head" }, [
-              el("span", { className: "gallery-name", textContent: name }),
-              badgeWrap,
-            ]),
-            img,
-          ]
-        );
-      });
-      gallery.replaceChildren(...tiles);
-    } else if (activeTab === "display" && !document.hidden) {
-      for (const tile of gallery.querySelectorAll(".gallery-tile")) {
-        const name = tile.dataset.layout;
-        const img = tile.querySelector("img.pixel-frame");
-        if (img && name) {
-          img.src = ROUTES.displayFrame + "?layout=" + encodeURIComponent(name) + "&t=" + frameTick;
-        }
-      }
-    }
-
-    for (const tile of gallery.querySelectorAll(".gallery-tile")) {
-      const name = tile.dataset.layout;
-      const isCur = name === current;
-      const isPin = name === pinned;
-      tile.classList.toggle("is-current", isCur);
-      tile.classList.toggle("is-pinned", isPin);
-      const badgeWrap = tile.querySelector(".gallery-badges");
-      if (badgeWrap) {
-        const badges = [];
-        if (isCur) badges.push(el("span", { className: "badge st-ok", textContent: "active" }));
-        if (isPin) badges.push(el("span", { className: "badge st-warn", textContent: "pinned" }));
-        badgeWrap.replaceChildren(...badges);
-      }
-    }
-  }
-
-  function renderDisplayDisabled() {
-    lastDisplay = null;
-    const disabledCard = document.getElementById("display-disabled");
-    const activeWrap = document.getElementById("display-active");
-    if (disabledCard) disabledCard.hidden = false;
-    if (activeWrap) activeWrap.hidden = true;
-    renderTelemetryStrip(false);
-  }
+  // ---- fetch, polling, actions ----
 
   async function fetchJson(url, options, timeoutMs) {
     const ctl = new AbortController();
-    const ms = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : FETCH_TIMEOUT_MS;
-    const timer = setTimeout(() => ctl.abort(), ms);
+    const timer = setTimeout(() => ctl.abort(), timeoutMs > 0 ? timeoutMs : FETCH_TIMEOUT_MS);
     try {
-      const opts = Object.assign({ cache: "no-store", signal: ctl.signal }, options || {});
-      return await fetch(url, opts);
+      return await fetch(url, Object.assign({ cache: "no-store", signal: ctl.signal }, options || {}));
     } finally {
       clearTimeout(timer);
     }
   }
 
-  async function pollStats() {
-    if (busy.stats) return;
-    busy.stats = true;
+  const postJson = (route, body, timeoutMs) => fetchJson(route, {
+    method: "POST",
+    headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
+    body: JSON.stringify(body),
+  }, timeoutMs);
+
+  const parseBody = async (res) => (typeof res.json === "function" ? res.json().catch(() => null) : null);
+
+  async function errorDetail(res) {
+    const parsed = await parseBody(res);
+    return parsed && parsed.error ? String(parsed.error) : "HTTP " + res.status;
+  }
+
+  // One conditional GET with a busy guard. A 304 hands off to handlers.unchanged and parses nothing.
+  async function pollRoute(name, url, headers, handlers) {
+    if (busy[name]) return;
+    busy[name] = true;
+    const key = memKey;
     try {
-      const res = await fetchJson(ROUTES.stats);
-      if (res.status === 401) {
-        statsPollOk = false;
-        setBanner("stats", "Router API key required for /stats.json (401)", "warn", "key");
-        if (lastRequests) renderOverviewRequests(lastRequests);
+      const etag = routeEtags.get(url);
+      const res = await fetchJson(url, { headers: etag ? Object.assign({ "If-None-Match": etag }, headers) : headers });
+      if (res.status === 304) {
+        handlers.unchanged();
+        return;
+      }
+      routeEtags.delete(url);
+      if (handlers[res.status]) {
+        handlers[res.status]();
         return;
       }
       if (!res.ok) throw new Error("HTTP " + res.status);
       const data = await res.json();
-      statsPollOk = true;
+      const nextTag = res.headers && res.headers.get("ETag");
+      handlers.data(data);
+      if (nextTag && key === memKey) routeEtags.set(url, nextTag);
+    } catch (err) {
+      handlers.error(err);
+    } finally {
+      busy[name] = false;
+    }
+  }
+
+  function statsFailed(message, level, action) {
+    statsPollOk = false;
+    setBanner("stats", message, level, action);
+    dirty.add("stats");
+  }
+
+  const pollStats = () => pollRoute("stats", ROUTES.stats, {}, {
+    401: () => statsFailed("Router API key required for /stats.json (401)", "warn", "key"),
+    error: (err) => statsFailed("Failed to poll /stats.json (" + err.message + ")"),
+    unchanged: () => {
       setBanner("stats", null);
-      renderOverview(data);
-      if (lastRequests) renderOverviewRequests(lastRequests);
-    } catch (err) {
-      statsPollOk = false;
-      setBanner("stats", "Failed to poll /stats.json (" + err.message + ")");
-      if (lastRequests) renderOverviewRequests(lastRequests);
-    } finally {
-      busy.stats = false;
+      if (!statsPollOk) dirty.add("stats");
+      statsPollOk = true;
+    },
+    data: (data) => {
+      statsPollOk = true;
+      lastStats = data;
+      setBanner("stats", null);
+      renderHeader(data);
+      dirty.add("stats");
+    },
+  });
+
+  function backendsFailed(message, level, action) {
+    backendsPollOk = false;
+    setBanner("backends", message, level, action);
+    dirty.add("backends");
+  }
+
+  function backendsFresh(changed) {
+    if (changed || !backendsPollOk) dirty.add("backends");
+    backendsPollOk = true;
+    telemetryDirty = true;
+    setBanner("backends", null);
+  }
+
+  const pollBackends = () => pollRoute("backends", ROUTES.backends, {}, {
+    401: () => backendsFailed("Router API key required for /backends.json (401)", "warn", "key"),
+    error: (err) => backendsFailed("Failed to poll /backends.json (" + err.message + ")"),
+    unchanged: () => backendsFresh(false),
+    data: (data) => {
+      lastBackends = data;
+      backendsFresh(true);
+    },
+  });
+
+  function showRequestAuth(msg, hasKey) {
+    const notice = $("req-auth-notice");
+    if (notice) {
+      notice.textContent = msg;
+      notice.hidden = false;
+    }
+    const prompt = $("req-key-prompt-btn");
+    if (prompt) {
+      prompt.textContent = keyButtonLabel(hasKey);
+      prompt.hidden = false;
+    }
+    setText("req-router-meta", msg);
+    const stream = $("overview-req-stream");
+    if (stream) {
+      stream.replaceChildren(div("empty-state empty-state-auth",
+        div(null, msg), makeAddKeyButton(keyButtonLabel(hasKey))));
     }
   }
 
-  async function pollBackends() {
-    if (busy.backends) return;
-    busy.backends = true;
-    try {
-      const res = await fetchJson(ROUTES.backends);
-      if (res.status === 401) {
-        backendsPollOk = false;
-        setBanner("backends", "Router API key required for /backends.json (401)", "warn", "key");
-        if (lastRequests) renderOverviewRequests(lastRequests);
-        return;
-      }
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      const data = await res.json();
-      backendsPollOk = true;
-      telemetryDirty = true;
-      setBanner("backends", null);
-      renderBackends(data);
-    } catch (err) {
-      backendsPollOk = false;
-      setBanner("backends", "Failed to poll /backends.json (" + err.message + ")");
-      if (lastRequests) renderOverviewRequests(lastRequests);
-    } finally {
-      busy.backends = false;
-    }
-  }
-
-  async function pollRequests() {
-    if (busy.requests) return;
-    busy.requests = true;
-    const notice = document.getElementById("req-auth-notice");
-    const promptBtn = document.getElementById("req-key-prompt-btn");
-    const meta = document.getElementById("req-router-meta");
-    try {
-      const usedKey = loadKey();
-      const res = await fetchJson(ROUTES.requests, { headers: authHeaders() });
-      if (res.status === 401) {
+  function pollRequests() {
+    const hasKey = Boolean(memKey);
+    return pollRoute("requests", ROUTES.requests, authHeaders(), {
+      401: () => {
+        requestsPollOk = false;
         lastRequests = null;
-        renderOverviewNodes();
-        const msg = usedKey ? "Invalid router API key (401)" : "Router API key required to view request feed (401)";
-        if (notice) {
-          notice.textContent = msg;
-          notice.hidden = false;
-        }
-        if (promptBtn) {
-          promptBtn.textContent = usedKey ? "Update API key" : "Add API key";
-          promptBtn.hidden = false;
-        }
-        if (meta) meta.textContent = msg;
-        const ovWrap = document.getElementById("overview-req-stream");
-        if (ovWrap) {
-          ovWrap.replaceChildren(
-            el("div", { className: "empty-state empty-state-auth" }, [
-              el("div", { textContent: msg }),
-              makeAddKeyButton(usedKey ? "Update API key" : "Add API key"),
-            ])
-          );
-        }
+        dirty.add("requests");
+        const msg = hasKey ? "Invalid router API key (401)" : "Router API key required to view request feed (401)";
+        showRequestAuth(msg, hasKey);
         setBanner("requests", msg, "warn", "key");
-        return;
-      }
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      const data = await res.json();
-      if (notice) notice.hidden = true;
-      if (promptBtn) promptBtn.hidden = true;
-      setBanner("requests", null);
-      renderRequests(data);
-    } catch (err) {
-      if (meta) meta.textContent = "Request feed failed: " + err.message;
-      setBanner("requests", "Failed to poll /requests.json (" + err.message + ")");
-    } finally {
-      busy.requests = false;
-    }
+      },
+      error: (err) => {
+        requestsPollOk = false;
+        setText("req-router-meta", "Request feed failed: " + err.message);
+        setBanner("requests", "Failed to poll /requests.json (" + err.message + ")");
+      },
+      unchanged: () => {
+        setBanner("requests", null);
+        if (!requestsPollOk) dirty.add("requests");
+        requestsPollOk = true;
+      },
+      data: (data) => {
+        setHidden("req-auth-notice", true);
+        setHidden("req-key-prompt-btn", true);
+        setBanner("requests", null);
+        requestsPollOk = true;
+        lastRequests = data;
+        dirty.add("requests");
+      },
+    });
   }
 
-  async function pollDisplay() {
-    if (busy.display) return;
-    busy.display = true;
-    try {
-      const res = await fetchJson(ROUTES.displayState, { headers: authHeaders() });
-      if (res.status === 404) {
-        setBanner("display", null);
-        renderDisplayDisabled();
-        return;
-      }
-      if (res.status === 401) {
-        setBanner("display", "API key required to view display status (401)", "warn", "key");
-        return;
-      }
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      const data = await res.json();
+  const pollDisplay = () => pollRoute("display", ROUTES.displayState, authHeaders(), {
+    404: () => {
+      setBanner("display", null);
+      lastDisplay = null;
+      renderDisplayAvailability(false);
+      dirty.add("display");
+    },
+    401: () => setBanner("display", "API key required to view display status (401)", "warn", "key"),
+    error: (err) => setBanner("display", "Failed to poll /display/state.json (" + err.message + ")"),
+    unchanged: () => {
       telemetryDirty = true;
       setBanner("display", null);
-      renderDisplay(data);
+      advanceFrame();
+      refreshGalleryFrames();
+    },
+    data: (data) => {
+      telemetryDirty = true;
+      setBanner("display", null);
+      lastDisplay = data;
+      advanceFrame();
+      renderDisplayAvailability(true);
+      dirty.add("display");
+    },
+  });
+
+  // A malformed payload breaks only its own panel, and says so in a banner.
+  function guarded(source, render) {
+    try {
+      render();
+      setBanner(source + " render", null);
     } catch (err) {
-      setBanner("display", "Failed to poll /display/state.json (" + err.message + ")");
-    } finally {
-      busy.display = false;
+      setBanner(source + " render", "Failed to render (" + err.message + ")");
     }
   }
+
+  const TAB_RENDERERS = {
+    overview: {
+      stats() {
+        if (!lastStats) return;
+        renderTrafficPanel(lastStats);
+        renderClusterStrip(lastStats);
+      },
+      nodes: () => renderOverviewNodes(),
+      telemetry: () => renderTelemetryStrip(),
+      speed() {
+        renderGenSpeedChart();
+        renderPromptSpeedChart();
+      },
+      requests: () => rerenderOverviewRequests(),
+    },
+    backends: {
+      backends() {
+        if (lastBackends) renderBackends(lastBackends);
+      },
+    },
+    requests: {
+      requests() {
+        if (lastRequests) renderRequests(lastRequests);
+        renderActiveRequests();
+      },
+    },
+    display: {
+      display() {
+        if (lastDisplay) renderDisplay(lastDisplay);
+      },
+    },
+    stats: {},
+  };
+
+  function renderActiveTab() {
+    guarded("status", renderAnomalyPill);
+    for (const [source, render] of Object.entries(TAB_RENDERERS[activeTab])) guarded(source, render);
+  }
+
+  // The single render pass per batch of polls. Only the visible tab is rebuilt.
+  function flushDirty() {
+    if (flushTimerId != null) clearTimeout(flushTimerId);
+    flushTimerId = null;
+    if (!dirty.size || document.hidden) return;
+    const telemetryOnly = dirty.size === 1 && dirty.has("telemetry");
+    dirty.clear();
+    if (!telemetryOnly) renderActiveTab();
+    else if (activeTab === "overview") guarded("telemetry", renderTelemetryStrip);
+  }
+
+  // A batch renders once when it settles; a stalled route holds the others back only until the deadline.
+  function armFlush() {
+    if (flushTimerId == null) flushTimerId = setTimeout(flushDirty, FLUSH_DEADLINE_MS);
+  }
+
+  const refresh = (...polls) => Promise.allSettled(polls.map((poll) => poll().then(armFlush))).then(flushDirty);
 
   async function cancelRequests(body) {
     try {
-      const res = await fetchJson(ROUTES.requestsCancel, {
-        method: "POST",
-        headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
-        body: JSON.stringify(body),
-      });
+      const res = await postJson(ROUTES.requestsCancel, body);
       if (res.status === 401) {
         setBanner("requests", "Router API key required to force-close requests (401)", "warn", "key");
         showKeyDrawer(true);
         return;
       }
       if (!res.ok) {
-        const parsed = typeof res.json === "function" ? await res.json().catch(() => null) : null;
-        setBanner("requests", "Stop failed (" + (parsed && parsed.error ? String(parsed.error) : ("HTTP " + res.status)) + ")");
+        setBanner("requests", "Stop failed (" + (await errorDetail(res)) + ")");
         return;
       }
       setBanner("requests", null);
-      await pollRequests();
-      setTimeout(() => { pollRequests(); }, 400);
+      await refresh(pollRequests);
+      setTimeout(() => { refresh(pollRequests); }, 400);
     } catch (err) {
       setBanner("requests", "Stop failed (" + err.message + ")");
     }
+  }
+
+  async function refreshStatsSoon(delayMs) {
+    await refresh(pollStats);
+    setTimeout(() => { refresh(pollStats); }, delayMs);
   }
 
   async function postClusterLease(node, action, body, failPrefix, releaseMeta) {
@@ -5948,43 +4282,31 @@
     leaseErrors.delete(node);
     renderOverviewNodes(true);
     try {
-      const res = await fetchJson(ROUTES.clusterLease, {
-        method: "POST",
-        headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
-        body: JSON.stringify(body),
-      }, 40000);
+      const res = await postJson(ROUTES.clusterLease, body, 40000);
       if (res.status === 401) {
         leaseErrors.set(node, "Router API key required to manage leases (401)");
         showKeyDrawer(true);
         return;
       }
       if (!res.ok) {
-        let detail = "HTTP " + res.status;
-        const parsed = typeof res.json === "function" ? await res.json().catch(() => null) : null;
-        if (parsed && parsed.error) detail = String(parsed.error);
-        leaseErrors.set(node, failPrefix + " (" + detail + ")");
+        leaseErrors.set(node, failPrefix + " (" + (await errorDetail(res)) + ")");
         return;
       }
+      const parsed = await parseBody(res);
       if (action === "acquire") {
-        const parsed = typeof res.json === "function" ? await res.json().catch(() => null) : null;
         if (parsed && parsed.pending === true) {
           leaseErrors.set(node, "Lease still draining — check node status shortly");
-          await pollStats();
-          setTimeout(() => { pollStats(); }, 1500);
+          await refreshStatsSoon(1500);
           return;
         }
         leaseFormNode = null;
-      } else if (action === "release") {
-        const parsed = typeof res.json === "function" ? await res.json().catch(() => null) : null;
-        if (!parsed || parsed.already_released !== true) {
-          returningLeaseNodes.set(node, Object.assign({ since: Date.now() }, leaseKey(releaseMeta)));
-        } else {
-          returningLeaseNodes.delete(node);
-        }
+      } else if (!parsed || parsed.already_released !== true) {
+        returningLeaseNodes.set(node, Object.assign({ since: Date.now() }, leaseKey(releaseMeta)));
+      } else {
+        returningLeaseNodes.delete(node);
       }
       leaseErrors.delete(node);
-      await pollStats();
-      setTimeout(() => { pollStats(); }, 900);
+      await refreshStatsSoon(900);
     } catch (err) {
       leaseErrors.set(node, failPrefix + " (" + err.message + ")");
     } finally {
@@ -5993,111 +4315,88 @@
     }
   }
 
-  async function acquireNodeLease(node, owner, durationS) {
-    const trimmedOwner = String(owner || "").trim();
-    if (trimmedOwner) {
-      safeSetStorage(LEASE_OWNER_SLOT, trimmedOwner);
-    }
+  function acquireNodeLease(node, owner, durationS) {
+    const trimmed = String(owner || "").trim();
+    if (trimmed) safeSetStorage(LEASE_OWNER_SLOT, trimmed);
     const payload = {
-      action: "acquire",
-      node,
-      unload_model: true,
-      duration_s: Number.isFinite(durationS) && durationS > 0 ? Math.floor(durationS) : 0,
+      action: "acquire", node, unload_model: true,
+      duration_s: fin(durationS) && durationS > 0 ? Math.floor(durationS) : 0,
     };
-    if (trimmedOwner) payload.owner = trimmedOwner;
-    await postClusterLease(node, "acquire", payload, "Lease rejected");
+    if (trimmed) payload.owner = trimmed;
+    return postClusterLease(node, "acquire", payload, "Lease rejected");
   }
 
-  async function releaseNodeLease(node, lay) {
-    await postClusterLease(node, "release", { action: "release", node }, "Release failed", lay);
-  }
+  const releaseNodeLease = (node, lay) =>
+    postClusterLease(node, "release", { action: "release", node }, "Release failed", lay);
+
+  const rerenderCluster = () => {
+    if (lastStats) renderClusterStrip(lastStats);
+  };
 
   async function setClusterMode(mode) {
     if (pendingClusterMode !== null) return;
     pendingClusterMode = mode;
     clusterModeErr = null;
-    if (lastStats) renderClusterStrip(lastStats);
+    rerenderCluster();
     try {
-      const res = await fetchJson(ROUTES.clusterMode, {
-        method: "POST",
-        headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
-        body: JSON.stringify({ mode }),
-      });
+      const res = await postJson(ROUTES.clusterMode, { mode });
       if (res.status === 401) {
         clusterModeErr = "Router API key required to change cluster mode (401)";
         showKeyDrawer(true);
         return;
       }
       if (!res.ok) {
-        let detail = "HTTP " + res.status;
-        const body = typeof res.json === "function" ? await res.json().catch(() => null) : null;
-        if (body && body.error) detail = String(body.error);
-        clusterModeErr = "Mode switch rejected (" + detail + ")";
+        clusterModeErr = "Mode switch rejected (" + (await errorDetail(res)) + ")";
         return;
       }
       const data = await res.json();
-      if (data && data.manual_mode && lastStats && lastStats.cluster && lastStats.cluster.switcher) {
-        lastStats.cluster.switcher.manual_mode = data.manual_mode;
-      }
+      const sw = lastStats && lastStats.cluster && lastStats.cluster.switcher;
+      if (data && data.manual_mode && sw) sw.manual_mode = data.manual_mode;
       clusterModeErr = null;
-      await pollStats();
-      setTimeout(() => { pollStats(); }, 900);
+      await refreshStatsSoon(900);
     } catch (err) {
       clusterModeErr = "Mode switch failed (" + err.message + ")";
     } finally {
       pendingClusterMode = null;
-      if (lastStats) renderClusterStrip(lastStats);
+      rerenderCluster();
     }
   }
 
-  async function selectLayout(layout) {
+  async function displayAction(route, body, deniedMsg, failLabel) {
     try {
-      const res = await fetchJson(ROUTES.displaySelect, {
-        method: "POST",
-        headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
-        body: JSON.stringify({ layout }),
-      });
+      const res = await postJson(route, body);
       if (res.status === 401) {
-        setBanner("display", "API key required to select display layout (401)", "warn", "key");
+        setBanner("display", deniedMsg, "warn", "key");
         showKeyDrawer(true);
         return;
       }
       if (!res.ok) throw new Error("HTTP " + res.status);
       await res.json();
       setBanner("display", null);
-      await pollDisplay();
+      await refresh(pollDisplay);
     } catch (err) {
-      setBanner("display", "Layout selection failed (" + err.message + ")");
+      setBanner("display", failLabel + " (" + err.message + ")");
     }
   }
 
-  async function toggleMirror() {
-    const btn = document.getElementById("display-mirror-btn");
-    const currentlyEnabled = btn && btn.dataset.enabled === "1";
-    try {
-      const res = await fetchJson(ROUTES.displayMirror, {
-        method: "POST",
-        headers: Object.assign({ "Content-Type": "application/json" }, authHeaders()),
-        body: JSON.stringify({ enabled: !currentlyEnabled }),
-      });
-      if (res.status === 401) {
-        setBanner("display", "API key required to toggle mirror (401)", "warn", "key");
-        showKeyDrawer(true);
-        return;
-      }
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      await res.json();
-      setBanner("display", null);
-      await pollDisplay();
-    } catch (err) {
-      setBanner("display", "Mirror toggle failed (" + err.message + ")");
-    }
+  const selectLayout = (layout) => displayAction(ROUTES.displaySelect, { layout },
+    "API key required to select display layout (401)", "Layout selection failed");
+
+  function toggleMirror() {
+    const enabled = !obj(lastDisplay && lastDisplay.mirror).enabled;
+    return displayAction(ROUTES.displayMirror, { enabled },
+      "API key required to toggle mirror (401)", "Mirror toggle failed");
   }
 
-  function effectiveKwhRate(data) {
-    if (statsCustomRate != null && Number.isFinite(statsCustomRate)) return statsCustomRate;
-    const srv = data && Number.isFinite(data.electricity_usd_per_kwh) ? data.electricity_usd_per_kwh : 0.15;
-    return srv;
+  // ---- stats tab ----
+
+  const effectiveKwhRate = (data) =>
+    finOr(statsCustomRate, finOr(data && data.electricity_usd_per_kwh, 0.15));
+
+  function syncStatsWindowButtons() {
+    for (const btn of document.querySelectorAll(".stats-win-btn[data-window]")) {
+      setPressed(btn, btn.dataset.window === statsWindow);
+    }
   }
 
   function setStatsWindow(win) {
@@ -6108,33 +4407,22 @@
     pollStatsHistory(true);
   }
 
-  function syncStatsWindowButtons() {
-    for (const btn of document.querySelectorAll(".stats-win-btn[data-window]")) {
-      const active = btn.dataset.window === statsWindow;
-      btn.classList.toggle("is-active", active);
-      btn.setAttribute("aria-pressed", active ? "true" : "false");
-    }
-  }
+  const encodeModelOption = (model) => (model == null ? "missing" : "val:" + String(model));
 
-  function encodeModelOption(model) {
-    return model == null ? "missing" : "val:" + String(model);
-  }
   function decodeModelOption(raw) {
-    if (!raw) return { model: "", modelMissing: false };
-    if (raw === "missing") return { model: "", modelMissing: true };
-    if (raw.startsWith("val:")) return { model: raw.slice(4), modelMissing: false };
-    return { model: raw, modelMissing: false };
+    if (!raw || raw === "missing") return { model: "", modelMissing: raw === "missing" };
+    return { model: raw.startsWith("val:") ? raw.slice(4) : raw, modelMissing: false };
   }
 
-  function clearStatsFilters() {
-    statsFilter.model = "";
-    statsFilter.modelMissing = false;
-    statsFilter.swarm = "";
-    statsFilter.member = "";
-    statsFilter.memberMissing = false;
-    statsFilter.session = "";
+  function setFilter(changes) {
+    Object.assign(statsFilter, changes);
     pollStatsHistory(true);
   }
+
+  const NO_MEMBER = { member: "", memberMissing: false };
+
+  const clearStatsFilters = () =>
+    setFilter(Object.assign({ model: "", modelMissing: false, swarm: "", session: "" }, NO_MEMBER));
 
   function buildStatsHistoryUrl() {
     const qs = new URLSearchParams();
@@ -6148,32 +4436,33 @@
     return ROUTES.statsHistory + "?" + qs.toString();
   }
 
+  function renderStatsNotice(title, detail, action) {
+    const kpis = $("stats-kpis");
+    if (!kpis) return;
+    kpis.replaceChildren(div("stats-kpi-card",
+      div("stats-kpi-label", title), div("stats-kpi-sub", detail), action || null));
+  }
+
   async function pollStatsHistory(force) {
     if (busy.statsHistory && !force) return;
     busy.statsHistory = true;
     const seq = ++statsHistorySeq;
     try {
-      const usedKey = loadKey();
+      const hasKey = Boolean(memKey);
       const res = await fetchJson(buildStatsHistoryUrl(), { headers: authHeaders() });
       if (seq !== statsHistorySeq) return;
       if (res.status === 401) {
-        const msg = usedKey ? "Invalid router API key for /stats/history.json (401)" : "Router API key required to view Stats history (401)";
+        const msg = hasKey
+          ? "Invalid router API key for /stats/history.json (401)"
+          : "Router API key required to view Stats history (401)";
         setBanner("statsHistory", msg, "warn", "key");
-        const kpis = document.getElementById("stats-kpis");
-        if (kpis) {
-          kpis.replaceChildren(
-            el("div", { className: "stats-kpi-card" }, [
-              el("div", { className: "stats-kpi-label", textContent: "Authentication required" }),
-              el("div", { className: "stats-kpi-sub", textContent: msg }),
-              makeAddKeyButton(usedKey ? "Update API key" : "Add API key"),
-            ])
-          );
-        }
+        renderStatsNotice("Authentication required", msg, makeAddKeyButton(keyButtonLabel(hasKey)));
         return;
       }
       if (res.status === 503) {
         setBanner("statsHistory", null);
-        renderStatsDisabled();
+        renderStatsNotice("Stats store disabled",
+          "Set stats.enabled = true in router.json to record SQLite usage and electricity history.");
         return;
       }
       if (!res.ok) throw new Error("HTTP " + res.status);
@@ -6190,414 +4479,308 @@
     }
   }
 
-  function renderStatsDisabled() {
-    const kpis = document.getElementById("stats-kpis");
-    if (kpis) {
-      kpis.replaceChildren(
-        el("div", { className: "stats-kpi-card" }, [
-          el("div", { className: "stats-kpi-label", textContent: "Stats store disabled" }),
-          el("div", { className: "stats-kpi-sub", textContent: "Set stats.enabled = true in router.json to record SQLite usage and electricity history." }),
-        ])
-      );
-    }
-  }
+  // ---- session combobox ----
 
-  let statsSessionOptions = [];
-  let statsSessionComboOpen = false;
-  let statsSessionComboIdx = -1;
+  const sessionWho = (item) => item.member || item.swarm || item.ua || "";
+  const clipId = (sid, max) => (sid.length > max ? sid.slice(0, max - 2) + "…" : sid);
 
-  function formatSessionChoiceLabel(item) {
-    if (!item) return "";
-    const sid = String(item.value || "");
-    const shortId = sid.length > 16 ? sid.slice(0, 14) + "…" : sid;
-    const who = item.member || item.swarm || item.ua || "";
-    return who ? (shortId + " · " + who) : shortId;
+  function selectedSessionLabel() {
+    const found = statsSessionOptions.find((x) => x.value === statsFilter.session);
+    if (!found) return statsFilter.session;
+    const who = sessionWho(found);
+    return clipId(found.value, 16) + (who ? " · " + who : "");
   }
 
   function filteredSessionOptions(query) {
     const q = String(query || "").trim().toLowerCase();
     if (!q) return statsSessionOptions.slice(0, 50);
-    const prefix = [];
-    const sub = [];
-    for (const item of statsSessionOptions) {
-      const hay = item.search || "";
-      if (item.value.toLowerCase().startsWith(q) || (item.member && item.member.toLowerCase().startsWith(q))) {
-        prefix.push(item);
-      } else if (hay.includes(q)) {
-        sub.push(item);
-      }
-    }
-    return prefix.concat(sub).slice(0, 50);
+    const starts = (v) => Boolean(v) && v.toLowerCase().startsWith(q);
+    const prefix = statsSessionOptions.filter((x) => starts(x.value) || starts(x.member));
+    const rest = statsSessionOptions.filter((x) => !prefix.includes(x) && x.search.includes(q));
+    return prefix.concat(rest).slice(0, 50);
   }
 
   function syncSessionComboInput() {
-    const inp = document.getElementById("stats-filter-session");
-    const clr = document.getElementById("stats-session-clear");
-    if (clr) clr.hidden = !statsFilter.session;
-    if (!inp || document.activeElement === inp) return;
-    if (!statsFilter.session) {
-      inp.value = "";
-      return;
-    }
-    const found = statsSessionOptions.find((x) => x.value === statsFilter.session);
-    inp.value = found ? formatSessionChoiceLabel(found) : statsFilter.session;
+    setHidden("stats-session-clear", !statsFilter.session);
+    const inp = $("stats-filter-session");
+    if (inp && document.activeElement !== inp) inp.value = selectedSessionLabel();
   }
 
-  function closeSessionCombo(restore) {
+  function closeSessionCombo() {
     statsSessionComboOpen = false;
     statsSessionComboIdx = -1;
-    const inp = document.getElementById("stats-filter-session");
-    const list = document.getElementById("stats-session-listbox");
-    if (inp) inp.setAttribute("aria-expanded", "false");
-    if (list) list.hidden = true;
-    if (restore && inp) {
-      if (!statsFilter.session) {
-        inp.value = "";
-      } else {
-        const found = statsSessionOptions.find((x) => x.value === statsFilter.session);
-        inp.value = found ? formatSessionChoiceLabel(found) : statsFilter.session;
-      }
+    const inp = $("stats-filter-session");
+    if (inp) {
+      inp.setAttribute("aria-expanded", "false");
+      inp.value = selectedSessionLabel();
     }
+    setHidden("stats-session-listbox", true);
   }
 
   function applySessionFilter(sid) {
     statsFilter.session = String(sid || "").trim();
-    closeSessionCombo(true);
-    const clr = document.getElementById("stats-session-clear");
-    if (clr) clr.hidden = !statsFilter.session;
+    closeSessionCombo();
+    setHidden("stats-session-clear", !statsFilter.session);
     pollStatsHistory(true);
   }
 
+  function comboItem(cls, title, main, meta, sid) {
+    const row = div({ className: "stats-combo-item" + cls, role: "option", title },
+      span("stats-combo-item-main", main), span("stats-combo-item-meta", meta));
+    on(row, "mousedown", (ev) => {
+      ev.preventDefault();
+      applySessionFilter(sid);
+    });
+    return row;
+  }
+
+  function sessionOptionRow(item, idx) {
+    const sid = item.value;
+    const who = [item.swarm, item.member || item.ua].filter(Boolean);
+    const short = clipId(sid, 18);
+    const cls = (idx === statsSessionComboIdx ? " is-active" : "") + (statsFilter.session === sid ? " is-selected" : "");
+    return comboItem(cls, sid + (who.length ? " — " + who.join(" / ") : ""),
+      who.length ? short + " · " + who.join("/") : short, fmtInt(item.requests || 0) + " req", sid);
+  }
+
   function renderSessionComboList(query) {
-    const inp = document.getElementById("stats-filter-session");
-    const list = document.getElementById("stats-session-listbox");
+    const inp = $("stats-filter-session");
+    const list = $("stats-session-listbox");
     if (!inp || !list) return;
     const matches = filteredSessionOptions(query);
-    if (statsSessionComboIdx >= matches.length) statsSessionComboIdx = matches.length - 1;
+    statsSessionComboIdx = Math.min(statsSessionComboIdx, matches.length - 1);
+    const q = String(query || "").trim();
     const rows = [];
-    if (!String(query || "").trim()) {
-      const allRow = el("div", {
-        className: "stats-combo-item" + (statsFilter.session === "" ? " is-selected" : ""),
-        role: "option",
-      }, [
-        el("span", { className: "stats-combo-item-main", textContent: "All sessions" }),
-        el("span", { className: "stats-combo-item-meta", textContent: fmtInt(statsSessionOptions.length) + " recent" }),
-      ]);
-      allRow.addEventListener("mousedown", (ev) => {
-        ev.preventDefault();
-        applySessionFilter("");
-      });
-      rows.push(allRow);
+    if (!q) {
+      rows.push(comboItem(statsFilter.session === "" ? " is-selected" : "", null, "All sessions",
+        fmtInt(statsSessionOptions.length) + " recent", ""));
     }
     if (!matches.length) {
-      const qTrim = String(query || "").trim();
-      rows.push(el("div", {
-        className: "stats-combo-empty",
-        textContent: qTrim ? ("No match in top " + statsSessionOptions.length + " — press Enter to filter exact ID") : "No sessions in this window",
-      }));
-    } else {
-      matches.forEach((item, idx) => {
-        const sid = item.value;
-        const shortId = sid.length > 18 ? sid.slice(0, 16) + "…" : sid;
-        const whoBits = [];
-        if (item.swarm) whoBits.push(item.swarm);
-        if (item.member) whoBits.push(item.member);
-        else if (item.ua) whoBits.push(item.ua);
-        const mainText = whoBits.length ? (shortId + " · " + whoBits.join("/")) : shortId;
-        const row = el("div", {
-          className: "stats-combo-item"
-            + (idx === statsSessionComboIdx ? " is-active" : "")
-            + (statsFilter.session === sid ? " is-selected" : ""),
-          role: "option",
-          title: sid + (whoBits.length ? " — " + whoBits.join(" / ") : ""),
-        }, [
-          el("span", { className: "stats-combo-item-main", textContent: mainText }),
-          el("span", { className: "stats-combo-item-meta", textContent: fmtInt(item.requests || 0) + " req" }),
-        ]);
-        row.addEventListener("mousedown", (ev) => {
-          ev.preventDefault();
-          applySessionFilter(sid);
-        });
-        rows.push(row);
-      });
-    }
+      rows.push(div("stats-combo-empty", q
+        ? "No match in top " + statsSessionOptions.length + " — press Enter to filter exact ID"
+        : "No sessions in this window"));
+    } else rows.push(...matches.map(sessionOptionRow));
     list.replaceChildren(...rows);
     list.hidden = false;
     statsSessionComboOpen = true;
     inp.setAttribute("aria-expanded", "true");
   }
 
-  function populateStatsSelect(selEl, allLabel, items, currentValue, currentLabel) {
-    if (!selEl) return;
-    const opts = [el("option", { value: "", textContent: allLabel })];
-    let found = currentValue === "";
-    for (const item of items) {
-      const val = typeof item === "string" ? item : item.value;
-      const lbl = typeof item === "string" ? item : item.label;
-      if (val === currentValue) found = true;
-      opts.push(el("option", { value: val, textContent: lbl }));
-    }
-    if (!found && currentValue) {
-      opts.push(el("option", { value: currentValue, textContent: currentLabel || currentValue }));
-    }
-    selEl.replaceChildren(...opts);
-    selEl.value = currentValue;
+  function onSessionKey(inp, ev) {
+    const matches = filteredSessionOptions(inp.value);
+    const last = matches.length - 1;
+    const moves = {
+      ArrowDown: () => {
+        if (!statsSessionComboOpen) statsSessionComboIdx = matches.length ? 0 : -1;
+        else if (matches.length) statsSessionComboIdx = (statsSessionComboIdx + 1) % matches.length;
+        renderSessionComboList(inp.value);
+      },
+      ArrowUp: () => {
+        if (matches.length) statsSessionComboIdx = statsSessionComboIdx <= 0 ? last : statsSessionComboIdx - 1;
+        renderSessionComboList(inp.value);
+      },
+      Enter: () => {
+        const hit = matches[statsSessionComboIdx];
+        applySessionFilter(hit ? hit.value : inp.value.trim());
+      },
+      Escape: () => {
+        closeSessionCombo();
+        if (typeof inp.blur === "function") inp.blur();
+      },
+    };
+    if (!moves[ev.key]) return;
+    ev.preventDefault();
+    moves[ev.key]();
   }
+
+  // ---- stats rendering ----
+
+  function populateStatsSelect(select, allLabel, items, current, currentLabel) {
+    if (!select) return;
+    const option = (value, label) => el("option", { value }, label);
+    const opts = items.map((item) => (typeof item === "string" ? { value: item, label: item } : item));
+    if (current && !opts.some((o) => o.value === current)) opts.push({ value: current, label: currentLabel || current });
+    select.replaceChildren(option("", allLabel), ...opts.map((o) => option(o.value, o.label)));
+    select.value = current;
+  }
+
+  function renderStatsFilters(opts) {
+    const models = (Array.isArray(opts.models) ? opts.models : [])
+      .map((m) => ({ value: encodeModelOption(m), label: m == null ? "(unrecorded)" : String(m) }));
+    let model = statsFilter.model ? encodeModelOption(statsFilter.model) : "";
+    if (statsFilter.modelMissing) model = encodeModelOption(null);
+    populateStatsSelect($("stats-filter-model"), "All models", models, model,
+      statsFilter.modelMissing ? "(unrecorded)" : statsFilter.model);
+    populateStatsSelect($("stats-filter-swarm"), "All swarms", Array.isArray(opts.swarms) ? opts.swarms : [],
+      statsFilter.swarm);
+    statsSessionOptions = (Array.isArray(opts.sessions) ? opts.sessions : []).map((s) => {
+      const [value, swarm, member, ua] = [s.session_id, s.swarm, s.member, s.ua].map((v) => String(v || ""));
+      const search = [value, swarm, member, ua].join(" ").toLowerCase();
+      return { value, swarm, member, ua, requests: numOr(s.requests, 0), search };
+    });
+    syncSessionComboInput();
+    if (statsSessionComboOpen && $("stats-filter-session")) renderSessionComboList($("stats-filter-session").value);
+
+    const chip = $("stats-member-chip");
+    if (chip) {
+      chip.hidden = !(statsFilter.member || statsFilter.memberMissing);
+      if (!chip.hidden) {
+        const clear = button({ title: "Clear member filter" }, () => setFilter(NO_MEMBER), "×");
+        const who = statsFilter.memberMissing ? "(unnamed)" : statsFilter.member;
+        chip.replaceChildren(span(null, "member: " + who), clear);
+      }
+    }
+    setHidden("stats-filter-clear", !Object.values(statsFilter).some(Boolean));
+  }
+
+  function coverageText(cov, sum) {
+    const parts = [fmtInt(cov.total_requests_in_db || 0) + " reqs in DB"];
+    if (cov.first_request_ts) parts.push("since " + fmtDateShort(cov.first_request_ts));
+    parts.push(cov.first_power_ts ? "power since " + fmtDateShort(cov.first_power_ts) : "power: awaiting display watts");
+    if (numOr(sum.incomplete_prompt_requests, 0) > 0) {
+      parts.push(fmtInt(sum.incomplete_prompt_requests) + " legacy /v1/messages (prompt lower bound)");
+    }
+    if (cov.persistence_complete === false) {
+      const reqs = numOr(cov.gap_requests, 0);
+      const power = numOr(cov.gap_power_deltas, 0);
+      const gaps = [reqs > 0 ? fmtInt(reqs) + " reqs" : null, power > 0 ? fmtInt(power) + " power ticks" : null]
+        .filter(Boolean);
+      const hint = cov.last_write_error ? " (" + String(cov.last_write_error) + ")" : "";
+      parts.push("storage degraded: " + (gaps.length ? gaps.join(", ") + " dropped" : "write error") + hint);
+    }
+    return parts.join(" · ");
+  }
+
+  const kpiCard = (label, value, sub, bar) => div("stats-kpi-card", label, value, sub, bar || null);
+  const kpiLabel = (name, aside) => div("stats-kpi-label", span(null, name), span("mono", aside));
+  const propBar = (title, parts) => div({ className: "stats-prop-bar", title },
+    parts.map(([name, share]) => (share == null ? null : widthSeg("stats-prop-" + name, share * 100, 1))));
+
+  function tokensCard(sum) {
+    const [total, prompt, cached, uncached, unknown, comp, reqs] = [
+      "total_tokens", "prompt_tokens", "cached_tokens", "uncached_tokens", "unknown_cache_tokens", "completion_tokens",
+      "requests",
+    ].map((k) => numOr(sum[k], 0));
+    const denom = Math.max(1, cached + uncached + unknown + comp);
+    const extra = unknown > 0 ? ", " + fmtTokCompact(unknown) + " ?" : "";
+    return kpiCard(
+      kpiLabel("Tokens", fmtInt(reqs) + " reqs"),
+      div("stats-kpi-val", fmtTokCompact(total)),
+      div("stats-kpi-sub", fmtTokCompact(prompt) + " in (" + fmtTokCompact(uncached) + " uncached" + extra + ") · " +
+        fmtTokCompact(comp) + " out"),
+      propBar("Cached / Uncached / Unknown-cache / Output token share", [
+        ["cached", cached / denom], ["uncached", uncached / denom],
+        ["unknown", unknown > 0 ? unknown / denom : null], ["output", comp / denom],
+      ]));
+  }
+
+  function cacheCard(sum) {
+    const cached = numOr(sum.cached_tokens, 0);
+    const uncached = numOr(sum.uncached_tokens, 0);
+    const unknown = numOr(sum.unknown_cache_tokens, 0);
+    const rate = finOr(sum.cache_hit_rate, null);
+    let sub = unknown > 0 ? fmtTokCompact(unknown) + " prompt (cache unreported)" : "No cache usage reported in window";
+    if (rate != null) {
+      sub = fmtTokCompact(cached) + " cached · " + fmtTokCompact(uncached) + " uncached" +
+        (unknown > 0 ? " · " + fmtTokCompact(unknown) + " ?" : "");
+    }
+    const cls = rate == null ? "" : rate >= 0.8 ? " is-ok" : rate >= 0.5 ? " is-warn" : " is-err";
+    return kpiCard(div("stats-kpi-label", "Prompt Cache Hit"),
+      div("stats-kpi-val" + cls, rate != null ? (rate * 100).toFixed(1) + "%" : "—"),
+      div("stats-kpi-sub", sub));
+  }
+
+  function throughputCard(sum) {
+    const reqs = numOr(sum.requests, 0);
+    const errs = numOr(sum.errors, 0);
+    const errText = errs > 0 ? errs + " err (" + (reqs > 0 ? (errs / reqs) * 100 : 0).toFixed(1) + "%)" : "0 err";
+    const pre = finOr(sum.prefill_tps, null);
+    return kpiCard(kpiLabel("Throughput & TTFT", errText),
+      div("stats-kpi-val",
+        span(null, fin(sum.decode_tps) ? fmtRate(sum.decode_tps, "t/s") : "—"),
+        pre != null ? span("stats-kpi-aux", "pre " + fmtRateCompact(pre) + " t/s") : null),
+      div("stats-kpi-sub", "TTFT p50 " + fmtMs(sum.ttft_p50_ms) + " · p90 " + fmtMs(sum.ttft_p90_ms) +
+        " · " + fmtBytes(sum.bytes_in || 0) + " in"));
+  }
+
+  function powerFigures(sum, isFiltered) {
+    const total = numOr(sum.total_tokens, 0);
+    const [clusterWh, activeWh, idleWh, attrWh] = [
+      "cluster_total_wh", "cluster_active_wh", "cluster_idle_wh", "attributed_active_wh",
+    ].map((k) => finOr(sum[k], null));
+    const perMtok = (wh) => (total > 0 ? (wh * 1e6 / total).toFixed(1) + " Wh/Mtok" : null);
+    if (isFiltered) {
+      if (attrWh == null) return { wh: null, sub: "Pre-power or unattributed requests" };
+      const share = activeWh > 0
+        ? " · " + Math.min(100, (attrWh / activeWh) * 100).toFixed(1) + "% of cluster active"
+        : "";
+      return { wh: attrWh, main: "~" + fmtEnergy(attrWh), sub: (perMtok(attrWh) || "active slice") + share };
+    }
+    if (clusterWh == null) return { wh: null, sub: "Waiting for node watts telemetry" };
+    const denom = Math.max(1e-9, (activeWh || 0) + (idleWh || 0));
+    return {
+      wh: clusterWh,
+      main: fmtEnergy(clusterWh),
+      sub: fmtEnergy(activeWh || 0) + " active · " + fmtEnergy(idleWh || 0) + " idle" +
+        (perMtok(clusterWh) ? " · " + perMtok(clusterWh) : ""),
+      bar: propBar("Active vs Idle energy", [["active", (activeWh || 0) / denom], ["idle", (idleWh || 0) / denom]]),
+    };
+  }
+
+  function powerCard(sum, isFiltered, rate) {
+    const p = powerFigures(sum, isFiltered);
+    return kpiCard(
+      kpiLabel(isFiltered ? "Attributed Energy" : "Cluster Electricity", "$" + rate.toFixed(2) + " / kWh"),
+      div("stats-kpi-val is-pwr",
+        span(null, p.main || "—"),
+        p.wh != null ? span("stats-kpi-aux", fmtUsd((p.wh / 1000) * rate)) : null),
+      div("stats-kpi-sub", p.sub),
+      p.bar);
+  }
+
+  const bucketLabel = (s) => (s >= 86400 ? s / 86400 + "d" : s >= 3600 ? s / 3600 + "h" : s >= 60 ? s / 60 + "m" : s + "s");
 
   function renderStatsHistory(data) {
     if (!data) return;
     syncStatsWindowButtons();
     const sum = data.summary || {};
-    const cov = data.coverage || {};
-    const opts = data.filter_options || {};
     const rate = effectiveKwhRate(data);
     const isFiltered = Boolean(data.filtered);
-
-    const rateInp = document.getElementById("stats-rate-input");
-    if (rateInp && document.activeElement !== rateInp) {
-      rateInp.value = rate.toFixed(2);
+    const rateInp = $("stats-rate-input");
+    if (rateInp && document.activeElement !== rateInp) rateInp.value = rate.toFixed(2);
+    renderStatsFilters(data.filter_options || {});
+    setText("stats-coverage-meta", coverageText(data.coverage || {}, sum));
+    const kpis = $("stats-kpis");
+    if (kpis) {
+      kpis.replaceChildren(tokensCard(sum), cacheCard(sum), throughputCard(sum), powerCard(sum, isFiltered, rate));
     }
-
-    const modelOpts = (Array.isArray(opts.models) ? opts.models : []).map((m) => (
-      m == null
-        ? { value: encodeModelOption(null), label: "(unrecorded)" }
-        : { value: encodeModelOption(m), label: String(m) }
-    ));
-    const curModelVal = statsFilter.modelMissing
-      ? encodeModelOption(null)
-      : (statsFilter.model ? encodeModelOption(statsFilter.model) : "");
-    const curModelLbl = statsFilter.modelMissing ? "(unrecorded)" : statsFilter.model;
-    populateStatsSelect(
-      document.getElementById("stats-filter-model"),
-      "All models",
-      modelOpts,
-      curModelVal,
-      curModelLbl
-    );
-    populateStatsSelect(
-      document.getElementById("stats-filter-swarm"),
-      "All swarms",
-      Array.isArray(opts.swarms) ? opts.swarms : [],
-      statsFilter.swarm
-    );
-    statsSessionOptions = (Array.isArray(opts.sessions) ? opts.sessions : []).map((s) => {
-      const sid = String(s.session_id || "");
-      const swarm = s.swarm ? String(s.swarm) : "";
-      const member = s.member ? String(s.member) : "";
-      const ua = s.ua ? String(s.ua) : "";
-      const requests = numOr(s.requests, 0);
-      return {
-        value: sid,
-        swarm,
-        member,
-        ua,
-        requests,
-        search: (sid + " " + swarm + " " + member + " " + ua).toLowerCase(),
-      };
-    });
-    syncSessionComboInput();
-    if (statsSessionComboOpen) {
-      const seInp = document.getElementById("stats-filter-session");
-      if (seInp) renderSessionComboList(seInp.value);
-    }
-
-    const memberChip = document.getElementById("stats-member-chip");
-    if (memberChip) {
-      if (statsFilter.member || statsFilter.memberMissing) {
-        memberChip.hidden = false;
-        const xBtn = el("button", { type: "button", textContent: "×", title: "Clear member filter" });
-        xBtn.addEventListener("click", () => {
-          statsFilter.member = "";
-          statsFilter.memberMissing = false;
-          pollStatsHistory(true);
-        });
-        memberChip.replaceChildren(
-          el("span", { textContent: "member: " + (statsFilter.memberMissing ? "(unnamed)" : statsFilter.member) }),
-          xBtn
-        );
-      } else {
-        memberChip.hidden = true;
-      }
-    }
-    const clearBtn = document.getElementById("stats-filter-clear");
-    if (clearBtn) {
-      clearBtn.hidden = !(statsFilter.model || statsFilter.modelMissing || statsFilter.swarm || statsFilter.member || statsFilter.memberMissing || statsFilter.session);
-    }
-
-    const covEl = document.getElementById("stats-coverage-meta");
-    if (covEl) {
-      const parts = [fmtInt(cov.total_requests_in_db || 0) + " reqs in DB"];
-      if (cov.first_request_ts) parts.push("since " + fmtDateShort(cov.first_request_ts));
-      if (cov.first_power_ts) parts.push("power since " + fmtDateShort(cov.first_power_ts));
-      else parts.push("power: awaiting display watts");
-      if (numOr(sum.incomplete_prompt_requests, 0) > 0) {
-        parts.push(fmtInt(sum.incomplete_prompt_requests) + " legacy /v1/messages (prompt lower bound)");
-      }
-      if (cov.persistence_complete === false) {
-        const gapReqs = numOr(cov.gap_requests, 0);
-        const gapPwr = numOr(cov.gap_power_deltas, 0);
-        const gapBits = [];
-        if (gapReqs > 0) gapBits.push(fmtInt(gapReqs) + " reqs");
-        if (gapPwr > 0) gapBits.push(fmtInt(gapPwr) + " power ticks");
-        const detail = gapBits.length ? gapBits.join(", ") + " dropped" : "write error";
-        const errHint = cov.last_write_error ? " (" + String(cov.last_write_error) + ")" : "";
-        parts.push("storage degraded: " + detail + errHint);
-      }
-      covEl.textContent = parts.join(" · ");
-    }
-
-    // 1. KPI cards
-    const kpisEl = document.getElementById("stats-kpis");
-    if (kpisEl) {
-      const totalTok = numOr(sum.total_tokens, 0);
-      const promptTok = numOr(sum.prompt_tokens, 0);
-      const cachedTok = numOr(sum.cached_tokens, 0);
-      const uncachedTok = numOr(sum.uncached_tokens, 0);
-      const unknownCacheTok = numOr(sum.unknown_cache_tokens, 0);
-      const compTok = numOr(sum.completion_tokens, 0);
-      const hitRate = Number.isFinite(sum.cache_hit_rate) ? sum.cache_hit_rate : null;
-      const decTps = Number.isFinite(sum.decode_tps) ? sum.decode_tps : null;
-      const preTps = Number.isFinite(sum.prefill_tps) ? sum.prefill_tps : null;
-      const reqs = numOr(sum.requests, 0);
-      const errs = numOr(sum.errors, 0);
-      const errRate = reqs > 0 ? (errs / reqs) * 100 : 0;
-
-      const tokDenom = Math.max(1, cachedTok + uncachedTok + unknownCacheTok + compTok);
-      const tokBar = el("div", { className: "stats-prop-bar", title: "Cached / Uncached / Unknown-cache / Output token share" }, [
-        el("div", { className: "stats-prop-cached", style: "width:" + ((cachedTok / tokDenom) * 100).toFixed(1) + "%" }),
-        el("div", { className: "stats-prop-uncached", style: "width:" + ((uncachedTok / tokDenom) * 100).toFixed(1) + "%" }),
-        unknownCacheTok > 0
-          ? el("div", { className: "stats-prop-unknown", style: "width:" + ((unknownCacheTok / tokDenom) * 100).toFixed(1) + "%" })
-          : null,
-        el("div", { className: "stats-prop-output", style: "width:" + ((compTok / tokDenom) * 100).toFixed(1) + "%" }),
-      ]);
-
-      const hitCls = hitRate == null ? "" : (hitRate >= 0.8 ? " is-ok" : (hitRate >= 0.5 ? " is-warn" : " is-err"));
-      const hitSub = hitRate != null
-        ? fmtTokCompact(cachedTok) + " cached · " + fmtTokCompact(uncachedTok) + " uncached" + (unknownCacheTok > 0 ? " · " + fmtTokCompact(unknownCacheTok) + " ?" : "")
-        : (unknownCacheTok > 0 ? fmtTokCompact(unknownCacheTok) + " prompt (cache unreported)" : "No cache usage reported in window");
-
-      const clusterTotalWh = Number.isFinite(sum.cluster_total_wh) ? sum.cluster_total_wh : null;
-      const clusterActiveWh = Number.isFinite(sum.cluster_active_wh) ? sum.cluster_active_wh : null;
-      const clusterIdleWh = Number.isFinite(sum.cluster_idle_wh) ? sum.cluster_idle_wh : null;
-      const attrWh = Number.isFinite(sum.attributed_active_wh) ? sum.attributed_active_wh : null;
-
-      let pwrTitle = isFiltered ? "Attributed Energy" : "Cluster Electricity";
-      let pwrMain = "—";
-      let pwrUsd = "";
-      let pwrSub = "Waiting for node watts telemetry";
-      let pwrBar = null;
-
-      if (isFiltered) {
-        if (attrWh != null) {
-          pwrMain = "~" + fmtEnergy(attrWh);
-          pwrUsd = fmtUsd((attrWh / 1000) * rate);
-          const whPerM = totalTok > 0 ? (attrWh * 1e6 / totalTok) : null;
-          const share = (clusterActiveWh != null && clusterActiveWh > 0)
-            ? " · " + Math.min(100, (attrWh / clusterActiveWh) * 100).toFixed(1) + "% of cluster active"
-            : "";
-          pwrSub = (whPerM != null ? whPerM.toFixed(1) + " Wh/Mtok" : "active slice") + share;
-        } else {
-          pwrSub = "Pre-power or unattributed requests";
-        }
-      } else if (clusterTotalWh != null) {
-        pwrMain = fmtEnergy(clusterTotalWh);
-        pwrUsd = fmtUsd((clusterTotalWh / 1000) * rate);
-        const whPerM = totalTok > 0 ? (clusterTotalWh * 1e6 / totalTok) : null;
-        pwrSub = fmtEnergy(clusterActiveWh || 0) + " active · " + fmtEnergy(clusterIdleWh || 0) + " idle"
-          + (whPerM != null ? " · " + whPerM.toFixed(1) + " Wh/Mtok" : "");
-        const pDenom = Math.max(1e-9, (clusterActiveWh || 0) + (clusterIdleWh || 0));
-        pwrBar = el("div", { className: "stats-prop-bar", title: "Active vs Idle energy" }, [
-          el("div", { className: "stats-prop-active", style: "width:" + (((clusterActiveWh || 0) / pDenom) * 100).toFixed(1) + "%" }),
-          el("div", { className: "stats-prop-idle", style: "width:" + (((clusterIdleWh || 0) / pDenom) * 100).toFixed(1) + "%" }),
-        ]);
-      }
-
-      kpisEl.replaceChildren(
-        el("div", { className: "stats-kpi-card" }, [
-          el("div", { className: "stats-kpi-label" }, [
-            el("span", { textContent: "Tokens" }),
-            el("span", { className: "mono", textContent: fmtInt(reqs) + " reqs" }),
-          ]),
-          el("div", { className: "stats-kpi-val", textContent: fmtTokCompact(totalTok) }),
-          el("div", {
-            className: "stats-kpi-sub",
-            textContent: fmtTokCompact(promptTok) + " in (" + fmtTokCompact(uncachedTok) + " uncached"
-              + (unknownCacheTok > 0 ? ", " + fmtTokCompact(unknownCacheTok) + " ?" : "")
-              + ") · " + fmtTokCompact(compTok) + " out",
-          }),
-          tokBar,
-        ]),
-        el("div", { className: "stats-kpi-card" }, [
-          el("div", { className: "stats-kpi-label", textContent: "Prompt Cache Hit" }),
-          el("div", { className: "stats-kpi-val" + hitCls, textContent: hitRate != null ? (hitRate * 100).toFixed(1) + "%" : "—" }),
-          el("div", { className: "stats-kpi-sub", textContent: hitSub }),
-        ]),
-        el("div", { className: "stats-kpi-card" }, [
-          el("div", { className: "stats-kpi-label" }, [
-            el("span", { textContent: "Throughput & TTFT" }),
-            el("span", { className: "mono", textContent: errs > 0 ? errs + " err (" + errRate.toFixed(1) + "%)" : "0 err" }),
-          ]),
-          el("div", { className: "stats-kpi-val" }, [
-            el("span", { textContent: decTps != null ? fmtRate(decTps, "t/s") : "—" }),
-            preTps != null ? el("span", { className: "stats-kpi-aux", textContent: "pre " + fmtRateCompact(preTps) + " t/s" }) : null,
-          ]),
-          el("div", {
-            className: "stats-kpi-sub",
-            textContent: "TTFT p50 " + fmtMs(sum.ttft_p50_ms) + " · p90 " + fmtMs(sum.ttft_p90_ms)
-              + " · " + fmtBytes(sum.bytes_in || 0) + " in",
-          }),
-        ]),
-        el("div", { className: "stats-kpi-card" }, [
-          el("div", { className: "stats-kpi-label" }, [
-            el("span", { textContent: pwrTitle }),
-            el("span", { className: "mono", textContent: "$" + rate.toFixed(2) + " / kWh" }),
-          ]),
-          el("div", { className: "stats-kpi-val is-pwr" }, [
-            el("span", { textContent: pwrMain }),
-            pwrUsd ? el("span", { className: "stats-kpi-aux", textContent: pwrUsd }) : null,
-          ]),
-          el("div", { className: "stats-kpi-sub", textContent: pwrSub }),
-          pwrBar,
-        ])
-      );
-    }
-
-    // 2. Time series chart
-    const pwrLbl = document.getElementById("stats-series-pwr-lbl");
-    if (pwrLbl) pwrLbl.textContent = isFiltered ? "~Wh / bucket" : "cluster W";
-    const seriesSub = document.getElementById("stats-series-sub");
-    if (seriesSub) {
-      const bktS = numOr(data.bucket_s, 60);
-      const bktStr = bktS >= 86400 ? (bktS / 86400) + "d" : (bktS >= 3600 ? (bktS / 3600) + "h" : (bktS >= 60 ? (bktS / 60) + "m" : bktS + "s"));
-      seriesSub.textContent = "Window " + String(data.window || statsWindow) + " · " + bktStr + " buckets · " + fmtInt(sum.requests || 0) + " requests";
-    }
+    setText("stats-series-pwr-lbl", isFiltered ? "~Wh / bucket" : "cluster W");
+    setText("stats-series-sub", "Window " + String(data.window || statsWindow) + " · " +
+      bucketLabel(numOr(data.bucket_s, 60)) + " buckets · " + fmtInt(sum.requests || 0) + " requests");
     drawStatsSeriesChart(data);
-
-    // 3. By Model table
     renderStatsModelsTable(data, rate);
 
-    // 4. Swarms & Sessions table
     const swarms = Array.isArray(data.by_swarm) ? data.by_swarm : [];
     const sessions = Array.isArray(data.by_session) ? data.by_session : [];
-    if (!statsEntityTabPinned) {
-      statsEntityTab = swarms.length > 0 ? "swarms" : "sessions";
-    }
-    const swTabBtn = document.getElementById("stats-tab-swarms");
-    const seTabBtn = document.getElementById("stats-tab-sessions");
-    if (swTabBtn) {
-      swTabBtn.textContent = "Swarms (" + swarms.length + ")";
-      swTabBtn.classList.toggle("is-active", statsEntityTab === "swarms");
-    }
-    if (seTabBtn) {
-      seTabBtn.textContent = "Sessions (" + sessions.length + ")";
-      seTabBtn.classList.toggle("is-active", statsEntityTab === "sessions");
+    if (!statsEntityTabPinned) statsEntityTab = swarms.length > 0 ? "swarms" : "sessions";
+    for (const [id, tab, label, list] of [
+      ["stats-tab-swarms", "swarms", "Swarms", swarms], ["stats-tab-sessions", "sessions", "Sessions", sessions],
+    ]) {
+      const btn = $(id);
+      if (!btn) continue;
+      btn.textContent = label + " (" + list.length + ")";
+      btn.classList.toggle("is-active", statsEntityTab === tab);
     }
     renderStatsEntitiesTable(data, rate);
   }
 
+  const STATS_TOKEN_STACK = [
+    ["cached_tokens", "#00c8ff"], ["uncached_tokens", "#ffbe28"],
+    ["unknown_cache_tokens", "#64748b"], ["completion_tokens", "#00e178"],
+  ];
+
   function drawStatsSeriesChart(data) {
-    const canvas = document.getElementById("stats-series-canvas");
+    const canvas = $("stats-series-canvas");
     if (!canvas || !data) return;
     const series = Array.isArray(data.series) ? data.series : [];
     const isFiltered = Boolean(data.filtered);
@@ -6610,421 +4793,252 @@
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
-
-    const padL = 46;
-    const padR = 46;
-    const padT = 14;
-    const padB = 10;
-    const plotW = Math.max(10, w - padL - padR);
-    const plotH = Math.max(10, h - padT - padB);
-
+    const { padL, padT, plotW, plotH, base } = plotBox(w, h, 46, 46, 14, 10);
     const styles = getComputedStyle(document.documentElement);
-    const gridC = styles.getPropertyValue("--border").trim() || "#282e2a";
-    const mutedC = styles.getPropertyValue("--muted").trim() || "#929c96";
-    const cCached = "#00c8ff";
-    const cUncached = "#ffbe28";
-    const cUnknown = "#64748b";
-    const cOut = "#00e178";
+    const cssColor = (name, fallback) => styles.getPropertyValue(name).trim() || fallback;
+    const muted = cssColor("--muted", "#929c96");
     const cPwr = "#c77dff";
 
-    // Horizontal grid lines
-    ctx.strokeStyle = gridC;
+    ctx.strokeStyle = cssColor("--border", "#282e2a");
     ctx.lineWidth = 1;
     ctx.beginPath();
-    for (let i = 0; i <= 3; i++) {
+    for (let i = 0; i <= 3; i += 1) {
       const y = Math.round(padT + (plotH * i) / 3) + 0.5;
       ctx.moveTo(padL, y);
-      ctx.lineTo(w - padR, y);
+      ctx.lineTo(w - 46, y);
     }
     ctx.stroke();
 
     if (!series.length) {
-      ctx.fillStyle = mutedC;
+      ctx.fillStyle = muted;
       ctx.font = "12px var(--mono), monospace";
       ctx.fillText("No data in selected window", padL + 8, padT + plotH / 2);
       statsChartState = null;
       return;
     }
 
-    let maxTok = 1;
-    let maxPwr = 0;
-    for (const b of series) {
-      const tot = numOr(b.cached_tokens, 0) + numOr(b.uncached_tokens, 0) + numOr(b.unknown_cache_tokens, 0) + numOr(b.completion_tokens, 0);
-      if (tot > maxTok) maxTok = tot;
-      const pv = isFiltered ? b.attributed_active_wh : b.avg_watts;
-      if (pv != null && Number.isFinite(pv) && pv > maxPwr) maxPwr = pv;
-    }
+    const power = (b) => finOr(isFiltered ? b.attributed_active_wh : b.avg_watts, null);
+    const tokens = (b) => STATS_TOKEN_STACK.reduce((acc, [k]) => acc + numOr(b[k], 0), 0);
+    const maxTok = Math.max(1, ...series.map(tokens));
+    const maxPwr = Math.max(0, ...series.map(power).filter((v) => v != null));
 
-    // Left Y-axis labels (tokens)
-    ctx.fillStyle = mutedC;
+    ctx.fillStyle = muted;
     ctx.font = "10.5px ui-monospace, Menlo, monospace";
     ctx.textAlign = "right";
     ctx.textBaseline = "middle";
     ctx.fillText(fmtTokCompact(maxTok), padL - 6, padT + 2);
     ctx.fillText(fmtTokCompact(maxTok / 2), padL - 6, padT + plotH / 2);
-    ctx.fillText("0", padL - 6, padT + plotH);
-
-    // Right Y-axis labels (power)
+    ctx.fillText("0", padL - 6, base);
     if (maxPwr > 0) {
+      const fmtP = (v) => (isFiltered ? fmtEnergy(v) : Math.round(v) + "W");
       ctx.fillStyle = cPwr;
       ctx.textAlign = "left";
-      const fmtP = (v) => isFiltered ? fmtEnergy(v) : (Math.round(v) + "W");
-      ctx.fillText(fmtP(maxPwr), w - padR + 6, padT + 2);
-      ctx.fillText(fmtP(maxPwr / 2), w - padR + 6, padT + plotH / 2);
+      ctx.fillText(fmtP(maxPwr), w - 46 + 6, padT + 2);
+      ctx.fillText(fmtP(maxPwr / 2), w - 46 + 6, padT + plotH / 2);
     }
 
-    const n = series.length;
-    const step = plotW / n;
+    const step = plotW / series.length;
     const barW = Math.max(2, Math.min(24, step * 0.72));
-
-    for (let i = 0; i < n; i++) {
-      const b = series[i];
+    series.forEach((b, i) => {
       const x = padL + i * step + (step - barW) / 2;
-      const cached = numOr(b.cached_tokens, 0);
-      const uncached = numOr(b.uncached_tokens, 0);
-      const unk = numOr(b.unknown_cache_tokens, 0);
-      const out = numOr(b.completion_tokens, 0);
-      let yBottom = padT + plotH;
-
-      const drawSeg = (val, color) => {
-        if (val <= 0) return;
-        const segH = Math.max(1, (val / maxTok) * plotH);
-        const yTop = Math.max(padT, yBottom - segH);
+      let bottom = base;
+      for (const [key, color] of STATS_TOKEN_STACK) {
+        const val = numOr(b[key], 0);
+        if (val <= 0) continue;
+        const top = Math.max(padT, bottom - Math.max(1, (val / maxTok) * plotH));
         ctx.fillStyle = color;
-        ctx.fillRect(x, yTop, barW, yBottom - yTop);
-        yBottom = yTop;
-      };
-      drawSeg(cached, cCached);
-      drawSeg(uncached, cUncached);
-      drawSeg(unk, cUnknown);
-      drawSeg(out, cOut);
-    }
+        ctx.fillRect(x, top, barW, bottom - top);
+        bottom = top;
+      }
+    });
 
-    // Power overlay line
     if (maxPwr > 0) {
       ctx.strokeStyle = cPwr;
       ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      let started = false;
-      for (let i = 0; i < n; i++) {
-        const b = series[i];
-        const pv = isFiltered ? b.attributed_active_wh : b.avg_watts;
-        if (pv == null || !Number.isFinite(pv)) {
-          started = false;
-          continue;
-        }
-        const cx = padL + i * step + step / 2;
-        const cy = padT + plotH - (pv / maxPwr) * plotH;
-        if (!started) {
-          ctx.moveTo(cx, cy);
-          started = true;
-        } else {
-          ctx.lineTo(cx, cy);
-        }
-      }
-      ctx.stroke();
+      strokePath(ctx, series.map((b, i) => (power(b) == null
+        ? null
+        : [padL + i * step + step / 2, base - (power(b) / maxPwr) * plotH])));
     }
 
-    // X-axis labels
-    const axisEl = document.getElementById("stats-series-axis");
-    if (axisEl) {
-      const idxs = [0, Math.floor((n - 1) * 0.25), Math.floor((n - 1) * 0.5), Math.floor((n - 1) * 0.75), n - 1];
-      const uniq = [...new Set(idxs.filter((i) => i >= 0 && i < n))];
-      axisEl.replaceChildren(
-        ...uniq.map((i) => el("span", { textContent: fmtBucketAxisLabel(series[i].ts, data.window || statsWindow) }))
-      );
+    const win = data.window || statsWindow;
+    const axis = $("stats-series-axis");
+    if (axis) {
+      const n = series.length;
+      const idxs = [0, 0.25, 0.5, 0.75, 1].map((f) => Math.floor((n - 1) * f));
+      axis.replaceChildren(...[...new Set(idxs)].map((i) => span(null, fmtBucketAxisLabel(series[i].ts, win))));
     }
+    statsChartState = { padL, plotW, step, series, isFiltered, window: win };
+  }
 
-    statsChartState = { padL, plotW, step, series, isFiltered, window: data.window || statsWindow };
+  // ---- stats tables ----
+
+  const statsHead = (names, plain) => el("thead", null,
+    el("tr", null, names.map((n, i) => el("th", i < plain ? null : "num", n))));
+  const numCell = (text) => el("td", "num mono", text);
+  const energyUsd = (r, rate) => {
+    const wh = finOr(r.attributed_active_wh, null);
+    return [numCell(wh != null ? "~" + fmtEnergy(wh) : "—"), numCell(wh != null ? fmtUsd((wh / 1000) * rate) : "—")];
+  };
+  // Hit %, output, decode, energy and cost columns shared by every stats table.
+  const usageCells = (r, rate) => [
+    numCell(fmtRatioPct(r.cache_hit_rate)),
+    numCell(fmtTokCompact(r.completion_tokens)),
+    numCell(r.decode_tps != null ? fmtRate(r.decode_tps, "t/s") : "—"),
+    ...energyUsd(r, rate),
+  ];
+  const promptCell = (r) => numCell(fmtTokCompact(r.prompt_tokens) + " (" + fmtTokCompact(r.uncached_tokens) + ")");
+
+  function clickRow(selected, title, cells, onClick, extraCls) {
+    const tr = el("tr", {
+      className: "is-clickable" + (extraCls || "") + (selected ? " is-selected" : ""),
+      title,
+    }, cells);
+    on(tr, "click", onClick);
+    return tr;
+  }
+
+  function modelRow(r, rate) {
+    const missing = r.model == null;
+    const model = missing ? "(unrecorded)" : String(r.model);
+    const selected = missing ? statsFilter.modelMissing : (!statsFilter.modelMissing && statsFilter.model === model);
+    const next = { model: selected || missing ? "" : model, modelMissing: !selected && missing };
+    return clickRow(selected, selected ? "Click to clear model filter" : "Click to filter by " + model, [
+      el("td", "mono", model),
+      numCell(fmtInt(r.requests)),
+      numCell(fmtTokCompact(r.prompt_tokens)),
+      numCell(fmtTokCompact(r.uncached_tokens)),
+      numCell(fmtTokCompact(r.cached_tokens)),
+      ...usageCells(r, rate),
+    ], () => setFilter(next));
   }
 
   function renderStatsModelsTable(data, rate) {
-    const tbl = document.getElementById("stats-models-table");
-    if (!tbl) return;
+    const table = $("stats-models-table");
+    if (!table) return;
     const rows = Array.isArray(data.by_model) ? data.by_model : [];
-    const thead = el("thead", null, [
-      el("tr", null, [
-        el("th", { textContent: "Model" }),
-        el("th", { className: "num", textContent: "Reqs" }),
-        el("th", { className: "num", textContent: "Input" }),
-        el("th", { className: "num", textContent: "Uncached" }),
-        el("th", { className: "num", textContent: "Cached" }),
-        el("th", { className: "num", textContent: "Hit %" }),
-        el("th", { className: "num", textContent: "Output" }),
-        el("th", { className: "num", textContent: "Decode" }),
-        el("th", { className: "num", textContent: "~Energy" }),
-        el("th", { className: "num", textContent: "Est $" }),
-      ]),
-    ]);
-    const bodyRows = [];
-    if (!rows.length) {
-      bodyRows.push(el("tr", null, [
-        el("td", { colSpan: "10", className: "meta", textContent: "No requests in this window / filter." }),
-      ]));
-    } else {
-      for (const r of rows) {
-        const isMissing = r.model == null;
-        const mdl = isMissing ? "(unrecorded)" : String(r.model);
-        const selected = isMissing ? statsFilter.modelMissing : (!statsFilter.modelMissing && statsFilter.model === mdl);
-        const wh = Number.isFinite(r.attributed_active_wh) ? r.attributed_active_wh : null;
-        const usd = wh != null ? (wh / 1000) * rate : null;
-        const tr = el("tr", {
-          className: "is-clickable" + (selected ? " is-selected" : ""),
-          title: selected ? "Click to clear model filter" : "Click to filter by " + mdl,
-        }, [
-          el("td", { className: "mono", textContent: mdl }),
-          el("td", { className: "num mono", textContent: fmtInt(r.requests) }),
-          el("td", { className: "num mono", textContent: fmtTokCompact(r.prompt_tokens) }),
-          el("td", { className: "num mono", textContent: fmtTokCompact(r.uncached_tokens) }),
-          el("td", { className: "num mono", textContent: fmtTokCompact(r.cached_tokens) }),
-          el("td", { className: "num mono", textContent: fmtRatioPct(r.cache_hit_rate) }),
-          el("td", { className: "num mono", textContent: fmtTokCompact(r.completion_tokens) }),
-          el("td", { className: "num mono", textContent: r.decode_tps != null ? fmtRate(r.decode_tps, "t/s") : "—" }),
-          el("td", { className: "num mono", textContent: wh != null ? "~" + fmtEnergy(wh) : "—" }),
-          el("td", { className: "num mono", textContent: usd != null ? fmtUsd(usd) : "—" }),
-        ]);
-        tr.addEventListener("click", () => {
-          if (selected) {
-            statsFilter.model = "";
-            statsFilter.modelMissing = false;
-          } else if (isMissing) {
-            statsFilter.model = "";
-            statsFilter.modelMissing = true;
-          } else {
-            statsFilter.model = mdl;
-            statsFilter.modelMissing = false;
-          }
-          pollStatsHistory(true);
-        });
-        bodyRows.push(tr);
-      }
-    }
-    tbl.replaceChildren(thead, el("tbody", null, bodyRows));
+    const head = statsHead(["Model", "Reqs", "Input", "Uncached", "Cached", "Hit %", "Output", "Decode", "~Energy",
+      "Est $"], 1);
+    table.replaceChildren(head, el("tbody", null, rows.length
+      ? rows.map((r) => modelRow(r, rate))
+      : [emptyRow("10", "No requests in this window / filter.", "meta")]));
+  }
+
+  const memberName = (m) => (m.member == null ? "(unnamed)" : String(m.member));
+  const redrawEntities = () => {
+    if (lastStatsHistory) renderStatsEntitiesTable(lastStatsHistory, effectiveKwhRate(lastStatsHistory));
+  };
+
+  function memberRow(swarm, m, rate, now) {
+    const missing = m.member == null;
+    const name = memberName(m);
+    const selected = statsFilter.swarm === swarm &&
+      (missing ? statsFilter.memberMissing : (!statsFilter.memberMissing && statsFilter.member === name));
+    return clickRow(selected, "Click to filter by " + swarm + " / " + name, [
+      el("td", "mono stats-member-indent", "↳ " + name),
+      el("td", "mono meta", fmtInt(m.sessions_count || 0) + " sess"),
+      numCell(fmtInt(m.requests)),
+      promptCell(m),
+      ...usageCells(m, rate),
+      numCell(fmtRelTs(m.last_ts, now)),
+    ], () => setFilter(selected ? NO_MEMBER : { swarm, member: missing ? "" : name, memberMissing: missing }),
+    " is-member-row");
+  }
+
+  function swarmRows(sw, q, rate, now) {
+    const name = String(sw.swarm || "");
+    const members = Array.isArray(sw.members) ? sw.members : [];
+    const expanded = statsExpandedSwarms.has(name) ||
+      (q !== "" && members.some((m) => memberName(m).toLowerCase().includes(q)));
+    const exact = () => statsFilter.swarm === name && !statsFilter.member && !statsFilter.memberMissing;
+    const expand = button({ className: "stats-expand-btn", title: expanded ? "Collapse members" : "Expand members" },
+      (ev) => {
+        ev.stopPropagation();
+        if (!statsExpandedSwarms.delete(name)) statsExpandedSwarms.add(name);
+        redrawEntities();
+      }, members.length ? (expanded ? "▾" : "▸") : "·");
+    const row = clickRow(exact(), exact() ? "Click to clear swarm filter" : "Click to filter by swarm " + name, [
+      el("td", "mono", expand, span(null, name),
+        span("stats-tag is-swarm", fmtInt(sw.members_count || members.length) + " seats")),
+      el("td", "mono", Array.isArray(sw.models) && sw.models.length ? sw.models.join(", ") : "—"),
+      numCell(fmtInt(sw.requests)),
+      promptCell(sw),
+      ...usageCells(sw, rate),
+      numCell(fmtRelTs(sw.last_ts, now)),
+    ], () => setFilter(exact() ? { swarm: "" } : Object.assign({ swarm: name }, NO_MEMBER)));
+    return expanded ? [row, ...members.map((m) => memberRow(name, m, rate, now))] : [row];
+  }
+
+  function statsSessionRow(s, rate, now) {
+    const sid = String(s.session_id || "");
+    const selected = statsFilter.session === sid;
+    let tag = s.ua ? span("stats-tag", String(s.ua)) : null;
+    if (s.swarm) tag = span("stats-tag is-swarm", s.swarm + (s.member ? "/" + s.member : ""));
+    return clickRow(selected, selected ? "Click to clear session filter" : "Click to filter by session " + sid, [
+      el("td", "mono", span({ title: sid }, clipId(sid, 18)), tag),
+      el("td", "mono", String(s.model || "—")),
+      numCell(fmtInt(s.requests)),
+      promptCell(s),
+      ...usageCells(s, rate),
+      numCell(fmtRelTs(s.last_ts, now)),
+    ], () => setFilter({ session: statsFilter.session === sid ? "" : sid }));
   }
 
   function renderStatsEntitiesTable(data, rate) {
-    const tbl = document.getElementById("stats-entities-table");
-    if (!tbl) return;
+    const table = $("stats-entities-table");
+    if (!table) return;
     const now = data.now || (Date.now() / 1000);
     const q = (statsEntitySearch || "").trim().toLowerCase();
-
-    const thead = el("thead", null, [
-      el("tr", null, [
-        el("th", { textContent: statsEntityTab === "swarms" ? "Swarm / Member" : "Session" }),
-        el("th", { textContent: "Model" }),
-        el("th", { className: "num", textContent: "Reqs" }),
-        el("th", { className: "num", textContent: "Input (Uncached)" }),
-        el("th", { className: "num", textContent: "Hit %" }),
-        el("th", { className: "num", textContent: "Output" }),
-        el("th", { className: "num", textContent: "Decode" }),
-        el("th", { className: "num", textContent: "~Energy" }),
-        el("th", { className: "num", textContent: "Est $" }),
-        el("th", { className: "num", textContent: "Last" }),
-      ]),
-    ]);
-
-    const bodyRows = [];
-    if (statsEntityTab === "swarms") {
-      const swarms = (Array.isArray(data.by_swarm) ? data.by_swarm : []).filter((sw) => {
-        if (!q) return true;
-        if (String(sw.swarm || "").toLowerCase().includes(q)) return true;
-        return Array.isArray(sw.members) && sw.members.some((m) => String(m.member || "").toLowerCase().includes(q));
-      });
-      if (!swarms.length) {
-        bodyRows.push(el("tr", null, [
-          el("td", {
-            colSpan: "10",
-            className: "meta",
-            textContent: q
-              ? "No swarms match \"" + statsEntitySearch + "\"."
-              : "No swarm-tagged traffic in this window yet (requests carrying X-Swarm-Room / X-Swarm-Member appear here).",
-          }),
-        ]));
-      } else {
-        for (const sw of swarms) {
-          const swName = String(sw.swarm || "");
-          const members = Array.isArray(sw.members) ? sw.members : [];
-          const expanded = statsExpandedSwarms.has(swName) || (q !== "" && members.some((m) => String(m.member == null ? "(unnamed)" : m.member).toLowerCase().includes(q)));
-          const selected = statsFilter.swarm === swName && !statsFilter.member && !statsFilter.memberMissing;
-          const wh = Number.isFinite(sw.attributed_active_wh) ? sw.attributed_active_wh : null;
-          const usd = wh != null ? (wh / 1000) * rate : null;
-
-          const expBtn = el("button", {
-            type: "button",
-            className: "stats-expand-btn",
-            textContent: members.length ? (expanded ? "▾" : "▸") : "·",
-            title: expanded ? "Collapse members" : "Expand members",
-          });
-          expBtn.addEventListener("click", (ev) => {
-            ev.stopPropagation();
-            if (statsExpandedSwarms.has(swName)) statsExpandedSwarms.delete(swName);
-            else statsExpandedSwarms.add(swName);
-            if (lastStatsHistory) renderStatsEntitiesTable(lastStatsHistory, effectiveKwhRate(lastStatsHistory));
-          });
-
-          const tr = el("tr", {
-            className: "is-clickable" + (selected ? " is-selected" : ""),
-            title: selected ? "Click to clear swarm filter" : "Click to filter by swarm " + swName,
-          }, [
-            el("td", { className: "mono" }, [
-              expBtn,
-              el("span", { textContent: swName }),
-              el("span", { className: "stats-tag is-swarm", textContent: fmtInt(sw.members_count || members.length) + " seats" }),
-            ]),
-            el("td", { className: "mono", textContent: Array.isArray(sw.models) && sw.models.length ? sw.models.join(", ") : "—" }),
-            el("td", { className: "num mono", textContent: fmtInt(sw.requests) }),
-            el("td", { className: "num mono", textContent: fmtTokCompact(sw.prompt_tokens) + " (" + fmtTokCompact(sw.uncached_tokens) + ")" }),
-            el("td", { className: "num mono", textContent: fmtRatioPct(sw.cache_hit_rate) }),
-            el("td", { className: "num mono", textContent: fmtTokCompact(sw.completion_tokens) }),
-            el("td", { className: "num mono", textContent: sw.decode_tps != null ? fmtRate(sw.decode_tps, "t/s") : "—" }),
-            el("td", { className: "num mono", textContent: wh != null ? "~" + fmtEnergy(wh) : "—" }),
-            el("td", { className: "num mono", textContent: usd != null ? fmtUsd(usd) : "—" }),
-            el("td", { className: "num mono", textContent: fmtRelTs(sw.last_ts, now) }),
-          ]);
-          tr.addEventListener("click", () => {
-            if (statsFilter.swarm === swName && !statsFilter.member && !statsFilter.memberMissing) {
-              statsFilter.swarm = "";
-            } else {
-              statsFilter.swarm = swName;
-              statsFilter.member = "";
-              statsFilter.memberMissing = false;
-            }
-            pollStatsHistory(true);
-          });
-          bodyRows.push(tr);
-
-          if (expanded) {
-            for (const m of members) {
-              const mMissing = m.member == null;
-              const mName = mMissing ? "(unnamed)" : String(m.member);
-              const mSelected = statsFilter.swarm === swName && (mMissing ? statsFilter.memberMissing : (!statsFilter.memberMissing && statsFilter.member === mName));
-              const mWh = Number.isFinite(m.attributed_active_wh) ? m.attributed_active_wh : null;
-              const mUsd = mWh != null ? (mWh / 1000) * rate : null;
-              const mTr = el("tr", {
-                className: "is-clickable is-member-row" + (mSelected ? " is-selected" : ""),
-                title: "Click to filter by " + swName + " / " + mName,
-              }, [
-                el("td", { className: "mono stats-member-indent", textContent: "↳ " + mName }),
-                el("td", { className: "mono meta", textContent: fmtInt(m.sessions_count || 0) + " sess" }),
-                el("td", { className: "num mono", textContent: fmtInt(m.requests) }),
-                el("td", { className: "num mono", textContent: fmtTokCompact(m.prompt_tokens) + " (" + fmtTokCompact(m.uncached_tokens) + ")" }),
-                el("td", { className: "num mono", textContent: fmtRatioPct(m.cache_hit_rate) }),
-                el("td", { className: "num mono", textContent: fmtTokCompact(m.completion_tokens) }),
-                el("td", { className: "num mono", textContent: m.decode_tps != null ? fmtRate(m.decode_tps, "t/s") : "—" }),
-                el("td", { className: "num mono", textContent: mWh != null ? "~" + fmtEnergy(mWh) : "—" }),
-                el("td", { className: "num mono", textContent: mUsd != null ? fmtUsd(mUsd) : "—" }),
-                el("td", { className: "num mono", textContent: fmtRelTs(m.last_ts, now) }),
-              ]);
-              mTr.addEventListener("click", () => {
-                if (mSelected) {
-                  statsFilter.member = "";
-                  statsFilter.memberMissing = false;
-                } else {
-                  statsFilter.swarm = swName;
-                  statsFilter.member = mMissing ? "" : mName;
-                  statsFilter.memberMissing = mMissing;
-                }
-                pollStatsHistory(true);
-              });
-              bodyRows.push(mTr);
-            }
-          }
-        }
-      }
+    const has = (v) => String(v || "").toLowerCase().includes(q);
+    const bySwarm = statsEntityTab === "swarms";
+    let rows;
+    let empty;
+    if (bySwarm) {
+      rows = (Array.isArray(data.by_swarm) ? data.by_swarm : [])
+        .filter((sw) => !q || has(sw.swarm) || (Array.isArray(sw.members) && sw.members.some((m) => has(m.member))))
+        .flatMap((sw) => swarmRows(sw, q, rate, now));
+      empty = q
+        ? "No swarms match \"" + statsEntitySearch + "\"."
+        : "No swarm-tagged traffic in this window yet (requests carrying X-Swarm-Room / X-Swarm-Member appear here).";
     } else {
-      const sessions = (Array.isArray(data.by_session) ? data.by_session : []).filter((s) => {
-        if (!q) return true;
-        const hay = [s.session_id, s.swarm, s.member, s.model, s.ua].filter(Boolean).join(" ").toLowerCase();
-        return hay.includes(q);
-      });
-      if (!sessions.length) {
-        bodyRows.push(el("tr", null, [
-          el("td", { colSpan: "10", className: "meta", textContent: "No sessions in this window / filter." }),
-        ]));
-      } else {
-        for (const s of sessions) {
-          const sid = String(s.session_id || "");
-          const shortId = sid.length > 18 ? sid.slice(0, 16) + "…" : sid;
-          const selected = statsFilter.session === sid;
-          const wh = Number.isFinite(s.attributed_active_wh) ? s.attributed_active_wh : null;
-          const usd = wh != null ? (wh / 1000) * rate : null;
-          const nameChildren = [el("span", { textContent: shortId, title: sid })];
-          if (s.swarm) {
-            nameChildren.push(el("span", {
-              className: "stats-tag is-swarm",
-              textContent: s.swarm + (s.member ? "/" + s.member : ""),
-            }));
-          } else if (s.ua) {
-            nameChildren.push(el("span", { className: "stats-tag", textContent: String(s.ua) }));
-          }
-          const tr = el("tr", {
-            className: "is-clickable" + (selected ? " is-selected" : ""),
-            title: selected ? "Click to clear session filter" : "Click to filter by session " + sid,
-          }, [
-            el("td", { className: "mono" }, nameChildren),
-            el("td", { className: "mono", textContent: String(s.model || "—") }),
-            el("td", { className: "num mono", textContent: fmtInt(s.requests) }),
-            el("td", { className: "num mono", textContent: fmtTokCompact(s.prompt_tokens) + " (" + fmtTokCompact(s.uncached_tokens) + ")" }),
-            el("td", { className: "num mono", textContent: fmtRatioPct(s.cache_hit_rate) }),
-            el("td", { className: "num mono", textContent: fmtTokCompact(s.completion_tokens) }),
-            el("td", { className: "num mono", textContent: s.decode_tps != null ? fmtRate(s.decode_tps, "t/s") : "—" }),
-            el("td", { className: "num mono", textContent: wh != null ? "~" + fmtEnergy(wh) : "—" }),
-            el("td", { className: "num mono", textContent: usd != null ? fmtUsd(usd) : "—" }),
-            el("td", { className: "num mono", textContent: fmtRelTs(s.last_ts, now) }),
-          ]);
-          tr.addEventListener("click", () => {
-            statsFilter.session = statsFilter.session === sid ? "" : sid;
-            pollStatsHistory(true);
-          });
-          bodyRows.push(tr);
-        }
-      }
+      rows = (Array.isArray(data.by_session) ? data.by_session : [])
+        .filter((s) => !q || has([s.session_id, s.swarm, s.member, s.model, s.ua].filter(Boolean).join(" ")))
+        .map((s) => statsSessionRow(s, rate, now));
+      empty = "No sessions in this window / filter.";
     }
-
-    tbl.replaceChildren(thead, el("tbody", null, bodyRows));
+    const head = statsHead([bySwarm ? "Swarm / Member" : "Session", "Model", "Reqs", "Input (Uncached)", "Hit %",
+      "Output", "Decode", "~Energy", "Est $", "Last"], 2);
+    table.replaceChildren(head, el("tbody", null, rows.length ? rows : [emptyRow("10", empty, "meta")]));
   }
+
+  // ---- tabs, RGL grid ----
 
   function redrawVisibleCanvases() {
     if (activeTab === "overview") {
       layoutOverviewGrid(false);
       if (lastStats) {
-        const c = document.getElementById("overview-cluster-canvas");
-        drawSeriesBars(c, (lastStats.total || {}).series_1h, measureGrowCanvasHeight(c, 140));
+        drawTrafficChart();
         renderClusterStrip(lastStats);
       }
-      renderTelemetryStrip(false);
+      renderTelemetryStrip();
       renderOverviewNodes();
       renderGenSpeedChart();
       renderPromptSpeedChart();
     }
     if (activeTab === "backends" && lastBackends) {
-      const backends = lastBackends.backends || {};
       const byKey = new Map();
-      for (const c of document.querySelectorAll("canvas[data-backend-chart]")) {
-        byKey.set(c.dataset.backendChart, c);
-      }
-      for (const name of Object.keys(backends)) {
-        const s = (backends[name] || {}).series || {};
-        const cSpeed = byKey.get(name + ":speed");
-        const cQueue = byKey.get(name + ":queue");
-        const cGpu = byKey.get(name + ":gpu");
-        const cMem = byKey.get(name + ":mem");
-        if (cSpeed && cQueue && cGpu && cMem) {
-          drawBackendCharts(name, s, cSpeed, cQueue, cGpu, cMem);
-        }
+      for (const c of document.querySelectorAll("canvas[data-backend-chart]")) byKey.set(c.dataset.backendChart, c);
+      for (const [name, b] of Object.entries(lastBackends.backends || {})) {
+        const canvases = BACKEND_CHARTS.map((chart) => byKey.get(name + ":" + chart.id));
+        if (canvases.every(Boolean)) drawBackendCharts((b || {}).series, canvases);
       }
     }
-    if (activeTab === "stats" && lastStatsHistory) {
-      drawStatsSeriesChart(lastStatsHistory);
-    }
+    if (activeTab === "stats" && lastStatsHistory) drawStatsSeriesChart(lastStatsHistory);
   }
 
   function switchTab(tab) {
     activeTab = tab;
-    const lockBtn = document.getElementById("overview-rgl-lock");
-    const resetBtn = document.getElementById("overview-rgl-reset");
-    if (lockBtn) lockBtn.hidden = tab !== "overview";
-    if (resetBtn) resetBtn.hidden = tab !== "overview";
+    setHidden("overview-rgl-lock", tab !== "overview");
+    setHidden("overview-rgl-reset", tab !== "overview");
     for (const btn of document.querySelectorAll(".tab[data-tab]")) {
       const active = btn.dataset.tab === tab;
       btn.classList.toggle("is-active", active);
@@ -7042,379 +5056,481 @@
         /* ignore */
       }
     }
+    // Hidden tabs are never rebuilt, so bring this one up to date as it appears.
+    if (document.hidden) dirty.add("tab");
     scheduleDraw("tab", () => {
-      redrawVisibleCanvases();
-      if (tab === "stats") {
-        pollStatsHistory(true);
-      }
-      if (tab === "display" && lastDisplay) {
-        const layouts = Array.isArray(lastDisplay.layouts) && lastDisplay.layouts.length ? lastDisplay.layouts : DEFAULT_LAYOUTS;
-        renderDisplayGallery(layouts, lastDisplay.layout || "auto", lastDisplay.current || layouts[0]);
-      }
+      if (tab === "overview") layoutOverviewGrid(false);
+      renderActiveTab();
+      if (tab !== "stats") return;
+      if (lastStatsHistory) drawStatsSeriesChart(lastStatsHistory);
+      pollStatsHistory(true);
+    });
+  }
+
+  const rglItem = (i, x, y, w, h, minW, minH) => ({ i, x, y, w, h, minW, minH });
+
+  const defaultRglLayouts = () => ({
+    lg: [
+      rglItem("gen", 0, 0, 6, 6, 3, 5), rglItem("pre", 6, 0, 6, 6, 3, 5), rglItem("mesh", 0, 6, 6, 9, 4, 6),
+      rglItem("traffic", 0, 15, 6, 9, 4, 7), rglItem("requests", 6, 6, 6, 18, 4, 6),
+    ],
+    sm: [
+      rglItem("gen", 0, 0, 6, 6, 3, 5), rglItem("pre", 0, 6, 6, 6, 3, 5), rglItem("requests", 0, 12, 6, 12, 3, 6),
+      rglItem("mesh", 0, 24, 6, 9, 3, 6), rglItem("traffic", 0, 33, 6, 9, 3, 7),
+    ],
+  });
+
+  const wideRequestsRglLayoutLg = () => [
+    rglItem("gen", 0, 0, 6, 6, 3, 5), rglItem("pre", 6, 0, 6, 6, 3, 5), rglItem("requests", 0, 6, 12, 11, 4, 6),
+    rglItem("mesh", 0, 17, 6, 9, 4, 6), rglItem("traffic", 6, 17, 6, 9, 4, 7),
+  ];
+
+  const rglApi = () =>
+    (typeof window !== "undefined" && window.RGLCore) || (typeof globalThis !== "undefined" && globalThis.RGLCore) || null;
+
+  function mergeSavedRglItem(def, saved) {
+    if (!saved || !["x", "y", "w", "h"].every((k) => fin(saved[k]))) return Object.assign({}, def);
+    return rglItem(def.i, Math.max(0, Math.round(saved.x)), Math.max(0, Math.round(saved.y)),
+      Math.max(def.minW || 1, Math.round(saved.w)), Math.max(def.minH || 1, Math.round(saved.h)), def.minW, def.minH);
+  }
+
+  function loadStoredRglLayouts() {
+    const defs = defaultRglLayouts();
+    const raw = safeGetStorage(RGL_LAYOUTS_SLOT);
+    if (!raw) return defs;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object") return defs;
+      return Object.fromEntries(Object.entries(defs).map(([bp, list]) => {
+        const saved = new Map((Array.isArray(parsed[bp]) ? parsed[bp] : [])
+          .filter((s) => s && typeof s.i === "string").map((s) => [s.i, s]));
+        return [bp, list.map((d) => mergeSavedRglItem(d, saved.get(d.i)))];
+      }));
+    } catch (e) {
+      return defs;
+    }
+  }
+
+  function saveRglLayouts() {
+    if (rglLayouts) safeSetStorage(RGL_LAYOUTS_SLOT, JSON.stringify(rglLayouts));
+  }
+
+  function applyRglLock(locked) {
+    rglLocked = Boolean(locked);
+    safeSetStorage(RGL_LOCK_SLOT, rglLocked ? "1" : null);
+    const grid = $("overview-rgl-grid");
+    if (grid) grid.classList.toggle("is-locked", rglLocked);
+    const btn = $("overview-rgl-lock");
+    if (!btn) return;
+    setPressed(btn, rglLocked);
+    btn.setAttribute("title", rglLocked
+      ? "Overview layout locked — click to unlock drag & resize"
+      : "Overview layout unlocked — drag panel headers to move, corner to resize (click to lock)");
+  }
+
+  function getRglItemElements() {
+    const grid = $("overview-rgl-grid");
+    if (!grid) return new Map();
+    const scoped = grid.querySelectorAll(".rgl-item[data-grid-id]");
+    const nodes = scoped.length ? scoped : document.querySelectorAll(".rgl-item[data-grid-id]");
+    return new Map(Array.from(nodes).filter((n) => n && n.dataset && n.dataset.gridId).map((n) => [n.dataset.gridId, n]));
+  }
+
+  function mergeVisibleBackIntoBp(bpLayout, visible) {
+    const byId = new Map(visible.map((it) => [it.i, it]));
+    return bpLayout.map((it) => (byId.has(it.i) ? Object.assign({}, it, byId.get(it.i)) : it));
+  }
+
+  function applyBoxStyle(node, pos) {
+    if (!node || !pos) return;
+    node.setAttribute("style",
+      "width:" + Math.round(pos.width) + "px;height:" + Math.round(pos.height) + "px;" +
+      "transform:translate3d(" + Math.round(pos.left) + "px," + Math.round(pos.top) + "px,0)");
+  }
+
+  function syncWideControls(panel, reqItem, reqPos, cols) {
+    const isWide = Boolean(reqItem && ((cols >= 12 && reqItem.w >= 9) || (reqPos && reqPos.width >= 820)));
+    if (panel) panel.classList.toggle("is-wide-panel", isWide);
+    const btn = $("overview-req-wide-btn");
+    if (!btn) return;
+    const isFull = Boolean(reqItem && reqItem.w >= cols);
+    setPressed(btn, isFull);
+    btn.setAttribute("title", isFull ? "Return to side-by-side layout" : "Expand Live & Recent Requests full width");
+  }
+
+  function layoutOverviewGrid(redrawCharts, overrideActiveId, overrideBox) {
+    const rgl = rglApi();
+    const grid = $("overview-rgl-grid");
+    if (!rgl || !grid) return null;
+    if (!rglLayouts) rglLayouts = loadStoredRglLayouts();
+    const width = Math.max(0, Math.round(grid.clientWidth || 0));
+    if (width <= 0) return null;
+    const bp = rgl.getBreakpointFromWidth(RGL_BREAKPOINTS, width);
+    const cols = rgl.getColsFromBreakpoint(bp, RGL_COLS);
+    rglActiveBp = bp;
+    const itemsById = getRglItemElements();
+    if (!rglLayouts[bp]) {
+      rglLayouts[bp] = rgl.findOrGenerateResponsiveLayout(rglLayouts, RGL_BREAKPOINTS, bp, bp, cols, rgl.verticalCompactor);
+    }
+    const bpLayout = rglLayouts[bp];
+    const visible = bpLayout.filter((item) => itemsById.get(item.i) && !itemsById.get(item.i).hidden)
+      .map((item) => Object.assign({}, item));
+    const validated = rgl.validateLayoutInput(visible, { cols });
+    const compacted = rgl.verticalCompactor.compact(rgl.correctBounds(rgl.cloneLayout(validated), { cols }), cols);
+    rglLayouts[bp] = mergeVisibleBackIntoBp(bpLayout, compacted);
+
+    const posParams = {
+      margin: RGL_MARGIN, containerPadding: RGL_PADDING, containerWidth: Math.max(320, width), cols,
+      rowHeight: RGL_ROW_H, maxRows: Infinity,
+    };
+    const rows = rgl.bottom(compacted);
+    const height = rows > 0 ? rows * RGL_ROW_H + Math.max(0, rows - 1) * RGL_MARGIN[1] + RGL_PADDING[1] * 2 : 320;
+    grid.classList.add("is-rgl-ready");
+    grid.setAttribute("style", "height:" + Math.round(height) + "px");
+
+    let reqItem = null;
+    let reqPos = null;
+    for (const item of compacted) {
+      const node = itemsById.get(item.i);
+      if (!node) continue;
+      const pos = rgl.calcGridItemPosition(posParams, item.x, item.y, item.w, item.h);
+      applyBoxStyle(node, item.i === overrideActiveId && overrideBox ? overrideBox : pos);
+      if (item.i === "requests") [reqItem, reqPos] = [item, pos];
+    }
+    syncWideControls(itemsById.get("requests"), reqItem, reqPos, cols);
+    if (redrawCharts && activeTab === "overview") scheduleDraw("overviewCharts", redrawOverviewChartCanvasesOnly);
+    return { bp, cols, posParams, compacted };
+  }
+
+  function toggleOverviewRequestsWide() {
+    const rgl = rglApi();
+    if (!rgl) return;
+    if (!rglLayouts) rglLayouts = loadStoredRglLayouts();
+    const cols = RGL_COLS[rglActiveBp] || 12;
+    const current = rglLayouts[rglActiveBp] || defaultRglLayouts()[rglActiveBp] || defaultRglLayouts().lg;
+    const item = rgl.getLayoutItem(current, "requests");
+    const full = Boolean(item && item.w >= cols);
+    if (rglActiveBp === "lg") rglLayouts.lg = full ? defaultRglLayouts().lg : wideRequestsRglLayoutLg();
+    else if (item) {
+      item.w = full ? Math.max(item.minW || 3, Math.floor(cols / 2)) : cols;
+      item.x = 0;
+    }
+    saveRglLayouts();
+    layoutOverviewGrid(true);
+  }
+
+  function resetOverviewGridLayout() {
+    rglLayouts = defaultRglLayouts();
+    saveRglLayouts();
+    layoutOverviewGrid(true);
+  }
+
+  function startRglInteraction(kind, ev, itemEl) {
+    if (rglLocked || rglInteracting) return;
+    if (ev.button != null && ev.button !== 0) return;
+    const rgl = rglApi();
+    const id = itemEl && itemEl.dataset && itemEl.dataset.gridId;
+    if (!rgl || !id) return;
+    const state = layoutOverviewGrid(false);
+    if (!state) return;
+    const { bp, cols, posParams, compacted } = state;
+    const startItem = rgl.getLayoutItem(compacted, id);
+    if (!startItem) return;
+    const grid = $("overview-rgl-grid");
+    const placeholder = $("overview-rgl-placeholder");
+    const posOf = (item) => rgl.calcGridItemPosition(posParams, item.x, item.y, item.w, item.h);
+    const startPos = posOf(startItem);
+    const { clientX: startX, clientY: startY } = ev;
+    const activeCls = kind === "drag" ? "is-dragging" : "is-resizing";
+
+    ev.preventDefault();
+    rglInteracting = true;
+    grid.classList.add("is-interacting");
+    itemEl.classList.add(activeCls);
+    if (placeholder) {
+      placeholder.hidden = false;
+      applyBoxStyle(placeholder, startPos);
+    }
+    let working = rgl.cloneLayout(compacted);
+    let liveBox = Object.assign({}, startPos);
+
+    const drag = (item, dx, dy, constraints) => {
+      const left = Math.max(0, Math.min(posParams.containerWidth - startPos.width, startPos.left + dx));
+      const top = Math.max(0, startPos.top + dy);
+      liveBox = { left, top, width: startPos.width, height: startPos.height };
+      const raw = rgl.calcXY(posParams, top, left, item.w, item.h);
+      const c = rgl.applyPositionConstraints(rgl.defaultConstraints, item, raw.x, raw.y, constraints);
+      const moved = rgl.moveElement(working, item, c.x, c.y, true, false, "vertical", cols, false);
+      working = rgl.verticalCompactor.compact(moved, cols);
+    };
+    const resize = (item, dx, dy, constraints) => {
+      const width = Math.max(120, startPos.width + dx);
+      const height = Math.max(100, startPos.height + dy);
+      liveBox = { left: startPos.left, top: startPos.top, width, height };
+      const raw = rgl.calcWH(posParams, width, height, item.x, item.y, "se");
+      const c = rgl.applySizeConstraints(rgl.defaultConstraints, item, raw.w, raw.h, "se", constraints);
+      item.w = c.w;
+      item.h = c.h;
+      working = rgl.verticalCompactor.compact(rgl.correctBounds(working, { cols }), cols);
+    };
+
+    const onMove = (move) => {
+      const item = rgl.getLayoutItem(working, id);
+      if (!item) return;
+      const constraints = {
+        cols, maxRows: Infinity, containerWidth: posParams.containerWidth, containerHeight: 0,
+        rowHeight: RGL_ROW_H, margin: RGL_MARGIN, layout: working,
+      };
+      (kind === "drag" ? drag : resize)(item, move.clientX - startX, move.clientY - startY, constraints);
+      rglLayouts[bp] = mergeVisibleBackIntoBp(rglLayouts[bp], working);
+      const updated = rgl.getLayoutItem(working, id);
+      if (placeholder && updated) applyBoxStyle(placeholder, posOf(updated));
+      layoutOverviewGrid(false, id, liveBox);
+    };
+    const onEnd = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onEnd);
+      rglInteracting = false;
+      grid.classList.remove("is-interacting");
+      itemEl.classList.remove(activeCls);
+      if (placeholder) placeholder.hidden = true;
+      saveRglLayouts();
+      layoutOverviewGrid(true);
+    };
+    on(window, "pointermove", onMove);
+    on(window, "pointerup", onEnd);
+    on(window, "pointercancel", onEnd);
+  }
+
+  function onGridPointerDown(ev) {
+    const target = ev.target;
+    if (rglLocked || !target || typeof target.closest !== "function") return;
+    const resizeHandle = target.closest(".rgl-resize-handle");
+    const handle = resizeHandle || target.closest(".rgl-drag-handle");
+    if (!handle) return;
+    if (!resizeHandle && target.closest("button, input, select, a, label, .seg-toggle, .follow-pill")) return;
+    const itemEl = handle.closest(".rgl-item[data-grid-id]");
+    if (itemEl) startRglInteraction(resizeHandle ? "resize" : "drag", ev, itemEl);
+  }
+
+  function initOverviewRglInteractions() {
+    const grid = $("overview-rgl-grid");
+    if (!grid) return;
+    applyRglLock(rglLocked);
+    layoutOverviewGrid(false);
+    onId("overview-rgl-lock", "click", () => applyRglLock(!rglLocked));
+    onId("overview-rgl-reset", "click", resetOverviewGridLayout);
+    on(grid, "pointerdown", onGridPointerDown);
+    if (typeof ResizeObserver !== "function") return;
+    let timer = null;
+    new ResizeObserver(() => {
+      if (rglInteracting || activeTab !== "overview") return;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => layoutOverviewGrid(true), 40);
+    }).observe(grid);
+  }
+
+  // ---- hover tooltips ----
+
+  // describe(x) returns the tooltip text for a canvas x position, or null to hide it.
+  function bindHover(canvasId, tipId, describe, onLeave) {
+    const canvas = $(canvasId);
+    const tip = $(tipId);
+    if (!canvas || !tip) return;
+    on(canvas, "mousemove", (ev) => {
+      const text = describe(() => ev.clientX - canvas.getBoundingClientRect().left);
+      if (text != null) tip.textContent = text;
+      tip.hidden = text == null;
+    });
+    on(canvas, "mouseleave", () => {
+      if (onLeave) onLeave();
+      tip.hidden = true;
+    });
+  }
+
+  function statsHoverText(getX) {
+    const s = statsChartState;
+    if (!s || !s.series.length) return null;
+    const b = s.series[Math.floor((getX() - s.padL) / s.step)];
+    if (!b) return null;
+    const parts = [
+      fmtBucketAxisLabel(b.ts, s.window),
+      fmtInt(b.requests || 0) + " reqs",
+      "cached " + fmtTokCompact(b.cached_tokens || 0),
+      "uncached " + fmtTokCompact(b.uncached_tokens || 0),
+      "out " + fmtTokCompact(b.completion_tokens || 0),
+    ];
+    if (s.isFiltered && b.attributed_active_wh != null) parts.push("~" + fmtEnergy(b.attributed_active_wh));
+    else if (!s.isFiltered && b.avg_watts != null) parts.push(Math.round(b.avg_watts) + "W");
+    return parts.join(" · ");
+  }
+
+  function nearest(list, distance, limit) {
+    let best = -1;
+    let bestDist = limit;
+    list.forEach((item, i) => {
+      const d = distance(item);
+      if (d < bestDist) [best, bestDist] = [i, d];
+    });
+    return best;
+  }
+
+  function genHoverText(getX) {
+    const s = genChartState;
+    if (!s || !s.aggPts.length) return null;
+    const x = getX();
+    if (x < s.padL || x > s.padL + s.plotW) return null;
+    const target = s.plotStart + ((x - s.padL) / s.plotW) * s.spanS;
+    const best = s.aggPts[nearest(s.aggPts, (p) => Math.abs(p.t - target), Infinity)];
+    if (!best) return null;
+    const parts = [fmtClock(best.t), best.v.toFixed(1) + " tok/s"];
+    if (s.mode === "node" && best.byNode) {
+      const nodes = Object.entries(best.byNode).sort((a, b) => a[0].localeCompare(b[0]));
+      parts.push(...nodes.map(([k, v]) => k + " " + v.toFixed(1)));
+    }
+    return parts.join(" · ");
+  }
+
+  function hoverPrompt(idx) {
+    if (idx === promptHoverIdx) return;
+    promptHoverIdx = idx;
+    renderPromptSpeedChart();
+  }
+
+  function promptHoverText(getX) {
+    const s = promptChartState;
+    if (!s || !s.screenPts.length) return null;
+    const x = getX();
+    const idx = nearest(s.screenPts, (p) => Math.abs(p.x - x), 18);
+    hoverPrompt(idx);
+    if (idx < 0) return null;
+    const p = promptChartState.screenPts[idx].pt;
+    return [
+      fmtClock(p.t), p.node, p.model || null, fmtInt(Math.round(p.tps)) + " tok/s",
+      p.uncached > 0 ? fmtTokCompact(p.uncached) + " new" : null,
+      p.ttftMs != null ? fmtMs(p.ttftMs) + " TTFT" : null,
+    ].filter(Boolean).join(" · ");
+  }
+
+  // ---- events ----
+
+  function onSessionFocus(inp) {
+    if (statsFilter.session && inp.value && inp.value.includes(" · ")) {
+      inp.value = statsFilter.session;
+      if (typeof inp.select === "function") inp.select();
+    }
+    statsSessionComboIdx = -1;
+    renderSessionComboList(inp.value);
+  }
+
+  function onSessionInput(inp) {
+    statsSessionComboIdx = 0;
+    renderSessionComboList(inp.value);
+    if (inp.value.trim() || !statsFilter.session) return;
+    setHidden("stats-session-clear", true);
+    setFilter({ session: "" });
+  }
+
+  function onRateChange(inp) {
+    const raw = inp.value.trim();
+    const val = Number(raw);
+    if (raw === "") {
+      statsCustomRate = null;
+      safeSetStorage(STATS_RATE_SLOT, null);
+    } else if (fin(val) && val >= 0 && val <= 5) {
+      statsCustomRate = val;
+      safeSetStorage(STATS_RATE_SLOT, String(val));
+    }
+    renderStatsHistory(lastStatsHistory);
+  }
+
+  function reloadAfterKeyChange(value) {
+    saveKey(value);
+    showKeyDrawer(false);
+    refresh(pollRequests, pollDisplay);
+    if (activeTab === "stats") pollStatsHistory(true);
+  }
+
+  function onKeySubmit(ev) {
+    ev.preventDefault();
+    const inp = $("key-input");
+    const val = inp ? inp.value.trim() : "";
+    if (inp) inp.value = "";
+    reloadAfterKeyChange(val || null);
+  }
+
+  // Delegated click on a container: run fn with the closest matching element's data value.
+  function onPick(id, selector, key, fn) {
+    onId(id, "click", (ev) => {
+      const hit = ev.target && typeof ev.target.closest === "function" ? ev.target.closest(selector) : null;
+      if (hit && hit.dataset[key]) fn(hit.dataset[key]);
     });
   }
 
   function initEvents() {
-    for (const btn of document.querySelectorAll(".tab[data-tab]")) {
-      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
-    }
-
-    const themeBtn = document.getElementById("theme-toggle");
-    if (themeBtn) themeBtn.addEventListener("click", cycleTheme);
-
-    const refreshBtn = document.getElementById("refresh-btn");
-    if (refreshBtn) refreshBtn.addEventListener("click", pollAll);
-
-    const keyBtn = document.getElementById("key-btn");
-    if (keyBtn) {
-      keyBtn.addEventListener("click", () => {
-        const drawer = document.getElementById("key-drawer");
-        showKeyDrawer(drawer ? drawer.hidden : true);
-      });
-    }
-
-    const reqPromptBtn = document.getElementById("req-key-prompt-btn");
-    if (reqPromptBtn) reqPromptBtn.addEventListener("click", () => showKeyDrawer(true));
-
-    const keyCancel = document.getElementById("key-cancel");
-    if (keyCancel) keyCancel.addEventListener("click", () => showKeyDrawer(false));
-
-    const keyClear = document.getElementById("key-clear");
-    if (keyClear) {
-      keyClear.addEventListener("click", () => {
-        saveKey(null);
-        showKeyDrawer(false);
-        pollRequests();
-        pollDisplay();
-        if (activeTab === "stats") pollStatsHistory(true);
-      });
-    }
-
-    const keyForm = document.getElementById("key-form");
-    if (keyForm) {
-      keyForm.addEventListener("submit", (ev) => {
-        ev.preventDefault();
-        const inp = document.getElementById("key-input");
-        const val = inp ? inp.value.trim() : "";
-        if (inp) inp.value = "";
-        saveKey(val || null);
-        showKeyDrawer(false);
-        pollRequests();
-        pollDisplay();
-        if (activeTab === "stats") pollStatsHistory(true);
-      });
-    }
-
-    const autoBtn = document.getElementById("display-auto-btn");
-    if (autoBtn) autoBtn.addEventListener("click", () => selectLayout("auto"));
-
-    const mirrorBtn = document.getElementById("display-mirror-btn");
-    if (mirrorBtn) mirrorBtn.addEventListener("click", toggleMirror);
-
-    const ovMirrorBtn = document.getElementById("overview-mirror-btn");
-    if (ovMirrorBtn) ovMirrorBtn.addEventListener("click", toggleMirror);
-
-    const ovModes = document.getElementById("overview-pixo-modes");
-    if (ovModes) {
-      ovModes.addEventListener("click", (ev) => {
-        const btn = ev.target.closest(".pixo-glyph-btn[data-layout]");
-        if (btn && btn.dataset.layout) selectLayout(btn.dataset.layout);
-      });
-    }
-
-    const gallery = document.getElementById("display-gallery");
-    if (gallery) {
-      gallery.addEventListener("click", (ev) => {
-        const tile = ev.target.closest(".gallery-tile[data-layout]");
-        if (tile && tile.dataset.layout) {
-          selectLayout(tile.dataset.layout);
-        }
-      });
-    }
-
-    const winGroup = document.getElementById("stats-window-group");
-    if (winGroup) {
-      winGroup.addEventListener("click", (ev) => {
-        const btn = ev.target.closest(".stats-win-btn[data-window]");
-        if (btn && btn.dataset.window) setStatsWindow(btn.dataset.window);
-      });
-    }
-    const mdlSel = document.getElementById("stats-filter-model");
-    if (mdlSel) {
-      mdlSel.addEventListener("change", () => {
-        const parsed = decodeModelOption(mdlSel.value);
-        statsFilter.model = parsed.model;
-        statsFilter.modelMissing = parsed.modelMissing;
-        pollStatsHistory(true);
-      });
-    }
-    const swSel = document.getElementById("stats-filter-swarm");
-    if (swSel) {
-      swSel.addEventListener("change", () => {
-        statsFilter.swarm = swSel.value;
-        statsFilter.member = "";
-        statsFilter.memberMissing = false;
-        pollStatsHistory(true);
-      });
-    }
-    const seInp = document.getElementById("stats-filter-session");
-    if (seInp) {
-      seInp.addEventListener("focus", () => {
-        if (statsFilter.session && seInp.value && seInp.value.includes(" · ")) {
-          seInp.value = statsFilter.session;
-          if (typeof seInp.select === "function") seInp.select();
-        }
-        statsSessionComboIdx = -1;
-        renderSessionComboList(seInp.value);
-      });
-      seInp.addEventListener("input", () => {
-        statsSessionComboIdx = 0;
-        renderSessionComboList(seInp.value);
-        if (!seInp.value.trim() && statsFilter.session) {
-          statsFilter.session = "";
-          const clr = document.getElementById("stats-session-clear");
-          if (clr) clr.hidden = true;
-          pollStatsHistory(true);
-        }
-      });
-      seInp.addEventListener("keydown", (ev) => {
-        const matches = filteredSessionOptions(seInp.value);
-        if (ev.key === "ArrowDown") {
-          ev.preventDefault();
-          if (!statsSessionComboOpen) {
-            statsSessionComboIdx = matches.length ? 0 : -1;
-          } else if (matches.length) {
-            statsSessionComboIdx = (statsSessionComboIdx + 1) % matches.length;
-          }
-          renderSessionComboList(seInp.value);
-        } else if (ev.key === "ArrowUp") {
-          ev.preventDefault();
-          if (matches.length) {
-            statsSessionComboIdx = statsSessionComboIdx <= 0 ? matches.length - 1 : statsSessionComboIdx - 1;
-          }
-          renderSessionComboList(seInp.value);
-        } else if (ev.key === "Enter") {
-          ev.preventDefault();
-          if (statsSessionComboIdx >= 0 && statsSessionComboIdx < matches.length) {
-            applySessionFilter(matches[statsSessionComboIdx].value);
-          } else {
-            applySessionFilter(seInp.value.trim());
-          }
-        } else if (ev.key === "Escape") {
-          ev.preventDefault();
-          closeSessionCombo(true);
-          if (typeof seInp.blur === "function") seInp.blur();
-        }
-      });
-      seInp.addEventListener("blur", () => {
-        closeSessionCombo(true);
-      });
-    }
-    const seClr = document.getElementById("stats-session-clear");
-    if (seClr) {
-      seClr.addEventListener("click", () => {
-        applySessionFilter("");
-      });
-    }
-    const clrBtn = document.getElementById("stats-filter-clear");
-    if (clrBtn) clrBtn.addEventListener("click", clearStatsFilters);
-
-    const rateInp = document.getElementById("stats-rate-input");
-    if (rateInp) {
-      rateInp.addEventListener("change", () => {
-        const raw = rateInp.value.trim();
-        if (raw === "") {
-          statsCustomRate = null;
-          safeSetStorage(STATS_RATE_SLOT, null);
-        } else {
-          const val = Number(raw);
-          if (Number.isFinite(val) && val >= 0 && val <= 5) {
-            statsCustomRate = val;
-            safeSetStorage(STATS_RATE_SLOT, String(val));
-          }
-        }
-        if (lastStatsHistory) renderStatsHistory(lastStatsHistory);
-      });
-    }
-
+    for (const btn of document.querySelectorAll(".tab[data-tab]")) on(btn, "click", () => switchTab(btn.dataset.tab));
     for (const btn of document.querySelectorAll(".stats-subtab[data-entity-tab]")) {
-      btn.addEventListener("click", () => {
+      on(btn, "click", () => {
         statsEntityTab = btn.dataset.entityTab;
         statsEntityTabPinned = true;
-        if (lastStatsHistory) renderStatsHistory(lastStatsHistory);
+        renderStatsHistory(lastStatsHistory);
       });
     }
+    const clicks = {
+      "theme-toggle": cycleTheme,
+      "refresh-btn": pollAll,
+      "key-btn": () => showKeyDrawer($("key-drawer") ? $("key-drawer").hidden : true),
+      "req-key-prompt-btn": () => showKeyDrawer(true),
+      "key-cancel": () => showKeyDrawer(false),
+      "key-clear": () => reloadAfterKeyChange(null),
+      "display-auto-btn": () => selectLayout("auto"),
+      "display-mirror-btn": toggleMirror,
+      "overview-mirror-btn": toggleMirror,
+      "stats-session-clear": () => applySessionFilter(""),
+      "stats-filter-clear": clearStatsFilters,
+      "overview-req-wide-btn": toggleOverviewRequestsWide,
+    };
+    for (const [id, fn] of Object.entries(clicks)) onId(id, "click", fn);
+    onId("key-form", "submit", onKeySubmit);
+    onPick("overview-pixo-modes", ".pixo-glyph-btn[data-layout]", "layout", selectLayout);
+    onPick("display-gallery", ".gallery-tile[data-layout]", "layout", selectLayout);
+    onPick("stats-window-group", ".stats-win-btn[data-window]", "window", setStatsWindow);
+    onPick("overview-gen-mode", ".seg-btn[data-gen-mode]", "genMode", (mode) => {
+      if (mode !== "aggregate" && mode !== "node") return;
+      genSpeedMode = mode;
+      renderGenSpeedChart();
+    });
 
-    const searchInp = document.getElementById("stats-entity-search");
-    if (searchInp) {
-      searchInp.addEventListener("input", () => {
-        statsEntitySearch = searchInp.value;
-        if (lastStatsHistory) renderStatsEntitiesTable(lastStatsHistory, effectiveKwhRate(lastStatsHistory));
-      });
-    }
+    const model = $("stats-filter-model");
+    on(model, "change", () => setFilter(decodeModelOption(model.value)));
+    const swarm = $("stats-filter-swarm");
+    on(swarm, "change", () => setFilter(Object.assign({ swarm: swarm.value }, NO_MEMBER)));
+    const session = $("stats-filter-session");
+    on(session, "focus", () => onSessionFocus(session));
+    on(session, "input", () => onSessionInput(session));
+    on(session, "keydown", (ev) => onSessionKey(session, ev));
+    on(session, "blur", closeSessionCombo);
+    const rate = $("stats-rate-input");
+    on(rate, "change", () => onRateChange(rate));
+    const search = $("stats-entity-search");
+    on(search, "input", () => {
+      statsEntitySearch = search.value;
+      redrawEntities();
+    });
 
-    const statsCanvas = document.getElementById("stats-series-canvas");
-    const statsHover = document.getElementById("stats-chart-hover");
-    if (statsCanvas && statsHover) {
-      statsCanvas.addEventListener("mousemove", (ev) => {
-        if (!statsChartState || !statsChartState.series.length) {
-          statsHover.hidden = true;
-          return;
-        }
-        const rect = statsCanvas.getBoundingClientRect();
-        const x = ev.clientX - rect.left;
-        const idx = Math.floor((x - statsChartState.padL) / statsChartState.step);
-        if (idx < 0 || idx >= statsChartState.series.length) {
-          statsHover.hidden = true;
-          return;
-        }
-        const b = statsChartState.series[idx];
-        const parts = [
-          fmtBucketAxisLabel(b.ts, statsChartState.window),
-          fmtInt(b.requests || 0) + " reqs",
-          "cached " + fmtTokCompact(b.cached_tokens || 0),
-          "uncached " + fmtTokCompact(b.uncached_tokens || 0),
-          "out " + fmtTokCompact(b.completion_tokens || 0),
-        ];
-        if (statsChartState.isFiltered && b.attributed_active_wh != null) {
-          parts.push("~" + fmtEnergy(b.attributed_active_wh));
-        } else if (!statsChartState.isFiltered && b.avg_watts != null) {
-          parts.push(Math.round(b.avg_watts) + "W");
-        }
-        statsHover.textContent = parts.join(" · ");
-        statsHover.hidden = false;
-      });
-      statsCanvas.addEventListener("mouseleave", () => {
-        statsHover.hidden = true;
-      });
-    }
-
+    bindHover("stats-series-canvas", "stats-chart-hover", statsHoverText);
+    bindHover("overview-gen-canvas", "overview-gen-hover", genHoverText);
+    bindHover("overview-pre-canvas", "overview-pre-hover", promptHoverText, () => hoverPrompt(-1));
     initOverviewRglInteractions();
-
-    const reqWideBtn = document.getElementById("overview-req-wide-btn");
-    if (reqWideBtn) {
-      reqWideBtn.addEventListener("click", () => {
-        toggleOverviewRequestsWide();
-      });
-    }
-
-    const genModeWrap = document.getElementById("overview-gen-mode");
-    if (genModeWrap) {
-      genModeWrap.addEventListener("click", (ev) => {
-        const btn = ev.target && typeof ev.target.closest === "function"
-          ? ev.target.closest(".seg-btn[data-gen-mode]")
-          : null;
-        if (!btn) return;
-        const nextMode = btn.dataset.genMode;
-        if (nextMode === "aggregate" || nextMode === "node") {
-          genSpeedMode = nextMode;
-          renderGenSpeedChart();
-        }
-      });
-    }
-
-    const genCanvas = document.getElementById("overview-gen-canvas");
-    const genHover = document.getElementById("overview-gen-hover");
-    if (genCanvas && genHover) {
-      genCanvas.addEventListener("mousemove", (ev) => {
-        if (!genChartState || !genChartState.aggPts.length) {
-          genHover.hidden = true;
-          return;
-        }
-        const rect = genCanvas.getBoundingClientRect();
-        const x = ev.clientX - rect.left;
-        if (x < genChartState.padL || x > genChartState.padL + genChartState.plotW) {
-          genHover.hidden = true;
-          return;
-        }
-        const targetT = genChartState.plotStart + ((x - genChartState.padL) / genChartState.plotW) * genChartState.spanS;
-        let best = null;
-        let bestDist = Infinity;
-        for (const p of genChartState.aggPts) {
-          const d = Math.abs(p.t - targetT);
-          if (d < bestDist) {
-            bestDist = d;
-            best = p;
-          }
-        }
-        if (!best) {
-          genHover.hidden = true;
-          return;
-        }
-        const parts = [fmtClock(best.t), best.v.toFixed(1) + " tok/s"];
-        if (genChartState.mode === "node" && best.byNode) {
-          const nb = Object.entries(best.byNode)
-            .sort((a, b) => a[0].localeCompare(b[0]))
-            .map(([k, v]) => k + " " + v.toFixed(1));
-          if (nb.length) parts.push(nb.join(" · "));
-        }
-        genHover.textContent = parts.join(" · ");
-        genHover.hidden = false;
-      });
-      genCanvas.addEventListener("mouseleave", () => {
-        genHover.hidden = true;
-      });
-    }
-
-    const preCanvas = document.getElementById("overview-pre-canvas");
-    const preHover = document.getElementById("overview-pre-hover");
-    if (preCanvas && preHover) {
-      preCanvas.addEventListener("mousemove", (ev) => {
-        if (!promptChartState || !promptChartState.screenPts.length) {
-          preHover.hidden = true;
-          return;
-        }
-        const rect = preCanvas.getBoundingClientRect();
-        const x = ev.clientX - rect.left;
-        let bestIdx = -1;
-        let bestDist = 18;
-        for (let i = 0; i < promptChartState.screenPts.length; i += 1) {
-          const d = Math.abs(promptChartState.screenPts[i].x - x);
-          if (d < bestDist) {
-            bestDist = d;
-            bestIdx = i;
-          }
-        }
-        if (bestIdx !== promptHoverIdx) {
-          promptHoverIdx = bestIdx;
-          renderPromptSpeedChart();
-        }
-        if (bestIdx < 0) {
-          preHover.hidden = true;
-          return;
-        }
-        const p = promptChartState.screenPts[bestIdx].pt;
-        const parts = [
-          fmtClock(p.t),
-          p.node,
-          p.model || null,
-          fmtInt(Math.round(p.tps)) + " tok/s",
-          p.uncached > 0 ? fmtTokCompact(p.uncached) + " new" : null,
-          p.ttftMs != null ? fmtMs(p.ttftMs) + " TTFT" : null,
-        ].filter(Boolean);
-        preHover.textContent = parts.join(" · ");
-        preHover.hidden = false;
-      });
-      preCanvas.addEventListener("mouseleave", () => {
-        if (promptHoverIdx !== -1) {
-          promptHoverIdx = -1;
-          renderPromptSpeedChart();
-        }
-        preHover.hidden = true;
-      });
-    }
-
-    window.addEventListener("resize", redrawVisibleCanvases);
+    on(window, "resize", redrawVisibleCanvases);
   }
 
+  // ---- lifecycle ----
+
   function pollAll() {
-    pollStats();
-    pollBackends();
-    pollRequests();
-    pollDisplay();
-    if (activeTab === "stats") {
-      pollStatsHistory(false);
-    }
+    if (activeTab === "stats") pollStatsHistory(false);
+    return refresh(pollStats, pollBackends, pollRequests, pollDisplay);
   }
 
   function startPollTimer() {
@@ -7423,26 +5539,21 @@
   }
 
   function stopPollTimer() {
-    if (pollTimerId != null) {
-      clearInterval(pollTimerId);
-      pollTimerId = null;
-    }
+    if (pollTimerId == null) return;
+    clearInterval(pollTimerId);
+    pollTimerId = null;
   }
 
   function onPollTick() {
-    if (document.hidden) return;
+    if (document.hidden) return undefined;
     if (telemetryDirty) {
       telemetryDirty = false;
-      renderTelemetryStrip(true);
+      guarded("telemetry history", recordTelemetry);
+      dirty.add("telemetry");
     }
-    pollStats();
-    pollBackends();
-    pollRequests();
-    pollDisplay();
     statsPollCounter += 1;
-    if (activeTab === "stats" && statsPollCounter % 3 === 0) {
-      pollStatsHistory(false);
-    }
+    if (activeTab === "stats" && statsPollCounter % 3 === 0) pollStatsHistory(false);
+    return refresh(pollStats, pollBackends, pollRequests, pollDisplay);
   }
 
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
@@ -7468,17 +5579,12 @@
     });
   }
 
+  loadPreferences();
   applyTheme(memTheme);
   updateKeyButton();
   initEvents();
-
   const initialHash = (window.location.hash || "").replace(/^#/, "");
-  if (["overview", "backends", "requests", "stats", "display"].includes(initialHash)) {
-    switchTab(initialHash);
-  } else {
-    switchTab("overview");
-  }
-
+  switchTab(["overview", "backends", "requests", "stats", "display"].includes(initialHash) ? initialHash : "overview");
   pollAll();
   startPollTimer();
 })();
