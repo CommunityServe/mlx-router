@@ -106,8 +106,6 @@ cargo build --release
 # Produces ./target/release/mlx-router
 ```
 
-> **Note:** The Python 3.9+ standard-library runtime (`python3 -m mlx_router`) remains in-tree for standalone routing, display, and dashboard use without cluster switching, sidecars, or TB5 RDMA. It returns `404` for `POST /cluster/mode` and `501` for `POST /requests/cancel`.
-
 ### 2. Configure your cluster
 
 Copy [`examples/router.json`](examples/router.json) and list your `mlx-serve` instances. Add `"cluster": {"enabled": true, ...}` to turn on TB5 RDMA transfers, `Mover`, TP1 <-> TP4 switching, or `ProgressWatchdog`:
@@ -355,9 +353,9 @@ Protected inspection and control routes use **feed auth**:
 | `POST /display/mirror` | feed auth | Toggle hardware frame mirroring (`{"enabled": true \| false}`). |
 | `POST /layout` | `X-Api-Key` == ingest key | Alias of `/display/select` for pixoticker scripts (refused if no ingest key configured). |
 | `POST /ingest` | `X-Api-Key` == ingest key | Accepts `mlx-router agent` telemetry JSON (refused if no ingest key configured). |
-| `POST /cluster/mode` | feed auth + same-origin | Pin cluster mode (`"auto"`, `"tp1"`, `"tp2"`, `"tp4"`). Python proxy returns `404`. |
+| `POST /cluster/mode` | feed auth + same-origin | Pin cluster mode (`"auto"`, `"tp1"`, `"tp2"`, `"tp4"`). |
 | `POST /cluster/lease` | feed auth + same-origin | Acquire or release a node lease (`{"action": "acquire" \| "release", "node": ..., "owner": ..., "duration_s": ...}`). Waits up to `30 s` to return refusal reasons (`409`) or accepted claim status (`200`, `pending: true` while draining). |
-| `POST /requests/cancel` | feed auth + same-origin | Force-close one live request (`{"id": "<rid>"}`) or all live requests (`{"all": true}`); rejects mixed payloads (`400`) and logs audit events. Cancels queued, peer-fetch, prefilling, buffered-400, and streaming SSE requests. Python proxy rejects locally with `501`. |
+| `POST /requests/cancel` | feed auth + same-origin | Force-close one live request (`{"id": "<rid>"}`) or all live requests (`{"all": true}`); rejects mixed payloads (`400`) and logs audit events. Cancels queued, peer-fetch, prefilling, buffered-400, and streaming SSE requests. |
 | `/display/*`, `/ingest`, `/layout` (display off) | - | Always `404`; never forwarded to backends. |
 | `/v1/cache*`, `/v1/internal*`, `/metrics` | - | Always `404`; never forwarded to backends (`/v1/cache*` and `/v1/internal*` are router <-> `mlx-serve` only). |
 | Any other path | backend auth | Forwarded to selected backend with `X-DS41-Request-Id` and response `X-DS41-Group`. |
@@ -385,7 +383,4 @@ cargo test
 cargo build --release
 ROUTER_BIN=./target/release/mlx-router python3 -m unittest \
   tests/test_e2e.py tests/conformance/test_cluster_e2e.py tests/test_dashboard_static.py -v
-
-# Run full Python reference suite (stock Python 3.9 or Python 3.12+)
-/usr/bin/python3 -m unittest discover -s tests -v
 ```

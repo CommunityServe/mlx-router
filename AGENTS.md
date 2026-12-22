@@ -7,7 +7,7 @@ Repo-local rules and invariants for `mlx-router`.
 ```bash
 cargo clippy --all-targets -- -D warnings -W clippy::await_holding_lock
 cargo test
-python3 -m unittest tests/test_dashboard_static.py tests/test_display_service.py tests/test_sampler_backend.py -v
+python3 -m unittest tests/test_dashboard_static.py -v
 ```
 
 `src/config.rs` rejects unknown JSON keys with dotted paths. Validate any example or live config change with `mlx-router -c <path> --check`.

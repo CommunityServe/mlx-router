@@ -1,4 +1,4 @@
-"""End-to-end tests running real `python -m mlx_router -c ...` server subprocesses."""
+"""End-to-end tests running real `mlx-router -c ...` server subprocesses."""
 from __future__ import annotations
 
 import http.client
@@ -8,13 +8,14 @@ import re
 import signal
 import socket
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
 from typing import Any, Optional
 
 from tests.stubs import StubBackend, StubRelay
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def _rich_metrics_payload(gpu: float = 42.0, mem_mb: float = 65536.0) -> dict[str, Any]:
@@ -119,12 +120,19 @@ def _start_router_subprocess(cfg: dict[str, Any], tmpdir: str, extra_env: Option
         json.dump(cfg, f)
 
     env = os.environ.copy()
-    env["PYTHONUNBUFFERED"] = "1"
     if extra_env:
         env.update(extra_env)
 
     router_bin = os.environ.get("ROUTER_BIN")
-    cmd = [router_bin, "-c", cfg_path] if router_bin else [sys.executable, "-m", "mlx_router", "-c", cfg_path]
+    if not router_bin:
+        default_bin = os.path.join(ROOT, "target", "release", "mlx-router")
+        if os.path.isfile(default_bin):
+            router_bin = default_bin
+        else:
+            raise AssertionError(
+                "mlx-router binary not found: set ROUTER_BIN or run `cargo build --release`"
+            )
+    cmd = [router_bin, "-c", cfg_path]
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
@@ -154,7 +162,7 @@ def _start_router_subprocess(cfg: dict[str, Any], tmpdir: str, extra_env: Option
         proc.kill()
         proc.wait(timeout=2)
         raise AssertionError(
-            f"mlx_router subprocess failed to bind (rc={proc.returncode}): "
+            f"mlx-router subprocess failed to bind (rc={proc.returncode}): "
             f"stdout={first_lines!r}, stderr={stderr_out!r}"
         )
 
@@ -166,7 +174,7 @@ def _start_router_subprocess(cfg: dict[str, Any], tmpdir: str, extra_env: Option
     if not ready:
         proc.kill()
         proc.wait(timeout=2)
-        raise AssertionError(f"mlx_router on port {listen_port} did not become healthy")
+        raise AssertionError(f"mlx-router on port {listen_port} did not become healthy")
     return proc, listen_port
 
 
