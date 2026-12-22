@@ -77,7 +77,7 @@ pub fn is_clean_printable_ascii(s: &str, max_len: usize) -> bool {
 }
 
 /// Bucket an exact RDMA link multiplicity into `0..=7`, with `8` meaning `>= 8`.
-pub fn bucket_edge_k(raw_links: usize) -> u8 {
+fn bucket_edge_k(raw_links: usize) -> u8 {
     raw_links.min(EDGE_K_BUCKET_OVERFLOW as usize) as u8
 }
 
@@ -643,6 +643,10 @@ impl<K: Ord + Clone, V> BoundedLruMap<K, V> {
 
     pub fn cap(&self) -> usize {
         self.cap
+    }
+
+    pub(super) fn write_and_eviction_counts(&self) -> (u64, u64) {
+        (self.next_seq, self.evictions)
     }
 
     pub fn get(&self, key: &K) -> Option<&V> {

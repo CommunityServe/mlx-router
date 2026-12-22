@@ -183,7 +183,7 @@ pub fn memory_barrier_s(is_current: bool, room_min_mib: u64, floor_mib: u64) -> 
 }
 
 /// Signed normalized advantage in `(-inf, 1.0]` with strictly positive denominator.
-pub fn signed_advantage(t_cur: f64, t_cand: f64) -> f64 {
+fn signed_advantage(t_cur: f64, t_cand: f64) -> f64 {
     let denom = t_cur.max(1.0);
     let raw = (t_cur - t_cand) / denom;
     if raw.is_finite() {
@@ -194,7 +194,7 @@ pub fn signed_advantage(t_cur: f64, t_cand: f64) -> f64 {
 }
 
 /// Return whether a group spec is structurally and topologically valid for a **new** candidate.
-pub fn is_valid_new_group(g: &GroupSpec) -> bool {
+fn is_valid_new_group(g: &GroupSpec) -> bool {
     let mut member_seen = BTreeSet::new();
     let unique_members = g.members.iter().all(|m| member_seen.insert(m.as_str()));
     g.healthy

@@ -8,16 +8,12 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::{Request, StatusCode};
-use http_body_util::{BodyExt, Empty, Limited};
-use hyper::client::conn::http1;
-use hyper_util::rt::TokioIo;
+use http::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::net::TcpStream;
 
 use crate::types::{BackendSpec, ClusterConfig, RdmaLinkConfig, SwitcherConfig};
-use crate::util::lock_unpoisoned;
+use crate::util::{http_raw_request, lock_unpoisoned, HttpRawReq};
 
 /// TTL for cached window-server metrics probes (matches `ds41-router.py` `WINDOW_TTL_S`).
 pub const WINDOW_TTL_S: f64 = 5.0;
@@ -690,43 +686,29 @@ async fn fetch_metrics(
     api_key: Option<&str>,
     timeout: Duration,
 ) -> (u16, Vec<u8>, String) {
-    let fut = async {
-        let stream = TcpStream::connect(addr).await.ok()?;
-        let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await.ok()?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-
-        let mut builder = Request::builder()
-            .method("GET")
-            .uri("/metrics.json")
-            .header("Host", addr)
-            .header("Connection", "close");
-        if let Some(key) = api_key {
-            builder = builder.header("Authorization", format!("Bearer {key}"));
-        }
-        let req = builder.body(Empty::<Bytes>::new()).ok()?;
-        let resp = sender.send_request(req).await.ok()?;
-        let status = resp.status().as_u16();
-        let ctype = resp
-            .headers()
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("application/json")
-            .to_string();
-        let body = Limited::new(resp.into_body(), 16 * 1024 * 1024)
-            .collect()
-            .await
-            .ok()?
-            .to_bytes()
-            .to_vec();
-        Some((status, body, ctype))
+    let auth = api_key.map(|key| format!("Bearer {key}"));
+    let header = auth.as_deref().map(|value| ("Authorization", value));
+    let req = HttpRawReq {
+        method: Method::GET,
+        path: "/metrics.json",
+        host_hdr: addr,
+        headers: header.as_slice(),
+        body: Bytes::new(),
+        max_body_bytes: 16 * 1024 * 1024,
+        timeout,
+        connect_timeout: None,
+        nodelay: false,
+        tls: None,
     };
-
-    match tokio::time::timeout(timeout, fut).await {
-        Ok(Some(res)) => res,
-        Ok(None) | Err(_) => (502, Vec::new(), "application/json".to_string()),
-    }
+    let Ok(resp) = http_raw_request(addr, &req).await else {
+        return (502, Vec::new(), "application/json".to_string());
+    };
+    let content_type = resp
+        .content_type
+        .as_ref()
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("application/json");
+    (resp.status, resp.body.to_vec(), content_type.to_owned())
 }
 
 #[cfg(test)]
@@ -743,6 +725,7 @@ mod tests {
     use hyper::server::conn::http1 as server_http1;
     use hyper::service::service_fn;
     use hyper::Response;
+    use hyper_util::rt::TokioIo;
     use tempfile::TempDir;
 
     #[test]
@@ -809,7 +792,7 @@ mod tests {
                             Ok::<_, Infallible>(
                                 Response::builder()
                                     .status(status)
-                                    .header("Content-Type", "application/json")
+                                    .header("Content-Type", "application/json; charset=utf-8")
                                     .body(Full::new(Bytes::from_static(body.as_bytes())))
                                     .unwrap(),
                             )
@@ -1080,8 +1063,9 @@ mod tests {
         assert_eq!(v, json!({"error": "worker", "node": "studio2", "follows": "studio1"}));
 
         // Non-borrowed leader -> 200 from backend.
-        let (st, body, _) = prober.resolve_node_metrics("studio1").await;
+        let (st, body, content_type) = prober.resolve_node_metrics("studio1").await;
         assert_eq!(st, 200);
+        assert_eq!(content_type, "application/json; charset=utf-8");
         assert_eq!(String::from_utf8_lossy(&body), r#"{"role":"leader"}"#);
         assert_eq!(leader_hits.load(Ordering::SeqCst), 1);
 

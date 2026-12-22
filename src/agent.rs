@@ -6,10 +6,9 @@
 //! server's `POST /ingest` endpoint every second.
 
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +16,7 @@ use bytes::Bytes;
 use http::Method;
 use serde_json::{json, Map, Value};
 
-use crate::hw::{local_hardware, normalize_hostname, short_hostname};
+use crate::hw::{local_hardware, normalize_hostname, run_cmd_stdout, short_hostname};
 use crate::sampler::Rates;
 use crate::types::{unix_now_s, RdmaPortTopology};
 use crate::util::{
@@ -216,20 +215,6 @@ fn resolve_ingest_key(args: &AgentArgs) -> Result<Option<String>, String> {
         return read_key_file(&default_path, "").map(Some);
     }
     Ok(None)
-}
-
-/// Stdout of a command that ran and exited successfully.
-fn run_stdout(program: impl AsRef<OsStr>, args: &[&str]) -> Option<String> {
-    let out = Command::new(program).args(args).output().ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-/// One decimal place; `+ 0.0` turns `-0.0` into `0.0`.
-#[inline]
-fn round1(v: f64) -> f64 {
-    round_dp(v, 1) + 0.0
 }
 
 // ---------------------------------------------------------------------------
@@ -484,7 +469,7 @@ mod platform {
                 }
             };
             let temps: Vec<f64> = keys.iter().filter_map(|k| self.read_temp_key(k)).collect();
-            (!temps.is_empty()).then(|| round1(temps.iter().sum::<f64>() / temps.len() as f64))
+            (!temps.is_empty()).then(|| round_dp(temps.iter().sum::<f64>() / temps.len() as f64, 1))
         }
     }
 
@@ -514,14 +499,14 @@ mod platform {
 
     pub(super) fn read_gpu_percent() -> Option<f64> {
         let args = ["-r", "-d", "1", "-c", "IOAccelerator"];
-        parse_ioreg_gpu_util(&run_stdout("/usr/sbin/ioreg", &args)?)
+        parse_ioreg_gpu_util(&run_cmd_stdout("/usr/sbin/ioreg", &args)?)
     }
 
     static TOTAL_MEM_BYTES: OnceLock<Option<u64>> = OnceLock::new();
 
     fn total_mem_bytes() -> Option<u64> {
         *TOTAL_MEM_BYTES.get_or_init(|| {
-            let out = run_stdout("/usr/sbin/sysctl", &["-n", "hw.memsize"])?;
+            let out = run_cmd_stdout("/usr/sbin/sysctl", &["-n", "hw.memsize"])?;
             out.trim().parse::<u64>().ok()
         })
     }
@@ -531,7 +516,7 @@ mod platform {
             return (None, None);
         };
         let total_gb = total_bytes as f64 / 1_073_741_824.0;
-        let used_gb = run_stdout("/usr/bin/vm_stat", &[])
+        let used_gb = run_cmd_stdout("/usr/bin/vm_stat", &[])
             .and_then(|text| parse_vm_stat(&text, total_bytes));
         (used_gb, Some(total_gb))
     }
@@ -568,7 +553,7 @@ mod platform {
             "--query-gpu=utilization.gpu,power.draw,temperature.gpu",
             "--format=csv,noheader,nounits",
         ];
-        let out = run_stdout("nvidia-smi", &args)?;
+        let out = run_cmd_stdout("nvidia-smi", &args)?;
         let parts: Vec<&str> = out.lines().next()?.split(',').map(str::trim).collect();
         if parts.len() < 3 {
             return None;
@@ -597,7 +582,7 @@ mod platform {
                 }
             }
         }
-        best.map(round1)
+        best.map(|v| round_dp(v, 1))
     }
 
     pub(super) fn read_cpu_ticks() -> Option<[u64; 4]> {
@@ -629,20 +614,11 @@ mod platform {
         let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
             return (None, None);
         };
-        let mut total_kb: Option<f64> = None;
-        let mut avail_kb: Option<f64> = None;
-        for line in text.lines() {
-            if let Some(rest) = line.strip_prefix("MemTotal:") {
-                total_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok());
-            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
-                avail_kb = rest.split_whitespace().next().and_then(|s| s.parse().ok());
-            }
-        }
-        let total_gb = total_kb.map(|kb| kb / (1024.0 * 1024.0));
-        let used_gb = match (total_kb, avail_kb) {
-            (Some(t), Some(a)) if t >= a => Some((t - a) / (1024.0 * 1024.0)),
-            _ => None,
-        };
+        let total_gb = crate::hw::proc_meminfo_gb(&text, "MemTotal:");
+        let avail_gb = crate::hw::proc_meminfo_gb(&text, "MemAvailable:");
+        let used_gb = total_gb
+            .zip(avail_gb)
+            .and_then(|(total, avail)| (total >= avail).then(|| total - avail));
         (used_gb, total_gb)
     }
 }
@@ -733,7 +709,7 @@ fn latch_job(job: &Value, tasks: &HashMap<&str, LatchTaskMeta<'_>>) -> Option<Va
             jo.get("elapsedSeconds")
                 .and_then(Value::as_f64)
                 .filter(|e| e.is_finite() && *e >= 0.0)
-                .map(|e| json!(round1(e))),
+                .map(|e| json!(round_dp(e, 1))),
         ),
         ("gpu", req("gpu").and_then(Value::as_bool).map(Value::from)),
         ("cpu_cores", positive(req("cpuCores")).map(Value::from)),
@@ -840,7 +816,7 @@ pub fn tp_role(commands: &[String], self_name: &str) -> TpRole {
 }
 
 fn process_commands() -> Option<Vec<String>> {
-    let out = run_stdout("ps", &["-Ao", "command"])?;
+    let out = run_cmd_stdout("ps", &["-Ao", "command"])?;
     Some(out.lines().map(ToString::to_string).collect())
 }
 
@@ -887,7 +863,7 @@ impl CpuLoad {
             std::array::from_fn(|i| c[i].wrapping_sub(p[i]) & 0xFFFF_FFFF);
         let busy = user + system + nice;
         let total = busy + idle;
-        (total != 0).then(|| round1(100.0 * busy as f64 / total as f64))
+        (total != 0).then(|| round_dp(100.0 * busy as f64 / total as f64, 1))
     }
 
     fn sample(&mut self) -> Option<f64> {
@@ -971,7 +947,7 @@ fn check_temp(
     if cache.due(now) {
         cache.next_poll_at = now + TEMP_POLL_S;
         let sensed = find_latch_bin()
-            .and_then(|bin| run_stdout(bin, &["sensors"]))
+            .and_then(|bin| run_cmd_stdout(bin, &["sensors"]))
             .and_then(|text| parse_gpu_temp_text(&text));
         if let Some(v) = sensed {
             cache.store(v, now);
@@ -989,16 +965,10 @@ fn check_latch(cache: &mut PolledCache<Value>, now: f64) -> Option<Value> {
         };
         cache.next_poll_at = now + LATCH_POLL_S;
         let view =
-            run_stdout(bin, &["view", "--json"]).and_then(|text| parse_latch_view(&text));
+            run_cmd_stdout(bin, &["view", "--json"]).and_then(|text| parse_latch_view(&text));
         cache.apply(view.map_or(ToolRead::Failed, ToolRead::Got), now);
     }
     cache.fresh(now, LATCH_STALE_S)
-}
-
-/// Parse `ibv_devinfo` or `ibv_devinfo -v` stdout into `{ hca_id => normalized_port_state }`,
-/// e.g. `"rdma_en2" => "active"`.
-pub fn parse_ibv_devinfo(text: &str) -> BTreeMap<String, String> {
-    parse_ibv_devinfo_verbose(text).0
 }
 
 /// Parse `ibv_devinfo -v` stdout into `(port_states, port_ipv4s)` keyed by `hca_id`.
@@ -1184,8 +1154,8 @@ fn check_rdma(
         (ports.next_poll_at, topology.next_poll_at) = (next, next);
 
         let ibv = ibv_bin.map(|bin| {
-            run_stdout(&bin, &["-v"])
-                .or_else(|| run_stdout(&bin, &[]))
+            run_cmd_stdout(&bin, &["-v"])
+                .or_else(|| run_cmd_stdout(&bin, &[]))
                 .map(|text| parse_ibv_devinfo_verbose(&text))
                 .unwrap_or_default()
         });
@@ -1199,7 +1169,7 @@ fn check_rdma(
             now,
         );
         let topo = ioreg_bin.map(|bin| {
-            run_stdout(bin, &["-r", "-l", "-c", "IOThunderboltController"])
+            run_cmd_stdout(bin, &["-r", "-l", "-c", "IOThunderboltController"])
                 .map(|text| parse_ioreg_tb_topology(&text))
                 .filter(|found| !found.is_empty())
                 .map(|found| merge_rdma_topology(found, &states, &ipv4s))
@@ -1410,7 +1380,7 @@ pub async fn run_agent(args: AgentArgs) -> Result<(), String> {
         let mut payload = json!({
             "node": args.name,
             "gpu": gpu_pct,
-            "mem_gb": used_gb.map(round1),
+            "mem_gb": used_gb.map(|v| round_dp(v, 1)),
             "mem_total_gb": total_gb.map(|v| v.round()),
             "t": now as i64,
             "dec": measured.dec,
@@ -1694,7 +1664,7 @@ hca_id:\trdma_en4
 \t\tport:\t1
 \t\t\tstate:\t\t\tPORT_INIT (2)
 ";
-        let ports = parse_ibv_devinfo(sample);
+        let (ports, _) = parse_ibv_devinfo_verbose(sample);
         assert_eq!(ports.get("rdma_en2").map(String::as_str), Some("active"));
         assert_eq!(ports.get("rdma_en3").map(String::as_str), Some("down"));
         assert_eq!(ports.get("rdma_en4").map(String::as_str), Some("init"));
