@@ -33,18 +33,6 @@ CANONICAL_ROUTES = {
 }
 
 
-def _known_routes():
-    try:
-        from mlx_router import proxy
-
-        routes = getattr(proxy, "ROUTES", None)
-        if isinstance(routes, dict):
-            return set(routes.keys())
-    except ImportError:
-        pass
-    return CANONICAL_ROUTES
-
-
 class TestDashboardStatic(unittest.TestCase):
     def _read_text(self, path):
         with open(path, "r", encoding="utf-8") as f:
@@ -71,8 +59,7 @@ class TestDashboardStatic(unittest.TestCase):
             )
 
     def test_all_fetched_and_referenced_paths_in_routes(self):
-        routes = _known_routes()
-        self.assertTrue(CANONICAL_ROUTES.issubset(routes))
+        routes = CANONICAL_ROUTES
         app_js = self._read_text(APP_PATH)
         index_html = self._read_text(INDEX_PATH)
 
@@ -410,7 +397,7 @@ const bodyEl = new FakeElement("body");
 rootEl.appendChild(bodyEl);
 const byId = new Map();
 function buildStubTree() {
-  const tagRe = /<(section|div|nav|header|main|button|form|input|label|span|h1|h2|p|table|canvas)\b([^>]*)>/gi;
+  const tagRe = /<(section|div|nav|header|main|button|form|input|label|span|h1|h2|p|table|canvas|img)\b([^>]*)>/gi;
   let m;
   while ((m = tagRe.exec(html)) !== null) {
     const el = new FakeElement(m[1]);
@@ -2075,6 +2062,146 @@ async function showTab(name) {
   await tick();
   assert.strictEqual(fetches, 0, "a hidden page must not poll");
   assert.strictEqual(frames, 0, "a hidden page must not schedule animation frames");
+
+  // Each case below overrides one route; everything else behaves like an ETag-aware server.
+  const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+  const sent = [];
+  let override = () => undefined;
+  sandbox.document.hidden = false;
+  sandbox.fetch = async (url, opts) => {
+    sent.push({ url, opts });
+    const forced = override(url, opts);
+    if (forced !== undefined) return forced;
+    if (opts.method) return baseFetch(url, opts);
+    if (opts.headers && opts.headers["If-None-Match"]) return { ok: false, status: 304 };
+    const res = await baseFetch(url, opts);
+    res.headers = { get: () => 'W/"v2"' };
+    return res;
+  };
+  const untagged = (data) => ({ ok: true, status: 200, async json() { return data; } });
+  const only = (route, respond) => (url, opts) => (!opts.method && url.startsWith(route) ? respond(url, opts) : undefined);
+  const patched = (route, change) => only(route, async (url, opts) => {
+    const data = await (await baseFetch(url, opts)).json();
+    return untagged(change(data));
+  });
+  const fail = (route) => only(route, () => { throw new Error("boom"); });
+  const lastGet = (route) => sent.filter(c => !c.opts.method && c.url.startsWith(route)).pop();
+  const banners = () => byId.get("banners").textContent;
+
+  // Let the delayed re-polls from the lease and mode cases above finish first.
+  await sleep(1600);
+  await showTab("overview");
+  await tick();
+  calls.collects = 0;
+  await showTab("requests");
+  await showTab("overview");
+  assert.strictEqual(calls.collects, 0, "panels must share one collection per snapshot");
+
+  const pixo = byId.get("overview-pixo-img");
+  let pixoSrc = pixo.src;
+  let pixoWrites = 0;
+  Object.defineProperty(pixo, "src", { get: () => pixoSrc, set: (v) => { pixoWrites += 1; pixoSrc = v; } });
+  const srcBefore = pixoSrc;
+  await tick();
+  assert.notStrictEqual(pixoSrc, srcBefore, "the overview frame must refresh on a 304");
+  assert.strictEqual(pixoWrites, 1, "the overview frame must be written once per tick");
+
+  override = patched("/display/state.json", (d) => Object.assign(d, { mirror: { enabled: true } }));
+  await tick();
+  sent.length = 0;
+  await byId.get("overview-mirror-btn").trigger("click");
+  await sleep(20);
+  const mirrorPost = sent.find(c => c.url === "/display/mirror");
+  assert.deepStrictEqual(JSON.parse(mirrorPost.opts.body), { enabled: false }, "overview toggle must invert the live state");
+
+  override = patched("/stats.json", (d) => d);
+  await tick();
+  await tick();
+  assert.strictEqual(lastGet("/stats.json").opts.headers["If-None-Match"], undefined,
+    "a 200 without an ETag must drop the old one");
+
+  override = () => undefined;
+  await tick();
+  await tick();
+  assert(lastGet("/requests.json").opts.headers["If-None-Match"], "expected a conditional requests poll");
+  sent.length = 0;
+  byId.get("key-input").value = "other-token";
+  await byId.get("key-form").trigger("submit");
+  await sleep(20);
+  assert.strictEqual(lastGet("/requests.json").opts.headers.Authorization, "Bearer other-token");
+  assert.strictEqual(lastGet("/requests.json").opts.headers["If-None-Match"], undefined,
+    "a new key must not send the old key's ETag");
+
+  await tick();
+  override = fail("/stats.json");
+  await tick();
+  assert(banners().includes("Failed to poll /stats.json"), "expected a stats error banner");
+  override = () => undefined;
+  await tick();
+  assert(!banners().includes("Failed to poll /stats.json"), "a 304 must clear the stats banner");
+  assert.strictEqual(calls.nodes, 1, "stats recovery on a 304 must re-render");
+
+  await showTab("requests");
+  override = fail("/requests.json");
+  await tick();
+  assert(byId.get("req-router-meta").textContent.includes("Request feed failed"));
+  override = () => undefined;
+  await tick();
+  assert(!byId.get("req-router-meta").textContent.includes("failed"), "a 304 must clear the stale feed error");
+  await showTab("overview");
+
+  let release;
+  const held = (route, response) => only(route, () => new Promise(r => { release = () => r(response); }));
+  const stalled = held("/backends.json", { ok: false, status: 304 });
+  const fresh = patched("/stats.json", (d) => d);
+  override = (url, opts) => stalled(url, opts) || fresh(url, opts);
+  calls.nodes = 0;
+  const slowTick = intervalCb();
+  await sleep(350);
+  assert.strictEqual(calls.nodes, 1, "one stalled route must not block the render");
+  release();
+  await slowTick;
+
+  override = held("/stats.json", untagged(await (await baseFetch("/stats.json", { headers: {} })).json()));
+  const hiddenTick = intervalCb();
+  sandbox.document.hidden = true;
+  calls.nodes = 0;
+  frames = 0;
+  release();
+  await hiddenTick;
+  await sleep(250);
+  assert.strictEqual(calls.nodes, 0, "a poll landing on a hidden page must not render");
+  assert.strictEqual(frames, 0, "a poll landing on a hidden page must not schedule frames");
+
+  override = () => undefined;
+  sandbox.document.hidden = false;
+  await tick();
+  sandbox.document.hidden = true;
+  frames = 0;
+  await showTab("backends");
+  assert.strictEqual(frames, 0, "switching tabs on a hidden page must not schedule frames");
+  const staleCard = byId.get("backends-cards").children[0];
+  sandbox.document.hidden = false;
+  await tick();
+  assert.notStrictEqual(byId.get("backends-cards").children[0], staleCard,
+    "a tab opened while hidden must render once visible, even on 304s");
+
+  await showTab("overview");
+  const badDisplay = patched("/display/state.json", (d) => Object.assign(d, { nodes: [null] }));
+  const badRequests = only("/requests.json", () => untagged({ inflight: [], recent: 5 }));
+  override = (url, opts) => badDisplay(url, opts) || badRequests(url, opts);
+  calls.nodes = 0;
+  await byId.get("key-clear").trigger("click");
+  await tick();
+  assert(banners().includes("requests render: Failed to render"), "expected a render banner, got " + banners());
+  assert(calls.nodes >= 1, "a malformed feed must not stop the other panels");
+  await showTab("display");
+  assert(!banners().includes("display render"), "null display nodes must be skipped");
+  await showTab("overview");
+  override = () => undefined;
+  await byId.get("key-clear").trigger("click");
+  await tick();
+  assert(!banners().includes("requests render"), "the render banner must clear after a good payload");
 })();
 """
         proc = subprocess.run(

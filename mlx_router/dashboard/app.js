@@ -17,6 +17,7 @@
 
   const POLL_MS = 3000;
   const FETCH_TIMEOUT_MS = 8000;
+  const FLUSH_DEADLINE_MS = 200;
   const KEY_SLOT = "mlx-router-key";
   const THEME_SLOT = "mlx-router-theme";
   const STATS_WIN_SLOT = "mlx-router-stats-window";
@@ -67,6 +68,7 @@
   let promptHoverIdx = -1;
   let backendsPollOk = false;
   let statsPollOk = false;
+  let requestsPollOk = false;
   let telemetryDirty = false;
   let frameTick = 0;
   let pendingClusterMode = null;
@@ -77,6 +79,7 @@
   let activeCache = null;
   let drawRafId = null;
   let pollTimerId = null;
+  let flushTimerId = null;
 
   const statsFilter = { model: "", modelMissing: false, swarm: "", member: "", memberMissing: false, session: "" };
   const statsExpandedSwarms = new Set();
@@ -263,6 +266,7 @@
 
   function saveKey(value) {
     memKey = value || null;
+    routeEtags.clear();
     safeSetStorage(KEY_SLOT, memKey);
     updateKeyButton();
   }
@@ -1103,9 +1107,10 @@
   const switcherOf = (cl) => obj(cl.switcher && typeof cl.switcher === "object" ? cl.switcher : cl.switch);
   const formedOf = (sw) => (Array.isArray(sw.formed) ? sw.formed : []);
 
+  const displayNodes = (state) => (state && Array.isArray(state.nodes) ? state.nodes.filter(Boolean) : []);
+
   function findDisplayNode(name, boxName) {
-    if (!lastDisplay || !Array.isArray(lastDisplay.nodes)) return null;
-    return lastDisplay.nodes.find((n) => (boxName && n.name === boxName) || n.name === name) || null;
+    return displayNodes(lastDisplay).find((n) => (boxName && n.name === boxName) || n.name === name) || null;
   }
 
   // ---- telemetry strip ----
@@ -1137,7 +1142,7 @@
   function aggregateTelemetry() {
     const hasDisplay = Boolean(lastDisplay && Array.isArray(lastDisplay.nodes));
     const backends = (lastBackends && lastBackends.backends) || {};
-    const dispNodes = hasDisplay ? lastDisplay.nodes : [];
+    const dispNodes = displayNodes(lastDisplay);
     const hosts = new Map();
     const countedDispHosts = new Set();
     const dec = [];
@@ -2090,7 +2095,7 @@
 
   function portsByNode(boxToNode) {
     const ports = new Map();
-    for (const dn of (lastDisplay && Array.isArray(lastDisplay.nodes)) ? lastDisplay.nodes : []) {
+    for (const dn of displayNodes(lastDisplay)) {
       if (!dn || !dn.name || !dn.rdma_ports || typeof dn.rdma_ports !== "object") continue;
       if (!["live", "idle"].includes(String(dn.state || "").toLowerCase())) continue;
       const box = String(dn.name);
@@ -3999,7 +4004,7 @@
     const table = $("display-nodes-table");
     if (table) {
       buildTable(table, ["Node", "State", "Source", "Age", "GPU", "Mem", "Decode", "Prefill", "Temp", "Watts", "CPU", "TP"],
-        (state.nodes || []).map(displayNodeRow), "No display nodes configured");
+        displayNodes(state).map(displayNodeRow), "No display nodes configured");
     }
   }
 
@@ -4032,6 +4037,7 @@
   async function pollRoute(name, url, headers, handlers) {
     if (busy[name]) return;
     busy[name] = true;
+    const key = memKey;
     try {
       const etag = routeEtags.get(url);
       const res = await fetchJson(url, { headers: etag ? Object.assign({ "If-None-Match": etag }, headers) : headers });
@@ -4048,7 +4054,7 @@
       const data = await res.json();
       const nextTag = res.headers && res.headers.get("ETag");
       handlers.data(data);
-      if (nextTag) routeEtags.set(url, nextTag);
+      if (nextTag && key === memKey) routeEtags.set(url, nextTag);
     } catch (err) {
       handlers.error(err);
     } finally {
@@ -4125,6 +4131,7 @@
     const hasKey = Boolean(memKey);
     return pollRoute("requests", ROUTES.requests, authHeaders(), {
       401: () => {
+        requestsPollOk = false;
         lastRequests = null;
         dirty.add("requests");
         const msg = hasKey ? "Invalid router API key (401)" : "Router API key required to view request feed (401)";
@@ -4132,14 +4139,20 @@
         setBanner("requests", msg, "warn", "key");
       },
       error: (err) => {
+        requestsPollOk = false;
         setText("req-router-meta", "Request feed failed: " + err.message);
         setBanner("requests", "Failed to poll /requests.json (" + err.message + ")");
       },
-      unchanged: () => setBanner("requests", null),
+      unchanged: () => {
+        setBanner("requests", null);
+        if (!requestsPollOk) dirty.add("requests");
+        requestsPollOk = true;
+      },
       data: (data) => {
         setHidden("req-auth-notice", true);
         setHidden("req-key-prompt-btn", true);
         setBanner("requests", null);
+        requestsPollOk = true;
         lastRequests = data;
         dirty.add("requests");
       },
@@ -4159,7 +4172,6 @@
       telemetryDirty = true;
       setBanner("display", null);
       advanceFrame();
-      refreshOverviewFrame();
       refreshGalleryFrames();
     },
     data: (data) => {
@@ -4172,46 +4184,72 @@
     },
   });
 
+  // A malformed payload breaks only its own panel, and says so in a banner.
+  function guarded(source, render) {
+    try {
+      render();
+      setBanner(source + " render", null);
+    } catch (err) {
+      setBanner(source + " render", "Failed to render (" + err.message + ")");
+    }
+  }
+
   const TAB_RENDERERS = {
-    overview() {
-      if (lastStats) {
+    overview: {
+      stats() {
+        if (!lastStats) return;
         renderTrafficPanel(lastStats);
         renderClusterStrip(lastStats);
-      }
-      renderOverviewNodes();
-      renderTelemetryStrip();
-      renderGenSpeedChart();
-      renderPromptSpeedChart();
-      rerenderOverviewRequests();
+      },
+      nodes: () => renderOverviewNodes(),
+      telemetry: () => renderTelemetryStrip(),
+      speed() {
+        renderGenSpeedChart();
+        renderPromptSpeedChart();
+      },
+      requests: () => rerenderOverviewRequests(),
     },
-    backends() {
-      if (lastBackends) renderBackends(lastBackends);
+    backends: {
+      backends() {
+        if (lastBackends) renderBackends(lastBackends);
+      },
     },
-    requests() {
-      if (lastRequests) renderRequests(lastRequests);
-      renderActiveRequests();
+    requests: {
+      requests() {
+        if (lastRequests) renderRequests(lastRequests);
+        renderActiveRequests();
+      },
     },
-    display() {
-      if (lastDisplay) renderDisplay(lastDisplay);
+    display: {
+      display() {
+        if (lastDisplay) renderDisplay(lastDisplay);
+      },
     },
-    stats() {},
+    stats: {},
   };
 
   function renderActiveTab() {
-    renderAnomalyPill();
-    TAB_RENDERERS[activeTab]();
+    guarded("status", renderAnomalyPill);
+    for (const [source, render] of Object.entries(TAB_RENDERERS[activeTab])) guarded(source, render);
   }
 
   // The single render pass per batch of polls. Only the visible tab is rebuilt.
   function flushDirty() {
+    if (flushTimerId != null) clearTimeout(flushTimerId);
+    flushTimerId = null;
     if (!dirty.size || document.hidden) return;
     const telemetryOnly = dirty.size === 1 && dirty.has("telemetry");
     dirty.clear();
     if (!telemetryOnly) renderActiveTab();
-    else if (activeTab === "overview") renderTelemetryStrip();
+    else if (activeTab === "overview") guarded("telemetry", renderTelemetryStrip);
   }
 
-  const refresh = (...polls) => Promise.allSettled(polls.map((poll) => poll())).then(flushDirty);
+  // A batch renders once when it settles; a stalled route holds the others back only until the deadline.
+  function armFlush() {
+    if (flushTimerId == null) flushTimerId = setTimeout(flushDirty, FLUSH_DEADLINE_MS);
+  }
+
+  const refresh = (...polls) => Promise.allSettled(polls.map((poll) => poll().then(armFlush))).then(flushDirty);
 
   async function cancelRequests(body) {
     try {
@@ -4345,8 +4383,7 @@
     "API key required to select display layout (401)", "Layout selection failed");
 
   function toggleMirror() {
-    const btn = $("display-mirror-btn");
-    const enabled = !(btn && btn.dataset.enabled === "1");
+    const enabled = !obj(lastDisplay && lastDisplay.mirror).enabled;
     return displayAction(ROUTES.displayMirror, { enabled },
       "API key required to toggle mirror (401)", "Mirror toggle failed");
   }
@@ -5020,6 +5057,7 @@
       }
     }
     // Hidden tabs are never rebuilt, so bring this one up to date as it appears.
+    if (document.hidden) dirty.add("tab");
     scheduleDraw("tab", () => {
       if (tab === "overview") layoutOverviewGrid(false);
       renderActiveTab();
@@ -5510,7 +5548,7 @@
     if (document.hidden) return undefined;
     if (telemetryDirty) {
       telemetryDirty = false;
-      recordTelemetry();
+      guarded("telemetry history", recordTelemetry);
       dirty.add("telemetry");
     }
     statsPollCounter += 1;
