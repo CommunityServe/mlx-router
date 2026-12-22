@@ -1648,35 +1648,57 @@ mod tests {
 
     #[test]
     fn identical_ticks_reuse_scores_until_scoring_inputs_change() {
-        let signature = UnitSignature::canonicalize(
-            "model",
-            "build",
-            0,
-            vec![NodeHwProfile::from_raw("s1", Some("M5 Ultra"), Some(80), Some(512)).unwrap()],
+        let slow = NodeHwProfile::from_raw("s1", Some("M2"), Some(10), Some(32)).unwrap();
+        let fast = NodeHwProfile::from_raw("s2", Some("M5 Ultra"), Some(80), Some(512)).unwrap();
+        let group =
+            |name: &str, members: &[&str], profiles, topology, links: &[Vec<u8>]| GroupSpec {
+                name: name.into(),
+                members: members.iter().map(|member| (*member).into()).collect(),
+                leader: members[0].into(),
+                signature: UnitSignature::canonicalize(
+                    "model", "build", 0, profiles, topology, links,
+                )
+                .unwrap(),
+                width: members.len() as u8,
+                max_slots: 1,
+                room_mib: 200_000,
+                floor_mib: 100_000,
+                transfer_open: true,
+                healthy: true,
+                leased_or_sidecar: false,
+            };
+        let s1 = group(
+            "s1",
+            &["s1"],
+            vec![slow.clone()],
             TopologyClass::SingleNode,
             &[vec![0]],
-        )
-        .unwrap();
-        let current_partition = Partition::from_groups(vec![GroupSpec {
-            name: "s1".into(),
-            members: vec!["s1".into()],
-            leader: "s1".into(),
-            signature: signature.clone(),
-            width: 1,
-            max_slots: 8,
-            room_mib: 200_000,
-            floor_mib: 100_000,
-            transfer_open: true,
-            healthy: true,
-            leased_or_sidecar: false,
-        }]);
+        );
+        let s2 = group(
+            "s2",
+            &["s2"],
+            vec![fast.clone()],
+            TopologyClass::SingleNode,
+            &[vec![0]],
+        );
+        let pair = group(
+            "s1+s2-tp2",
+            &["s1", "s2"],
+            vec![slow, fast],
+            TopologyClass::FullMesh,
+            &[vec![0, 1], vec![1, 0]],
+        );
+        let signature = s1.signature.clone();
         let mut workload = WorkloadSnapshot {
             now_s: 100.0,
             snapshot_skew_s: 0.0,
-            current_partition,
-            candidates: Vec::new(),
+            current_partition: Partition::from_groups(vec![s1, s2]),
+            candidates: vec![Partition::from_groups(vec![pair])],
             jobs: Vec::new(),
-            transition: TransitionParams::default(),
+            transition: TransitionParams {
+                p_timeout: 0.5,
+                ..TransitionParams::default()
+            },
             partial_timeout_partition: None,
             manual_mode_auto: true,
             manual_epoch: 1,
@@ -1697,7 +1719,7 @@ mod tests {
         })
         .unwrap();
         let first = state.tick(&workload);
-        assert_eq!(first.scores.len(), 1);
+        assert_eq!(first.scores.len(), 2);
         workload.now_s += 1.0;
         assert_eq!(state.tick(&workload), first);
         assert_eq!(state.score_runs, 1);
@@ -1749,14 +1771,49 @@ mod tests {
         assert_eq!(state.score_runs, 4);
 
         workload.now_s += DEFAULT_TTL_S + 1.0;
-        assert_eq!(state.tick(&workload).scores.len(), 1);
+        assert_eq!(state.tick(&workload).scores.len(), 2);
         assert!(state.models.is_empty() && state.edges.is_empty());
         assert_eq!(state.score_runs, 5);
 
-        workload.current_partition.groups[0].max_slots -= 1;
+        workload.current_partition.groups[0].max_slots = 2;
         workload.now_s += 1.0;
         state.tick(&workload);
         assert_eq!(state.score_runs, 6);
+
+        workload.current_partition.groups[0].max_slots = 1;
+        workload.jobs.push(SimJob {
+            id: 2,
+            arrival_s: 45.0,
+            decode_remaining: 1000.0,
+            ..workload.jobs[0].clone()
+        });
+        workload.now_s += 1.0;
+        let mut previous = state.tick(&workload);
+        let mut assert_rescored =
+            |state: &mut SolverState, workload: &mut WorkloadSnapshot, input: &str| {
+                workload.now_s += 1.0;
+                let runs = state.score_runs;
+                let outcome = state.tick(workload);
+                assert_eq!(state.score_runs, runs + 1, "{input}");
+                assert_eq!(outcome.scores.len(), 2, "{input}");
+                assert_ne!(outcome.scores, previous.scores, "{input}");
+                previous = outcome;
+            };
+
+        state.config.horizon_s = 60.0;
+        assert_rescored(&mut state, &mut workload, "simulation horizon");
+        workload.routing_policy = RoutingPolicy::SolverAwareRouter;
+        assert_rescored(&mut state, &mut workload, "routing policy");
+        workload.transition.quiesce_s = 3.0;
+        assert_rescored(&mut state, &mut workload, "transition quiesce");
+        workload.partial_timeout_partition = Some(workload.current_partition.clone());
+        assert_rescored(&mut state, &mut workload, "partial timeout partition");
+
+        // Equal arrivals compete for the faster slot. Negative zero sorts ahead of positive zero.
+        workload.jobs[1].arrival_s = 0.0;
+        assert_rescored(&mut state, &mut workload, "second arrival at positive zero");
+        workload.jobs[1].arrival_s = -0.0;
+        assert_rescored(&mut state, &mut workload, "second arrival at negative zero");
     }
 
     #[test]

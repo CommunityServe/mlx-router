@@ -254,20 +254,24 @@ pub fn is_loopback_ip(ip: IpAddr) -> bool {
 /// Return `true` if `addr` is an IPv4 `127.0.0.0/8`, IPv6 `::1`, or IPv4-mapped `::ffff:127.0.0.0/8`
 /// address, accepting socket addresses, surrounding brackets, and IPv6 zones.
 pub fn is_loopback_addr(addr: &str) -> bool {
-    let mut text = addr.trim();
+    let text = addr.trim();
     if let Ok(socket) = text.parse::<SocketAddr>() {
         return is_loopback_ip(socket.ip());
     }
-    if let Some((host, suffix)) = text.strip_prefix('[').and_then(|s| s.split_once(']')) {
-        if !suffix.is_empty() && suffix.strip_prefix(':').is_none_or(|p| p.parse::<u16>().is_err()) {
-            return false;
-        }
-        text = host;
-    }
-    if let Some((ip_part, _zone)) = text.split_once('%') {
-        text = ip_part;
-    }
-    text.parse::<IpAddr>().is_ok_and(is_loopback_ip)
+    let (host, suffix) = text
+        .strip_prefix('[')
+        .and_then(|s| s.split_once(']'))
+        .unwrap_or((text, ""));
+    let host = host.split_once('%').map_or(host, |(ip, _)| ip);
+    let Ok(ip) = host.parse::<IpAddr>() else {
+        return false;
+    };
+    let valid_suffix = suffix.is_empty()
+        || (ip.is_ipv6()
+            && suffix.strip_prefix(':').is_some_and(|port| {
+                port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+            }));
+    valid_suffix && is_loopback_ip(ip)
 }
 
 /// Expand a leading `~` or `~/` using the `HOME` environment variable.
@@ -436,7 +440,8 @@ pub fn parse_listen(listen: &str) -> Result<(String, u16), String> {
 /// Round `v` to `dp` decimal places.
 pub fn round_dp(v: f64, dp: i32) -> f64 {
     let factor = 10_f64.powi(dp);
-    (v * factor).round() / factor
+    // Adding positive zero normalizes a rounded -0.0 to 0.0.
+    (v * factor).round() / factor + 0.0
 }
 
 /// Acquire `m`, recovering the inner value if a previous holder panicked.
@@ -687,6 +692,10 @@ mod tests {
             "[::1",
             "10.0.0.1:8080",
             "[::1]:65536",
+            "[::1]:",
+            "[::1]:+80",
+            "[::1]evil",
+            "[127.0.0.1]:8080",
         ] {
             assert!(!is_loopback_addr(addr), "expected non-loopback for {addr:?}");
         }
@@ -875,6 +884,7 @@ mod tests {
     fn test_shared_helpers() {
         assert_eq!(round_dp(1.23456, 2), 1.23);
         assert_eq!(round_dp(1.235, 1), 1.2);
+        assert_eq!(round_dp(-0.01, 1).to_bits(), 0.0_f64.to_bits());
         assert!(is_loopback_ip("127.0.0.1".parse().unwrap()));
         assert!(is_loopback_ip("::ffff:127.0.0.1".parse().unwrap()));
         assert!(!is_loopback_ip("10.0.0.1".parse().unwrap()));

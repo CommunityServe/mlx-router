@@ -324,12 +324,16 @@ impl DisplayService {
             inner.png_cache.clear();
             inner.board.tick();
 
-            let mirror_frame = self.sink.as_ref().filter(|_| inner.mirror_enabled).map(|sink| {
-                let layout = inner.board.layout(None);
-                let rgb = render_rgb_locked(&mut inner, &layout)
-                    .expect("current layout must be valid");
-                (sink, rgb)
-            });
+            let mirror_frame = self
+                .sink
+                .as_ref()
+                .filter(|_| inner.mirror_enabled)
+                .map(|sink| {
+                    let layout = inner.board.layout(None);
+                    let rgb = render_rgb_locked(&mut inner, &layout)
+                        .expect("current layout must be valid");
+                    (sink, rgb)
+                });
 
             let now = (self.clock)();
             let power_samples: Vec<NodePowerSample> = if self.stats_store.get().is_some() {
@@ -740,6 +744,25 @@ mod tests {
             std::slice::from_ref(&expected)
         );
         assert_eq!(svc.frame_rgb(None).unwrap(), expected);
+    }
+
+    #[tokio::test]
+    async fn tick_expires_requested_frames_without_eagerly_rendering() {
+        let (clock, now) = FakeClock::new(1000.0);
+        let svc = DisplayService::with_clock(base_cfg(), None, now).unwrap();
+        svc.ingest(&json!({"node": "studio1", "gpu": 80})).unwrap();
+        let rgb = svc.frame_rgb(Some("rows")).unwrap();
+        let png = svc.frame_png(Some("rows")).unwrap();
+
+        clock.advance(11.0);
+        svc.tick().await;
+        {
+            let inner = svc.lock();
+            assert!(inner.rgb_cache.is_empty());
+            assert!(inner.png_cache.is_empty());
+        }
+        assert_ne!(svc.frame_rgb(Some("rows")).unwrap(), rgb);
+        assert_ne!(svc.frame_png(Some("rows")).unwrap(), png);
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-//! Anti-thrash leaky bucket, drain backoff, action-owned tenure validation, and probe preconditions.
+//! Anti-thrash leaky bucket, drain backoff, and action-owned tenure validation.
 
 use std::collections::BTreeMap;
 

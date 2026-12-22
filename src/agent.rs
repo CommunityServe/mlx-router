@@ -469,8 +469,7 @@ mod platform {
                 }
             };
             let temps: Vec<f64> = keys.iter().filter_map(|k| self.read_temp_key(k)).collect();
-            (!temps.is_empty())
-                .then(|| round_dp(temps.iter().sum::<f64>() / temps.len() as f64, 1) + 0.0)
+            (!temps.is_empty()).then(|| round_dp(temps.iter().sum::<f64>() / temps.len() as f64, 1))
         }
     }
 
@@ -583,7 +582,7 @@ mod platform {
                 }
             }
         }
-        best.map(|v| round_dp(v, 1) + 0.0)
+        best.map(|v| round_dp(v, 1))
     }
 
     pub(super) fn read_cpu_ticks() -> Option<[u64; 4]> {
@@ -615,7 +614,7 @@ mod platform {
         let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
             return (None, None);
         };
-        let total_gb = crate::hw::parse_proc_meminfo(&text);
+        let total_gb = crate::hw::proc_meminfo_gb(&text, "MemTotal:");
         let avail_gb = crate::hw::proc_meminfo_gb(&text, "MemAvailable:");
         let used_gb = total_gb
             .zip(avail_gb)
@@ -710,7 +709,7 @@ fn latch_job(job: &Value, tasks: &HashMap<&str, LatchTaskMeta<'_>>) -> Option<Va
             jo.get("elapsedSeconds")
                 .and_then(Value::as_f64)
                 .filter(|e| e.is_finite() && *e >= 0.0)
-                .map(|e| json!(round_dp(e, 1) + 0.0)),
+                .map(|e| json!(round_dp(e, 1))),
         ),
         ("gpu", req("gpu").and_then(Value::as_bool).map(Value::from)),
         ("cpu_cores", positive(req("cpuCores")).map(Value::from)),
@@ -864,7 +863,7 @@ impl CpuLoad {
             std::array::from_fn(|i| c[i].wrapping_sub(p[i]) & 0xFFFF_FFFF);
         let busy = user + system + nice;
         let total = busy + idle;
-        (total != 0).then(|| round_dp(100.0 * busy as f64 / total as f64, 1) + 0.0)
+        (total != 0).then(|| round_dp(100.0 * busy as f64 / total as f64, 1))
     }
 
     fn sample(&mut self) -> Option<f64> {
@@ -1381,7 +1380,7 @@ pub async fn run_agent(args: AgentArgs) -> Result<(), String> {
         let mut payload = json!({
             "node": args.name,
             "gpu": gpu_pct,
-            "mem_gb": used_gb.map(|v| round_dp(v, 1) + 0.0),
+            "mem_gb": used_gb.map(|v| round_dp(v, 1)),
             "mem_total_gb": total_gb.map(|v| v.round()),
             "t": now as i64,
             "dec": measured.dec,
