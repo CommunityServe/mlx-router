@@ -17,7 +17,7 @@ use hyper::body::{Body, Frame, Incoming, SizeHint};
 use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 
-use crate::router::{is_memory_refusal, Router};
+use crate::router::{is_memory_refusal, obj_is_memory_refusal, Router};
 use crate::types::BackendSpec;
 use crate::util::round_dp;
 
@@ -302,11 +302,13 @@ fn sse_has_token_delta(obj: &Map<String, Value>) -> bool {
 
 impl StreamTail {
     fn feed(&mut self, chunk: &[u8]) {
-        for &b in chunk {
-            if b == b'\n' {
-                self.flush_line();
-            } else {
-                self.push_byte(b);
+        for piece in chunk.split_inclusive(|&b| b == b'\n') {
+            match piece.strip_suffix(b"\n") {
+                Some(end) => {
+                    self.push_bytes(end);
+                    self.flush_line();
+                }
+                None => self.push_bytes(piece),
             }
         }
         self.tail_buf.extend_from_slice(chunk);
@@ -314,12 +316,12 @@ impl StreamTail {
         self.tail_buf.drain(..excess);
     }
 
-    fn push_byte(&mut self, b: u8) {
+    fn push_bytes(&mut self, bytes: &[u8]) {
         let SseLineState::Buffering(line) = &mut self.line else {
             return;
         };
-        if line.len() < MAX_SSE_SCAN_LINE_BYTES {
-            line.push(b);
+        if line.len() + bytes.len() <= MAX_SSE_SCAN_LINE_BYTES {
+            line.extend_from_slice(bytes);
             return;
         }
         self.line = SseLineState::Overflowed;
@@ -328,9 +330,12 @@ impl StreamTail {
         }
     }
 
+    /// Scan the finished line and keep its allocation for the next one.
     fn flush_line(&mut self) {
-        if let SseLineState::Buffering(line) = std::mem::take(&mut self.line) {
+        if let SseLineState::Buffering(mut line) = std::mem::take(&mut self.line) {
             self.inspect_line(&line);
+            line.clear();
+            self.line = SseLineState::Buffering(line);
         }
     }
 
@@ -344,9 +349,6 @@ impl StreamTail {
         let Some(payload) = sse_payload(line) else {
             return;
         };
-        if !self.refused && is_memory_refusal(strip_cr(line), true) {
-            self.refused = true;
-        }
         if !self.terminal_seen
             && (payload.contains("\"message_stop\"") || payload.contains("\"response.completed\""))
         {
@@ -365,10 +367,22 @@ impl StreamTail {
         ]
         .iter()
         .any(|marker| payload.contains(marker));
-        if !need_token && !need_model && !has_usage && !may_have_delta {
+        // A refusal is read from an `error`, `reason` or `message` key. `\u` is the only other
+        // way JSON can spell those, so a payload with none of the four cannot be one.
+        let may_refuse = !self.refused
+            && ["\"error\"", "\"reason\"", "\"message\"", "\\u"]
+                .iter()
+                .any(|marker| payload.contains(marker));
+        if !need_token && !need_model && !has_usage && !may_have_delta && !may_refuse {
             return;
         }
-        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(payload) else {
+        let Ok(value) = serde_json::from_str::<Value>(payload) else {
+            return;
+        };
+        if may_refuse && obj_is_memory_refusal(&value) {
+            self.refused = true;
+        }
+        let Value::Object(obj) = value else {
             return;
         };
         if need_model {
@@ -1870,5 +1884,50 @@ mod tests {
         assert_eq!(end, RelayEnd::ClientGone);
         assert!(response.into_body().collect().await.is_err());
         upstream.abort();
+    }
+
+    #[test]
+    fn single_parse_refusal_detection_matches_is_memory_refusal_line_by_line() {
+        let payloads = [
+            r#"{"error":{"reason":"memory_refused","message":"oom"}}"#,
+            r#"{"error":"model does not fit in GPU memory"}"#,
+            r#"{"reason":"no_memory"}"#,
+            r#"{"message":"does not fit in GPU memory"}"#,
+            r#"{"error":null,"reason":"memory_refused"}"#,
+            r#"{"err\u006fr":"model does not fit in GPU memory"}"#,
+            r#"{"choices":[],"error":{"reason":"memory_refused"}}"#,
+            r#"{"choices":[{"delta":{"content":"does not fit in GPU memory"}}]}"#,
+            r#"{"choices":[{"finish_reason":"stop"}]}"#,
+            r#"{"error":{"reason":"other","message":"does not fit in GPU memory"}}"#,
+            r#"["memory_refused"]"#,
+            r#"{"error":"#,
+        ];
+        for payload in payloads {
+            for line in [format!("data: {payload}\n"), format!("data:{payload}\r\n")] {
+                let mut tail = StreamTail::default();
+                let (head, rest) = line.as_bytes().split_at(line.len() / 2);
+                tail.feed(head);
+                tail.feed(rest);
+                let expected = is_memory_refusal(strip_cr(line.trim_end().as_bytes()), true);
+                assert_eq!(tail.refused, expected, "{line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn sse_line_buffer_is_reused_and_overflows_only_past_the_cap() {
+        let mut tail = StreamTail::default();
+        tail.feed(&vec![b'x'; MAX_SSE_SCAN_LINE_BYTES]);
+        assert_eq!(tail.line.pending().len(), MAX_SSE_SCAN_LINE_BYTES);
+        tail.feed(b"\nshort");
+        let SseLineState::Buffering(line) = &tail.line else {
+            panic!("line should be buffering");
+        };
+        assert!(line.capacity() >= MAX_SSE_SCAN_LINE_BYTES);
+        tail.feed(&vec![b'x'; MAX_SSE_SCAN_LINE_BYTES]);
+        assert!(matches!(tail.line, SseLineState::Overflowed));
+        assert_eq!(tail.first_token, FirstToken::Lost);
+        tail.feed(b"\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n");
+        assert_eq!(tail.delta_chunks, 1);
     }
 }

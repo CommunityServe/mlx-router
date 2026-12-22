@@ -3038,7 +3038,7 @@ pub fn continued_session(
     None
 }
 
-fn obj_is_memory_refusal(v: &Value) -> bool {
+pub(crate) fn obj_is_memory_refusal(v: &Value) -> bool {
     let Some(obj) = v.as_object() else {
         return false;
     };
