@@ -4,7 +4,7 @@
 //! fields so heterogeneous Apple Silicon (M3/M4/M5 Base/Pro/Max/Ultra) and Linux hosts display
 //! accurate hardware specs without manual configuration or hardcoded defaults.
 
-#[cfg(target_os = "macos")]
+use std::ffi::OsStr;
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -47,18 +47,19 @@ pub fn normalize_chip_name(raw: &str) -> Option<String> {
 
 /// Convert total memory in bytes to GiB, snapping within 0.05 GiB of whole integers (e.g. 128, 256).
 pub fn bytes_to_gb(bytes: f64) -> Option<f64> {
-    if !bytes.is_finite() || bytes <= 0.0 {
-        return None;
-    }
-    let gb = bytes / (1024.0 * 1024.0 * 1024.0);
-    if !gb.is_finite() || gb <= 0.0 || gb > 1_000_000.0 {
-        return None;
-    }
+    valid_mem_gb(bytes / (1024.0 * 1024.0 * 1024.0)).map(normalize_mem_gb)
+}
+
+fn valid_mem_gb(gb: f64) -> Option<f64> {
+    (gb > 0.0 && gb <= 1_000_000.0).then_some(gb)
+}
+
+fn normalize_mem_gb(gb: f64) -> f64 {
     let nearest = gb.round();
     if (gb - nearest).abs() <= 0.05 && nearest >= 1.0 {
-        Some(nearest)
+        nearest
     } else {
-        Some((gb * 10.0).round() / 10.0)
+        (gb * 10.0).round() / 10.0
     }
 }
 
@@ -86,15 +87,20 @@ pub fn parse_ioreg_agx(text: &str) -> (Option<String>, Option<u32>) {
     (model, gpu_cores)
 }
 
-/// Parse Linux `/proc/meminfo` for `MemTotal` in GiB.
+/// Parse and normalize Linux `/proc/meminfo` total memory in GiB.
 pub fn parse_proc_meminfo(text: &str) -> Option<f64> {
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("MemTotal:") {
-            let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
-            return bytes_to_gb(kb * 1024.0);
-        }
-    }
-    None
+    proc_meminfo_gb(text, "MemTotal:").map(normalize_mem_gb)
+}
+
+pub(crate) fn proc_meminfo_gb(text: &str, field: &str) -> Option<f64> {
+    let kib: f64 = text
+        .lines()
+        .find_map(|line| line.strip_prefix(field))?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()?;
+    valid_mem_gb(kib / (1024.0 * 1024.0))
 }
 
 /// Parse Linux `/proc/cpuinfo` for the first `model name`.
@@ -236,8 +242,7 @@ pub fn extract_hardware_from_json(val: &Value) -> HardwareInfo {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn run_cmd_stdout(bin: &str, args: &[&str]) -> Option<String> {
+pub(crate) fn run_cmd_stdout(bin: impl AsRef<OsStr>, args: &[&str]) -> Option<String> {
     let out = Command::new(bin).args(args).output().ok()?;
     if !out.status.success() {
         return None;
@@ -368,11 +373,21 @@ mod tests {
     fn parses_linux_proc_files() {
         let meminfo = "MemTotal:       131072000 kB\nMemFree:        1000000 kB\n";
         assert_eq!(parse_proc_meminfo(meminfo), Some(125.0));
+        assert_eq!(parse_proc_meminfo("MemTotal: 134175000 kB"), Some(128.0));
         let cpuinfo = "processor\t: 0\nmodel name\t: AMD EPYC 9654 96-Core Processor\n";
         assert_eq!(
             parse_proc_cpuinfo(cpuinfo).as_deref(),
             Some("AMD EPYC 9654 96-Core Processor")
         );
+    }
+
+    #[test]
+    fn proc_meminfo_rejects_out_of_range_values() {
+        for value in ["0", "-1", "NaN", "inf", "1048576000001"] {
+            let text = format!("MemTotal: {value} kB\nMemAvailable: {value} kB");
+            assert_eq!(parse_proc_meminfo(&text), None, "{value}");
+            assert_eq!(proc_meminfo_gb(&text, "MemAvailable:"), None, "{value}");
+        }
     }
 
     #[cfg(target_os = "macos")]

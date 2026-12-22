@@ -24,8 +24,9 @@ use tokio::task::JoinHandle;
 use crate::feed::tail::{extract_usage, prompt_tail, PROMPT_TAIL_CHARS};
 use crate::feed::{RequestFeed, FEED_DEFAULT_LIMIT, FEED_MAX};
 use crate::router::{
-    chat_cache_variant, fetch_metrics, is_memory_refusal, parse_request, rewrite_top_level_model,
-    GenerationGuard, InflightBranchGuard, InflightGuard, Router, CONNECT_S, GENERATION_PATHS,
+    chat_cache_variant, fetch_metrics, is_memory_refusal, message_chain, parse_request,
+    rewrite_top_level_model, GenerationGuard, InflightBranchGuard, InflightGuard, Router,
+    CONNECT_S, GENERATION_PATHS,
 };
 use crate::sidecar::{SidecarInflightGuard, SidecarPool};
 use crate::stats::{HistoryQuery, StatsStore, StatsWindow};
@@ -272,6 +273,50 @@ fn json_reply(status: StatusCode, val: &Value) -> Response<ProxyBody> {
     reply(status, "application/json", body)
 }
 
+/// Whether `If-None-Match` names `etag`, compared weakly (RFC 9110 §13.1.2). `*` counts only as
+/// a whole field value, and a list is read tag by quoted tag, so commas inside quotes are data.
+fn if_none_match(headers: &HeaderMap, etag: &str) -> bool {
+    let opaque = etag.strip_prefix("W/").unwrap_or(etag);
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| v.trim() == "*" || entity_tags(v).any(|tag| tag == opaque))
+}
+
+/// The quoted opaque tags of an entity-tag list, ending at the first malformed member.
+fn entity_tags(list: &str) -> impl Iterator<Item = &str> {
+    let skip = |s: &str| s.len() - s.trim_start_matches([' ', '\t', ',']).len();
+    let mut rest = list;
+    std::iter::from_fn(move || {
+        rest = &rest[skip(rest)..];
+        let tag = rest.strip_prefix("W/").unwrap_or(rest);
+        let end = tag.strip_prefix('"')?.find('"')? + 2;
+        let (tag, after) = tag.split_at(end);
+        let after = after.trim_start_matches([' ', '\t']);
+        rest = if after.starts_with(',') { after } else { "" };
+        (after.is_empty() || after.starts_with(',')).then_some(tag)
+    })
+}
+
+/// JSON reply for the routes the dashboard polls: a 200 tagged with a weak ETag of its bytes, or
+/// an empty 304 when `If-None-Match` shows the caller holds them. The body depends on the
+/// caller's credentials, so shared caches must not reuse it.
+fn polled_json_reply(headers: &HeaderMap, val: &Value) -> Response<ProxyBody> {
+    let body = serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec());
+    let etag = format!("W/\"{:08x}-{}\"", crc32fast::hash(&body), body.len());
+    let mut resp = if if_none_match(headers, &etag) {
+        empty_reply(StatusCode::NOT_MODIFIED)
+    } else {
+        reply(StatusCode::OK, "application/json", body)
+    };
+    if let Ok(hv) = HeaderValue::from_str(&etag) {
+        resp.headers_mut().insert(header::ETAG, hv);
+    }
+    let resp = with_header(resp, header::VARY, "authorization, x-api-key");
+    with_header(resp, header::CACHE_CONTROL, "private, no-cache")
+}
+
 fn error_reply(status: StatusCode, error: impl serde::Serialize) -> Response<ProxyBody> {
     json_reply(status, &json!({"error": error}))
 }
@@ -460,7 +505,7 @@ async fn handle_display_route(
         let layout = layout.as_deref();
         let frame = match path {
             "/display/state.json" => {
-                return json_reply(StatusCode::OK, &display.state(is_feed_caller));
+                return polled_json_reply(req.headers(), &display.state(is_feed_caller));
             }
             "/display/frame.png" => display
                 .frame_png(layout)
@@ -621,7 +666,7 @@ async fn handle_local_get(
                     }
                 }
             }
-            json_reply(StatusCode::OK, &report)
+            polled_json_reply(headers, &report)
         }
         "/stats/history.json" | "/requests.json" if !allowed() => need_key(),
         "/stats/history.json" => history_report(query, state).await,
@@ -632,10 +677,10 @@ async fn handle_local_get(
                     v.clamp(0, FEED_MAX as isize) as usize
                 });
             let report = requests_report(state.feed.as_ref(), limit).await;
-            json_reply(StatusCode::OK, &report)
+            polled_json_reply(headers, &report)
         }
         "/backends.json" => match &state.sampler {
-            Some(sampler) => json_reply(StatusCode::OK, &sampler.snapshot()),
+            Some(sampler) => polled_json_reply(headers, &sampler.snapshot()),
             None => error_reply(StatusCode::SERVICE_UNAVAILABLE, "sampler unavailable"),
         },
         "/dashboard" => serve_dashboard(path),
@@ -690,18 +735,28 @@ fn verify_control_post_origin(headers: &HeaderMap) -> Result<(), (StatusCode, &'
     Ok(())
 }
 
+/// Authorize a `/cluster/*` or `/requests/*` control POST (API key or loopback, same origin)
+/// and read its JSON object. The error is the reply to send.
+async fn authorized_control_body(
+    req: Request<Incoming>,
+    client_ip: IpAddr,
+    state: &ProxyState,
+) -> Result<Map<String, Value>, Box<Response<ProxyBody>>> {
+    if !feed_allowed(client_ip, req.headers(), state.router.api_key()) {
+        return Err(Box::new(unauthorized()));
+    }
+    if let Err((status, msg)) = verify_control_post_origin(req.headers()) {
+        return Err(Box::new(error_reply(status, msg)));
+    }
+    read_json_control_body(req).await
+}
+
 async fn handle_cluster_mode(
     req: Request<Incoming>,
     client_ip: IpAddr,
     state: &ProxyState,
 ) -> Response<ProxyBody> {
-    if !feed_allowed(client_ip, req.headers(), state.router.api_key()) {
-        return unauthorized();
-    }
-    if let Err((status, msg)) = verify_control_post_origin(req.headers()) {
-        return error_reply(status, msg);
-    }
-    let payload = match read_json_control_body(req).await {
+    let payload = match authorized_control_body(req, client_ip, state).await {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
@@ -722,13 +777,7 @@ async fn handle_request_cancel(
     client_ip: IpAddr,
     state: &ProxyState,
 ) -> Response<ProxyBody> {
-    if !feed_allowed(client_ip, req.headers(), state.router.api_key()) {
-        return unauthorized();
-    }
-    if let Err((status, msg)) = verify_control_post_origin(req.headers()) {
-        return error_reply(status, msg);
-    }
-    let payload = match read_json_control_body(req).await {
+    let payload = match authorized_control_body(req, client_ip, state).await {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
@@ -786,13 +835,7 @@ async fn handle_cluster_lease(
     client_ip: IpAddr,
     state: &ProxyState,
 ) -> Response<ProxyBody> {
-    if !feed_allowed(client_ip, req.headers(), state.router.api_key()) {
-        return unauthorized();
-    }
-    if let Err((status, msg)) = verify_control_post_origin(req.headers()) {
-        return error_reply(status, msg);
-    }
-    let payload = match read_json_control_body(req).await {
+    let payload = match authorized_control_body(req, client_ip, state).await {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
@@ -1989,6 +2032,12 @@ async fn proxy_request(
         Default::default()
     };
 
+    // Hashed once per request: every branch lookup, claim, fetch and commit below reuses it.
+    let chain = messages
+        .as_deref()
+        .filter(|_| kind.is_primary_chat() && key.is_some())
+        .map(|msgs| message_chain(msgs, Some(&variant)));
+
     let home = pin_group
         .clone()
         .or_else(|| key.as_deref().and_then(|k| state.router.sticky_home(k)));
@@ -2003,8 +2052,8 @@ async fn proxy_request(
     };
     // Judged live on every pick (before admission AND under the held route slot):
     // re-peeks the current committed branch so concurrent advances cannot authorize stale credit.
-    let uncached_now = || match (kind.is_primary_chat(), key.as_deref(), messages.as_deref()) {
-        (true, Some(k), Some(msgs)) => match state.router.peek_session(k, msgs, Some(&variant)) {
+    let uncached_now = || match (kind.is_primary_chat(), key.as_deref(), chain.as_deref()) {
+        (true, Some(k), Some(chain)) => match state.router.peek_chain(k, chain) {
             Some(live_sid) => uncached_on_home(k, &live_sid),
             None => prompt_tokens,
         },
@@ -2254,13 +2303,10 @@ async fn proxy_request(
         // in-flight branch guard that releases automatically on retry, refusal, error, or EOF.
         let session_id: Option<String> = match key.as_deref().filter(|_| kind.is_primary_chat()) {
             Some(k) => {
-                let (sid, guard) = match messages.as_deref() {
-                    Some(msgs) => state.router.claim_branch_for_backend(
-                        k,
-                        msgs,
-                        Some(&variant),
-                        &backend.name,
-                    ),
+                let (sid, guard) = match chain.as_deref() {
+                    Some(chain) => state
+                        .router
+                        .claim_chain_for_backend(k, chain, &backend.name),
                     None => {
                         let guard = state.router.acquire_inflight_branch(k, k, &backend.name);
                         (k.to_string(), guard)
@@ -2289,11 +2335,10 @@ async fn proxy_request(
         // Peer KV-cache fetch when moving sticky key off a previous backend.
         if let (FetchPhase::Pending, Some(k), Some(src)) = (fetch_phase, key.as_deref(), &prev) {
             if src.name != backend.name && state.cluster.fetch_enabled() {
-                let sid = state.router.fetch_sid_for_messages(
+                let sid = state.router.fetch_sid_for_chain(
                     k,
                     session_id.as_deref(),
-                    messages.as_deref(),
-                    Some(&variant),
+                    chain.as_deref(),
                     Some(&src.name),
                 );
                 let credit = state.router.prompt_credit(k, &sid, &src.box_name);
@@ -2530,13 +2575,12 @@ async fn proxy_request(
                         if let Some(k) = &key {
                             router.clear_refusals(Some(k));
                             if kind.is_primary_chat() {
-                                if let Some(msgs) = &messages {
+                                if let Some(chain) = chain {
                                     let cand = session_id.as_deref().unwrap_or(k);
-                                    committed_sid = Some(router.commit_session_branch(
+                                    committed_sid = Some(router.commit_chain(
                                         k,
                                         cand,
-                                        msgs,
-                                        Some(&variant),
+                                        chain,
                                         &served.name,
                                     ));
                                 } else if let Some(sid) = &session_id {
@@ -5716,5 +5760,123 @@ mod tests {
 
         let _ = tx.send(true);
         let _ = handle.await;
+    }
+
+    #[tokio::test]
+    async fn polled_routes_answer_304_to_a_matching_etag_and_200_otherwise() {
+        let router = Router::builder(vec![make_spec("A", 1, "studio1")]).build();
+        let state = Arc::new(
+            ProxyState::new(router)
+                .with_sampler(Arc::new(FakeSampler))
+                .with_display(Arc::new(FakeDisplay::new(None))),
+        );
+        let (addr, tx, handle) = spawn_test_server(state).await;
+
+        for path in ["/backends.json", "/display/state.json", "/stats.json"] {
+            let (st, hdrs, full) = http_send(addr, "GET", path, &[], None).await.unwrap();
+            assert_eq!(st, 200, "{path}");
+            let etag = hdrs["etag"].to_str().unwrap().to_string();
+            assert!(etag.starts_with("W/\""), "{path}: {etag}");
+
+            let (st, _, _) =
+                http_send(addr, "GET", path, &[("If-None-Match", "W/\"0-0\"")], None)
+                    .await
+                    .unwrap();
+            assert_eq!(st, 200, "{path}");
+            // `/stats.json` carries an uptime, so only its mismatch half is deterministic.
+            if path == "/stats.json" {
+                continue;
+            }
+            let strong = etag.trim_start_matches("W/").to_string();
+            for offered in [etag.clone(), format!("\"other\", {strong}")] {
+                let (st, hdrs, body) =
+                    http_send(addr, "GET", path, &[("If-None-Match", offered.as_str())], None)
+                        .await
+                        .unwrap();
+                assert_eq!(st, 304, "{path} {offered}");
+                assert!(body.is_empty(), "{path}");
+                assert_eq!(hdrs["etag"], etag.as_str());
+            }
+            assert!(!full.is_empty());
+        }
+
+        // `/requests.json` stamps `now` into every body; the tag still tracks the bytes.
+        let (st, hdrs, _) = http_send(addr, "GET", "/requests.json", &[], None).await.unwrap();
+        assert_eq!(st, 200);
+        assert!(hdrs.contains_key("etag"));
+        let (st, _, body) =
+            http_send(addr, "GET", "/requests.json", &[("If-None-Match", "*")], None)
+                .await
+                .unwrap();
+        assert_eq!((st, body.len()), (304, 0));
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+    }
+
+    #[test]
+    fn if_none_match_reads_quoted_entity_tags() {
+        let etag = "W/\"abc-3\"";
+        let matches = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::IF_NONE_MATCH, HeaderValue::from_str(value).unwrap());
+            if_none_match(&headers, etag)
+        };
+        for value in [
+            "*",
+            " * ",
+            "\"abc-3\"",
+            "W/\"abc-3\"",
+            "\"a,b\", W/\"abc-3\"",
+            " ,\"x\" ,\t\"abc-3\" ",
+        ] {
+            assert!(matches(value), "{value}");
+        }
+        for value in [
+            "a, *, b",
+            "\"x\", *",
+            "W/W/\"abc-3\"",
+            "abc-3",
+            "\"x,\"abc-3\"",
+            "\"abc-3",
+            "\"abc-3\"junk",
+            "",
+        ] {
+            assert!(!matches(value), "{value}");
+        }
+    }
+
+    #[tokio::test]
+    async fn time_stamped_polled_routes_answer_304_to_their_own_etag() {
+        let router = Router::builder(vec![make_spec("A", 1, "studio1")]).build();
+        let state = ProxyState::new(router);
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        for path in ["/stats.json", "/requests.json"] {
+            let get = |headers: HeaderMap| {
+                let state = &state;
+                async move {
+                    handle_local_get(&headers, path, "", ip, state)
+                        .await
+                        .expect("local GET route")
+                }
+            };
+            // Both bodies carry a clock, so poll until two reads land on the same tick.
+            let mut matched = None;
+            for _ in 0..1000 {
+                let etag = get(HeaderMap::new()).await.headers()[header::ETAG].clone();
+                let mut headers = HeaderMap::new();
+                headers.insert(header::IF_NONE_MATCH, etag.clone());
+                let resp = get(headers).await;
+                if resp.status() == StatusCode::NOT_MODIFIED {
+                    assert_eq!(resp.headers()[header::ETAG], etag, "{path}");
+                    matched = Some(resp);
+                    break;
+                }
+            }
+            let resp = matched.unwrap_or_else(|| panic!("{path}: never answered 304"));
+            assert_eq!(resp.headers()[header::VARY], "authorization, x-api-key");
+            assert_eq!(resp.headers()[header::CACHE_CONTROL], "private, no-cache");
+            assert!(resp.into_body().collect().await.unwrap().to_bytes().is_empty());
+        }
     }
 }

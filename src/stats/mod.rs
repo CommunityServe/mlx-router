@@ -25,8 +25,8 @@ const POWER_10S_RETENTION_S: i64 = 1800;
 const DB_CHANNEL_CAP: usize = 2048;
 const MAX_TX_BATCH_MSGS: usize = 64;
 const MAX_BACKFILL_LINE_BYTES: usize = 256 * 1024;
-const MAX_SWARM_MEMBERS_PER_ROW: i64 = 50;
-const MAX_SWARM_MODELS_PER_ROW: i64 = 50;
+const MAX_SWARM_MEMBERS_PER_ROW: usize = 50;
+const MAX_SWARM_MODELS_PER_ROW: usize = 50;
 
 macro_rules! token_buckets_sql {
     () => {
@@ -332,6 +332,70 @@ enum DbMsg {
         key: MetaKey,
         reply: mpsc::SyncSender<Option<String>>,
     },
+}
+
+const HISTORY_CACHE_TTL_S: f64 = 3.0;
+const HISTORY_CACHE_MAX_ENTRIES: usize = 64;
+
+/// `/stats/history.json` reports keyed by their filters. Lives on the DB actor thread, which
+/// clears it before serving anything queued after new request rows, and drops it when the write
+/// error count moves. Successful 1 Hz power ticks only age out through the TTL.
+#[derive(Default)]
+struct HistoryCache {
+    reports: HashMap<String, (f64, Value)>,
+    write_errors: u64,
+}
+
+impl HistoryCache {
+    fn key(q: &HistoryQuery) -> String {
+        let HistoryQuery {
+            window,
+            model,
+            model_missing,
+            swarm,
+            member,
+            member_missing,
+            session,
+            now: _,
+        } = q;
+        format!(
+            "{:?}",
+            (window, model, model_missing, swarm, member, member_missing, session)
+        )
+    }
+
+    fn fresh(computed_at: f64, now: f64) -> bool {
+        (0.0..HISTORY_CACHE_TTL_S).contains(&(now - computed_at))
+    }
+
+    fn get_or_compute(
+        &mut self,
+        q: &HistoryQuery,
+        write_errors: u64,
+        compute: impl FnOnce() -> Result<Value, String>,
+    ) -> Result<Value, String> {
+        // Every dropped or failed write bumps the count, and reports carry it.
+        if self.write_errors != write_errors {
+            self.clear();
+            self.write_errors = write_errors;
+        }
+        let key = Self::key(q);
+        if let Some((at, report)) = self.reports.get(&key) {
+            if Self::fresh(*at, q.now) {
+                return Ok(report.clone());
+            }
+        }
+        let report = compute()?;
+        self.reports.retain(|_, (at, _)| Self::fresh(*at, q.now));
+        if self.reports.len() < HISTORY_CACHE_MAX_ENTRIES {
+            self.reports.insert(key, (q.now, report.clone()));
+        }
+        Ok(report)
+    }
+
+    fn clear(&mut self) {
+        self.reports.clear();
+    }
 }
 
 struct PendingQuery {
@@ -1348,9 +1412,12 @@ fn write_meta_ops_tx(tx: &rusqlite::Transaction<'_>, ops: &[MetaOp]) -> rusqlite
 }
 
 fn read_meta(conn: &Connection, key: &str) -> Result<Option<String>, String> {
-    conn.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
-        r.get(0)
-    })
+    query_one(
+        conn,
+        "SELECT value FROM meta WHERE key = ?1",
+        params![key],
+        |r| r.get(0),
+    )
     .optional()
     .map_err(|e| format!("meta read {key} error: {e}"))
 }
@@ -1432,6 +1499,7 @@ fn run_db_actor(
     let mut pending_backfill: Vec<PathBuf> = Vec::new();
     let mut logged_gap_reqs: u64 = 0;
     let mut logged_gap_pwr: u64 = 0;
+    let mut history_cache = HistoryCache::default();
     let is_shutting_down = || shutting_down.load(Ordering::Acquire);
     let persist_gaps = |conn: &mut Connection| {
         if let Err(err) = persist_unpersisted_gaps(conn, &telemetry) {
@@ -1584,6 +1652,10 @@ fn run_db_actor(
             }
         }
 
+        if !reqs.is_empty() || !pending_backfill.is_empty() {
+            history_cache.clear();
+        }
+
         // Run or retry any pending JSONL backfill paths (interruptible on shutdown).
         if !pending_backfill.is_empty() {
             let mut had_error: Option<String> = None;
@@ -1637,8 +1709,10 @@ fn run_db_actor(
             // Opportunistically persist any unpersisted gap counters before serving a query
             // so recovered outages survive restarts even when traffic goes idle.
             persist_gaps(&mut conn);
-            let res =
-                execute_history_query(&conn, &pq.query, pq.electricity_usd_per_kwh, &telemetry);
+            let write_errors = telemetry.write_errors.load(Ordering::Relaxed);
+            let res = history_cache.get_or_compute(&pq.query, write_errors, || {
+                execute_history_query(&conn, &pq.query, pq.electricity_usd_per_kwh, &telemetry)
+            });
             let _ = pq.reply.send(res);
         }
 
@@ -2333,9 +2407,30 @@ impl SqlFilter {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static HISTORY_STATEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Tallies one history statement. `query_one` and `query_vec` call it, so tests can bound how
+/// many `execute_history_query` runs.
+fn count_statement() {
+    #[cfg(test)]
+    HISTORY_STATEMENTS.with(|n| n.set(n.get() + 1));
+}
+
+fn query_one<T>(
+    conn: &Connection,
+    sql: &str,
+    params: &[&dyn ToSql],
+    f: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    count_statement();
+    conn.query_row(sql, params, f)
+}
+
 fn query_scalar<T: rusqlite::types::FromSql>(conn: &Connection, sql: &str) -> Result<T, String> {
-    conn.query_row(sql, [], |row| row.get(0))
-        .map_err(|e| format!("stats query error: {e}"))
+    query_one(conn, sql, &[], |row| row.get(0)).map_err(|e| format!("stats query error: {e}"))
 }
 
 fn query_vec<T>(
@@ -2345,6 +2440,7 @@ fn query_vec<T>(
     label: &str,
     f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
 ) -> Result<Vec<T>, String> {
+    count_statement();
     let mut stmt = conn
         .prepare_cached(sql)
         .map_err(|e| format!("{label} prepare error: {e}"))?;
@@ -2496,7 +2592,7 @@ fn execute_history_query(
          FROM requests WHERE {where_sql}"
     );
     let (agg, pre_tok_sum, pre_s_sum, bytes_in, bytes_out, ttft_count, incomplete_prompt_requests) =
-        conn.query_row(&summary_sql, params_vec.as_slice(), |row| {
+        query_one(conn, &summary_sql, &params_vec, |row| {
             Ok((
                 read_core_agg(row, 0)?,
                 col_i64(row, 12)?,
@@ -2524,7 +2620,8 @@ fn execute_history_query(
         f64,
         f64,
         i64,
-    ) = conn.query_row(
+    ) = query_one(
+        conn,
         "SELECT
             COALESCE(SUM(CASE WHEN minute_ts = ?1 THEN total_wh * ?2 ELSE total_wh END), 0.0),
             COALESCE(SUM(CASE WHEN minute_ts = ?1 THEN active_wh * ?2 ELSE active_wh END), 0.0),
@@ -2664,7 +2761,7 @@ fn query_percentile(
          ORDER BY ttft_ms ASC
          LIMIT 1 OFFSET {offset}"
     );
-    conn.query_row(&sql, params_vec, |row| row.get(0))
+    query_one(conn, &sql, params_vec, |row| row.get(0))
         .optional()
         .map_err(|e| format!("percentile query error: {e}"))
 }
@@ -2866,7 +2963,7 @@ fn query_by_swarm(
     params_vec: &[&dyn ToSql],
     rate: f64,
 ) -> Result<Vec<Value>, String> {
-    // 1. Fetch the top 100 swarms first so member and model sub-queries are strictly bounded.
+    // 1. Fetch the top 100 swarms first so the member and model queries are strictly bounded.
     let sql = format!(
         "SELECT swarm, COUNT(DISTINCT member), COUNT(DISTINCT COALESCE(session_id, sticky_key)),
             {CORE_AGG_SQL},
@@ -2889,38 +2986,49 @@ fn query_by_swarm(
         ))
     })?;
 
-    // 2. For each of the <=100 swarms, fetch <=50 top members and <=50 distinct models cleanly
-    //    (avoiding unbounded member allocation and avoiding delimiter-splitting commas in model names).
+    if swarms.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 2. Members (<=50 top per swarm) and distinct models (<=50 per swarm) for every returned
+    //    swarm in one statement each, so the statement count stays flat as swarms grow.
+    let mut sw_params = params_vec.to_vec();
+    sw_params.extend(swarms.iter().map(|(sw, ..)| sw as &dyn ToSql));
+    let in_swarms = vec!["?"; swarms.len()].join(", ");
+    // Both statements stream every group and cap per swarm here: a window function over the
+    // same groups cost more than the per-swarm queries it replaced.
+    let models_sql = format!(
+        "SELECT swarm, model
+         FROM requests
+         WHERE {where_sql} AND swarm IN ({in_swarms}) AND model IS NOT NULL
+         GROUP BY swarm, model
+         ORDER BY swarm, model"
+    );
+    let mut models: HashMap<String, Vec<String>> = HashMap::new();
+    query_vec(conn, &models_sql, &sw_params, "by_swarm models", |row| {
+        let seen = models.entry(row.get(0)?).or_default();
+        if seen.len() < MAX_SWARM_MODELS_PER_ROW {
+            seen.push(row.get(1)?);
+        }
+        Ok(())
+    })?;
+
     let member_sql = format!(
         "SELECT member, {CORE_AGG_SQL},
             MIN(ts_start),
             MAX(ts_end),
-            COUNT(DISTINCT COALESCE(session_id, sticky_key))
+            COUNT(DISTINCT COALESCE(session_id, sticky_key)),
+            swarm
          FROM requests
-         WHERE {where_sql} AND swarm = ?
-         GROUP BY member
-         ORDER BY {TOP_TOKENS_ORDER_SQL}, COUNT(*) DESC
-         LIMIT {MAX_SWARM_MEMBERS_PER_ROW}"
+         WHERE {where_sql} AND swarm IN ({in_swarms})
+         GROUP BY swarm, member
+         ORDER BY swarm, {TOP_TOKENS_ORDER_SQL}, COUNT(*) DESC, member"
     );
-    let models_sql = format!(
-        "SELECT DISTINCT model
-         FROM requests
-         WHERE {where_sql} AND swarm = ? AND model IS NOT NULL
-         ORDER BY model ASC
-         LIMIT {MAX_SWARM_MODELS_PER_ROW}"
-    );
-
-    let mut out = Vec::with_capacity(swarms.len());
-    for (sw, members_cnt, sessions_cnt, agg, first_ts, last_ts) in swarms {
-        let mut sw_params: Vec<&dyn ToSql> = Vec::with_capacity(params_vec.len() + 1);
-        sw_params.extend_from_slice(params_vec);
-        sw_params.push(&sw);
-
-        let models = query_vec(conn, &models_sql, &sw_params, "by_swarm models", |row| {
-            row.get::<_, String>(0)
-        })?;
-        let members = query_vec(conn, &member_sql, &sw_params, "by_swarm member", |row| {
-            Ok(agg_row(
+    let mut members: HashMap<String, Vec<Value>> = HashMap::new();
+    query_vec(conn, &member_sql, &sw_params, "by_swarm member", |row| {
+        let top = members.entry(row.get(16)?).or_default();
+        if top.len() < MAX_SWARM_MEMBERS_PER_ROW {
+            top.push(agg_row(
                 json!({
                     "member": row.get::<_, Option<String>>(0)?,
                     "sessions_count": col_i64(row, 15)?,
@@ -2928,22 +3036,29 @@ fn query_by_swarm(
                 &read_core_agg(row, 1)?,
                 rate,
                 json!({ "first_ts": col_f64(row, 13)?, "last_ts": col_f64(row, 14)? }),
-            ))
-        })?;
+            ));
+        }
+        Ok(())
+    })?;
 
-        out.push(agg_row(
-            json!({
-                "swarm": sw,
-                "models": models,
-                "members_count": members_cnt,
-                "sessions_count": sessions_cnt,
-            }),
-            &agg,
-            rate,
-            json!({ "first_ts": first_ts, "last_ts": last_ts, "members": members }),
-        ));
-    }
-    Ok(out)
+    Ok(swarms
+        .into_iter()
+        .map(|(sw, members_cnt, sessions_cnt, agg, first_ts, last_ts)| {
+            let models = models.remove(&sw).unwrap_or_default();
+            let members = members.remove(&sw).unwrap_or_default();
+            agg_row(
+                json!({
+                    "swarm": sw,
+                    "models": models,
+                    "members_count": members_cnt,
+                    "sessions_count": sessions_cnt,
+                }),
+                &agg,
+                rate,
+                json!({ "first_ts": first_ts, "last_ts": last_ts, "members": members }),
+            )
+        })
+        .collect())
 }
 
 fn query_by_session(
@@ -4556,5 +4671,247 @@ mod tests {
                 assert_eq!(read.unwrap(), None);
             }
         }
+    }
+
+    /// The pre-batching `by_swarm` (one members + one models query per swarm), kept as the oracle
+    /// for the batched version.
+    fn per_swarm_oracle(conn: &Connection, filter: &SqlFilter, rate: f64) -> Vec<Value> {
+        let where_sql = filter.where_sql();
+        let params_vec = filter.as_params();
+        let sql = format!(
+            "SELECT swarm, COUNT(DISTINCT member), COUNT(DISTINCT COALESCE(session_id, sticky_key)),
+                {CORE_AGG_SQL}, MIN(ts_start), MAX(ts_end)
+             FROM requests WHERE {where_sql} AND swarm IS NOT NULL
+             GROUP BY swarm ORDER BY {TOP_TOKENS_ORDER_SQL}, COUNT(*) DESC LIMIT 100"
+        );
+        let swarms = query_vec(conn, &sql, &params_vec, "oracle", |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                col_i64(row, 1)?,
+                col_i64(row, 2)?,
+                read_core_agg(row, 3)?,
+                col_f64(row, 15)?,
+                col_f64(row, 16)?,
+            ))
+        })
+        .unwrap();
+        let mut out = Vec::new();
+        for (sw, members_cnt, sessions_cnt, agg, first_ts, last_ts) in swarms {
+            let mut sw_params = params_vec.clone();
+            sw_params.push(&sw);
+            let models = query_vec(
+                conn,
+                &format!(
+                    "SELECT DISTINCT model FROM requests
+                     WHERE {where_sql} AND swarm = ? AND model IS NOT NULL
+                     ORDER BY model ASC LIMIT {MAX_SWARM_MODELS_PER_ROW}"
+                ),
+                &sw_params,
+                "oracle models",
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap();
+            let members = query_vec(
+                conn,
+                &format!(
+                    "SELECT member, {CORE_AGG_SQL}, MIN(ts_start), MAX(ts_end),
+                        COUNT(DISTINCT COALESCE(session_id, sticky_key))
+                     FROM requests WHERE {where_sql} AND swarm = ?
+                     GROUP BY member ORDER BY {TOP_TOKENS_ORDER_SQL}, COUNT(*) DESC
+                     LIMIT {MAX_SWARM_MEMBERS_PER_ROW}"
+                ),
+                &sw_params,
+                "oracle members",
+                |row| {
+                    Ok(agg_row(
+                        json!({
+                            "member": row.get::<_, Option<String>>(0)?,
+                            "sessions_count": col_i64(row, 15)?,
+                        }),
+                        &read_core_agg(row, 1)?,
+                        rate,
+                        json!({ "first_ts": col_f64(row, 13)?, "last_ts": col_f64(row, 14)? }),
+                    ))
+                },
+            )
+            .unwrap();
+            out.push(agg_row(
+                json!({
+                    "swarm": sw,
+                    "models": models,
+                    "members_count": members_cnt,
+                    "sessions_count": sessions_cnt,
+                }),
+                &agg,
+                rate,
+                json!({ "first_ts": first_ts, "last_ts": last_ts, "members": members }),
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn history_query_statements_are_bounded_and_swarm_rows_match_the_per_swarm_oracle() {
+        let mut conn = open_and_init_db(None).unwrap();
+        let now = 1_800_000_000.0;
+        let mut rows = Vec::new();
+        // 50 swarms; swarm 0 overflows both the member and the model caps. Distinct token counts
+        // keep every ORDER BY free of ties.
+        for i in 0..400u64 {
+            let swarm = if i < 70 { 0 } else { 1 + i % 49 };
+            let member = (i % 61 != 0).then(|| format!("m{}", if i < 70 { i } else { i % 5 }));
+            let model = (i % 53 != 0).then(|| format!("model-{}", if i < 70 { i } else { i % 3 }));
+            rows.push(sample_row(
+                &format!("r{i}"),
+                now - 10.0 - i as f64,
+                model.as_deref(),
+                Some(&format!("swarm,{swarm}")),
+                member.as_deref(),
+                Some(&format!("s{}", i % 17)),
+                1000 + i * i,
+                (i % 3 != 0).then_some(i),
+                10 + i,
+                (i % 2 == 0).then_some(0.01),
+            ));
+        }
+        commit_write_batch(&mut conn, &rows, &[], &[], &[], &[], &Default::default()).unwrap();
+
+        for model in [None, Some("model-1".to_string())] {
+            let query = HistoryQuery {
+                window: StatsWindow::D1,
+                model,
+                model_missing: false,
+                swarm: None,
+                member: None,
+                member_missing: false,
+                session: None,
+                now,
+            };
+            HISTORY_STATEMENTS.with(|n| n.set(0));
+            let report = execute_history_query(&conn, &query, 0.2, &GapTelemetry::default()).unwrap();
+            let statements = HISTORY_STATEMENTS.with(|n| n.get());
+            assert!(statements <= 25, "history query ran {statements} statements");
+
+            let filter = SqlFilter::for_query(&query, Some(now - 86_400.0));
+            assert_eq!(
+                report["by_swarm"],
+                Value::Array(per_swarm_oracle(&conn, &filter, 0.2))
+            );
+        }
+    }
+
+    #[test]
+    fn history_reports_are_cached_until_a_write_or_three_seconds() {
+        let store = StatsStore::open(None, 0.2).unwrap();
+        let t0 = 1_800_000_000.0;
+        let report = |now: f64, window: StatsWindow| {
+            store
+                .query_history_blocking(HistoryQuery {
+                    window,
+                    model: None,
+                    model_missing: false,
+                    swarm: None,
+                    member: None,
+                    member_missing: false,
+                    session: None,
+                    now,
+                })
+                .unwrap()
+        };
+        let row = |id: &str| {
+            sample_row(id, t0 - 5.0, Some("m"), None, None, None, 10, None, 5, None)
+        };
+
+        store.record_request(row("a"));
+        assert_eq!(report(t0, StatsWindow::D1)["summary"]["requests"], 1);
+        assert_eq!(report(t0 + 2.0, StatsWindow::D1)["now"], t0);
+        assert_eq!(report(t0 + 2.0, StatsWindow::D7)["now"], t0 + 2.0);
+        assert_eq!(report(t0 + 3.0, StatsWindow::D1)["now"], t0 + 3.0);
+
+        store.record_request(row("b"));
+        let after_write = report(t0 + 3.5, StatsWindow::D1);
+        assert_eq!(after_write["now"], t0 + 3.5);
+        assert_eq!(after_write["summary"]["requests"], 2);
+    }
+
+    fn d1_query(now: f64, model: Option<String>) -> HistoryQuery {
+        HistoryQuery {
+            window: StatsWindow::D1,
+            model,
+            model_missing: false,
+            swarm: None,
+            member: None,
+            member_missing: false,
+            session: None,
+            now,
+        }
+    }
+
+    #[test]
+    fn a_failed_power_only_write_invalidates_the_cached_report() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("stats.db");
+        let store = StatsStore::open(Some(&path), 0.2).unwrap();
+        let t0 = 1_800_000_000.0;
+        let report = |now: f64| store.query_history_blocking(d1_query(now, None)).unwrap();
+        let before = report(t0);
+        assert_eq!(before["coverage"]["persistence_complete"], true);
+
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_power BEFORE INSERT ON power_minutes
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+            )
+            .unwrap();
+        store.record_power_tick(
+            t0,
+            &[NodePowerSample { node: "studio1".to_string(), watts: 100.0, active: false }],
+        );
+
+        let after = report(t0 + 1.0);
+        assert_eq!(after["coverage"]["write_errors"], 1);
+        assert_eq!(after["coverage"]["persistence_complete"], false);
+    }
+
+    #[test]
+    fn a_backfill_clears_cached_history() {
+        let dir = TempDir::new().unwrap();
+        let jsonl = dir.path().join("requests.jsonl");
+        std::fs::write(&jsonl, "").unwrap();
+        let store = StatsStore::open(None, 0.2).unwrap();
+        let t0 = 1_800_000_000.0;
+        let report = |now: f64| store.query_history_blocking(d1_query(now, None)).unwrap();
+        assert_eq!(report(t0)["now"], t0);
+        store.schedule_backfill(&jsonl);
+        let after = report(t0 + 1.0);
+        assert_eq!(after["now"], t0 + 1.0);
+        assert_eq!(after["coverage"]["write_errors"], 0);
+    }
+
+    #[test]
+    fn history_cache_recomputes_on_a_backward_clock_and_caps_its_entries() {
+        let mut cache = HistoryCache::default();
+        let mut computed = 0;
+        let mut get = |cache: &mut HistoryCache, now: f64, model: usize| {
+            let q = d1_query(now, Some(model.to_string()));
+            cache
+                .get_or_compute(&q, 0, || {
+                    computed += 1;
+                    Ok(json!(computed))
+                })
+                .unwrap()
+        };
+        assert_eq!(get(&mut cache, 100.0, 0), 1);
+        assert_eq!(get(&mut cache, 101.0, 0), 1);
+        assert_eq!(get(&mut cache, 99.0, 0), 2);
+
+        for model in 1..=HISTORY_CACHE_MAX_ENTRIES {
+            get(&mut cache, 99.0, model);
+        }
+        assert_eq!(cache.reports.len(), HISTORY_CACHE_MAX_ENTRIES);
+        // The entry past the cap was served but never stored.
+        let uncached = get(&mut cache, 99.0, HISTORY_CACHE_MAX_ENTRIES);
+        assert_ne!(get(&mut cache, 99.0, HISTORY_CACHE_MAX_ENTRIES), uncached);
     }
 }

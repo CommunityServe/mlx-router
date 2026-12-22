@@ -29,7 +29,7 @@ resp = client.chat.completions.create(
     model="default",
     messages=[
         {"role": "system", "content": "You are a concise coding assistant."},
-        {"role": "user", "content": "Inspect mlx_router/proxy.py"},
+        {"role": "user", "content": "Inspect src/proxy/mod.rs"},
     ],
 )
 print(resp.choices[0].message.content)
@@ -239,9 +239,9 @@ curl -s -X POST http://127.0.0.1:11234/layout \
 If you are an AI agent (or automation script) provisioning `mlx-router` on a host, execute these steps in order and verify every check passes before declaring setup complete:
 
 ```bash
-# 1. Preflight: verify Python >= 3.9 and repo tests
-python3 --version
-python3 -m unittest discover -s tests -v
+# 1. Preflight: build the router binary and verify dashboard tests
+cargo build --release
+python3 -m unittest tests/test_dashboard_static.py -v
 
 # 2. Create state/secret directory and generate keys (skip if keys already exist)
 mkdir -p ~/.mlx-router && chmod 700 ~/.mlx-router
@@ -253,10 +253,10 @@ cp examples/router.json ~/.mlx-router/router.json
 # Edit ~/.mlx-router/router.json as needed, e.g. set "api_key_file": "~/.mlx-router/api_key"
 
 # 4. Strict config validation (must exit 0)
-python3 -m mlx_router -c ~/.mlx-router/router.json --check
+./target/release/mlx-router -c ~/.mlx-router/router.json --check
 
 # 5. Start the router (or install launchd plist from docs/deploy.md)
-python3 -m mlx_router -c ~/.mlx-router/router.json &
+./target/release/mlx-router -c ~/.mlx-router/router.json &
 ROUTER_PID=$!
 sleep 1
 
