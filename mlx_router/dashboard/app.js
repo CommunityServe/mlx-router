@@ -85,6 +85,41 @@
   const openTails = new Map();
   const convLabelCache = new Map();
   const sourceErrors = new Map();
+  const pendingDraws = new Map();
+  let drawRafId = null;
+  let pollTimerId = null;
+
+  function scheduleDraw(key, fn) {
+    if (typeof document !== "undefined" && document.hidden) return;
+    pendingDraws.set(key, fn);
+    if (drawRafId != null) return;
+    drawRafId = requestAnimationFrame(() => {
+      drawRafId = null;
+      if (typeof document !== "undefined" && document.hidden) {
+        pendingDraws.clear();
+        return;
+      }
+      const batch = Array.from(pendingDraws.values());
+      pendingDraws.clear();
+      for (const job of batch) job();
+    });
+  }
+
+  function cancelScheduledDraws() {
+    if (drawRafId != null) {
+      if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(drawRafId);
+      drawRafId = null;
+    }
+    pendingDraws.clear();
+  }
+
+  function releaseCanvases(container) {
+    if (!container || typeof container.querySelectorAll !== "function") return;
+    for (const c of container.querySelectorAll("canvas")) {
+      c.width = 0;
+      c.height = 0;
+    }
+  }
   const clusterHist = {
     gpu: [],
     cpu: [],
@@ -379,7 +414,7 @@
     }
 
     if (redrawCharts && activeTab === "overview") {
-      requestAnimationFrame(() => redrawOverviewChartCanvasesOnly());
+      scheduleDraw("overviewCharts", () => redrawOverviewChartCanvasesOnly());
     }
     return { bp, cols, posParams, compacted };
   }
@@ -1007,11 +1042,14 @@
     const width = cssWidth || canvas.clientWidth || 320;
     const height = cssHeight || canvas.clientHeight || 96;
     const dpr = Math.min((window && window.devicePixelRatio) || 1, 2);
-    canvas.width = Math.max(1, Math.floor(width * dpr));
-    canvas.height = Math.max(1, Math.floor(height * dpr));
+    const pxW = Math.max(1, Math.floor(width * dpr));
+    const pxH = Math.max(1, Math.floor(height * dpr));
+    if (canvas.width !== pxW) canvas.width = pxW;
+    if (canvas.height !== pxH) canvas.height = pxH;
     const ctx = canvas.getContext("2d");
     if (!ctx) return null;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
     return { ctx, width, height };
   }
 
@@ -2081,9 +2119,10 @@
         ])
       );
     }
+    releaseCanvases(kpisWrap);
     kpisWrap.replaceChildren(...items);
     if (activeTab === "overview") {
-      requestAnimationFrame(() => {
+      scheduleDraw("telemetry", () => {
         for (const [c, hist, color] of sparkDraws) drawMiniSpark(c, hist, color);
       });
     }
@@ -2128,13 +2167,14 @@
             }, gc)
           );
         }
+        releaseCanvases(modesWrap);
         modesWrap.replaceChildren(...btns);
-        requestAnimationFrame(() => {
+        scheduleDraw("glyphs", () => {
           for (const [gc, lName, glyphColor] of glyphDraws) drawLayoutGlyph(gc, lName, glyphColor);
         });
       }
       const img = document.getElementById("overview-pixo-img");
-      if (img && activeTab === "overview") {
+      if (img && activeTab === "overview" && !document.hidden) {
         img.src = ROUTES.displayFrame + "?layout=" + encodeURIComponent(current) + "&t=" + frameTick;
       }
     }
@@ -2956,9 +2996,10 @@
       }
     }
 
+    releaseCanvases(wrap);
     wrap.replaceChildren(...gridItems);
     if (activeTab === "overview") {
-      requestAnimationFrame(() => {
+      scheduleDraw("nodes", () => {
         for (const d of draws) {
           drawPixelFace(d.faceCanvas, d.mood);
           drawNodeSpark(d.sparkCanvas, d.s.decode_tps, d.s.gpu_pct, d.s.prefill_tps);
@@ -3348,6 +3389,7 @@
 
     const bodyEl = document.getElementById("overview-cluster-body");
     if (bodyEl) {
+      releaseCanvases(bodyEl);
       bodyEl.replaceChildren(
         el("div", { className: "mesh-split" }, [
           el("div", { className: "mesh-stage" }, meshCanvas),
@@ -3355,7 +3397,7 @@
         ])
       );
       if (activeTab === "overview") {
-        requestAnimationFrame(() => drawMeshCanvas(meshCanvas, nodeNames, leader, lastTx, borrowedSet, drainingSet, isTp4, resolvedEdges, rdmaLinks, resolvedFormed));
+        scheduleDraw("mesh", () => drawMeshCanvas(meshCanvas, nodeNames, leader, lastTx, borrowedSet, drainingSet, isTp4, resolvedEdges, rdmaLinks, resolvedFormed));
       }
     }
 
@@ -5307,7 +5349,7 @@
       cards.push(card);
 
       if (activeTab === "backends") {
-        requestAnimationFrame(() => drawBackendCharts(name, series, cSpeed, cQueue, cGpu, cMem));
+        scheduleDraw("backend:" + name, () => drawBackendCharts(name, series, cSpeed, cQueue, cGpu, cMem));
       }
 
       for (const sess of b.sessions || []) {
@@ -5330,6 +5372,7 @@
       if (!cards.length) {
         cards.push(el("section", { className: "panel" }, el("div", { className: "empty-state meta", textContent: "No backends reported" })));
       }
+      releaseCanvases(cardsWrap);
       cardsWrap.replaceChildren(...cards);
     }
 
@@ -5673,7 +5716,7 @@
 
     const existingKey = gallery.dataset.layouts || "";
     const nextKey = layouts.join(",");
-    frameTick += 1;
+    frameTick = (frameTick + 1) % 64;
 
     if (existingKey !== nextKey) {
       gallery.dataset.layouts = nextKey;
@@ -5701,7 +5744,7 @@
         );
       });
       gallery.replaceChildren(...tiles);
-    } else if (activeTab === "display") {
+    } else if (activeTab === "display" && !document.hidden) {
       for (const tile of gallery.querySelectorAll(".gallery-tile")) {
         const name = tile.dataset.layout;
         const img = tile.querySelector("img.pixel-frame");
@@ -5791,7 +5834,6 @@
       telemetryDirty = true;
       setBanner("backends", null);
       renderBackends(data);
-      if (lastRequests) renderOverviewRequests(lastRequests);
     } catch (err) {
       backendsPollOk = false;
       setBanner("backends", "Failed to poll /backends.json (" + err.message + ")");
@@ -7000,7 +7042,7 @@
         /* ignore */
       }
     }
-    requestAnimationFrame(() => {
+    scheduleDraw("tab", () => {
       redrawVisibleCanvases();
       if (tab === "stats") {
         pollStatsHistory(true);
@@ -7375,7 +7417,20 @@
     }
   }
 
+  function startPollTimer() {
+    if (pollTimerId != null) return;
+    pollTimerId = setInterval(onPollTick, POLL_MS);
+  }
+
+  function stopPollTimer() {
+    if (pollTimerId != null) {
+      clearInterval(pollTimerId);
+      pollTimerId = null;
+    }
+  }
+
   function onPollTick() {
+    if (document.hidden) return;
     if (telemetryDirty) {
       telemetryDirty = false;
       renderTelemetryStrip(true);
@@ -7390,6 +7445,29 @@
     }
   }
 
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        cancelScheduledDraws();
+      } else {
+        pollAll();
+        scheduleDraw("tab", redrawVisibleCanvases);
+      }
+    });
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("pagehide", () => {
+      stopPollTimer();
+      cancelScheduledDraws();
+    });
+    window.addEventListener("pageshow", () => {
+      if (!document.hidden) {
+        startPollTimer();
+        pollAll();
+      }
+    });
+  }
+
   applyTheme(memTheme);
   updateKeyButton();
   initEvents();
@@ -7402,5 +7480,5 @@
   }
 
   pollAll();
-  setInterval(onPollTick, POLL_MS);
+  startPollTimer();
 })();
