@@ -38,7 +38,7 @@ Notes:
 
 ## 2. macOS `launchd` service (Mac Studio)
 
-Build the single Rust binary (`cargo build --release`) and install it (e.g. `/usr/local/bin/mlx-router`, ~5 MB, ~6 MB RSS). If you only need the standalone v1 Python proxy without cluster switching or TB5 RDMA, you can alternatively point `ProgramArguments` at `/usr/bin/python3 -m mlx_router`.
+Build the single Rust binary (`cargo build --release`) and install it (e.g. `/usr/local/bin/mlx-router`, ~5 MB, ~6 MB RSS).
 
 Create `~/Library/LaunchAgents/com.local.mlx-router.plist`:
 
@@ -82,7 +82,7 @@ launchctl kickstart -k gui/$(id -u)/com.local.mlx-router
 
 ### A backend shows `down` but `curl` reaches it
 
-Read the Rust router's own reason (the Python proxy doesn't record one). It is also on the dashboard's backend card, and stderr logs it as `backend_error` when it changes. A passing `/health` probe clears it, and `/stats.json` runs that probe:
+Read the router's own reason. It is also on the dashboard's backend card, and stderr logs it as `backend_error` when it changes. A passing `/health` probe clears it, and `/stats.json` runs that probe:
 
 ```bash
 curl -s http://127.0.0.1:11234/stats.json | python3 -c 'import json,sys; [print(n, g["state"], g.get("last_error")) for n, g in json.load(sys.stdin)["groups"].items()]'

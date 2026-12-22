@@ -4,17 +4,6 @@ on:
     branches: [main]
   pull_request:
 jobs:
-  unittest:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python: ["3.9", "3.12"]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - run: uv run --no-project --python ${{ matrix.python }} python -m unittest discover -s tests -v
-
   rust:
     runs-on: ubuntu-latest
     steps:
@@ -26,5 +15,6 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+      - run: python3 -m unittest tests/test_dashboard_static.py -v
       - run: cargo build --release
       - run: ROUTER_BIN=./target/release/mlx-router uv run --no-project --python 3.12 python -m unittest tests/test_e2e.py tests/conformance/test_cluster_e2e.py -v
