@@ -25,8 +25,8 @@ const POWER_10S_RETENTION_S: i64 = 1800;
 const DB_CHANNEL_CAP: usize = 2048;
 const MAX_TX_BATCH_MSGS: usize = 64;
 const MAX_BACKFILL_LINE_BYTES: usize = 256 * 1024;
-const MAX_SWARM_MEMBERS_PER_ROW: i64 = 50;
-const MAX_SWARM_MODELS_PER_ROW: i64 = 50;
+const MAX_SWARM_MEMBERS_PER_ROW: usize = 50;
+const MAX_SWARM_MODELS_PER_ROW: usize = 50;
 
 macro_rules! token_buckets_sql {
     () => {
@@ -2984,52 +2984,49 @@ fn query_by_swarm(
     let mut sw_params = params_vec.to_vec();
     sw_params.extend(swarms.iter().map(|(sw, ..)| sw as &dyn ToSql));
     let in_swarms = vec!["?"; swarms.len()].join(", ");
+    // Both statements stream every group and cap per swarm here: a window function over the
+    // same groups cost more than the per-swarm queries it replaced.
     let models_sql = format!(
-        "SELECT swarm, model FROM (
-            SELECT swarm, model,
-                ROW_NUMBER() OVER (PARTITION BY swarm ORDER BY model ASC) AS rn
-            FROM requests
-            WHERE {where_sql} AND swarm IN ({in_swarms}) AND model IS NOT NULL
-            GROUP BY swarm, model
-         )
-         WHERE rn <= {MAX_SWARM_MODELS_PER_ROW}
-         ORDER BY swarm, rn"
+        "SELECT swarm, model
+         FROM requests
+         WHERE {where_sql} AND swarm IN ({in_swarms}) AND model IS NOT NULL
+         GROUP BY swarm, model
+         ORDER BY swarm, model"
     );
     let mut models: HashMap<String, Vec<String>> = HashMap::new();
     query_vec(conn, &models_sql, &sw_params, "by_swarm models", |row| {
-        models.entry(row.get(0)?).or_default().push(row.get(1)?);
+        let seen = models.entry(row.get(0)?).or_default();
+        if seen.len() < MAX_SWARM_MODELS_PER_ROW {
+            seen.push(row.get(1)?);
+        }
         Ok(())
     })?;
 
     let member_sql = format!(
-        "SELECT * FROM (
-            SELECT member, {CORE_AGG_SQL},
-                MIN(ts_start),
-                MAX(ts_end),
-                COUNT(DISTINCT COALESCE(session_id, sticky_key)),
-                swarm,
-                ROW_NUMBER() OVER (
-                    PARTITION BY swarm ORDER BY {TOP_TOKENS_ORDER_SQL}, COUNT(*) DESC, member
-                ) AS rn
-            FROM requests
-            WHERE {where_sql} AND swarm IN ({in_swarms})
-            GROUP BY swarm, member
-         )
-         WHERE rn <= {MAX_SWARM_MEMBERS_PER_ROW}
-         ORDER BY swarm, rn"
+        "SELECT member, {CORE_AGG_SQL},
+            MIN(ts_start),
+            MAX(ts_end),
+            COUNT(DISTINCT COALESCE(session_id, sticky_key)),
+            swarm
+         FROM requests
+         WHERE {where_sql} AND swarm IN ({in_swarms})
+         GROUP BY swarm, member
+         ORDER BY swarm, {TOP_TOKENS_ORDER_SQL}, COUNT(*) DESC, member"
     );
     let mut members: HashMap<String, Vec<Value>> = HashMap::new();
     query_vec(conn, &member_sql, &sw_params, "by_swarm member", |row| {
-        let member = agg_row(
-            json!({
-                "member": row.get::<_, Option<String>>(0)?,
-                "sessions_count": col_i64(row, 15)?,
-            }),
-            &read_core_agg(row, 1)?,
-            rate,
-            json!({ "first_ts": col_f64(row, 13)?, "last_ts": col_f64(row, 14)? }),
-        );
-        members.entry(row.get(16)?).or_default().push(member);
+        let top = members.entry(row.get(16)?).or_default();
+        if top.len() < MAX_SWARM_MEMBERS_PER_ROW {
+            top.push(agg_row(
+                json!({
+                    "member": row.get::<_, Option<String>>(0)?,
+                    "sessions_count": col_i64(row, 15)?,
+                }),
+                &read_core_agg(row, 1)?,
+                rate,
+                json!({ "first_ts": col_f64(row, 13)?, "last_ts": col_f64(row, 14)? }),
+            ));
+        }
         Ok(())
     })?;
 
