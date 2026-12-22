@@ -1,6 +1,6 @@
 //! Canonical shared types and trait boundaries pinned in V2-U0 so V2-U1..V2-U8 compile cleanly in parallel.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -736,26 +736,4 @@ pub struct DirectReport {
     pub rows: Vec<Value>,
     pub via_router: usize,
     pub total: usize,
-}
-
-/// Simple route table metadata mirroring v1 `proxy.ROUTES`.
-pub fn canonical_routes() -> HashMap<&'static str, &'static [&'static str]> {
-    let mut m: HashMap<&'static str, &'static [&'static str]> = HashMap::new();
-    m.insert("/", &["GET"]);
-    m.insert("/health", &["GET"]);
-    m.insert("/router.json", &["GET"]);
-    m.insert("/stats.json", &["GET"]);
-    m.insert("/stats/history.json", &["GET"]);
-    m.insert("/requests.json", &["GET"]);
-    m.insert("/backends.json", &["GET"]);
-    m.insert("/metrics.json", &["GET"]);
-    m.insert("/dashboard", &["GET"]);
-    m.insert("/display/state.json", &["GET"]);
-    m.insert("/display/frame.png", &["GET"]);
-    m.insert("/display/frame.rgb", &["GET"]);
-    m.insert("/display/select", &["POST"]);
-    m.insert("/display/mirror", &["POST"]);
-    m.insert("/layout", &["POST"]);
-    m.insert("/ingest", &["POST"]);
-    m
 }
