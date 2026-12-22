@@ -654,10 +654,23 @@ const sandbox = {
 };
 sandbox.window.document = sandbox.document;
 
+// Hidden tabs are never rebuilt, so assertions on a panel first open its tab.
+async function showTab(name) {
+  const btn = bodyEl.querySelectorAll(".tab[data-tab]").find(b => b.dataset.tab === name);
+  await btn.trigger("click");
+}
+
 (async () => {
   if (byId.get("overview-rgl-grid")) byId.get("overview-rgl-grid").clientWidth = 1280;
   vm.runInNewContext(rglCoreCode, sandbox);
-  vm.runInNewContext(appCode, sandbox);
+  // Count the two expensive per-tick passes by instrumenting their entry points.
+  const counted = [["renderOverviewNodes(force) {", "nodes"], ["collectActiveRequests(reqData, backendsData) {", "collects"]];
+  const instrumented = counted.reduce((code, [signature, key]) => {
+    assert(code.includes("function " + signature), "ratchet target renamed: " + signature);
+    return code.replace("function " + signature, "function " + signature + " calls." + key + " += 1;");
+  }, appCode);
+  sandbox.calls = { nodes: 0, collects: 0 };
+  vm.runInNewContext(instrumented, sandbox);
   await new Promise(r => setTimeout(r, 30));
 
   // Overview updated title and KPIs; cluster card hidden when stats.cluster omitted
@@ -683,17 +696,21 @@ sandbox.window.document = sandbox.document;
   assert.strictEqual(byId.get("req-key-prompt-btn").hidden, true);
 
   // Verify prompt_tail details open state is preserved across refreshes (Requests + Overview)
+  await showTab("requests");
   const tailDetails = byId.get("req-router-table").querySelectorAll("details[data-tail]");
   assert(tailDetails.length >= 2, "expected prompt_tail details");
   tailDetails[0].open = true;
+  await showTab("overview");
   const ovDetails = byId.get("overview-req-stream").querySelectorAll("details[data-tail]");
   assert(ovDetails.length >= 1, "expected overview prompt_tail details");
   ovDetails[0].open = true;
   await ovDetails[0].trigger("toggle");
   await intervalCb();
   await new Promise(r => setTimeout(r, 20));
+  await showTab("requests");
   const reopened = byId.get("req-router-table").querySelectorAll("details[data-tail]");
   assert.strictEqual(reopened[0].open, true, "open tail state must persist across refresh");
+  await showTab("overview");
   const ovReopened = byId.get("overview-req-stream").querySelectorAll("details[data-tail]");
   assert.strictEqual(ovReopened[0], ovDetails[0], "overview prompt_tail DOM node must be reused across refresh");
   assert.strictEqual(ovReopened[0].open, true, "open overview tail state must persist across refresh");
@@ -702,6 +719,7 @@ sandbox.window.document = sandbox.document;
   assert.strictEqual(byId.get("display-disabled").hidden, false);
   assert.strictEqual(byId.get("display-active").hidden, true);
 
+  await showTab("display");
   // Enable display and poll again
   displayEnabled = true;
   await intervalCb();
@@ -736,6 +754,8 @@ sandbox.window.document = sandbox.document;
   // Toggle theme
   await byId.get("theme-toggle").trigger("click");
   assert.strictEqual(rootEl.getAttribute("data-theme"), "light");
+
+  await showTab("overview");
 
   // Cluster card stays hidden when cluster.enabled is false
   clusterPayload = { enabled: false, mode: "tp1", N: 1 };
@@ -1432,6 +1452,7 @@ sandbox.window.document = sandbox.document;
   assert.strictEqual(ovDoneModels[0], "ds4.1", "overview completed row must show requested model on summary line, got: " + ovDoneModels);
 
   // Requests tab router & direct tables include Model column with requested models.
+  await showTab("requests");
   const reqHeaders = byId.get("req-router-table").querySelectorAll("th").map(n => n.textContent);
   assert(reqHeaders.includes("Model"), "Requests table must include Model column, got: " + reqHeaders.join(", "));
   const reqModels = byId.get("req-router-table").querySelectorAll("td.req-model").map(n => n.textContent);
@@ -1440,10 +1461,12 @@ sandbox.window.document = sandbox.document;
   assert(directModels.includes("direct-model-1"), "Direct requests table must render model column, got: " + directModels.join(", "));
 
   // Backends tab shows backend model and session model column.
+  await showTab("backends");
   const sessHeaders = byId.get("backends-sessions-table").querySelectorAll("th").map(n => n.textContent);
   assert(sessHeaders.includes("Model"), "Backends active sessions table must include Model column, got: " + sessHeaders.join(", "));
   assert(byId.get("backends-cards").textContent.includes("DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw"), "Backends card must show backend model");
 
+  await showTab("overview");
   // Overview node cards show requested model on leader (and tooltip includes loaded model), inherit onto TP follower S2, and fall back to inflight client when session.client is empty.
   const nodeCards = byId.get("overview-nodes").querySelectorAll("article.node-card");
   assert(nodeCards.length >= 2, "expected S1 and S2 node cards");
@@ -1510,6 +1533,7 @@ sandbox.window.document = sandbox.document;
   intervalCb();
   await new Promise(r => setTimeout(r, 30));
 
+  await showTab("requests");
   const arTbl = byId.get("req-active-table");
   const arHeadersNoMem = arTbl.querySelectorAll("th").map(n => n.textContent);
   assert(!arHeadersNoMem.includes("Memory"), "Memory column must stay hidden when no active request reports memory_bytes, got: " + arHeadersNoMem.join(", "));
@@ -1521,6 +1545,7 @@ sandbox.window.document = sandbox.document;
   assert(arTxt0.includes("1675") && arTxt0.includes("Generating") && arTxt0.includes("215,513") && arTxt0.includes("1.00M") && arTxt0.includes("212,167") && arTxt0.includes("2,853") && arTxt0.includes("32.5 tok/s"), "fused Active Requests row missing expected fields: " + arTxt0);
   assert(arRows[0].querySelector(".ar-seg-reused") && arRows[0].querySelector(".ar-seg-new") && arRows[0].querySelector(".ar-seg-gen"), "Active Requests row must render reused/new/generated segments");
   assert(arRows[1].textContent.includes("direct") && arRows[1].textContent.includes("Prefilling"), "unmatched backend session must appear with direct tag and Prefilling step: " + arRows[1].textContent);
+  await showTab("overview");
   // Overview compact live row renders as a 2-line expandable card (prompt preview tucked inside details) with fused segments and live speed.
   const ovFusedLive = byId.get("overview-req-stream").querySelector(".is-live");
   assert(ovFusedLive && ovFusedLive.querySelector(".live-card") && ovFusedLive.querySelector("details.trace-details"), "overview fused live row must render as expandable 2-line card");
@@ -1532,9 +1557,12 @@ sandbox.window.document = sandbox.document;
   backendS1Sessions[0].memory_bytes = Math.round(484.3 * 1024 * 1024);
   intervalCb();
   await new Promise(r => setTimeout(r, 30));
+  await showTab("requests");
   const arHeadersWithMem = arTbl.querySelectorAll("th").map(n => n.textContent);
   assert(arHeadersWithMem.includes("Memory"), "Memory column must appear when memory_bytes is reported, got: " + arHeadersWithMem.join(", "));
   assert(arTbl.textContent.includes("484.3 MiB"), "Memory cell must format MiB cleanly, got: " + arTbl.textContent);
+
+  await showTab("overview");
 
   // 12c) Overview Generation speed area chart (Aggregate + Per Node toggle) and Prompt speed lollipop chart.
   const genCanvas = byId.get("overview-gen-canvas");
@@ -1739,9 +1767,11 @@ sandbox.window.document = sandbox.document;
   await new Promise(r => setTimeout(r, 30));
   const preStepOv = byId.get("overview-req-stream").querySelector(".is-live").querySelector(".trace-step");
   assert.strictEqual(preStepOv.textContent, "Prefilling 12.4K/48.0K", "overview prefill step box must display M/N, got: " + preStepOv.textContent);
+  await showTab("requests");
   const preStepAr = byId.get("req-active-table").querySelector(".ar-step-pill");
   assert.strictEqual(preStepAr.textContent, "Prefilling 12.4K/48.0K", "active requests table prefill pill must display M/N, got: " + preStepAr.textContent);
 
+  await showTab("overview");
   // Idle cached sessions from mlx-serve (phase: "cached") must NOT hijack a prefilling request's phase;
   // when backend reports 0 active prefills and no prefill gauges, do NOT fabricate fake "0/N" from prompt_tokens_est,
   // and after >= 2s switch from "Prefilling" to "Waiting" with a muted bar instead of a solid orange bar.
@@ -1999,6 +2029,52 @@ sandbox.window.document = sandbox.document;
   assert(afterAlready && afterAlready.textContent === "Release" && afterAlready.getAttribute("disabled") === null, "already_released must leave Release enabled");
   delete clusterPayload.lease_enabled;
   delete clusterPayload.layout;
+
+  // Perf ratchets: one render pass per tick, 304s redraw nothing, hidden pages do no work.
+  const calls = sandbox.calls;
+  const baseFetch = sandbox.fetch;
+  let fetches = 0;
+  let notModified = 0;
+  sandbox.fetch = async (url, opts) => {
+    fetches += 1;
+    if (opts.method) return baseFetch(url, opts);
+    if (opts.headers && opts.headers["If-None-Match"]) {
+      notModified += 1;
+      return { ok: false, status: 304, async json() { throw new Error("a 304 body must not be parsed"); } };
+    }
+    const res = await baseFetch(url, opts);
+    res.headers = { get: () => 'W/"v1"' };
+    return res;
+  };
+  const tick = async () => {
+    Object.assign(calls, { nodes: 0, collects: 0 });
+    await intervalCb();
+    await new Promise(r => setTimeout(r, 20));
+  };
+
+  await tick();
+  assert.strictEqual(calls.nodes, 1, "one tick must render the node cards exactly once, got " + calls.nodes);
+  assert(calls.collects <= 1, "one tick must collect active requests at most once, got " + calls.collects);
+
+  const nodesBefore = byId.get("overview-nodes").children[0];
+  await tick();
+  assert(notModified >= 3, "polls must send If-None-Match once an ETag is known, got " + notModified);
+  assert.deepStrictEqual(calls, { nodes: 0, collects: 0 }, "304 responses must not re-render");
+  assert.strictEqual(byId.get("overview-nodes").children[0], nodesBefore, "304 responses must keep the node cards");
+
+  await showTab("display");
+  const frameSrc = () => byId.get("display-gallery").querySelector("img.pixel-frame").src;
+  const frameBefore = frameSrc();
+  await tick();
+  assert.notStrictEqual(frameSrc(), frameBefore, "display frames must refresh even when the state JSON is a 304");
+
+  let frames = 0;
+  sandbox.requestAnimationFrame = (cb) => { frames += 1; cb(); };
+  sandbox.document.hidden = true;
+  fetches = 0;
+  await tick();
+  assert.strictEqual(fetches, 0, "a hidden page must not poll");
+  assert.strictEqual(frames, 0, "a hidden page must not schedule animation frames");
 })();
 """
         proc = subprocess.run(
