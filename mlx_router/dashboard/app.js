@@ -76,6 +76,7 @@
   let leaseFormNode = null;
   let leaseOwnerDraft = "";
   let leaseDurationDraft = "3600";
+  let leaseHoursDraft = "2";
   let activeCache = null;
   let drawRafId = null;
   let pollTimerId = null;
@@ -1675,14 +1676,43 @@
     });
     owner.value = leaseOwnerDraft;
     on(owner, "input", () => { leaseOwnerDraft = owner.value; });
-    const durations = [["900", "15m"], ["3600", "1h"], ["14400", "4h"], ["0", "Manual (24h max)"]];
+    const durations = [["900", "15m"], ["3600", "1h"], ["14400", "4h"], ["custom", "Custom (h)"], ["0", "Manual (24h max)"]];
     const duration = el("select", { className: "node-lease-select mono", "aria-label": "Lease duration" },
       durations.map(([value, label]) => el("option", { value }, label)));
     duration.value = leaseDurationDraft;
-    on(duration, "change", () => { leaseDurationDraft = duration.value; });
+    on(duration, "change", () => {
+      leaseDurationDraft = duration.value;
+      leaseErrors.delete(name);
+      renderOverviewNodes(true);
+    });
+    const isCustom = leaseDurationDraft === "custom";
+    let hoursRow = null;
+    if (isCustom) {
+      const hours = el("input", {
+        type: "number", className: "node-lease-hours mono", placeholder: "hours",
+        min: "0.02", max: "24", step: "0.25", "aria-label": "Lease duration in hours",
+        value: leaseHoursDraft,
+      });
+      hours.value = leaseHoursDraft;
+      on(hours, "input", () => { leaseHoursDraft = hours.value; });
+      hoursRow = div("node-lease-custom", hours, span("node-lease-unit mono", "h (max 24h)"));
+    }
     const disabled = pending !== null;
     const submit = button({ className: "node-lease-btn is-primary", disabled },
-      () => { acquireNodeLease(name, leaseOwnerDraft, Number(leaseDurationDraft)); },
+      () => {
+        if (leaseDurationDraft === "custom") {
+          const hrs = Number(String(leaseHoursDraft || "").trim());
+          const secs = Math.round(hrs * 3600);
+          if (!String(leaseHoursDraft || "").trim() || !Number.isFinite(hrs) || secs < 60 || secs > 86400) {
+            leaseErrors.set(name, "Enter hours between 0.02 and 24.");
+            renderOverviewNodes(true);
+            return;
+          }
+          acquireNodeLease(name, leaseOwnerDraft, secs);
+          return;
+        }
+        acquireNodeLease(name, leaseOwnerDraft, Number(leaseDurationDraft));
+      },
       pending === "acquire" ? "Leasing…" : "Lease node");
     const cancel = button({ className: "node-lease-btn", disabled }, () => {
       leaseFormNode = null;
@@ -1691,6 +1721,7 @@
     }, "Cancel");
     return div("node-lease-form",
       div("node-lease-fields", owner, duration),
+      hoursRow,
       div("node-lease-note", "Unloads sushi & sidecar models (frees RAM) and holds Latch until released or expired."),
       div("node-lease-actions", submit, cancel));
   }
