@@ -2498,11 +2498,11 @@ impl CoreAgg {
     }
 
     fn cache_hit_rate(&self) -> Option<f64> {
-        (self.known_prompt > 0).then(|| self.cached as f64 / self.known_prompt as f64)
+        (self.known_prompt > 0).then_some(self.cached as f64 / self.known_prompt as f64)
     }
 
     fn decode_tps(&self) -> Option<f64> {
-        (self.dec_s > 0.0 && self.dec_tok > 0).then(|| self.dec_tok as f64 / self.dec_s)
+        (self.dec_s > 0.0 && self.dec_tok > 0).then_some(self.dec_tok as f64 / self.dec_s)
     }
 }
 
@@ -2653,7 +2653,7 @@ fn execute_history_query(
         .filter(|_| total_tokens > 0)
         .map(|wh| wh * 1_000_000.0 / (total_tokens as f64));
     let cluster_est_usd =
-        has_cluster_power.then(|| (cluster_total_wh / 1000.0) * electricity_usd_per_kwh);
+        has_cluster_power.then_some((cluster_total_wh / 1000.0) * electricity_usd_per_kwh);
     let attributed_est_usd = attributed_active_wh.map(|wh| (wh / 1000.0) * electricity_usd_per_kwh);
 
     let series = query_time_series(
@@ -2672,7 +2672,7 @@ fn execute_history_query(
     // Filter options are scoped only by the time window so the user can switch filters freely.
     let filter_options = query_filter_options(conn, since)?;
 
-    let prefill_tps = (pre_s_sum > 0.0 && pre_tok_sum > 0).then(|| pre_tok_sum as f64 / pre_s_sum);
+    let prefill_tps = (pre_s_sum > 0.0 && pre_tok_sum > 0).then_some(pre_tok_sum as f64 / pre_s_sum);
     let error_rate = if agg.requests > 0 {
         agg.errors as f64 / agg.requests as f64
     } else {
@@ -2790,7 +2790,7 @@ struct ClusterBucketPower {
 
 impl ClusterBucketPower {
     fn avg_watts(&self) -> Option<f64> {
-        (!self.watts_unknown && self.measured_s > 0.0).then(|| self.watts_ws / self.measured_s)
+        (!self.watts_unknown && self.measured_s > 0.0).then_some(self.watts_ws / self.measured_s)
     }
 }
 
