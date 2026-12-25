@@ -248,10 +248,13 @@ fn is_memory_refusal_response(status: u16, reason: Option<&str>, message: &str, 
 
 fn is_duplicate_409(status: u16, reason: Option<&str>, message: &str) -> bool {
     status == 409
-        && (matches!(
-            reason,
-            Some("duplicate" | "stale_or_duplicate" | "stale_duplicate")
-        ) || message.to_ascii_lowercase().contains("duplicate"))
+        && match reason {
+            Some(r) => matches!(r, "duplicate" | "stale_or_duplicate" | "stale_duplicate"),
+            None => {
+                let lower = message.to_ascii_lowercase();
+                lower.contains("stale or duplicate") || lower.trim() == "duplicate"
+            }
+        }
 }
 
 fn extract_props_auth_header(
@@ -397,33 +400,106 @@ impl<'a> FetchCtx<'a> {
     }
 }
 
-/// Which fresh `/props` gate is running; picks the labels its rejections carry.
-#[derive(Clone, Copy)]
-enum Gate {
-    RdmaOffer,
-    RdmaPull,
-    RelayExport,
-    RelayImport,
+/// One request of a transfer. Each passes a fresh `/props` gate first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leg {
+    Offer,
+    Pull,
+    Export,
+    Import,
 }
 
-/// Poll both `/props` and require one shared `PeerIdentity` (equal to `expected` when set).
+impl Leg {
+    fn name(self) -> &'static str {
+        match self {
+            Leg::Offer => "offer",
+            Leg::Pull => "pull",
+            Leg::Export => "export",
+            Leg::Import => "import",
+        }
+    }
+
+    fn is_rdma(self) -> bool {
+        matches!(self, Leg::Offer | Leg::Pull)
+    }
+}
+
+/// Turn a refused transfer leg into its result. The first matching rule wins: a memory
+/// refusal can arrive on any status, and an identity 409 may mention "duplicate".
+fn refused_leg(ctx: &FetchCtx<'_>, leg: Leg, status: u16, body: &[u8]) -> Box<PeerFetchResult> {
+    let name = leg.name();
+    let (reason, msg) = extract_error_reason_and_message(body);
+    let reason = reason.as_deref();
+    let by_status = format!("{name}_{status}");
+    let relay_may_work =
+        leg.is_rdma() && matches!(status, 404 | 501 | 503) && reason != Some("cache_miss");
+
+    if is_memory_refusal_response(status, reason, &msg, body) {
+        let outcome = match (leg, reason) {
+            (Leg::Pull, Some("import_no_room")) => "import_no_room".to_string(),
+            _ => by_status,
+        };
+        let mut res = ctx.err(name, outcome, msg);
+        res.memory_refused = true;
+        res.terminal = leg != Leg::Offer || !relay_may_work;
+        return res;
+    }
+    if let Some(res) = rdma_active_error(ctx, name, reason, &msg) {
+        return res;
+    }
+    match (status, reason) {
+        (409, Some("mixed_build" | "version_mismatch")) => {
+            return ctx.err(name, "mixed_build", msg);
+        }
+        (409, Some("identity_pending")) => {
+            return ctx.err(name, format!("{name}_identity_pending"), msg);
+        }
+        (409, Some("qp_reset")) if leg == Leg::Pull => {
+            return ctx.err_fallback(name, "qp_reset", msg);
+        }
+        (404, Some("cache_miss")) if leg == Leg::Offer => {
+            return ctx.err(name, "cache_miss", msg);
+        }
+        _ => {}
+    }
+    // Only `dst` can say it already holds the entry.
+    let duplicate =
+        matches!(leg, Leg::Pull | Leg::Import) && is_duplicate_409(status, reason, &msg);
+    let mut res = ctx.err(name, by_status, msg);
+    res.duplicate = duplicate;
+    res.terminal = !relay_may_work;
+    res
+}
+
+/// Names a `/props` failure that says nothing about the peer's build, so it is worth a retry.
+fn transient_props_outcome(res: &Result<(u16, Vec<u8>), HttpCallErr>) -> Option<String> {
+    match res {
+        Ok((status @ 500..=599, _)) => Some(format!("props_http_{status}")),
+        Err(HttpCallErr::Timeout) => Some("props_timeout".to_string()),
+        Err(HttpCallErr::Io(_)) => Some("props_io_error".to_string()),
+        _ => None,
+    }
+}
+
+/// Before `leg`, poll both `/props` and require one shared `PeerIdentity` (equal to `expected` when set).
 async fn gate_props(
     ctx: &FetchCtx<'_>,
-    gate: Gate,
+    leg: Leg,
     auth_headers: &HeaderMap,
     backend_api_key: Option<&str>,
     expected: Option<&PeerIdentity>,
 ) -> Step<(PropsCapabilities, PropsCapabilities)> {
-    let (stage, leg, dst_leg) = match gate {
-        Gate::RdmaOffer => ("export", "offer", "pull"),
-        Gate::RdmaPull => ("import", "pull", "pull"),
-        Gate::RelayExport => ("export", "export", "import"),
-        Gate::RelayImport => ("import", "import", "import"),
+    let (stage, dst_leg) = match leg {
+        Leg::Offer => ("export", "pull"),
+        Leg::Pull => ("import", "pull"),
+        Leg::Export => ("export", "import"),
+        Leg::Import => ("import", "import"),
     };
     let (src, dst) = (ctx.src, ctx.dst);
     if let Some(bad) = [src, dst].into_iter().find(|b| b.scheme != "http") {
         let msg = format!("unsupported scheme: {}", bad.scheme);
-        return Err(ctx.timed().err(leg, format!("{leg}_error"), msg));
+        let name = leg.name();
+        return Err(ctx.timed().err(name, format!("{name}_error"), msg));
     }
     let probe_timeout = BUILD_PROBE_TIMEOUT.min(ctx.remaining(stage)?);
     let auth_owned = extract_props_auth_header(auth_headers, backend_api_key);
@@ -442,8 +518,8 @@ async fn gate_props(
     };
     let (src_dead, dst_dead) = (refused(src, &src_res), refused(dst, &dst_res));
     if src_dead || dst_dead {
-        let leg = if src_dead { "export" } else { dst_leg };
-        return Err(ctx.timed().err(leg, format!("{leg}_connect_error"), ""));
+        let dead = if src_dead { "export" } else { dst_leg };
+        return Err(ctx.timed().err(dead, format!("{dead}_connect_error"), ""));
     }
     let timed_out = [&src_res, &dst_res]
         .iter()
@@ -454,6 +530,9 @@ async fn gate_props(
         let outcome = format!("{stage}_timeout");
         return Err(ctx.timed().err(stage, outcome, "fetch deadline exceeded"));
     }
+    let transient = [(src, &src_res), (dst, &dst_res)]
+        .into_iter()
+        .find_map(|(backend, res)| Some((backend, transient_props_outcome(res)?)));
 
     let reply = |res: Result<(u16, Vec<u8>), HttpCallErr>| {
         res.map_or((0, None), |(status, bytes)| {
@@ -466,14 +545,14 @@ async fn gate_props(
 
     if either([404, 501]) {
         let msg = "props endpoint unsupported";
-        return Err(match gate {
-            Gate::RdmaOffer => ctx.err_fallback("offer", "rdma_unsupported", msg),
-            Gate::RdmaPull => ctx.err(stage, "mixed_build", msg),
-            Gate::RelayExport => {
+        return Err(match leg {
+            Leg::Offer => ctx.err_fallback("offer", "rdma_unsupported", msg),
+            Leg::Pull => ctx.err(stage, "mixed_build", msg),
+            Leg::Export => {
                 let msg = format!("mixed build: {} unknown, {} unknown", src.name, dst.name);
                 ctx.err(stage, "mixed_build", msg)
             }
-            Gate::RelayImport => ctx.err(stage, "mixed_build", "props poll failed before import"),
+            Leg::Import => ctx.err(stage, "mixed_build", "props poll failed before import"),
         });
     }
     if either([401, 403]) {
@@ -482,6 +561,10 @@ async fn gate_props(
             src.name, src_status, dst.name, dst_status
         );
         return Err(ctx.err(stage, "auth_error", msg));
+    }
+    if let Some((backend, outcome)) = transient {
+        let msg = format!("/props poll failed on {}", backend.name);
+        return Err(ctx.timed().err(stage, outcome, msg));
     }
 
     let parse = |status: u16, val: Option<Value>| {
@@ -778,7 +861,12 @@ async fn post_accept(
         let fallback = matches!(status, 404 | 501 | 503)
             || (qp_reset_falls_back && status == 409 && reason == Some("qp_reset"));
         return Err(rdma_active_error(ctx, "accept", reason, &msg).unwrap_or_else(|| {
-            let mut res = ctx.err("accept", format!("accept_{status}"), msg);
+            let outcome = match (status, reason) {
+                (409, Some("mixed_build" | "version_mismatch")) => "mixed_build".to_string(),
+                (409, Some("identity_pending")) => "accept_identity_pending".to_string(),
+                _ => format!("accept_{status}"),
+            };
+            let mut res = ctx.err("accept", outcome, msg);
             res.terminal = !fallback;
             res
         }));
@@ -1074,7 +1162,7 @@ impl RdmaTransport {
 
         // Fresh server_version + cache_transfer gate before Step 1 (Offer).
         let (src_caps, dst_caps) =
-            gate_props(ctx, Gate::RdmaOffer, auth_headers, api_key, None).await?;
+            gate_props(ctx, Leg::Offer, auth_headers, api_key, None).await?;
         if !src_caps.enabled || !dst_caps.enabled {
             let msg = "cache_transfer.enabled=false on endpoint";
             return Err(ctx.err("offer", "cache_transfer_disabled", msg));
@@ -1113,21 +1201,7 @@ impl RdmaTransport {
             return Err(ctx.err("offer", "cache_miss", "session not cached on source"));
         }
         if status != 200 {
-            let (reason, msg) = extract_error_reason_and_message(&bytes);
-            let reason = reason.as_deref();
-            if status == 404 {
-                return Err(if reason == Some("cache_miss") {
-                    ctx.err("offer", "cache_miss", msg)
-                } else {
-                    // Route-level 404 without cache_miss -> unmodified mlx-serve.
-                    ctx.err_fallback("offer", "offer_404", msg)
-                });
-            }
-            return Err(rdma_active_error(ctx, "offer", reason, &msg).unwrap_or_else(|| {
-                let mut res = ctx.err("offer", format!("offer_{status}"), msg);
-                res.terminal = !matches!(status, 501 | 503);
-                res
-            }));
+            return Err(refused_leg(ctx, Leg::Offer, status, &bytes));
         }
         let mut offer: RdmaOffer = serde_json::from_slice(&bytes)
             .map_err(|e| ctx.err("offer", "offer_bad_json", e.to_string()))?;
@@ -1152,7 +1226,7 @@ impl RdmaTransport {
         // Fresh (server_version, pack_identity, settings_key) gate before Step 2 (Pull).
         let pull_gate = gate_props(
             ctx,
-            Gate::RdmaPull,
+            Leg::Pull,
             auth_headers,
             api_key,
             Some(&expected_id),
@@ -1181,7 +1255,7 @@ impl RdmaTransport {
         drop(link_guard);
         if did_cold_handshake {
             if let Err(res) =
-                gate_props(ctx, Gate::RdmaPull, auth_headers, api_key, Some(&expected_id)).await
+                gate_props(ctx, Leg::Pull, auth_headers, api_key, Some(&expected_id)).await
             {
                 return Err(pin_guard.fail(PinRelease::Clean, res, ctx.t0).await);
             }
@@ -1207,7 +1281,7 @@ impl RdmaTransport {
             }
             drop(reset_guard);
             if let Err(res) =
-                gate_props(ctx, Gate::RdmaPull, auth_headers, api_key, Some(&expected_id)).await
+                gate_props(ctx, Leg::Pull, auth_headers, api_key, Some(&expected_id)).await
             {
                 return Err(pin.fail(PinRelease::Clean, res, ctx.t0).await);
             }
@@ -1232,36 +1306,7 @@ impl RdmaTransport {
         }
 
         pin_guard.unpin(release_after_pull_status(status)).await;
-        let (reason, msg) = extract_error_reason_and_message(&bytes);
-        let reason = reason.as_deref();
-        let outcome = format!("pull_{status}");
-
-        if is_memory_refusal_response(status, reason, &msg, &bytes) {
-            let outcome = match reason {
-                Some("import_no_room") => "import_no_room".to_string(),
-                _ => outcome,
-            };
-            let mut res = ctx.err("pull", outcome, msg);
-            res.memory_refused = true;
-            return Err(res);
-        }
-        if status == 409 && matches!(reason, Some("mixed_build" | "version_mismatch")) {
-            return Err(ctx.err("pull", "mixed_build", msg));
-        }
-        if is_duplicate_409(status, reason, &msg) {
-            let mut res = ctx.err("pull", "pull_409", msg);
-            res.duplicate = true;
-            return Err(res);
-        }
-        if let Some(res) = rdma_active_error(ctx, "pull", reason, &msg) {
-            return Err(res);
-        }
-        if status == 409 && reason == Some("qp_reset") {
-            return Err(ctx.err_fallback("pull", "qp_reset", msg));
-        }
-        let mut res = ctx.err("pull", outcome, msg);
-        res.terminal = !matches!(status, 404 | 501 | 503) || reason == Some("cache_miss");
-        Err(res)
+        Err(refused_leg(ctx, Leg::Pull, status, &bytes))
     }
 }
 
@@ -1364,7 +1409,7 @@ impl RelayTransport {
 
         // 1. Fresh server_version + cache_transfer.http check before export.
         let (src_caps, dst_caps) =
-            gate_props(ctx, Gate::RelayExport, auth_headers, api_key, None).await?;
+            gate_props(ctx, Leg::Export, auth_headers, api_key, None).await?;
         if !(src_caps.enabled && dst_caps.enabled && src_caps.http && dst_caps.http) {
             let msg = "cache_transfer.http=false on endpoint";
             return Err(ctx.err("export", "cache_transfer_disabled", msg));
@@ -1404,8 +1449,7 @@ impl RelayTransport {
             let body = read_body_limited(src_resp.into_body(), 65536, ctx.deadline)
                 .await
                 .unwrap_or_default();
-            let (_, msg) = extract_error_reason_and_message(&body);
-            return Err(ctx.err("export", format!("export_{export_status}"), msg));
+            return Err(refused_leg(ctx, Leg::Export, export_status, &body));
         }
         let Some(export_len) = content_len.filter(|&n| n > 0) else {
             let msg = "missing or zero Content-Length";
@@ -1422,7 +1466,7 @@ impl RelayTransport {
         // 3. Fresh (server_version, pack_identity, settings_key) check before import.
         gate_props(
             ctx,
-            Gate::RelayImport,
+            Leg::Import,
             auth_headers,
             api_key,
             Some(&expected_id),
@@ -1545,7 +1589,7 @@ impl RelayTransport {
         ctx.attach_ms = Some(elapsed_ms(t_import));
 
         if status != 200 {
-            return Ok(import_error_result(ctx, status, &body));
+            return Err(refused_leg(ctx, Leg::Import, status, &body));
         }
         Ok(ctx.ok())
     }
@@ -1582,17 +1626,6 @@ async fn read_body_limited(
     Ok(out)
 }
 
-fn import_error_result(ctx: &FetchCtx<'_>, status: u16, body: &[u8]) -> PeerFetchResult {
-    let (reason, msg) = extract_error_reason_and_message(body);
-    let memory_refused = is_memory_refusal_response(status, reason.as_deref(), &msg, body);
-    let duplicate = is_duplicate_409(status, reason.as_deref(), &msg);
-    PeerFetchResult {
-        memory_refused,
-        duplicate,
-        ..*ctx.err("import", format!("import_{status}"), msg)
-    }
-}
-
 /// Classify a `dst` import reply that ended the stream: a 200 counts only if `complete`.
 async fn finish_early_resp(
     ctx: &FetchCtx<'_>,
@@ -1613,7 +1646,7 @@ async fn finish_early_resp(
             ..ctx.ok()
         };
     }
-    import_error_result(ctx, status, &body)
+    *refused_leg(ctx, Leg::Import, status, &body)
 }
 
 /// Open one relay leg's HTTP/1 connection, failing as `<stage>_*`.
@@ -5275,5 +5308,309 @@ mod tests {
         assert_eq!(clean_cold.load(Ordering::SeqCst), 1, "must clean-unpin after cold accept drift");
         cs_task.abort();
         cd_task.abort();
+    }
+
+    use crate::cluster::mover::MoveVerdict;
+
+    const LEGS: [Leg; 4] = [Leg::Offer, Leg::Pull, Leg::Export, Leg::Import];
+
+    fn reply(status: u16, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
+        Response::builder()
+            .status(status)
+            .body(Full::new(body.into()))
+            .unwrap()
+    }
+
+    /// One server for both ends whose transfer legs succeed until `refuse`, which answers
+    /// `status` and `body`.
+    async fn spawn_refusing_leg(
+        refuse: Leg,
+        status: u16,
+        body: &'static str,
+    ) -> (u16, tokio::task::JoinHandle<()>, Arc<StubEvents>) {
+        let events = Arc::new(StubEvents::default());
+        let seen = Arc::clone(&events);
+        let (port, task) = spawn_mock_backend(move |req| {
+            let seen = Arc::clone(&seen);
+            async move {
+                let path = req.uri().path().to_string();
+                let query = req.uri().query().unwrap_or("").to_string();
+                let _ = req.into_body().collect().await;
+                let leg = match path.as_str() {
+                    "/props" => return props_response("b1", true, true, true),
+                    "/v1/cache/rdma/offer" => Leg::Offer,
+                    "/v1/cache/rdma/pull" => Leg::Pull,
+                    "/v1/cache/export" => Leg::Export,
+                    "/v1/cache/import" => Leg::Import,
+                    _ => {
+                        seen.unpins.lock().unwrap().push(query);
+                        return reply(200, "{}");
+                    }
+                };
+                if leg == Leg::Import {
+                    seen.imports.fetch_add(1, Ordering::SeqCst);
+                }
+                if leg == refuse {
+                    return reply(status, body);
+                }
+                match leg {
+                    Leg::Offer => reply(
+                        200,
+                        r#"{"transfer_id":"t","server_version":"b1","byte_len":8,"rdma_dev":"rdma_en2","qp_mode":"persistent","expires_ms":5000}"#,
+                    ),
+                    Leg::Export => reply(200, "KV-ENVELOPE"),
+                    Leg::Pull | Leg::Import => reply(200, r#"{"status":"imported","bytes":8}"#),
+                }
+            }
+        })
+        .await;
+        (port, task, events)
+    }
+
+    async fn transfer_between(
+        transport: &dyn CacheTransport,
+        src_port: u16,
+        dst_port: u16,
+        deadline: Duration,
+    ) -> PeerFetchResult {
+        transport
+            .transfer(
+                &backend_spec("S1", src_port, "studio1"),
+                &backend_spec("S2", dst_port, "studio2"),
+                "sess",
+                &HeaderMap::new(),
+                tokio::time::Instant::now() + deadline,
+            )
+            .await
+    }
+
+    fn rdma_or_relay(rdma: bool) -> Box<dyn CacheTransport> {
+        if rdma {
+            Box::new(RdmaTransport::new(vec![link_s1_s2()], None, 5000))
+        } else {
+            Box::new(RelayTransport::new(None, 50_000_000))
+        }
+    }
+
+    async fn refuse_at(leg: Leg, status: u16, body: &'static str) -> PeerFetchResult {
+        let (port, task, events) = spawn_refusing_leg(leg, status, body).await;
+        let transport = rdma_or_relay(leg.is_rdma());
+        let res = transfer_between(&*transport, port, port, Duration::from_secs(5)).await;
+        task.abort();
+        assert!(!res.ok, "{leg:?} {status} {body}");
+        assert_eq!(res.stage.as_deref(), Some(leg.name()));
+        let unpins = events.unpins.lock().unwrap().clone();
+        let expected: &[&str] = match (leg, status) {
+            (Leg::Pull, 500) => &["clean=0"],
+            (Leg::Pull, _) => &["clean=1"],
+            _ => &[],
+        };
+        assert_eq!(unpins, expected, "{leg:?} {status} {body}");
+        res
+    }
+
+    #[tokio::test]
+    async fn every_leg_classifies_refusals_by_status_and_reason() {
+        // (status, body, outcome with `{leg}` filled in, verdict, memory_refused)
+        let shared = [
+            (503, r#"{"error":{"reason":"memory_refused"}}"#, "{leg}_503", MoveVerdict::Key, true),
+            (409, r#"{"error":{"reason":"no_memory","message":"stale or duplicate"}}"#, "{leg}_409", MoveVerdict::Key, true),
+            (409, r#"{"error":{"reason":"commit_declined","message":"not a duplicate; no free seat"}}"#, "{leg}_409", MoveVerdict::Key, false),
+            (409, r#"{"error":{"reason":"rdma_tp4_active","message":"duplicate"}}"#, "rdma_tp4_active", MoveVerdict::Key, false),
+            (503, r#"{"error":{"reason":"rdma_distributed_active"}}"#, "rdma_distributed_active", MoveVerdict::Key, false),
+            (409, r#"{"error":{"reason":"mixed_build","message":"duplicate"}}"#, "mixed_build", MoveVerdict::MixedBuild, false),
+            (409, r#"{"error":{"reason":"version_mismatch","message":"duplicate"}}"#, "mixed_build", MoveVerdict::MixedBuild, false),
+            (409, r#"{"error":{"reason":"identity_pending","message":"duplicate"}}"#, "{leg}_identity_pending", MoveVerdict::Transient, false),
+            (503, r#"{"error":{"reason":"unavailable"}}"#, "{leg}_503", MoveVerdict::Transient, false),
+            (500, r#"{"error":{"message":"boom"}}"#, "{leg}_500", MoveVerdict::Key, false),
+        ];
+        for leg in LEGS {
+            for (status, body, outcome, verdict, memory_refused) in shared {
+                let case = format!("{leg:?} {status} {body}");
+                let res = refuse_at(leg, status, body).await;
+                assert_eq!(res.outcome, outcome.replace("{leg}", leg.name()), "{case}");
+                assert_eq!(res.memory_refused, memory_refused, "{case}");
+                assert!(!res.duplicate, "{case}");
+                assert_eq!(MoveVerdict::of(&res), verdict, "{case}");
+            }
+
+            let res = refuse_at(leg, 422, r#"{"error":{"reason":"identity_mismatch"}}"#).await;
+            assert_eq!(res.outcome, format!("{}_422", leg.name()));
+            assert!(res.terminal);
+            let verdict = match leg {
+                Leg::Offer | Leg::Export => MoveVerdict::Unmovable,
+                Leg::Pull | Leg::Import => MoveVerdict::Pair,
+            };
+            assert_eq!(MoveVerdict::of(&res), verdict, "{leg:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn only_destination_legs_report_an_entry_already_held() {
+        for (leg, duplicate) in [
+            (Leg::Offer, false),
+            (Leg::Pull, true),
+            (Leg::Export, false),
+            (Leg::Import, true),
+        ] {
+            let res = refuse_at(leg, 409, r#"{"error":{"reason":"duplicate"}}"#).await;
+            assert_eq!(res.outcome, format!("{}_409", leg.name()));
+            assert_eq!(res.duplicate, duplicate, "{leg:?}");
+            let verdict = if duplicate { MoveVerdict::Flip } else { MoveVerdict::Key };
+            assert_eq!(MoveVerdict::of(&res), verdict, "{leg:?}");
+            assert!(res.terminal, "{leg:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_mode_falls_back_only_on_the_statuses_it_did_before() {
+        let miss = r#"{"error":{"reason":"cache_miss"}}"#;
+        let memory = r#"{"error":{"reason":"memory_refused"}}"#;
+        for (leg, status, body, falls_back) in [
+            (Leg::Offer, 404, "{}", true),
+            (Leg::Offer, 501, "{}", true),
+            (Leg::Offer, 503, "{}", true),
+            (Leg::Offer, 503, memory, true),
+            (Leg::Offer, 404, miss, false),
+            (Leg::Offer, 409, r#"{"error":{"reason":"identity_pending"}}"#, false),
+            (Leg::Offer, 422, "{}", false),
+            (Leg::Pull, 404, "{}", true),
+            (Leg::Pull, 503, "{}", true),
+            (Leg::Pull, 503, memory, false),
+            (Leg::Pull, 404, miss, false),
+            (Leg::Pull, 409, r#"{"error":{"reason":"mixed_build"}}"#, false),
+        ] {
+            let (port, task, events) = spawn_refusing_leg(leg, status, body).await;
+            let auto = AutoTransport::new(
+                TransportMode::Auto,
+                RdmaTransport::new(vec![link_s1_s2()], None, 5000),
+                RelayTransport::new(None, 50_000_000),
+            );
+            let res = transfer_between(&auto, port, port, Duration::from_secs(5)).await;
+            task.abort();
+            let case = format!("{leg:?} {status} {body}: {res:?}");
+            assert_eq!(res.ok, falls_back, "{case}");
+            let imports = events.imports.load(Ordering::SeqCst);
+            assert_eq!(imports, u64::from(falls_back), "{case}");
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum PropsFault {
+        Status(u16),
+        BadSchema,
+        Hang,
+        HangUp,
+    }
+
+    /// A `/props`-only peer that answers `healthy_polls` times and then fails every poll.
+    async fn spawn_failing_props(
+        healthy_polls: usize,
+        fault: PropsFault,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let http = |status: u16, body: &str| {
+            format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+        };
+        let healthy = http(
+            200,
+            r#"{"server_version":"b1","cache_transfer":{"enabled":true,"http":true,"rdma":true}}"#,
+        );
+        let failing = match fault {
+            PropsFault::Status(status) => http(status, "{}"),
+            PropsFault::BadSchema => http(200, "{}"),
+            PropsFault::Hang | PropsFault::HangUp => String::new(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = tokio::spawn(async move {
+            let mut hung = Vec::new();
+            let mut poll = 0usize;
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.read(&mut [0u8; 4096]).await;
+                if poll < healthy_polls {
+                    let _ = stream.write_all(healthy.as_bytes()).await;
+                } else if matches!(fault, PropsFault::Hang) {
+                    hung.push(stream);
+                } else {
+                    let _ = stream.write_all(failing.as_bytes()).await;
+                }
+                poll = poll.saturating_add(1);
+            }
+        });
+        (port, task)
+    }
+
+    /// Each leg, the `/props` polls that pass before its gate, and the stage it reports.
+    const GATES: [(Leg, usize, &str); 4] = [
+        (Leg::Offer, 0, "export"),
+        (Leg::Pull, 1, "import"),
+        (Leg::Export, 0, "export"),
+        (Leg::Import, 1, "import"),
+    ];
+
+    /// Fail `dst`'s `/props` at one gate of a real transfer.
+    async fn fail_props_at(
+        (leg, healthy_polls, _): (Leg, usize, &str),
+        fault: PropsFault,
+        deadline: Duration,
+    ) -> PeerFetchResult {
+        let (src_port, src_task, events) = spawn_refusing_leg(Leg::Import, 500, "{}").await;
+        let (dst_port, dst_task) = spawn_failing_props(healthy_polls, fault).await;
+        let res = transfer_between(&*rdma_or_relay(leg.is_rdma()), src_port, dst_port, deadline).await;
+        src_task.abort();
+        dst_task.abort();
+        assert!(!res.ok);
+        let unpins = events.unpins.lock().unwrap().clone();
+        let expected: &[&str] = if leg == Leg::Pull { &["clean=1"] } else { &[] };
+        assert_eq!(unpins, expected, "{fault:?}");
+        res
+    }
+
+    #[tokio::test]
+    async fn every_props_gate_separates_transient_failures_from_mixed_builds() {
+        let faults = [
+            (PropsFault::Status(500), "props_http_500"),
+            (PropsFault::Status(503), "props_http_503"),
+            (PropsFault::Hang, "props_timeout"),
+            (PropsFault::HangUp, "props_io_error"),
+        ];
+        let runs = GATES.into_iter().flat_map(|gate| {
+            faults.into_iter().map(move |(fault, outcome)| async move {
+                let res = fail_props_at(gate, fault, Duration::from_secs(5)).await;
+                assert_eq!(res.outcome, outcome);
+                assert_eq!(res.stage.as_deref(), Some(gate.2), "{fault:?}");
+                assert!(res.terminal, "{fault:?}");
+                assert!(res.message.contains("S2"), "{}", res.message);
+                assert_eq!(MoveVerdict::of(&res), MoveVerdict::Transient);
+            })
+        });
+        let mut running: tokio::task::JoinSet<()> = runs.collect();
+        while let Some(done) = running.join_next().await {
+            done.unwrap();
+        }
+
+        for gate in GATES {
+            let res = fail_props_at(gate, PropsFault::BadSchema, Duration::from_secs(5)).await;
+            assert_eq!(res.outcome, "mixed_build");
+            for status in [404, 501] {
+                let res =
+                    fail_props_at(gate, PropsFault::Status(status), Duration::from_secs(5)).await;
+                let rdma_offer = gate.0 == Leg::Offer;
+                let outcome = if rdma_offer { "rdma_unsupported" } else { "mixed_build" };
+                assert_eq!(res.outcome, outcome);
+                assert_eq!(res.terminal, !rdma_offer);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_props_poll_cut_short_by_the_fetch_deadline_is_a_stage_timeout() {
+        for gate in GATES {
+            let res = fail_props_at(gate, PropsFault::Hang, Duration::from_millis(300)).await;
+            assert_eq!(res.outcome, format!("{}_timeout", gate.2));
+        }
     }
 }

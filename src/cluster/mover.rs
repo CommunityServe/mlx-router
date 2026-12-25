@@ -27,6 +27,9 @@ pub const DEFAULT_EVAC_ACTIVE_S: f64 = 600.0;
 pub const DEFAULT_EVAC_IDLE_MAX_S: f64 = 6.0 * 3600.0;
 pub const DEFAULT_EVAC_BUDGET_S: f64 = 60.0;
 
+/// Consecutive transient failures of one key before it gets the full cooldown.
+const TRANSIENT_STRIKE_CAP: u32 = 3;
+
 /// Configurable timing/budget knobs for `Mover`.
 #[derive(Debug, Clone)]
 pub struct MoverTuning {
@@ -70,34 +73,60 @@ pub enum MoveVerdict {
     MixedBuild,
     Pair,
     Unmovable,
+    Transient,
     Key,
 }
 
 impl MoveVerdict {
+    /// What `res` means for its key. Only `res.duplicate` marks an entry `dst` already holds;
+    /// a refusal whose text mentions "duplicate" moved nothing.
+    pub fn of(res: &PeerFetchResult) -> Self {
+        if res.ok {
+            MoveVerdict::Flip
+        } else if refused_for_memory(res) {
+            MoveVerdict::Key
+        } else if res.duplicate {
+            MoveVerdict::Flip
+        } else {
+            refusal_verdict(&res.outcome)
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             MoveVerdict::Flip => "flip",
             MoveVerdict::MixedBuild => "mixed-build",
             MoveVerdict::Pair => "pair",
             MoveVerdict::Unmovable => "unmovable",
+            MoveVerdict::Transient => "transient",
             MoveVerdict::Key => "key",
         }
     }
 }
 
-fn names_duplicate(import_message: &str) -> bool {
-    let lower = import_message.to_ascii_lowercase();
-    lower.contains("stale or duplicate") || lower == "duplicate"
+fn is_props_5xx(outcome: &str) -> bool {
+    outcome
+        .strip_prefix("props_http_")
+        .and_then(|status| status.parse::<u16>().ok())
+        .is_some_and(|status| (500..=599).contains(&status))
 }
 
-/// Classify a peer-fetch outcome into a `Mover` verdict.
-pub fn move_verdict(outcome: &str, import_message: &str) -> MoveVerdict {
+/// Classify the outcome of a transfer that moved nothing.
+fn refusal_verdict(outcome: &str) -> MoveVerdict {
     match outcome {
-        "imported" => MoveVerdict::Flip,
         "mixed_build" => MoveVerdict::MixedBuild,
-        "import_409" | "pull_409" if names_duplicate(import_message) => MoveVerdict::Flip,
         "import_422" | "pull_422" => MoveVerdict::Pair,
         "export_422" | "offer_422" => MoveVerdict::Unmovable,
+        "accept_503" | "offer_503" | "pull_503" | "export_503" | "import_503" => {
+            MoveVerdict::Transient
+        }
+        "accept_identity_pending"
+        | "offer_identity_pending"
+        | "pull_identity_pending"
+        | "export_identity_pending"
+        | "import_identity_pending" => MoveVerdict::Transient,
+        "props_timeout" | "props_io_error" => MoveVerdict::Transient,
+        _ if is_props_5xx(outcome) => MoveVerdict::Transient,
         _ => MoveVerdict::Key,
     }
 }
@@ -172,6 +201,10 @@ pub fn import_memory_refusal(outcome: &str, message: &str) -> bool {
     message.contains("\"reason\":\"memory_refused\"")
         || message.contains("\"reason\":\"import_no_room\"")
         || text_is_memory_refusal(message)
+}
+
+fn refused_for_memory(res: &PeerFetchResult) -> bool {
+    res.memory_refused || import_memory_refusal(&res.outcome, &res.message)
 }
 
 /// Order idle candidates: known token sizes largest-first, unknown sizes after known, ties by most recent `last`.
@@ -571,6 +604,8 @@ struct MoverState {
     cooldown: HashMap<String, Instant>,
     pair_block: HashMap<(String, String), Instant>,
     unmovable: HashMap<String, Instant>,
+    /// Consecutive transient failures per key, and when they are forgotten.
+    transient_strikes: HashMap<String, (u32, Instant)>,
     moved: u64,
     dropped: u64,
     failed: HashMap<String, u64>,
@@ -578,6 +613,35 @@ struct MoverState {
     /// Backends drained at the last scan, with when their idle evacuation began.
     drained: HashMap<String, Option<Instant>>,
     move_durations: VecDeque<f64>,
+}
+
+impl MoverState {
+    /// Block `src -> dst` until `until`, never shortening a block already in place.
+    fn block_pair(&mut self, src: &str, dst: &str, until: Instant) {
+        let pair = (src.to_string(), dst.to_string());
+        let current = self.pair_block.entry(pair).or_insert(until);
+        *current = until.max(*current);
+    }
+
+    /// Count a transient verdict against `key`, turning the last allowed one into `Key`.
+    /// Any other verdict ends the streak.
+    fn escalate_transient(
+        &mut self,
+        key: &str,
+        verdict: MoveVerdict,
+        forget_at: Instant,
+    ) -> MoveVerdict {
+        let strikes = self.transient_strikes.remove(key).map_or(0, |(n, _)| n) + 1;
+        if verdict != MoveVerdict::Transient {
+            return verdict;
+        }
+        if strikes >= TRANSIENT_STRIKE_CAP {
+            return MoveVerdict::Key;
+        }
+        self.transient_strikes
+            .insert(key.to_string(), (strikes, forget_at));
+        verdict
+    }
 }
 
 fn mover_holds_on(state: &MoverState, name: &str) -> usize {
@@ -1411,25 +1475,24 @@ impl Mover {
     ) -> AppliedVerdict {
         let now = Instant::now();
         let mut state = self.state.lock().expect("mover mutex poisoned");
-        if verdict == MoveVerdict::MixedBuild {
-            let expiry = now + Duration::from_secs_f64(self.tuning.mixed_build_pair_block_s);
-            let pair = (src.to_string(), dst.to_string());
-            let until = state.pair_block.entry(pair).or_insert(expiry);
-            *until = expiry.max(*until);
+        state.pair_block.retain(|_, until| *until > now);
+        state.transient_strikes.retain(|_, (_, until)| *until > now);
+
+        let cooldown_until = now + Duration::from_secs_f64(self.tuning.move_cooldown_s);
+        if matches!(verdict, MoveVerdict::MixedBuild | MoveVerdict::Transient) {
+            let block = Duration::from_secs_f64(self.tuning.mixed_build_pair_block_s);
+            state.block_pair(src, dst, now + block);
+        }
+        let verdict = state.escalate_transient(key, verdict, cooldown_until);
+        if matches!(verdict, MoveVerdict::MixedBuild | MoveVerdict::Transient) {
             return AppliedVerdict::Refused(verdict);
         }
 
         state.cooldown.retain(|_, &mut exp| exp > now);
-        state.cooldown.insert(
-            key.to_string(),
-            now + Duration::from_secs_f64(self.tuning.move_cooldown_s),
-        );
+        state.cooldown.insert(key.to_string(), cooldown_until);
 
         if verdict == MoveVerdict::Pair {
-            state.pair_block.insert(
-                (src.to_string(), dst.to_string()),
-                now + Duration::from_secs_f64(self.tuning.move_cooldown_s),
-            );
+            state.block_pair(src, dst, cooldown_until);
         }
         if verdict == MoveVerdict::Unmovable {
             state.unmovable.retain(|_, &mut exp| exp > now);
@@ -1770,10 +1833,11 @@ impl Mover {
             };
             tried.insert(dst_spec.name.clone());
 
-            let is_mem_refusal =
-                res.memory_refused || import_memory_refusal(&res.outcome, &res.message);
-
-            if !res.ok && kind.is_evacuation() && is_mem_refusal {
+            if !res.ok
+                && kind.is_evacuation()
+                && refused_for_memory(&res)
+                && !matches!(res.stage.as_deref(), Some("offer" | "export"))
+            {
                 if let Some(next_dst) = self.next_target(&mv.src, &tried) {
                     self.count_failure(&res.outcome);
                     self.log_move(MoveLog {
@@ -1803,18 +1867,13 @@ impl Mover {
             state.move_durations.push_back(started.elapsed().as_secs_f64());
         }
 
-        let verdict = if res.ok || res.duplicate {
-            MoveVerdict::Flip
-        } else {
-            move_verdict(&res.outcome, &res.message)
-        };
         let applied = self.apply_verdict(
             &mv.key,
             &src_spec.name,
             &dst_spec.name,
             &last_sid,
             last_credit,
-            verdict,
+            MoveVerdict::of(&res),
         );
         if applied != AppliedVerdict::Flipped {
             self.count_failure(&res.outcome);
@@ -2205,6 +2264,15 @@ mod tests {
         }
     }
 
+    fn refused_res(outcome: &str) -> PeerFetchResult {
+        PeerFetchResult {
+            ok: false,
+            outcome: outcome.to_string(),
+            terminal: true,
+            ..ok_res()
+        }
+    }
+
     fn mem_refusal_res() -> PeerFetchResult {
         PeerFetchResult {
             ok: false,
@@ -2225,18 +2293,27 @@ mod tests {
 
     #[test]
     fn verdict_and_idle_ordering_helpers() {
-        let verdict = |outcome, message| move_verdict(outcome, message).as_str();
-        assert_eq!(verdict("imported", ""), "flip");
-        assert_eq!(
-            verdict("import_409", "cache import refused: stale or duplicate entry"),
-            "flip"
-        );
-        assert_eq!(verdict("pull_409", "duplicate"), "flip");
-        assert_eq!(verdict("import_409", "busy"), "key");
-        assert_eq!(verdict("import_422", "bad"), "pair");
-        assert_eq!(verdict("export_422", "media"), "unmovable");
-        assert_eq!(verdict("mixed_build", ""), "mixed-build");
-        assert_eq!(verdict("import_503", ""), "key");
+        let verdict = |outcome| refusal_verdict(outcome).as_str();
+        assert_eq!(verdict("import_409"), "key");
+        assert_eq!(verdict("import_422"), "pair");
+        assert_eq!(verdict("export_422"), "unmovable");
+        assert_eq!(verdict("mixed_build"), "mixed-build");
+        assert_eq!(verdict("import_503"), "transient");
+        assert_eq!(verdict("offer_503"), "transient");
+        assert_eq!(verdict("pull_503"), "transient");
+        assert_eq!(verdict("export_503"), "transient");
+        assert_eq!(verdict("props_http_502"), "transient");
+        assert_eq!(verdict("props_http_599"), "transient");
+        assert_eq!(verdict("props_http_499"), "key");
+        assert_eq!(verdict("props_http_600"), "key");
+        assert_eq!(verdict("props_timeout"), "transient");
+        assert_eq!(verdict("props_io_error"), "transient");
+        assert_eq!(verdict("offer_identity_pending"), "transient");
+        assert_eq!(verdict("pull_identity_pending"), "transient");
+        assert_eq!(verdict("export_identity_pending"), "transient");
+        assert_eq!(verdict("import_identity_pending"), "transient");
+        assert_eq!(verdict("offer_422"), "unmovable");
+        assert_eq!(verdict("pull_422"), "pair");
 
         assert!(import_memory_refusal("import_507", ""));
         assert!(import_memory_refusal("import_400", "import_no_room"));
@@ -2746,6 +2823,163 @@ mod tests {
         assert!(mover.consider_key("k2"));
         assert!(mover.process_next().await);
         assert_eq!(host.table_home("k2").as_deref(), Some("S3"), "rebalance must skip pair-blocked S2 and transfer to S3");
+    }
+
+    /// `n` sessions `k1..` on S1, with S2 to S5 idle, and an executor answering per `(key, dst)`.
+    fn rebalance_rig(
+        n: usize,
+        exec: impl Fn(&str, &str) -> PeerFetchResult + Send + Sync + 'static,
+    ) -> (TempDir, Arc<MockHost>, Mover) {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("fetch.on"), "").unwrap();
+        let names = ["S1", "S2", "S3", "S4", "S5"];
+        let host = Arc::new(MockHost::new(dir.path().to_path_buf(), &names));
+        for i in 1..=n {
+            let key = format!("k{i}");
+            host.table.lock().unwrap().insert(key.clone(), "S1".into());
+            host.sids.lock().unwrap().insert(key.clone(), key.clone());
+            host.active_keys.lock().unwrap().insert(key, (100.0, "S1".into()));
+        }
+        host.backends.lock().unwrap()[0].active_sessions = n;
+        let mover = Mover::new(
+            MoverConfig {
+                enabled: true,
+                interval_s: 0.1,
+                max_concurrent: 1,
+            },
+            Arc::clone(&host) as Arc<dyn MoverHost>,
+            Arc::new(ScriptedExecutor::new(move |key, _src, dst| exec(key, dst))),
+        );
+        (dir, host, mover)
+    }
+
+    fn blocked_for(state: &MoverState, dst: &str) -> Option<Duration> {
+        let until = state.pair_block.get(&("S1".to_string(), dst.to_string()))?;
+        Some(until.saturating_duration_since(Instant::now()))
+    }
+
+    fn apply(mover: &Mover, key: &str, dst: &str, verdict: MoveVerdict) -> AppliedVerdict {
+        mover.apply_verdict(key, "S1", dst, key, None, verdict)
+    }
+
+    const REFUSED_TRANSIENT: AppliedVerdict = AppliedVerdict::Refused(MoveVerdict::Transient);
+    const REFUSED_KEY: AppliedVerdict = AppliedVerdict::Refused(MoveVerdict::Key);
+
+    #[tokio::test]
+    async fn third_transient_failure_in_a_row_cools_the_key_down() {
+        let (_dir, host, mover) = rebalance_rig(8, |key, _dst| match key {
+            "k1" => refused_res("import_503"),
+            _ => ok_res(),
+        });
+
+        for (failures, dst) in [(1, "S2"), (2, "S3"), (3, "S4")] {
+            assert!(mover.consider_key("k1"), "failure {failures}");
+            assert!(mover.process_next().await);
+            let state = mover.state.lock().unwrap();
+            let blocked = blocked_for(&state, dst).unwrap();
+            assert!(blocked > Duration::from_secs(5) && blocked <= Duration::from_secs(10));
+            assert_eq!(state.cooldown.contains_key("k1"), failures == 3);
+            assert_eq!(state.transient_strikes.contains_key("k1"), failures < 3);
+        }
+        {
+            let state = mover.state.lock().unwrap();
+            let cooldown = state.cooldown["k1"].saturating_duration_since(Instant::now());
+            assert!(cooldown > Duration::from_secs(590));
+            assert_eq!(state.failed["import_503"], 3);
+        }
+
+        assert!(!mover.consider_key("k1"), "S5 is open but k1 is cooling down");
+        assert!(mover.consider_key("k2"));
+        assert!(mover.process_next().await);
+        assert_eq!(host.table_home("k2").as_deref(), Some("S5"));
+    }
+
+    #[tokio::test]
+    async fn duplicate_flag_moves_a_session_and_duplicate_wording_does_not() {
+        for outcome in ["pull_409", "import_409"] {
+            for (duplicate, memory_refused, message, home) in [
+                (true, false, "duplicate", "S2"),
+                (true, true, "no_memory: duplicate", "S1"),
+                (false, true, "no_memory: stale or duplicate", "S1"),
+                (false, false, "stale or duplicate", "S1"),
+            ] {
+                let case = format!("{outcome} {duplicate} {memory_refused} {message}");
+                let (_dir, host, mover) = rebalance_rig(8, move |_key, _dst| PeerFetchResult {
+                    message: message.to_string(),
+                    memory_refused,
+                    duplicate,
+                    ..refused_res(outcome)
+                });
+                assert!(mover.consider_key("k1"));
+                assert!(mover.process_next().await);
+
+                assert_eq!(host.table_home("k1").as_deref(), Some(home), "{case}");
+                let state = mover.state.lock().unwrap();
+                assert_eq!(state.moved, u64::from(home == "S2"), "{case}");
+                assert!(state.cooldown.contains_key("k1"), "{case}");
+                assert!(state.pair_block.is_empty(), "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn any_other_verdict_or_expiry_ends_a_transient_streak() {
+        for ending in [
+            MoveVerdict::Flip,
+            MoveVerdict::MixedBuild,
+            MoveVerdict::Pair,
+            MoveVerdict::Unmovable,
+            MoveVerdict::Key,
+        ] {
+            let (_dir, _host, mover) = rebalance_rig(2, |_, _| ok_res());
+            for _ in 0..2 {
+                assert_eq!(apply(&mover, "k1", "S2", MoveVerdict::Transient), REFUSED_TRANSIENT);
+            }
+            apply(&mover, "k1", "S2", ending);
+            assert!(mover.state.lock().unwrap().transient_strikes.is_empty(), "{ending:?}");
+            assert_eq!(apply(&mover, "k1", "S2", MoveVerdict::Transient), REFUSED_TRANSIENT);
+        }
+
+        let (_dir, _host, mover) = rebalance_rig(2, |_, _| ok_res());
+        for _ in 0..2 {
+            apply(&mover, "k1", "S2", MoveVerdict::Transient);
+        }
+        mover.state.lock().unwrap().transient_strikes.get_mut("k1").unwrap().1 = Instant::now();
+        apply(&mover, "k2", "S2", MoveVerdict::Transient);
+        assert!(!mover.state.lock().unwrap().transient_strikes.contains_key("k1"));
+        assert_eq!(apply(&mover, "k1", "S2", MoveVerdict::Transient), REFUSED_TRANSIENT);
+    }
+
+    #[test]
+    fn transient_strikes_are_counted_per_key() {
+        let (_dir, _host, mover) = rebalance_rig(3, |_, _| ok_res());
+        for key in ["k1", "k2", "k3", "k1", "k2", "k3"] {
+            assert_eq!(apply(&mover, key, "S2", MoveVerdict::Transient), REFUSED_TRANSIENT);
+        }
+        assert!(mover.state.lock().unwrap().cooldown.is_empty());
+        assert_eq!(apply(&mover, "k1", "S2", MoveVerdict::Transient), REFUSED_KEY);
+        let state = mover.state.lock().unwrap();
+        assert_eq!(state.cooldown.keys().collect::<Vec<_>>(), ["k1"]);
+        assert_eq!(state.transient_strikes.len(), 2);
+    }
+
+    #[test]
+    fn short_block_verdicts_prune_expired_pairs_and_keep_longer_blocks() {
+        for storm in [MoveVerdict::MixedBuild, MoveVerdict::Transient] {
+            let (_dir, _host, mover) = rebalance_rig(2, |_, _| ok_res());
+            apply(&mover, "k1", "S3", MoveVerdict::Pair);
+            // Seeded after `Pair`, so only the storm itself can prune it.
+            let expired = ("gone".to_string(), "S2".to_string());
+            mover.state.lock().unwrap().pair_block.insert(expired, Instant::now());
+            apply(&mover, "k2", "S2", storm);
+            apply(&mover, "k2", "S3", storm);
+
+            let state = mover.state.lock().unwrap();
+            assert_eq!(state.pair_block.len(), 2, "{storm:?}");
+            assert!(blocked_for(&state, "S2").unwrap() <= Duration::from_secs(10));
+            assert!(blocked_for(&state, "S3").unwrap() > Duration::from_secs(590));
+            assert!(!state.cooldown.contains_key("k2"), "{storm:?}");
+        }
     }
 
     #[tokio::test]
