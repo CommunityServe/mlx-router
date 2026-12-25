@@ -80,14 +80,13 @@
         <button type="submit" class="btn btn-primary">Save key</button>
         <button type="button" class="btn btn-ghost" id="key-clear">Clear</button>
         <button type="button" class="btn btn-ghost" id="key-cancel">Close</button>
-        <span class="meta">Stored in localStorage (falls back to sessionStorage / tab memory if blocked).</span>
       </form>
     </section>
 
     <main>
       <section id="panel-overview" class="tab-panel is-active" role="tabpanel">
         <!-- Cluster Telemetry Strip + Optional Pixoticker 128x64 Mirror -->
-        <section class="cluster-strip no-pixoticker" id="overview-telemetry-strip" aria-label="Cluster Telemetry Summary">
+        <section class="cluster-strip no-pixoticker is-skeleton" id="overview-telemetry-strip" aria-label="Cluster Telemetry Summary">
           <div class="cluster-kpis" id="overview-cluster-kpis"></div>
           <div class="pixo-unit" id="overview-pixo-unit">
             <div class="pixo-toolbar">
@@ -101,7 +100,7 @@
         </section>
 
         <!-- Top Host Status Strip (4-column Apple Silicon OLED Node Cards) -->
-        <section class="nodes-grid" id="overview-nodes" aria-label="Cluster Nodes"></section>
+        <section class="nodes-grid is-skeleton" id="overview-nodes" aria-label="Cluster Nodes"></section>
 
         <!-- Responsive Drag & Resize Overview Grid (react-grid-layout/core) -->
         <section class="rgl-grid" id="overview-rgl-grid" aria-label="Overview Telemetry Grid">
@@ -147,7 +146,7 @@
               </div>
               <div class="speed-head-right">
                 <span class="speed-pill is-pre mono" id="overview-pre-pill">—</span>
-                <span class="speed-sub mono" id="overview-pre-sub">one point per finished request</span>
+                <span class="speed-sub mono" id="overview-pre-sub"></span>
               </div>
             </div>
             <div class="panel-body rgl-flex-body">
@@ -187,7 +186,7 @@
                 <span class="rgl-grip" aria-hidden="true">⋮⋮</span>
                 <h2 class="panel-title">Cluster Traffic &amp; TTFB</h2>
               </div>
-              <div class="traffic-head-meta mono" id="overview-series-meta">Waiting for /stats.json…</div>
+              <div class="traffic-head-meta mono" id="overview-series-meta"></div>
             </div>
             <div class="panel-body rgl-flex-body">
               <div class="hist-box rgl-chart-box">
@@ -234,7 +233,7 @@
                 <span><i class="lg-sq lg-new"></i>new</span>
                 <span><i class="lg-sq lg-gen"></i>output</span>
               </span>
-              <span id="overview-req-count">Waiting…</span>
+              <span id="overview-req-count"></span>
             </div>
             <div class="rgl-resize-handle" data-rgl-resize="se" aria-hidden="true"></div>
           </section>
@@ -242,12 +241,12 @@
       </section>
 
       <section id="panel-backends" class="tab-panel" role="tabpanel" hidden>
-        <div class="card-sub section-meta mono" id="backends-meta">Waiting for /backends.json…</div>
-        <div class="backends-grid" id="backends-cards"></div>
+        <div class="card-sub section-meta mono" id="backends-meta"></div>
+        <div class="backends-grid is-skeleton" id="backends-cards"></div>
         <section class="panel">
           <div class="panel-head">
             <h2 class="panel-title">Active Sessions</h2>
-            <span class="panel-sub mono" id="backends-sessions-meta">Across all sampled backends</span>
+            <span class="panel-sub mono" id="backends-sessions-meta"></span>
           </div>
           <div class="tbl-wrap">
             <table class="data-table" id="backends-sessions-table"></table>
@@ -278,7 +277,7 @@
           <div class="panel-head">
             <div>
               <h2 class="panel-title">Router Requests</h2>
-              <div class="panel-sub mono" id="req-router-meta">Waiting for /requests.json…</div>
+              <div class="panel-sub mono" id="req-router-meta"></div>
             </div>
             <div class="card-actions">
               <button type="button" class="btn btn-primary" id="req-key-prompt-btn" hidden>Add API key</button>
@@ -291,10 +290,7 @@
         </section>
         <section class="panel">
           <div class="panel-head">
-            <div>
-              <h2 class="panel-title">Direct to mlx-serve</h2>
-              <div class="panel-sub">Requests finished on backends without a router request ID</div>
-            </div>
+            <h2 class="panel-title">Direct to mlx-serve</h2>
           </div>
           <div class="panel-body" id="req-direct-container"></div>
         </section>
@@ -345,17 +341,17 @@
               <span class="stats-member-chip mono" id="stats-member-chip" hidden></span>
               <button type="button" class="btn btn-ghost stats-clear-btn" id="stats-filter-clear" hidden>Clear filters</button>
             </div>
-            <div class="stats-coverage mono" id="stats-coverage-meta">Loading /stats/history.json…</div>
+            <div class="stats-coverage mono" id="stats-coverage-meta"></div>
           </div>
         </section>
 
-        <section class="stats-kpi-grid" id="stats-kpis" aria-label="Usage Summary KPIs"></section>
+        <section class="stats-kpi-grid is-skeleton" id="stats-kpis" aria-label="Usage Summary KPIs"></section>
 
         <section class="panel">
           <div class="panel-head">
             <div>
               <h2 class="panel-title">Tokens &amp; Power Over Time</h2>
-              <div class="panel-sub mono" id="stats-series-sub">Waiting for /stats/history.json…</div>
+              <div class="panel-sub mono" id="stats-series-sub"></div>
             </div>
             <div class="hist-legend mono" id="stats-series-legend">
               <span class="hist-lg-item"><i class="lg-sq lg-hit"></i>cached</span>
@@ -375,10 +371,7 @@
 
         <section class="panel">
           <div class="panel-head">
-            <div>
-              <h2 class="panel-title">By Model</h2>
-              <div class="panel-sub mono" id="stats-models-meta">Click any model row to filter the view</div>
-            </div>
+            <h2 class="panel-title">By Model</h2>
           </div>
           <div class="tbl-wrap">
             <table class="data-table stats-table" id="stats-models-table"></table>
@@ -392,7 +385,6 @@
                 <button type="button" class="stats-subtab is-active" id="stats-tab-swarms" data-entity-tab="swarms">Swarms</button>
                 <button type="button" class="stats-subtab" id="stats-tab-sessions" data-entity-tab="sessions">Sessions</button>
               </div>
-              <span class="panel-sub mono" id="stats-entities-meta">Click any swarm, member, or session to filter</span>
             </div>
             <input type="search" id="stats-entity-search" class="stats-search mono" placeholder="Search swarm / member / session…" aria-label="Search swarms or sessions">
           </div>
@@ -406,7 +398,6 @@
         <section class="panel" id="display-disabled" hidden>
           <div class="empty-state">
             <h2>Display disabled</h2>
-            <p class="meta">Enable <code>display.enabled</code> in your router configuration to activate the 128x64 pixel board and gallery.</p>
           </div>
         </section>
 
@@ -414,7 +405,7 @@
           <section class="panel display-toolbar">
             <div class="toolbar-group">
               <button type="button" class="btn" id="display-auto-btn">Auto</button>
-              <div class="toolbar-meta" id="display-layout-meta">Waiting for /display/state.json…</div>
+              <div class="toolbar-meta" id="display-layout-meta"></div>
             </div>
             <div class="toolbar-group mirror-group">
               <button type="button" class="btn" id="display-mirror-btn">Mirror: Off</button>
@@ -424,22 +415,22 @@
 
           <section class="panel">
             <div class="panel-head">
-              <div>
-                <h2 class="panel-title">Layout Gallery (128x64)</h2>
-                <div class="panel-sub">Click any tile to pin that layout; click Auto to resume rotation</div>
-              </div>
+              <h2 class="panel-title">Layout Gallery (128x64)</h2>
             </div>
             <div class="panel-body">
-              <div class="gallery-grid" id="display-gallery"></div>
+              <div class="gallery-grid is-skeleton" id="display-gallery">
+                <div class="gallery-skel" aria-hidden="true"><div class="gallery-head"><span class="gallery-name">&nbsp;</span></div><div class="pixel-frame"></div></div>
+                <div class="gallery-skel" aria-hidden="true"><div class="gallery-head"><span class="gallery-name">&nbsp;</span></div><div class="pixel-frame"></div></div>
+                <div class="gallery-skel" aria-hidden="true"><div class="gallery-head"><span class="gallery-name">&nbsp;</span></div><div class="pixel-frame"></div></div>
+                <div class="gallery-skel" aria-hidden="true"><div class="gallery-head"><span class="gallery-name">&nbsp;</span></div><div class="pixel-frame"></div></div>
+                <div class="gallery-skel" aria-hidden="true"><div class="gallery-head"><span class="gallery-name">&nbsp;</span></div><div class="pixel-frame"></div></div>
+              </div>
             </div>
           </section>
 
           <section class="panel">
             <div class="panel-head">
-              <div>
-                <h2 class="panel-title">Display Nodes</h2>
-                <div class="panel-sub">Live node state feeding the 128x64 renderer</div>
-              </div>
+              <h2 class="panel-title">Display Nodes</h2>
             </div>
             <div class="tbl-wrap">
               <table class="data-table" id="display-nodes-table"></table>
