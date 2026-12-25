@@ -182,12 +182,123 @@ class TestDashboardStatic(unittest.TestCase):
 
     def test_safe_dom_rendering_no_raw_innerhtml(self):
         app_js = self._read_text(APP_PATH)
-        for dangerous in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
-            self.assertNotIn(
-                dangerous,
-                app_js,
-                f"unsafe DOM API {dangerous!r} used in app.js; use textContent/createElement",
+        index_html = self._read_text(INDEX_PATH)
+        style_css = self._read_text(STYLE_PATH)
+        for name, text in (("app.js", app_js), ("index.html", index_html)):
+            for dangerous in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
+                self.assertNotIn(
+                    dangerous,
+                    text,
+                    f"unsafe DOM API {dangerous!r} used in {name}; use textContent/createElement",
+                )
+            self.assertIsNone(
+                re.search(r"\bsrcdoc\b", text, re.IGNORECASE),
+                f"banned srcdoc token found in {name}",
             )
+            self.assertIsNone(
+                re.search(r"\beval\s*\(", text),
+                f"banned eval(...) call found in {name}",
+            )
+            self.assertIsNone(
+                re.search(r"\bnew\s+Function\b", text),
+                f"banned new Function found in {name}",
+            )
+            self.assertIsNone(
+                re.search(r"javascript\s*:", text, re.IGNORECASE),
+                f"banned javascript: URI found in {name}",
+            )
+
+        stripped_html = re.sub(r"<!--.*?-->", "", index_html, flags=re.DOTALL)
+        for tag_match in re.finditer(r"<[a-zA-Z][^>]*>", stripped_html):
+            tag = tag_match.group(0)
+            self.assertIsNone(
+                re.search(r"[\s/]+on[a-z]+\s*=", tag, re.IGNORECASE),
+                f"banned inline event handler attribute in index.html tag: {tag}",
+            )
+
+        for name, text in (("index.html", index_html), ("app.js", app_js), ("style.css", style_css)):
+            self.assertIsNone(
+                re.search(r"\bconsole\.[a-zA-Z_]+\b", text),
+                f"banned console.* call found in {name}",
+            )
+
+    def test_css_hygiene_skeletons_and_anti_slop_ratchets(self):
+        index_html = self._read_text(INDEX_PATH)
+        app_js = self._read_text(APP_PATH)
+        style_css = self._read_text(STYLE_PATH)
+        combined = index_html + "\n" + app_js
+
+        for name, text in (("index.html", index_html), ("app.js", app_js), ("style.css", style_css)):
+            self.assertIsNone(
+                re.search(r"\bborder-left\b|\bborder-l-[248]\b", text),
+                f"banned border-left / border-l-[248] style found in {name}",
+            )
+
+        defined_vars = set(re.findall(r"(--[a-zA-Z0-9_-]+)\s*:", style_css))
+        used_css_vars = set(re.findall(r"var\(\s*(--[a-zA-Z0-9_-]+)", style_css))
+        used_html_vars = set(re.findall(r"var\(\s*(--[a-zA-Z0-9_-]+)", index_html))
+        used_js_vars = set(re.findall(r"var\(\s*(--[a-zA-Z0-9_-]+)", app_js)) | set(
+            re.findall(r"""getPropertyValue\(\s*["'](--[a-zA-Z0-9_-]+)["']\s*\)""", app_js)
+        )
+        all_used_vars = used_css_vars | used_html_vars | used_js_vars
+        self.assertEqual(
+            sorted(all_used_vars - defined_vars),
+            [],
+            f"undefined CSS custom properties referenced: {sorted(all_used_vars - defined_vars)}",
+        )
+        self.assertEqual(
+            sorted(defined_vars - all_used_vars),
+            [],
+            f"unused dead CSS custom properties in style.css: {sorted(defined_vars - all_used_vars)}",
+        )
+
+        css_no_comments = re.sub(r"/\*.*?\*/", "", style_css, flags=re.DOTALL)
+        selector_text = " ".join(m.group(1) for m in re.finditer(r"([^{}]+)\{", css_no_comments))
+        dynamic_prefixes = ("ar-seg-", "is-cols-", "is-tp", "stats-prop-", "tb-", "w-lg-")
+        dead_classes = [
+            cls
+            for cls in sorted(set(re.findall(r"\.([a-zA-Z_-][a-zA-Z0-9_-]*)", selector_text)))
+            if cls not in combined and not cls.startswith(dynamic_prefixes)
+        ]
+        self.assertEqual(dead_classes, [], f"unused dead CSS class selectors in style.css: {dead_classes}")
+
+        self.assertIsNone(
+            re.search(r"\banimation\b[^;{}]*\binfinite\b", style_css, re.IGNORECASE),
+            "infinite CSS animation banned in style.css",
+        )
+
+        for async_id in (
+            "overview-telemetry-strip",
+            "overview-nodes",
+            "backends-cards",
+            "stats-kpis",
+            "display-gallery",
+        ):
+            tag_match = re.search(rf'<[^>]*\bid="{async_id}"[^>]*>', index_html, re.IGNORECASE)
+            self.assertIsNotNone(tag_match, f"missing async container #{async_id} in index.html")
+            self.assertIn("is-skeleton", tag_match.group(0), f"async container #{async_id} must start with is-skeleton")
+            self.assertRegex(
+                style_css,
+                re.compile(rf"#{async_id}\s*\{{[^}}]*\bmin-height\s*:", re.DOTALL),
+                f"async container #{async_id} must reserve min-height in style.css",
+            )
+
+        slop_patterns = [
+            r"Welcome back.*here is what",
+            r"Click any [^<\n\"']+ to ",
+            r"Waiting for /[a-z0-9_./-]+\.json",
+            r"Loading /stats/history\.json",
+            r"\(24h max\)",
+            r"one point per finished request",
+            r"Stored in localStorage",
+            r"click row for preview",
+        ]
+        for name, text in (("index.html", index_html), ("app.js", app_js)):
+            for pat in slop_patterns:
+                self.assertIsNone(
+                    re.search(pat, text, re.IGNORECASE),
+                    f"banned UI slop phrase {pat!r} found in {name}",
+                )
 
     def test_js_syntax_with_node_if_available(self):
         node = shutil.which("node")
@@ -422,6 +533,7 @@ let displayNodesOverride = null;
 let displayLayout = "auto";
 let displaySeenAt = 1000.0;
 let backendsOk = true;
+let backendS1Note = null;
 let backendS1FetchedAt = 999.5;
 let backendS1MemGb = 64.5;
 let backendS1Dec = 44.2;
@@ -434,6 +546,7 @@ let backendS1Model = "DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw";
 let backendS1Sessions = [{ model: "DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw", phase: "decode", context_tokens: 2048, cached_tokens: 1500, generated_tokens: 120, client: "127.0.0.1" }];
 let inflightOverride = null;
 let backendsDelayMs = 0;
+let statsDelayMs = 0;
 let backendsHttpFail = false;
 let statsHttpFail = false;
 let mirrorEnabled = false;
@@ -451,6 +564,9 @@ const fetchCalls = [];
 async function fakeFetch(url, opts) {
   fetchCalls.push({ url, opts: opts || {} });
   if (url === "/stats.json") {
+    if (statsDelayMs > 0) {
+      await new Promise(r => setTimeout(r, statsDelayMs));
+    }
     if (statsHttpFail) return { ok: false, status: 503 };
     return {
       ok: true, status: 200,
@@ -499,7 +615,7 @@ async function fakeFetch(url, opts) {
           now: 1000.0, interval_s: 1,
           backends: {
             S1: {
-              at: "127.0.0.1:11311", box: "studio1", mem_total_gb: 128, model: backendS1Model, ok: backendsOk, note: backendsOk ? "" : "http 401", fetched_at: backendS1FetchedAt,
+              at: "127.0.0.1:11311", box: "studio1", mem_total_gb: 128, model: backendS1Model, ok: backendsOk, note: backendS1Note !== null ? backendS1Note : (backendsOk ? "" : "http 401"), fetched_at: backendS1FetchedAt,
               latest: { decode_tps: backendS1Dec, prefill_tps: backendS1Pre, running: 1, waiting: backendS1Wait, prefilling: backendS1Prefilling, prefill_tokens_live: backendS1PreLive, prefill_tokens_expected: backendS1PreExp, memory_gb: backendS1MemGb, gpu_pct: 78.0 },
               series: { t: [998, 999, 1000], decode_tps: [40, 42, backendS1Dec], prefill_tps: [300, 305, backendS1Pre], running: [1, 1, 1], waiting: [0, 0, 0], memory_gb: [64, 64.2, backendS1MemGb], gpu_pct: [70, 75, 78] },
               window_5m: { ttft_p50_ms: 42.0, ttft_p90_ms: 88.0, cache_hit_rate: 0.75, requests: 12 },
@@ -550,7 +666,34 @@ async function fakeFetch(url, opts) {
           nodes: displayNodesOverride || [
             { name: "studio1", state: "LIVE", source: "sampler", age: 0.4, seen_at: displaySeenAt, rates_seen_at: displaySeenAt, gpu: 78, mem: displayS1MemPct, dec: 44.2, pre: 310.5, temp: null, watts: null, cpu: null, tp: null },
           ],
-          mirror: { enabled: mirrorEnabled, sent: mirrorEnabled ? 3 : 2, last_sent_at: 999, last_ok: true, url: "http://relay.local", last_error: null },
+          mirror: Object.assign(
+            { enabled: mirrorEnabled, sent: mirrorEnabled ? 3 : 2, last_sent_at: 999, last_ok: true, url: "http://relay.local", last_error: null },
+            mirrorOverride || {}
+          ),
+        };
+      },
+    };
+  }
+  if (url.startsWith("/stats/history.json")) {
+    return {
+      ok: true, status: 200,
+      async json() {
+        return {
+          now: 1000.0, window: "7d", bucket_s: 3600, electricity_usd_per_kwh: 0.15, filtered: url.includes("model="),
+          coverage: { total_requests_in_db: 12, first_request_ts: 900, first_power_ts: 900, persistence_complete: true },
+          filter_options: { models: ["ds4.1"], swarms: [], sessions: [] },
+          summary: { total_tokens: 1800, prompt_tokens: 1200, cached_tokens: 900, uncached_tokens: 300, completion_tokens: 600, requests: 12, errors: 0, cache_hit_rate: 0.75, decode_tps: 82.0, cluster_total_wh: 45.0, cluster_active_wh: 30.0, cluster_idle_wh: 15.0 },
+          series: [{ ts: 900, requests: 12, cached_tokens: 900, uncached_tokens: 300, completion_tokens: 600, avg_watts: 120 }],
+          by_model: [{ model: "ds4.1", requests: 12, prompt_tokens: 1200, uncached_tokens: 300, cached_tokens: 900, cache_hit_rate: 0.75, completion_tokens: 600, decode_tps: 82.0, attributed_active_wh: 30.0 }],
+          by_swarm: [{
+            swarm: "mega", members_count: 1, models: ["ds4.1"], requests: 5, prompt_tokens: 500, uncached_tokens: 100,
+            cache_hit_rate: 0.8, completion_tokens: 200, decode_tps: 80.0, attributed_active_wh: 10.0, last_ts: 990,
+            members: [{
+              member: "m2-cloud", sessions_count: 1, requests: 5, prompt_tokens: 500, uncached_tokens: 100,
+              cache_hit_rate: 0.8, completion_tokens: 200, decode_tps: 80.0, attributed_active_wh: 10.0, last_ts: 990,
+            }],
+          }],
+          by_session: [],
         };
       },
     };
@@ -636,9 +779,10 @@ const sandbox = {
   fetch: fakeFetch,
   setTimeout, clearTimeout,
   setInterval(cb) { intervalCb = cb; return 1; },
-  Date, Math, Number, String, Array, Object, Map, Set, JSON, Error,
+  Date, Math, Number, String, Array, Object, Map, Set, JSON, Error, URLSearchParams,
   encodeURIComponent,
 };
+let mirrorOverride = null;
 sandbox.window.document = sandbox.document;
 
 // Hidden tabs are never rebuilt, so assertions on a panel first open its tab.
@@ -657,8 +801,16 @@ async function showTab(name) {
     return code.replace("function " + signature, "function " + signature + " calls." + key + " += 1;");
   }, appCode);
   sandbox.calls = { nodes: 0, collects: 0 };
+  statsDelayMs = 360;
+  backendsDelayMs = 360;
+  backendsHttpFail = true;
   vm.runInNewContext(instrumented, sandbox);
-  await new Promise(r => setTimeout(r, 30));
+  await new Promise(r => setTimeout(r, 250));
+  assert.strictEqual(byId.get("overview-telemetry-strip").classList.contains("is-skeleton"), true,
+    "401 on /requests.json or /display/state.json must not clear telemetry skeleton at flush deadline before /backends.json settles");
+  await new Promise(r => setTimeout(r, 150));
+  statsDelayMs = 0;
+  backendsDelayMs = 0;
 
   // Overview updated title and KPIs; cluster card hidden when stats.cluster omitted
   assert.strictEqual(sandbox.document.title, "Studio Router Test");
@@ -681,6 +833,16 @@ async function showTab(name) {
   await byId.get("key-form").trigger("submit");
   await new Promise(r => setTimeout(r, 20));
   assert.strictEqual(byId.get("req-key-prompt-btn").hidden, true);
+
+  await showTab("backends");
+  assert.strictEqual(byId.get("backends-cards").classList.contains("is-skeleton"), false,
+    "first-load /backends.json failure must clear backends-cards skeleton");
+  assert(byId.get("backends-cards").textContent.includes("Failed to poll /backends.json"),
+    "first-load /backends.json failure must surface error message in backends-cards");
+  await showTab("overview");
+  backendsHttpFail = false;
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
 
   // Verify prompt_tail details open state is preserved across refreshes (Requests + Overview)
   await showTab("requests");
@@ -707,12 +869,14 @@ async function showTab(name) {
   assert.strictEqual(byId.get("display-active").hidden, true);
 
   await showTab("display");
+  assert.strictEqual(byId.get("display-gallery").classList.contains("is-skeleton"), true);
   // Enable display and poll again
   displayEnabled = true;
   await intervalCb();
   await new Promise(r => setTimeout(r, 20));
   assert.strictEqual(byId.get("display-disabled").hidden, true);
   assert.strictEqual(byId.get("display-active").hidden, false);
+  assert.strictEqual(byId.get("display-gallery").classList.contains("is-skeleton"), false, "display-gallery must lose is-skeleton on first success");
   const tiles = byId.get("display-gallery").querySelectorAll(".gallery-tile[data-layout]");
   assert.strictEqual(tiles.length, 5);
   assert(tiles[0].querySelector("img.pixel-frame").src.includes("/display/frame.png?layout=rows"));
@@ -1252,7 +1416,7 @@ async function showTab(name) {
   assert(reqPillsCooldown.includes("1 queued (S1:1)"), "routing cooldown must not hide live sampler queue on S1, got: " + reqPillsCooldown);
   delete groupsOverride.S1.down;
 
-  // TP4 formed group (S1 leader waiting=0, S2..S4 followers with state=drained and no standalone sampler) must report "0 queued", not "queue —".
+  // TP4 formed group (S1 leader waiting=0, S2..S4 followers with state=drained and no standalone sampler) must quiet steady-state 0 queued without poisoning to "queue —".
   backendS1Wait = 0;
   delete clusterPayload.layout;
   groupsOverride.S2.state = "drained";
@@ -1263,7 +1427,7 @@ async function showTab(name) {
   intervalCb();
   await new Promise(r => setTimeout(r, 25));
   const reqPillsTp4 = byId.get("overview-req-pills").textContent;
-  assert(reqPillsTp4.includes("0 queued"), "TP4 formed followers must not poison queue pill to unknown, got: " + reqPillsTp4);
+  assert(!reqPillsTp4.includes("queue —") && !reqPillsTp4.includes("queued"), "TP4 formed followers must not poison queue pill to unknown or show steady-state 0 queued, got: " + reqPillsTp4);
 
   // Grouped switcher waiters (member_waiters=1, prompt_waiters=1) must be counted even when admission.waiters=0.
   clusterPayload.switcher.member_waiters = 1;
@@ -1882,6 +2046,8 @@ async function showTab(name) {
   assert(scCard, "expected S1 node card");
   const scBadge = scCard.querySelector(".st-sidecar");
   assert(scBadge && scBadge.textContent === "Sidecar", "node card must render Sidecar badge when sidecar owns/loads models; card=" + scCard.textContent);
+  assert(scCard.classList.contains("is-sidecar") && !scCard.classList.contains("is-degraded"),
+    "sidecar node card must wear is-sidecar accent without is-degraded");
   const scTag = scCard.querySelector(".node-sidecar-tag");
   assert(scTag && scTag.textContent.includes("dust-research-v1-9b"), "node card must render sidecar model chip, got: " + (scTag && scTag.textContent));
   const memRows = scCard.querySelectorAll(".hw-row");
@@ -1905,14 +2071,61 @@ async function showTab(name) {
   await new Promise(r => setTimeout(r, 15));
   const leaseForm = byId.get("overview-nodes").querySelector(".node-lease-form");
   assert(leaseForm, "clicking Lease must open inline lease form");
-  assert(leaseForm.textContent.includes("Unloads sushi & sidecar"), "lease form must state RAM unload behavior");
+  assert(!leaseForm.textContent.includes("Unloads sushi & sidecar"), "verbose inline lease disclaimer must be removed");
+  const leaseActions = leaseForm.querySelector(".node-lease-actions");
+  assert(leaseActions && leaseActions.children.length === 2, "expected Cancel and Lease buttons in .node-lease-actions");
+  assert.strictEqual(leaseActions.children[0].textContent, "Cancel", "Cancel must sit left of primary Lease button");
+  assert(leaseActions.children[1].classList.contains("is-primary"), "primary Lease button must sit on the right");
+  assert.strictEqual(
+    leaseActions.children[1].getAttribute("title"),
+    "Unloads sushi & sidecar models and holds Latch until released or expired",
+    "Lease submit button title must carry RAM unload & Latch hold warning"
+  );
   const ownerInput = leaseForm.querySelector(".node-lease-input");
   ownerInput.value = "sam-eval";
   await ownerInput.trigger("input");
-  const durSel = leaseForm.querySelector(".node-lease-select");
+
+  let durSel = leaseForm.querySelector(".node-lease-select");
+  durSel.value = "custom";
+  await durSel.trigger("change");
+  let liveForm = byId.get("overview-nodes").querySelector(".node-lease-form");
+  let hoursInput = liveForm.querySelector(".node-lease-hours");
+  assert(hoursInput && hoursInput.value === "2", "selecting custom must reveal .node-lease-hours defaulting to 2h");
+  assert.strictEqual(liveForm.querySelector(".node-lease-unit").textContent, "h", "custom hours unit must be concise 'h'");
+
+  const leasePostsCount = () => posted.filter(p => p.url === "/cluster/lease" && p.body.action === "acquire").length;
+  const beforeCustomPosts = leasePostsCount();
+
+  for (const bad of ["0.01", "24.25", "   "]) {
+    liveForm = byId.get("overview-nodes").querySelector(".node-lease-form");
+    hoursInput = liveForm.querySelector(".node-lease-hours");
+    hoursInput.value = bad;
+    await hoursInput.trigger("input");
+    await liveForm.querySelector(".is-primary").trigger("click");
+    assert.strictEqual(leasePostsCount(), beforeCustomPosts, "invalid custom hours must not POST: " + bad);
+    assert(byId.get("overview-nodes").querySelector(".node-lease-err").textContent.includes("0.02 and 24"),
+      "invalid custom hours must surface bounds error: " + bad);
+  }
+
+  liveForm = byId.get("overview-nodes").querySelector(".node-lease-form");
+  hoursInput = liveForm.querySelector(".node-lease-hours");
+  hoursInput.value = "1.5";
+  await hoursInput.trigger("input");
+  await liveForm.querySelector(".is-primary").trigger("click");
+  await new Promise(r => setTimeout(r, 30));
+  const customAcquire = posted.filter(p => p.url === "/cluster/lease" && p.body.action === "acquire").pop();
+  assert(customAcquire && customAcquire.body.duration_s === 5400, "1.5h custom lease must submit duration_s=5400");
+
+  await byId.get("overview-nodes").querySelectorAll(".node-lease-btn")[0].trigger("click");
+  await new Promise(r => setTimeout(r, 15));
+  liveForm = byId.get("overview-nodes").querySelector(".node-lease-form");
+  const ownerInput2 = liveForm.querySelector(".node-lease-input");
+  ownerInput2.value = "sam-eval";
+  await ownerInput2.trigger("input");
+  durSel = liveForm.querySelector(".node-lease-select");
   durSel.value = "900";
   await durSel.trigger("change");
-  const submitLease = leaseForm.querySelector(".is-primary");
+  const submitLease = byId.get("overview-nodes").querySelector(".node-lease-form").querySelector(".is-primary");
   await submitLease.trigger("click");
   await new Promise(r => setTimeout(r, 30));
   const leaseAcquire = posted.filter(p => p.url === "/cluster/lease" && p.body.action === "acquire").pop();
@@ -1920,6 +2133,191 @@ async function showTab(name) {
   assert.strictEqual(leaseAcquire.body.owner, "sam-eval");
   assert.strictEqual(leaseAcquire.body.duration_s, 900);
   assert.strictEqual(leaseAcquire.body.unload_model, true);
+
+  assert.strictEqual(byId.get("overview-rgl-lock").hidden, false, "RGL lock visible on overview");
+  assert.strictEqual(byId.get("overview-rgl-reset").hidden, false, "RGL reset visible on overview");
+  assert.strictEqual(byId.get("overview-telemetry-strip").classList.contains("is-skeleton"), false, "telemetry skeleton cleared");
+  assert.strictEqual(byId.get("overview-nodes").classList.contains("is-skeleton"), false, "nodes skeleton cleared");
+
+  // Healthy TP2 leader/follower cards omit steady-state "Leader" badge and follower does not duplicate leader "Q <n>".
+  clusterPayload.switcher.enabled = true;
+  clusterPayload.switcher.formed = [{ group: "P12", members: ["S1", "S2"], leader: "S1", N: 2 }];
+  backendS1Wait = 2;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const tpCards = byId.get("overview-nodes").querySelectorAll("article.node-card");
+  assert(!byId.get("overview-nodes").textContent.includes("Leader"), "healthy node cards must omit steady-state Leader badge");
+  assert(tpCards[0].textContent.includes("Q 2"), "TP leader S1 must surface Q 2 queue badge");
+  assert(!tpCards[1].textContent.includes("Q 2"), "TP follower S2 must not duplicate leader Q 2 badge");
+  backendS1Wait = 0;
+  clusterPayload.switcher.formed = [];
+  clusterPayload.switcher.enabled = false;
+
+  groupsOverride.S1.state = "drained";
+  clusterPayload.layout = { S1: { borrowed: false, drained: true } };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const drainCard = byId.get("overview-nodes").querySelector("article.node-card");
+  assert(drainCard.textContent.includes("Draining"), "solo drained node must render Draining badge");
+  assert(drainCard.classList.contains("is-degraded") && !drainCard.classList.contains("is-sidecar"),
+    "solo drained node must wear is-degraded accent");
+
+  sidecarPayload = {
+    enabled: true, models: ["dust-research-v1-9b-mlx"],
+    boxes: { S1: { owner: "sidecar", sidecar_inflight: 0, loaded_models: ["dust-research-v1-9b-mlx"] } },
+  };
+  clusterPayload.layout = { S1: { borrowed: true, drained: true, lessee: "sprint-lease" } };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const leasedAccentCard = byId.get("overview-nodes").querySelector("article.node-card");
+  assert(leasedAccentCard.classList.contains("is-leased")
+    && !leasedAccentCard.classList.contains("is-degraded")
+    && !leasedAccentCard.classList.contains("is-sidecar"),
+    "leased node must not wear is-degraded or is-sidecar accent");
+  groupsOverride.S1.state = "serving";
+  clusterPayload.layout = {};
+  sidecarPayload = null;
+
+  clusterPayload.enabled = false;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  assert.strictEqual(clusterCard.hidden, true);
+  let sawRevealingDuringLayout = false;
+  const origSetAttr = rglGrid.setAttribute.bind(rglGrid);
+  rglGrid.setAttribute = (k, v) => {
+    if (k === "style") sawRevealingDuringLayout = rglGrid.classList.contains("is-revealing");
+    return origSetAttr(k, v);
+  };
+  clusterPayload.enabled = true;
+  clusterPayload.mode = "tp1";
+  clusterPayload.state = "tp1";
+  clusterPayload.switcher.mode = "tp1";
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  rglGrid.setAttribute = origSetAttr;
+  assert.strictEqual(sawRevealingDuringLayout, true, "rglGrid must carry is-revealing while cluster reveal lays out");
+  assert.strictEqual(rglGrid.classList.contains("is-revealing"), false, "is-revealing must be removed immediately after snap");
+  const tp1ClusterBadge = byId.get("overview-cluster-badges").querySelector(".badge");
+  assert(tp1ClusterBadge && tp1ClusterBadge.textContent === "TP1" && !tp1ClusterBadge.classList.contains("st-warn"),
+    "steady-state TP1 cluster badge must not wear st-warn");
+
+  await showTab("backends");
+  assert.strictEqual(byId.get("overview-rgl-lock").hidden, true, "RGL lock hidden on backends tab");
+  assert.strictEqual(byId.get("overview-rgl-reset").hidden, true, "RGL reset hidden on backends tab");
+  backendS1FetchedAt = 999.5;
+  backendsOk = true;
+  backendS1Note = null;
+  backendsHttpFail = false;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  assert.strictEqual(byId.get("backends-cards").classList.contains("is-skeleton"), false, "backends skeleton cleared");
+  assert.strictEqual(byId.get("backends-cards").querySelectorAll(".badge").length, 0, "known-healthy backendCard must render zero badges");
+
+  backendsOk = false;
+  backendS1Note = "";
+  backendS1FetchedAt = null;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  assert.strictEqual(byId.get("backends-cards").querySelector(".badge").textContent, "UNPOLLED",
+    "real SampleHealth::Never (ok:false, note:'', fetched_at:null) must render UNPOLLED");
+
+  backendS1Note = "http 401";
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  assert.strictEqual(byId.get("backends-cards").querySelector(".badge").textContent, "DOWN",
+    "failed first sample (ok:false, note:'http 401', fetched_at:null) must render DOWN");
+  backendsOk = true;
+  backendS1Note = null;
+
+  backendS1FetchedAt = 980.0;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  assert.strictEqual(byId.get("backends-cards").querySelector(".badge").textContent, "STALE", "aged sample must render STALE");
+
+  backendS1FetchedAt = 999.5;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  assert.strictEqual(byId.get("backends-cards").querySelectorAll(".badge").length, 0, "fresh sample clears STALE");
+
+  backendsHttpFail = true;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  assert.strictEqual(byId.get("backends-cards").querySelector(".badge").textContent, "STALE", "failed /backends.json poll must mark cached card STALE");
+  backendsHttpFail = false;
+
+  backendsOk = false;
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  assert.strictEqual(byId.get("backends-cards").querySelector(".badge").textContent, "DOWN", "b.ok=false must render DOWN");
+  backendsOk = true;
+
+  // Display tab: healthy mirror omits last_ok/url; last_ok=false surfaces exception; gallery omits green "active"; LIVE node quiet.
+  await showTab("display");
+  assert.strictEqual(byId.get("overview-rgl-lock").hidden, true, "RGL lock hidden on display tab");
+  displayLayout = "rows"; // pin 'rows'
+  displayNodesOverride = [
+    { name: "studio1", state: "LIVE", source: "sampler", age: 0.4, seen_at: displaySeenAt },
+    { name: "studio2", state: "STALE", source: "sampler", age: 18.0, seen_at: displaySeenAt },
+  ];
+  mirrorOverride = { last_ok: true, last_error: null, url: "http://relay.local" };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const mirrorMeta = byId.get("display-mirror-meta");
+  assert(!mirrorMeta.textContent.includes("last_ok") && !mirrorMeta.textContent.includes("url:"),
+    "healthy mirror meta must omit last_ok and url debug noise, got: " + mirrorMeta.textContent);
+  assert.strictEqual(mirrorMeta.classList.contains("is-err"), false);
+  const galBadges = byId.get("display-gallery").querySelectorAll(".badge").map(b => b.textContent);
+  assert.deepStrictEqual(galBadges, ["pinned"], "gallery must omit steady-state 'active' pill and keep 'pinned'");
+  const dispRows = byId.get("display-nodes-table").querySelectorAll("tbody")[0].children;
+  assert(dispRows[0].querySelector(".node-state-quiet") && !dispRows[0].querySelector(".badge"), "LIVE display row must use quiet state text");
+  assert(dispRows[1].querySelector(".badge").textContent === "STALE", "STALE display row must keep warning badge");
+
+  mirrorOverride = { last_ok: false, last_error: null };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  assert(mirrorMeta.classList.contains("is-err") && mirrorMeta.textContent.includes("failed"),
+    "mirror.last_ok === false must surface exception even without last_error, got: " + mirrorMeta.textContent);
+  mirrorOverride = { last_ok: false, last_error: "relay timeout" };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  assert(mirrorMeta.classList.contains("is-err") && mirrorMeta.textContent.includes("error: relay timeout"),
+    "mirror.last_error must remain visible, got: " + mirrorMeta.textContent);
+  mirrorOverride = null;
+  displayNodesOverride = null;
+  displayLayout = "auto";
+
+  // Stats tab: skeleton clears and clickable model row responds to keyboard Enter.
+  await showTab("stats");
+  assert.strictEqual(byId.get("overview-rgl-lock").hidden, true, "RGL lock hidden on stats tab");
+  await new Promise(r => setTimeout(r, 25));
+  assert.strictEqual(byId.get("stats-kpis").classList.contains("is-skeleton"), false, "stats-kpis skeleton cleared");
+  const modelTr = byId.get("stats-models-table").querySelector("tr.is-clickable");
+  assert(modelTr && modelTr.getAttribute("tabindex") === "0", "clickable stats row must be keyboard focusable");
+  await modelTr.trigger("keydown", { key: "Enter" });
+  await new Promise(r => setTimeout(r, 25));
+  assert(fetchCalls.some(c => c.url.includes("/stats/history.json") && c.url.includes("model=ds4.1")),
+    "pressing Enter on clickable stats row must apply model filter");
+
+  const swarmTr = byId.get("stats-entities-table").querySelector("tr.is-clickable");
+  const expandBtn = swarmTr && swarmTr.querySelector(".stats-expand-btn");
+  assert(swarmTr && expandBtn, "expected swarm row with nested .stats-expand-btn");
+  assert.strictEqual(byId.get("stats-entities-table").querySelectorAll("tr.is-member-row").length, 0);
+  const fetchesBeforeExpand = fetchCalls.length;
+  let expandPrevented = false;
+  await swarmTr.trigger("keydown", {
+    key: "Enter",
+    target: expandBtn,
+    preventDefault() { expandPrevented = true; },
+  });
+  if (!expandPrevented) await expandBtn.trigger("click", { stopPropagation() {} });
+  await new Promise(r => setTimeout(r, 15));
+  assert.strictEqual(expandPrevented, false, "bubbled Enter from .stats-expand-btn must not be preventDefaulted by tr");
+  assert.strictEqual(fetchCalls.length, fetchesBeforeExpand, "expanding swarm via Enter on .stats-expand-btn must not fetch swarm= filter");
+  assert.strictEqual(byId.get("stats-entities-table").querySelectorAll("tr.is-member-row").length, 1,
+    "Enter on .stats-expand-btn must expand member rows");
+
+  await showTab("overview");
+  assert.strictEqual(byId.get("overview-rgl-lock").hidden, false, "RGL lock restored when returning to overview");
 
   // External CLI borrow shows CLI lease status without a Release button.
   clusterPayload.layout = {

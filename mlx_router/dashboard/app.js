@@ -76,6 +76,7 @@
   let leaseFormNode = null;
   let leaseOwnerDraft = "";
   let leaseDurationDraft = "3600";
+  let leaseHoursDraft = "2";
   let activeCache = null;
   let drawRafId = null;
   let pollTimerId = null;
@@ -92,6 +93,7 @@
   const pendingDraws = new Map();
   const routeEtags = new Map();
   const dirty = new Set();
+  const followUpTimers = new Set();
   const clusterHist = { gpu: [], cpu: [], mem: [], watts: [], dec: [], pre: [] };
   const busy = { stats: false, statsHistory: false, backends: false, requests: false, display: false };
 
@@ -243,6 +245,11 @@
     if (node) node.hidden = hidden;
   }
 
+  function setLoaded(id) {
+    const node = $(id);
+    if (node) node.classList.remove("is-skeleton");
+  }
+
   function setPressed(node, active) {
     if (!node) return;
     node.classList.toggle("is-active", active);
@@ -250,8 +257,7 @@
   }
 
   function emptyRow(colSpan, text, cls) {
-    const cell = el("td", cls === "empty-cell" ? { className: cls, colspan: colSpan } : { colSpan, className: cls }, text);
-    return el("tr", null, cell);
+    return el("tr", null, el("td", { colspan: colSpan, className: cls }, text));
   }
 
   function buildTable(tableEl, headers, rows, emptyMsg) {
@@ -1314,6 +1320,8 @@
   function renderTelemetryStrip() {
     const kpisWrap = $("overview-cluster-kpis");
     if (!kpisWrap) return;
+    if (!lastBackends && !sourceErrors.has("backends")) return;
+    setLoaded("overview-telemetry-strip");
     const t = aggregateTelemetry();
     const strip = $("overview-telemetry-strip");
     if (strip) strip.classList.toggle("no-pixoticker", !t.hasDisplay);
@@ -1484,6 +1492,10 @@
       g, b, series: b.series || {}, boxName, isDown,
       isHardDown: isDown && !latch.isLeased,
       isLeasedOffline: isDown && latch.isLeased,
+      isDraining: !latch.isLeased && Boolean(
+        g.drained || g.draining || g.state === "drained" || g.state === "draining"
+        || (latch.lay && (latch.lay.drained || latch.lay.draining))
+      ),
       samplerDown: Boolean(!isDown && lastBackends && Object.prototype.hasOwnProperty.call(backends, name) && b.ok === false),
       dec, pre, preLast, preLastAge, running, waiting, prefilling, isActive, mood, hw,
       gpuPct: shared("gpu", live("gpu_pct")),
@@ -1501,11 +1513,9 @@
   // Formed TP2/TP4 groups render as one chassis and followers inherit their leader's activity.
   function tpUnits(names, groups, cl) {
     const sw = switcherOf(cl);
-    const units = [];
     const memberToGroup = new Map();
     const add = (groupName, members) => {
       const info = { groupName, width: members.length, leaderName: members[0], members };
-      units.push(info);
       for (const m of members) memberToGroup.set(m, info);
     };
     for (const fg of formedOf(sw)) {
@@ -1514,11 +1524,11 @@
     }
     const leader = cl.leader || sw.leader || null;
     const mode = String(cl.mode || sw.mode || "tp1").toLowerCase();
-    if (!units.length && mode === "tp4" && leader && names.includes(String(leader))) {
+    if (!memberToGroup.size && mode === "tp4" && leader && names.includes(String(leader))) {
       const live = names.filter((n) => !obj(groups[n]).down && obj(groups[n]).state !== "down");
       if (live.length >= 2) add("TP4", [String(leader), ...live.filter((n) => n !== String(leader))]);
     }
-    return { memberToGroup, leader };
+    return memberToGroup;
   }
 
   // Requested inflight > active session > loaded backend > recent requested.
@@ -1575,14 +1585,9 @@
 
   const shortWho = (who) => (who && who.length > 18 ? who.slice(0, 16) + "…" : who);
 
-  function headBadges(name, rm, tp, live, clusterLeader) {
-    const { waiting, running, prefilling, isActive, samplerDown } = live;
+  function headBadges(rm, tp, live) {
+    const { waiting, running, prefilling, samplerDown } = live;
     const list = [];
-    if (tp.isLeader) list.push(badge("st-ok", "TP" + tp.info.width + " Leader"));
-    else if (tp.isFollower) {
-      list.push(badge(isActive ? "st-ok" : "st-info", "TP" + tp.info.width + " → " + tp.info.leaderName,
-        "Tensor-parallel rank linked to " + tp.info.leaderName));
-    } else if (clusterLeader && String(clusterLeader) === name) list.push(badge("st-ok", "Leader"));
     if (!tp.isFollower && waiting != null && waiting > 0) {
       list.push(badge(waiting >= 3 ? "st-err" : "st-warn", "Q " + waiting,
         waiting + " queued · " + running + " running · " + prefilling + " prefilling"));
@@ -1600,6 +1605,7 @@
       const prefix = rm.latchJobGpu === false ? "CPU Q" : "LATCH Q";
       list.push(badge("st-latch-queued", labelled(prefix, prefix), rm.leaseTooltip || "Queued Latch job on this node"));
     }
+    if (!tp.info && rm.isDraining) list.push(badge("st-warn", "Draining", "Draining active requests on this node"));
     if (rm.hasSidecar) {
       let label = rm.scInflight > 0 ? "Sidecar · " + rm.scInflight + "r" : "Sidecar";
       if (rm.scOwner === "switching_to_sidecar" || rm.scOwner === "switching_to_primary") label = "Switching";
@@ -1674,16 +1680,56 @@
       "aria-label": "Lease owner label", value: leaseOwnerDraft,
     });
     owner.value = leaseOwnerDraft;
+    const submitLease = () => {
+      const custom = leaseDurationDraft === "custom";
+      const hrs = Number(leaseHoursDraft);
+      const validCustom = Number.isFinite(hrs) && hrs >= 0.02 && hrs <= 24;
+      const secs = custom ? Math.round(hrs * 3600) : Number(leaseDurationDraft);
+      if (custom ? !validCustom : !(secs >= 0 && secs <= 86400)) {
+        leaseErrors.set(name, custom ? "Enter hours between 0.02 and 24." : "Select a valid lease duration.");
+        renderOverviewNodes(true);
+        return;
+      }
+      acquireNodeLease(name, leaseOwnerDraft, secs);
+    };
+    const onEnterSubmit = (ev) => {
+      if (ev.key === "Enter" && pending === null) {
+        ev.preventDefault();
+        submitLease();
+      }
+    };
     on(owner, "input", () => { leaseOwnerDraft = owner.value; });
-    const durations = [["900", "15m"], ["3600", "1h"], ["14400", "4h"], ["0", "Manual (24h max)"]];
+    on(owner, "keydown", onEnterSubmit);
+    const durations = [["900", "15m"], ["3600", "1h"], ["14400", "4h"], ["custom", "Custom (h)"], ["0", "Manual"]];
     const duration = el("select", { className: "node-lease-select mono", "aria-label": "Lease duration" },
       durations.map(([value, label]) => el("option", { value }, label)));
     duration.value = leaseDurationDraft;
-    on(duration, "change", () => { leaseDurationDraft = duration.value; });
+    on(duration, "change", () => {
+      leaseDurationDraft = duration.value;
+      leaseErrors.delete(name);
+      renderOverviewNodes(true);
+      if (leaseDurationDraft === "custom") {
+        const input = $("overview-nodes") && $("overview-nodes").querySelector(".node-lease-hours");
+        if (input && typeof input.focus === "function") input.focus();
+      }
+    });
+    let hoursRow = null;
+    if (leaseDurationDraft === "custom") {
+      const hours = el("input", {
+        type: "number", className: "node-lease-hours mono", placeholder: "hours",
+        min: "0.02", max: "24", step: "any", "aria-label": "Lease duration in hours",
+        value: leaseHoursDraft,
+      });
+      hours.value = leaseHoursDraft;
+      on(hours, "input", () => { leaseHoursDraft = hours.value; });
+      on(hours, "keydown", onEnterSubmit);
+      hoursRow = div("node-lease-custom", hours, span("node-lease-unit mono", "h"));
+    }
     const disabled = pending !== null;
-    const submit = button({ className: "node-lease-btn is-primary", disabled },
-      () => { acquireNodeLease(name, leaseOwnerDraft, Number(leaseDurationDraft)); },
-      pending === "acquire" ? "Leasing…" : "Lease node");
+    const submit = button({
+      className: "node-lease-btn is-primary", disabled,
+      title: "Unloads sushi & sidecar models and holds Latch until released or expired",
+    }, submitLease, pending === "acquire" ? "Leasing…" : "Lease node");
     const cancel = button({ className: "node-lease-btn", disabled }, () => {
       leaseFormNode = null;
       leaseErrors.delete(name);
@@ -1691,8 +1737,8 @@
     }, "Cancel");
     return div("node-lease-form",
       div("node-lease-fields", owner, duration),
-      div("node-lease-note", "Unloads sushi & sidecar models (frees RAM) and holds Latch until released or expired."),
-      div("node-lease-actions", submit, cancel));
+      hoursRow,
+      div("node-lease-actions", cancel, submit));
   }
 
   function leaseBar(name, rm, leaseEnabled) {
@@ -1715,7 +1761,7 @@
       };
       children.push(div("node-lease-row is-idle", button(attrs, open, pending === "acquire" ? "Leasing…" : "Lease")));
     }
-    if (error) children.push(div("node-lease-err", error));
+    if (error) children.push(div({ className: "node-lease-err", role: "alert" }, error));
     return children.length ? div("node-lease-bar", children) : null;
   }
 
@@ -1812,7 +1858,6 @@
     const tp = {
       info,
       isFollower: Boolean(info && info.leaderName !== name && !rm.isDown),
-      isLeader: Boolean(info && info.leaderName === name && !rm.isDown),
     };
     const lead = tp.isFollower ? view.metrics.get(info.leaderName) : null;
     const live = Object.assign({}, lead || rm);
@@ -1834,14 +1879,17 @@
     const activity = collectNodeRequestActivity(tp.isFollower ? info.leaderName : name);
     const model = modelSummary(rm, activity, live.sessions, (lead && lead.b.model) || rm.b.model || null, live.isActive);
     const clientLabel = clientSummary(rm, tp, activity, live.sessions);
-    const badges = headBadges(name, rm, tp, live, view.leader);
+    const badges = headBadges(rm, tp, live);
 
     const { hw, temp, watts, isDown, isLeased, isLeasedOffline, isHardDown, gpuPct, cpuPct, memPct } = rm;
     const segs = (mine, max) => (max && mine ? Math.max(2, Math.round((mine / max) * 8)) : 8);
     const pctText = (v) => (v != null ? Math.round(v) + "%" : "—");
+    const isDegraded = live.samplerDown || (!tp.isFollower && live.waiting >= 3) || (!info && rm.isDraining);
+    const accent = isHardDown || isLeased ? "" : isDegraded ? " is-degraded" : rm.hasSidecar ? " is-sidecar" : "";
     const cardCls = "node-card"
       + (isLeasedOffline ? " is-leased" : isHardDown ? " is-down" : !live.isActive ? " is-idle" : "")
       + (isLeased && !isLeasedOffline ? " is-leased" : "")
+      + accent
       + (info ? " is-tp-member" : "")
       + (tp.isFollower ? " is-tp-follower" : "");
 
@@ -1925,10 +1973,12 @@
   function renderOverviewNodes(force) {
     const wrap = $("overview-nodes");
     if (!wrap) return;
+    renderAnomalyPill();
+    if (!force && !lastStats && !lastBackends && !sourceErrors.has("stats") && !sourceErrors.has("backends")) return;
+    setLoaded("overview-nodes");
     const groups = (lastStats && lastStats.groups) || {};
     const backends = (lastBackends && lastBackends.backends) || {};
     const names = nodeNamesOf(groups, backends);
-    renderAnomalyPill();
     if (leaseFormHolds(names, groups, backends) && !force) return;
     if (!names.length) {
       wrap.replaceChildren(div("panel empty-state", "No backends configured"));
@@ -1939,9 +1989,9 @@
     const metrics = new Map(names.map((n) => [n, nodeMetrics(n, groups, backends, layoutMap)]));
     // Max capacities across nodes scale the segmented meters.
     const maxOf = (key) => Math.max(0, ...names.map((n) => metrics.get(n).hw[key] || 0));
-    const { memberToGroup, leader } = tpUnits(names, groups, cl);
+    const memberToGroup = tpUnits(names, groups, cl);
     const view = {
-      metrics, memberToGroup, leader, draws: [],
+      metrics, memberToGroup, draws: [],
       leaseEnabled: Boolean(cl.lease_enabled),
       max: { gpu: maxOf("gpuCores"), cpu: maxOf("cpuCores"), mem: maxOf("memTotal") },
     };
@@ -1969,6 +2019,7 @@
   const clusterBadgeCls = (val) => {
     const s = String(val || "").toLowerCase();
     if (s === "tp4" || s === "tp2") return "st-tp4";
+    if (s === "tp1") return "";
     if (["rdma", "serving", "ok", "active"].includes(s)) return "st-ok";
     return ["failed", "stalled", "down", "err", "error"].includes(s) ? "st-err" : "st-warn";
   };
@@ -2253,10 +2304,12 @@
     setText("overview-cluster-meta", "N=" + (n != null ? n : 0) + (leader ? " · leader " + String(leader) : ""));
     const badges = $("overview-cluster-badges");
     if (!badges) return;
+    const swLower = swState.toLowerCase();
+    const showSwState = !["idle", "ok", "serving", modeRaw].includes(swLower);
     badges.replaceChildren(...[
       badge(clusterBadgeCls(modeRaw), modeRaw.toUpperCase()),
       manualMode !== "auto" ? badge("st-warn", "PIN " + manualMode.toUpperCase()) : null,
-      swState !== "idle" && swState !== "ok" ? badge(clusterBadgeCls(swState), swState) : null,
+      showSwState ? badge(clusterBadgeCls(swState), swState) : null,
       stalled > 0 ? badge("st-err", stalled + " stalled") : null,
     ].filter(Boolean));
   }
@@ -2373,16 +2426,28 @@
   function renderClusterStrip(d) {
     const card = $("overview-cluster-card");
     if (!card) return;
-    const prevHidden = card.hidden;
+    const grid = $("overview-rgl-grid");
+    const wasHidden = card.hidden;
     const cl = d && typeof d.cluster === "object" ? d.cluster : null;
     const show = Boolean(cl && cl.enabled);
-    card.hidden = !show;
-    if (prevHidden === show) layoutOverviewGrid(false);
-    if (!show) return;
+    const snapLayout = (nextHidden) => {
+      if (grid) grid.classList.add("is-revealing");
+      card.hidden = nextHidden;
+      layoutOverviewGrid(false);
+      if (grid) {
+        void grid.offsetHeight;
+        grid.classList.remove("is-revealing");
+      }
+    };
+    if (!show) {
+      if (!wasHidden) snapLayout(true);
+      return;
+    }
     const facts = clusterFacts(d, cl);
     renderClusterHead(facts);
     renderClusterBody(facts);
     renderClusterFoot(facts);
+    if (wasHidden) snapLayout(false);
   }
 
   // ---- traffic summary and whiskers ----
@@ -3135,8 +3200,7 @@
       pill.textContent = avg != null ? fmtInt(Math.round(avg)) + " tok/s" : "—";
       pill.classList.toggle("is-live", avg != null);
     }
-    const count = pts.length ? pts.length + " req" + (pts.length === 1 ? "" : "s") + " · " : "";
-    setText("overview-pre-sub", count + "one point per finished request");
+    setText("overview-pre-sub", pts.length ? pts.length + " req" + (pts.length === 1 ? "" : "s") : "idle");
     const axis = $("overview-pre-axis");
     setSpanAxis(axis, spanS);
     const canvas = $("overview-pre-canvas");
@@ -3300,8 +3364,8 @@
         total + (allKnown ? " queued" : "+ queued") + (hot.length ? " (" + hot.join(" ") + ")" : ""),
         "Queued: " + hot.join(" · ") + (allKnown ? "" : " (partial telemetry)"));
     }
-    if (allKnown && total === 0) return badge("", "0 queued", "No requests waiting in backend or admission queues");
-    return badge("", "queue —", "Queue telemetry unavailable or partial");
+    if (allKnown && total === 0) return null;
+    return badge("st-warn", "queue —", "Queue telemetry unavailable or partial");
   }
 
   function renderRequestPills(inflight) {
@@ -3311,7 +3375,7 @@
     pills.replaceChildren(...[
       inflight ? badge("st-ok", "● " + inflight + " streaming") : null,
       queuePill(),
-      routed != null ? badge("", routed + " routed") : null,
+      routed != null ? badge("is-quiet", fmtInt(routed) + " routed") : null,
     ].filter(Boolean));
   }
 
@@ -3653,8 +3717,7 @@
     if (active.length) {
       const stopAll = stopButton({ className: "req-stop-all-btn", title: "Force-close all live requests" },
         "Stop all", "Stopping…", { all: true });
-      rows.push(sectionHead(existing, "hdr:live", "LIVE · " + active.length, "click row for preview",
-        "is-live-head", stopAll));
+      rows.push(sectionHead(existing, "hdr:live", "LIVE · " + active.length, "", "is-live-head", stopAll));
     }
     for (const item of active) {
       knownTails.add("ov:" + String(item.fullId || [item.tsStart || 0, item.node || "", String(item.path || "")].join("|")));
@@ -3724,10 +3787,25 @@
     });
   }
 
-  function backendCard(name, b, now, canvases) {
+  function backendCard(name, b, now, canvases, intervalS) {
     const latest = b.latest || {};
     const w5 = b.window_5m || {};
-    const age = b.fetched_at && now ? fmtAge(Math.max(0, now - b.fetched_at)) + " ago" : "never";
+    const fetchedAt = positive(b.fetched_at);
+    const ageS = fetchedAt != null && fin(now) ? Math.max(0, now - fetchedAt) : null;
+    const age = ageS != null ? fmtAge(ageS) + " ago" : "never";
+    const staleAfter = Math.max(5, 3 * (positive(intervalS) || 1));
+    const errNote = String(b.note || b.error || "").trim();
+    let stateBadge = null;
+    if (fetchedAt == null && !errNote) {
+      stateBadge = badge("st-warn", "UNPOLLED", "No backend sample received yet");
+    } else if (!b.ok) {
+      stateBadge = badge("st-err", "DOWN", errNote || "Backend poll failed");
+    } else if (!backendsPollOk) {
+      stateBadge = badge("st-warn", "STALE", "Router /backends.json poll failed — showing last cached sample");
+    } else if (ageS == null || ageS > staleAfter) {
+      stateBadge = badge("st-warn", "STALE",
+        ageS == null ? "Backend sample timestamp unavailable" : "Last sample " + Math.round(ageS) + "s old");
+    }
     const hw = hardwareFacts(b, findDisplayNode(name, b.box || name));
     const specs = [
       hw.chip, hw.cpuCores && hw.gpuCores ? hw.cpuCores + "c/" + hw.gpuCores + "g" : null,
@@ -3739,7 +3817,7 @@
     return el("section", "panel",
       div("panel-head",
         el("div", null, el("h2", "panel-title", title), div("panel-sub mono", sub)),
-        badge(b.ok ? "st-ok" : "st-err", b.ok ? "OK" : "DOWN")),
+        stateBadge ? div("panel-pills", stateBadge) : null),
       div("panel-body",
         div("group-metrics",
           makeCell("Decode / Prefill", fmtRate(latest.decode_tps) + " / " + fmtRate(latest.prefill_tps), "tok/s live"),
@@ -3776,12 +3854,13 @@
         canvas.dataset.backendChart = name + ":" + chart.id;
         return canvas;
       });
-      cards.push(backendCard(name, b, d.now, canvases));
+      cards.push(backendCard(name, b, d.now, canvases, d.interval_s));
       if (activeTab === "backends") scheduleDraw("backend:" + name, () => drawBackendCharts(b.series, canvases));
       for (const sess of b.sessions || []) sessionRows.push(sessionRow(name, b, sess));
     }
     const wrap = $("backends-cards");
     if (wrap) {
+      setLoaded("backends-cards");
       if (!cards.length) cards.push(el("section", "panel", div("empty-state meta", "No backends reported")));
       releaseCanvases(wrap);
       wrap.replaceChildren(...cards);
@@ -3820,7 +3899,7 @@
     const flat = String(promptTail).replace(/\s+/g, " ").trim();
     const preview = flat.length > 72 ? "…" + flat.slice(-72) : flat;
     return el("td", "tail", el("details", { dataset: { tail: id }, open: openTails.has(id) },
-      el("summary", null, preview || "(prompt tail)"), el("pre", null, String(promptTail))));
+      el("summary", null, span("tail-preview", preview || "(prompt tail)")), el("pre", null, String(promptTail))));
   }
 
   function routerNotes(r) {
@@ -3934,6 +4013,7 @@
   function renderDisplayGallery(state) {
     const gallery = $("display-gallery");
     if (!gallery) return;
+    setLoaded("display-gallery");
     const layouts = displayLayouts(state);
     const pinned = state.layout || "auto";
     const current = state.current || layouts[0];
@@ -3954,8 +4034,7 @@
       tile.classList.toggle("is-pinned", isPin);
       const badges = tile.querySelector(".gallery-badges");
       if (badges) {
-        badges.replaceChildren(...[isCur ? badge("st-ok", "active") : null, isPin ? badge("st-warn", "pinned") : null]
-          .filter(Boolean));
+        badges.replaceChildren(...[isPin ? badge("st-warn", "pinned") : null].filter(Boolean));
       }
     }
   }
@@ -3968,20 +4047,25 @@
       setPressed(btn, enabled);
       btn.dataset.enabled = enabled ? "1" : "0";
     }
-    setText("display-mirror-meta", [
-      "sent " + (mirror.sent != null ? mirror.sent : 0),
-      mirror.last_ok != null ? "last_ok: " + (mirror.last_ok ? "true" : "false") : null,
-      mirror.last_sent_at != null ? "at " + fmtTime(mirror.last_sent_at) : null,
-      mirror.url ? "url: " + mirror.url : null,
-      mirror.last_error ? "error: " + mirror.last_error : null,
-    ].filter(Boolean).join(" · "));
+    const failed = mirror.last_ok === false || Boolean(mirror.last_error);
+    const meta = $("display-mirror-meta");
+    if (meta) {
+      meta.textContent = [
+        "sent " + (mirror.sent != null ? mirror.sent : 0),
+        mirror.last_sent_at != null ? "at " + fmtTime(mirror.last_sent_at) : null,
+        failed ? (mirror.last_error ? "error: " + mirror.last_error : "last attempt failed") : null,
+      ].filter(Boolean).join(" · ");
+      meta.classList.toggle("is-err", failed);
+    }
   }
 
   function displayNodeRow(n) {
     const state = String(n.state || "ABSENT").toUpperCase();
-    const cls = state === "LIVE" ? "st-live" : state === "IDLE" || state === "STALE" ? "st-idle" : "st-absent";
+    const stateCell = state === "LIVE"
+      ? span("node-state-quiet mono", state)
+      : badge(state === "IDLE" || state === "STALE" ? "st-idle" : "st-absent", state);
     return el("tr", null, [
-      n.name || "—", badge(cls, state), n.source || "—", fmtAge(n.age), fmtPctVal(n.gpu), fmtPctVal(n.mem),
+      n.name || "—", stateCell, n.source || "—", fmtAge(n.age), fmtPctVal(n.gpu), fmtPctVal(n.mem),
       fmtRate(n.dec), fmtRate(n.pre), n.temp != null ? Math.round(n.temp) + "C" : "—",
       n.watts != null ? Math.round(n.watts) + "W" : "—", fmtPctVal(n.cpu), n.tp != null ? String(n.tp) : "—",
     ].map((v) => el("td", null, v)));
@@ -4166,8 +4250,14 @@
       renderDisplayAvailability(false);
       dirty.add("display");
     },
-    401: () => setBanner("display", "API key required to view display status (401)", "warn", "key"),
-    error: (err) => setBanner("display", "Failed to poll /display/state.json (" + err.message + ")"),
+    401: () => {
+      setLoaded("display-gallery");
+      setBanner("display", "API key required to view display status (401)", "warn", "key");
+    },
+    error: (err) => {
+      setLoaded("display-gallery");
+      setBanner("display", "Failed to poll /display/state.json (" + err.message + ")");
+    },
     unchanged: () => {
       telemetryDirty = true;
       setBanner("display", null);
@@ -4212,6 +4302,14 @@
     backends: {
       backends() {
         if (lastBackends) renderBackends(lastBackends);
+        else if (sourceErrors.has("backends")) {
+          setLoaded("backends-cards");
+          const wrap = $("backends-cards");
+          if (wrap && (!wrap.children.length || (wrap.children[0] && wrap.children[0].getAttribute && wrap.children[0].getAttribute("data-empty-error") === "1"))) {
+            wrap.replaceChildren(el("section", { className: "panel", "data-empty-error": "1" },
+              div("empty-state meta", sourceErrors.get("backends").message)));
+          }
+        }
       },
     },
     requests: {
@@ -4251,6 +4349,20 @@
 
   const refresh = (...polls) => Promise.allSettled(polls.map((poll) => poll().then(armFlush))).then(flushDirty);
 
+  function cancelFollowUpPolls() {
+    for (const id of followUpTimers) clearTimeout(id);
+    followUpTimers.clear();
+  }
+
+  function scheduleVisibleRefresh(delayMs, poll) {
+    if (document.hidden) return;
+    const id = setTimeout(() => {
+      followUpTimers.delete(id);
+      if (!document.hidden) refresh(poll);
+    }, delayMs);
+    followUpTimers.add(id);
+  }
+
   async function cancelRequests(body) {
     try {
       const res = await postJson(ROUTES.requestsCancel, body);
@@ -4265,7 +4377,7 @@
       }
       setBanner("requests", null);
       await refresh(pollRequests);
-      setTimeout(() => { refresh(pollRequests); }, 400);
+      scheduleVisibleRefresh(400, pollRequests);
     } catch (err) {
       setBanner("requests", "Stop failed (" + err.message + ")");
     }
@@ -4273,7 +4385,7 @@
 
   async function refreshStatsSoon(delayMs) {
     await refresh(pollStats);
-    setTimeout(() => { refresh(pollStats); }, delayMs);
+    scheduleVisibleRefresh(delayMs, pollStats);
   }
 
   async function postClusterLease(node, action, body, failPrefix, releaseMeta) {
@@ -4439,6 +4551,7 @@
   function renderStatsNotice(title, detail, action) {
     const kpis = $("stats-kpis");
     if (!kpis) return;
+    setLoaded("stats-kpis");
     kpis.replaceChildren(div("stats-kpi-card",
       div("stats-kpi-label", title), div("stats-kpi-sub", detail), action || null));
   }
@@ -4474,6 +4587,9 @@
     } catch (err) {
       if (seq !== statsHistorySeq) return;
       setBanner("statsHistory", "Failed to load /stats/history.json (" + err.message + ")");
+      if (!lastStatsHistory) {
+        renderStatsNotice("Stats unavailable", "Failed to load /stats/history.json (" + err.message + ")");
+      }
     } finally {
       if (seq === statsHistorySeq) busy.statsHistory = false;
     }
@@ -4752,6 +4868,7 @@
     setText("stats-coverage-meta", coverageText(data.coverage || {}, sum));
     const kpis = $("stats-kpis");
     if (kpis) {
+      setLoaded("stats-kpis");
       kpis.replaceChildren(tokensCard(sum), cacheCard(sum), throughputCard(sum), powerCard(sum, isFiltered, rate));
     }
     setText("stats-series-pwr-lbl", isFiltered ? "~Wh / bucket" : "cluster W");
@@ -4891,9 +5008,14 @@
   function clickRow(selected, title, cells, onClick, extraCls) {
     const tr = el("tr", {
       className: "is-clickable" + (extraCls || "") + (selected ? " is-selected" : ""),
-      title,
+      title, tabindex: "0",
     }, cells);
     on(tr, "click", onClick);
+    on(tr, "keydown", (ev) => {
+      if (ev.target !== tr || (ev.key !== "Enter" && ev.key !== " ")) return;
+      ev.preventDefault();
+      onClick(ev);
+    });
     return tr;
   }
 
@@ -4920,7 +5042,7 @@
       "Est $"], 1);
     table.replaceChildren(head, el("tbody", null, rows.length
       ? rows.map((r) => modelRow(r, rate))
-      : [emptyRow("10", "No requests in this window / filter.", "meta")]));
+      : [emptyRow(10, "No requests in this window / filter.", "meta")]));
   }
 
   const memberName = (m) => (m.member == null ? "(unnamed)" : String(m.member));
@@ -5007,7 +5129,7 @@
     }
     const head = statsHead([bySwarm ? "Swarm / Member" : "Session", "Model", "Reqs", "Input (Uncached)", "Hit %",
       "Output", "Decode", "~Energy", "Est $", "Last"], 2);
-    table.replaceChildren(head, el("tbody", null, rows.length ? rows : [emptyRow("10", empty, "meta")]));
+    table.replaceChildren(head, el("tbody", null, rows.length ? rows : [emptyRow(10, empty, "meta")]));
   }
 
   // ---- tabs, RGL grid ----
@@ -5559,6 +5681,7 @@
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
+        cancelFollowUpPolls();
         cancelScheduledDraws();
       } else {
         pollAll();
@@ -5569,6 +5692,7 @@
   if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
     window.addEventListener("pagehide", () => {
       stopPollTimer();
+      cancelFollowUpPolls();
       cancelScheduledDraws();
     });
     window.addEventListener("pageshow", () => {
