@@ -555,6 +555,16 @@ fn simulate_once(
     } else {
         transition.preamble_s()
     };
+    let retained_group_names: BTreeSet<&str> = if is_current {
+        BTreeSet::new()
+    } else {
+        candidate
+            .groups
+            .iter()
+            .filter(|g| is_retained_group(p_cur, g))
+            .map(|g| g.name.as_str())
+            .collect()
+    };
 
     let old_leader_by_group: BTreeMap<&str, &str> = p_cur
         .groups
@@ -599,8 +609,14 @@ fn simulate_once(
     let queue_push = |job: SimJob,
                           queued: &mut Vec<QueuedJob>,
                           sticky_home: &BTreeMap<String, usize>| {
-        let eligible_s = if preamble_s > job.arrival_s {
-            preamble_s
+        let on_retained = !is_current
+            && job
+                .home_group
+                .as_deref()
+                .is_some_and(|hn| retained_group_names.contains(hn));
+        let job_preamble = if on_retained { 0.0 } else { preamble_s };
+        let eligible_s = if job_preamble > job.arrival_s {
+            job_preamble
         } else {
             job.arrival_s
         };
