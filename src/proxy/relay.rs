@@ -1248,12 +1248,20 @@ fn extract_explicit_repo_from_text(text: &str) -> Option<String> {
     None
 }
 
+fn is_global_skill_or_config_path(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    lower.contains("/skills/")
+        || lower.ends_with("/skill.md")
+        || lower.contains("/aim-configs/")
+        || lower.ends_with("/aim-configs")
+}
+
 fn extract_git_path_repo_from_text(text: &str) -> Option<String> {
     let slice = slice_to_max_bytes(text, MAX_REPO_SCAN_BYTES);
     slice.match_indices("/git/").find_map(|(pos, _)| {
         let line_start = slice[..pos].rfind('\n').map_or(0, |i| i + 1);
         scan_path_token(&slice[line_start..])
-            .filter(|tok| tok.contains("/git/"))
+            .filter(|tok| tok.contains("/git/") && !is_global_skill_or_config_path(tok))
             .and_then(repo_from_path)
     })
 }
@@ -1405,8 +1413,19 @@ fn find_repo_in_context(
     let system = msgs
         .iter()
         .filter(|m| matches!(role_of(m), "system" | "developer"));
+    // Check recent tail user turns before early user turns so compacted long sessions
+    // (e.g. omp's `<system-reminder>Today: ...; current working directory: '...'`) and
+    // mid-session `cd`s resolve to the live workspace.
+    let tail_user = msgs
+        .iter()
+        .rev()
+        .filter(|m| role_of(m) == "user")
+        .take(4);
     let early_user = msgs.iter().filter(|m| role_of(m) == "user").take(4);
-    let contents = system.chain(early_user).filter_map(|m| m.get("content"));
+    let contents = system
+        .chain(tail_user)
+        .chain(early_user)
+        .filter_map(|m| m.get("content"));
     obj.get("system")
         .into_iter()
         .chain(contents)
@@ -1667,6 +1686,50 @@ mod tests {
         assert_eq!(
             extract_repo_from_text("Read/Write Working directory: /Users/samuelreed/git/oss/mlx-router").as_deref(),
             Some("mlx-router")
+        );
+    }
+
+    #[test]
+    fn extract_request_meta_finds_omp_tail_cwd_and_ignores_global_aim_configs_skills() {
+        let mut messages = vec![
+            serde_json::json!({"role": "user", "content": "Prior model work/tool state available. MUST build on prior work; NEVER duplicate prior work."}),
+            serde_json::json!({"role": "user", "content": "turn 2"}),
+            serde_json::json!({"role": "user", "content": "turn 3"}),
+            serde_json::json!({"role": "user", "content": "turn 4"}),
+            serde_json::json!({"role": "user", "content": "turn 5"}),
+            serde_json::json!({
+                "role": "user",
+                "content": "<system-reminder>\nToday: 2026-12-28; current working directory: '/Users/samuelreed/git/oss/tribes'. Do not repeat this information in your reply.\n</system-reminder>\nrun baseline"
+            }),
+        ];
+        let req = serde_json::json!({
+            "system": "Skills:\n- foo (/Users/samuelreed/git/aim-configs/skills/foo/SKILL.md)",
+            "messages": messages,
+        });
+        let meta = extract_request_meta(&HeaderMap::new(), Some(&req), None);
+        assert_eq!(meta.repo.as_deref(), Some("tribes"));
+
+        // Without an explicit cwd, global aim-configs skill paths must not produce a false badge.
+        messages.pop();
+        let req_no_cwd = serde_json::json!({
+            "system": "Skills:\n- foo (/Users/samuelreed/git/aim-configs/skills/foo/SKILL.md)",
+            "messages": messages,
+        });
+        assert_eq!(
+            extract_request_meta(&HeaderMap::new(), Some(&req_no_cwd), None).repo,
+            None
+        );
+
+        // Explicit cwd inside aim-configs still resolves to aim-configs.
+        let req_real_aim = serde_json::json!({
+            "system": "Working directory: /Users/samuelreed/git/aim-configs\n",
+            "messages": [{"role": "user", "content": "edit skill"}]
+        });
+        assert_eq!(
+            extract_request_meta(&HeaderMap::new(), Some(&req_real_aim), None)
+                .repo
+                .as_deref(),
+            Some("aim-configs")
         );
     }
 

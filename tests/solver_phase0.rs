@@ -758,12 +758,13 @@ fn repeated_timestamps_and_post_skew_ticks_do_not_credit_bucket() {
 }
 
 #[test]
-fn square_waves_1hz_all_periods_stay_at_most_2_switches_per_hour() {
+fn square_waves_1hz_short_periods_filtered_and_long_periods_bounded_by_dwell() {
     let (p_tp2, p_tp1, _, _) = setups_4node();
     for period in [5usize, 15, 120, 300] {
         let e = seeded_engine();
         let mut cur = p_tp2.clone();
         let mut count = 0u64;
+        let mut last_switch_sec: Option<usize> = None;
         for sec in 0..3600usize {
             let dec = if (sec / period) % 2 == 0 { 4 } else { 0 };
             let mut wl = make_workload(
@@ -777,6 +778,13 @@ fn square_waves_1hz_all_periods_stay_at_most_2_switches_per_hour() {
             );
             wl.current_tenure = 1 + count;
             if let TickDecision::Proposed(a) = e.tick(&wl).decision {
+                if let Some(prev) = last_switch_sec {
+                    assert!(
+                        (sec - prev) as f64 >= SolverConfig::default().min_dwell_s,
+                        "period={period} switched faster than min_dwell_s ({prev} -> {sec})"
+                    );
+                }
+                last_switch_sec = Some(sec);
                 cur = if a.target_groups.len() == 4 {
                     p_tp1.clone()
                 } else {
@@ -785,7 +793,14 @@ fn square_waves_1hz_all_periods_stay_at_most_2_switches_per_hour() {
                 count += 1;
             }
         }
-        assert!(count <= 2, "period={period} produced {count} switches/hr");
+        if period <= 15 {
+            assert!(count <= 2, "fast period={period} thrashed with {count} switches/hr");
+        } else {
+            assert!(
+                count > 2,
+                "slow real demand swing period={period} should not be capped at 2/hr (got {count})"
+            );
+        }
     }
 }
 
