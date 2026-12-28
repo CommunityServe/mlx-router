@@ -7,8 +7,6 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_EMA_TAU_S: f64 = 3.0;
 pub const DEFAULT_LEAK_PER_S: f64 = 0.5;
 pub const MAX_BUCKET_GAIN_PER_S: f64 = 1.5;
-pub const MAX_DEMAND_SWITCHES_PER_HOUR: usize = 2;
-pub const DEMAND_SWITCH_WINDOW_S: f64 = 3_600.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SwitchDirection {
