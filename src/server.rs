@@ -1817,6 +1817,26 @@ impl WiredCluster {
         }
     }
 
+    /// Reconcile persisted UI leases (`layout_dir/.ui-leases.json`) on startup, spawning
+    /// bounded background retry tasks for any unexpired leases lost across a reboot.
+    pub fn reconcile_ui_leases_on_startup(
+        self: &Arc<Self>,
+        shutdown: watch::Receiver<bool>,
+    ) -> Vec<JoinHandle<()>> {
+        let cluster = Arc::clone(self);
+        let on_reacquired: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            cluster.scan_drains();
+        });
+        let (_summary, handles) = crate::cluster::lease::reconcile_ui_leases_with_timing(
+            &self.layout_dir,
+            shutdown,
+            crate::cluster::lease::RECONCILE_RETRY_INTERVAL,
+            crate::cluster::lease::RECONCILE_RETRY_WINDOW,
+            Some(on_reacquired),
+        );
+        handles
+    }
+
     /// Spawn enabled background cluster tasks (`SwitchController`, `Mover`, `ProgressWatchdog`).
     pub fn start_loops(&self, shutdown: watch::Receiver<bool>) -> Vec<JoinHandle<()>> {
         let mut handles = Vec::new();
@@ -2453,6 +2473,7 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
     }
     if let Some(ref wired) = wired_cluster {
         wired.prime_switcher().await;
+        bg_handles.extend(wired.reconcile_ui_leases_on_startup(shutdown_rx.clone()));
         bg_handles.extend(wired.start_loops(shutdown_rx.clone()));
     }
 
