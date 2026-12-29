@@ -25,8 +25,8 @@ use crate::feed::tail::{extract_usage, prompt_tail, PROMPT_TAIL_CHARS};
 use crate::feed::{RequestFeed, FEED_DEFAULT_LIMIT, FEED_MAX};
 use crate::router::{
     chat_cache_variant, fetch_metrics, is_memory_refusal, message_chain, parse_request,
-    rewrite_top_level_model, GenerationGuard, InflightBranchGuard, InflightGuard, Router,
-    CONNECT_S, GENERATION_PATHS,
+    rewrite_top_level_model, GenerationGuard, InflightBranchGuard, InflightGuard, PrefillHint,
+    Router, CONNECT_S, GENERATION_PATHS, LONG_PREFILL_TOKENS,
 };
 use crate::sidecar::{SidecarInflightGuard, SidecarPool};
 use crate::stats::{HistoryQuery, StatsStore, StatsWindow};
@@ -2233,7 +2233,13 @@ async fn proxy_request(
                 }
                 out
             };
-            let (chosen, prev, next_claim) = state.router.pick_route_for_request(
+            let prefill_hint =
+                if kind.is_primary_generation() && uncached_now() >= LONG_PREFILL_TOKENS {
+                    PrefillHint::LongPrefill
+                } else {
+                    PrefillHint::ShortOrDecode
+                };
+            let (chosen, prev, next_claim) = state.router.pick_route_for_request_with_hint(
                 key.as_deref(),
                 &skip,
                 strict_live,
@@ -2241,6 +2247,7 @@ async fn proxy_request(
                 state.cluster.as_ref(),
                 &barred,
                 kind.is_primary_chat(),
+                prefill_hint,
             );
             holds.route_claim.chain(next_claim);
             if matches!(origin, RetryOrigin::Unpicked) {
@@ -2295,7 +2302,10 @@ async fn proxy_request(
                 ));
             };
 
-            holds.inflight = Some(state.router.wrap_acquired_inflight(&backend.name));
+            holds.inflight = Some(state.router.wrap_acquired_inflight_with_phase(
+                &backend.name,
+                prefill_hint == PrefillHint::LongPrefill,
+            ));
             (backend, None, prev)
         };
 
@@ -2525,7 +2535,13 @@ async fn proxy_request(
 
         let feed_progress = Arc::clone(&ctx.feed);
         let rid_progress = ctx.rid.clone();
+        let phase_handle = holds.inflight.as_ref().map(InflightGuard::phase_handle);
         let on_progress = Box::new(move |p: RelayProgress| {
+            if p.phase == RelayPhase::Generating {
+                if let Some(ref ph) = phase_handle {
+                    ph.mark_decoding();
+                }
+            }
             feed_progress
                 .rows()
                 .update(&rid_progress, progress_patch(p));
