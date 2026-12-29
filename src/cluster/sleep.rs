@@ -308,6 +308,7 @@ impl NodePhase {
 struct NodeState {
     phase: NodePhase,
     since: Option<f64>,
+    idle_since: Option<f64>,
     generation: u64,
     ssh_in_flight: bool,
     sleep_dispatched_at: Option<f64>,
@@ -321,6 +322,7 @@ impl NodeState {
         Self {
             phase: NodePhase::Awake,
             since: None,
+            idle_since: None,
             generation: 0,
             ssh_in_flight: false,
             sleep_dispatched_at: None,
@@ -333,7 +335,6 @@ impl NodeState {
 
 struct SleepInner {
     nodes: BTreeMap<String, NodeState>,
-    idle_since: Option<f64>,
 }
 
 impl SleepInner {
@@ -341,6 +342,12 @@ impl SleepInner {
         others
             .iter()
             .any(|other| self.nodes.get(other).is_none_or(|st| !st.phase.is_barred()))
+    }
+
+    fn reset_all_idle_timers(&mut self) {
+        for st in self.nodes.values_mut() {
+            st.idle_since = None;
+        }
     }
 }
 
@@ -424,10 +431,7 @@ impl IdleSleepController {
             clock,
             sleep_settle_s,
             wake_retry_interval,
-            inner: Mutex::new(SleepInner {
-                nodes,
-                idle_since: None,
-            }),
+            inner: Mutex::new(SleepInner { nodes }),
             sleeps_total: AtomicU64::new(0),
             wakes_total: AtomicU64::new(0),
             wake_failures: AtomicU64::new(0),
@@ -538,34 +542,52 @@ impl IdleSleepController {
         let cluster_busy = self.host.total_inflight() > 0
             || self.host.active_generations() > 0
             || self.host.is_multi_node_pinned();
-        let awake_candidates: Vec<String> = {
+        if cluster_busy {
+            lock_unpoisoned(&self.inner).reset_all_idle_timers();
+            return;
+        }
+
+        // Snapshot Awake targets, then evaluate per-node blockers outside `self.inner` so
+        // sleeping nodes (whose Latch telemetry goes stale) never affect awake nodes AND each
+        // awake node resets its own idle timer while blocked by Latch/lease/sidecar work.
+        let awake_names: Vec<String> = {
+            let inner = lock_unpoisoned(&self.inner);
+            inner
+                .nodes
+                .iter()
+                .filter(|(_, st)| st.phase == NodePhase::Awake)
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        let mut node_blocked: Vec<(String, bool)> = Vec::with_capacity(awake_names.len());
+        for name in awake_names {
+            let blocked = self.blocker_for_node(&name, true).is_some();
+            node_blocked.push((name, blocked));
+        }
+
+        let due_targets: Vec<String> = {
             let mut inner = lock_unpoisoned(&self.inner);
-            if cluster_busy {
-                inner.idle_since = None;
-                Vec::new()
-            } else {
-                let since = *inner.idle_since.get_or_insert(now);
-                if now - since >= self.cfg.idle_timeout_s {
-                    inner
-                        .nodes
-                        .iter()
-                        .filter(|(_, st)| {
-                            st.phase == NodePhase::Awake
-                                && st.retry_after.is_none_or(|until| now >= until)
-                        })
-                        .map(|(name, _)| name.clone())
-                        .collect()
+            let mut due = Vec::new();
+            for (name, blocked) in node_blocked {
+                let Some(st) = inner.nodes.get_mut(&name) else {
+                    continue;
+                };
+                if st.phase != NodePhase::Awake {
+                    continue;
+                }
+                if blocked {
+                    st.idle_since = None;
                 } else {
-                    Vec::new()
+                    let since = *st.idle_since.get_or_insert(now);
+                    if now - since >= self.cfg.idle_timeout_s
+                        && st.retry_after.is_none_or(|until| now >= until)
+                    {
+                        due.push(name);
+                    }
                 }
             }
+            due
         };
-        // Only check per-node blockers on Awake targets so already-sleeping nodes (whose Latch
-        // reports go stale) never block other awake nodes from auto-sleeping.
-        let due_targets: Vec<String> = awake_candidates
-            .into_iter()
-            .filter(|name| self.blocker_for_node(name, true).is_none())
-            .collect();
         if !due_targets.is_empty() {
             let mut futs = Vec::with_capacity(due_targets.len());
             for name in due_targets {
@@ -648,6 +670,7 @@ impl IdleSleepController {
             st.generation = st.generation.saturating_add(1);
             st.phase = NodePhase::Draining;
             st.since = Some(now);
+            st.idle_since = None;
             st.retry_after = None;
             st.last_error = None;
             st.generation
@@ -753,6 +776,14 @@ impl IdleSleepController {
                 };
                 if !committed {
                     let _ = write_sleep_marker_ts(&self.layout_dir, name, finish_ts);
+                    // If a concurrent wake already completed to Awake while writing, clean up.
+                    if lock_unpoisoned(&self.inner)
+                        .nodes
+                        .get(name)
+                        .is_some_and(|st| st.phase == NodePhase::Awake)
+                    {
+                        remove_sleep_marker(&self.layout_dir, name);
+                    }
                     return Err(format!("{name} sleep superseded by concurrent wake"));
                 }
                 let _ = write_sleep_marker_ts(&self.layout_dir, name, finish_ts);
@@ -782,6 +813,14 @@ impl IdleSleepController {
                     }
                 };
                 let _ = write_sleep_marker_ts(&self.layout_dir, name, finish_ts);
+                if !committed
+                    && lock_unpoisoned(&self.inner)
+                        .nodes
+                        .get(name)
+                        .is_some_and(|st| st.phase == NodePhase::Awake)
+                {
+                    remove_sleep_marker(&self.layout_dir, name);
+                }
                 if committed {
                     self.host.mark_backend_sleeping(name);
                 }
@@ -848,14 +887,13 @@ impl IdleSleepController {
         }
     }
 
-    /// Non-blocking wake trigger invoked on incoming traffic (resets idle timer and wakes sleeping nodes).
+    /// Non-blocking wake trigger invoked on incoming traffic (resets idle timers and wakes sleeping nodes).
     pub fn wake_for_request(self: &Arc<Self>, target: Option<&str>) {
         if !self.enabled() {
             return;
         }
         if !self.cfg.wake_on_request {
-            let mut inner = lock_unpoisoned(&self.inner);
-            inner.idle_since = None;
+            lock_unpoisoned(&self.inner).reset_all_idle_timers();
             return;
         }
         self.wake_nonblocking(target);
@@ -866,12 +904,8 @@ impl IdleSleepController {
         if !self.enabled() {
             return;
         }
+        lock_unpoisoned(&self.inner).reset_all_idle_timers();
         let names = self.resolve_targets(target);
-        if names.is_empty() {
-            let mut inner = lock_unpoisoned(&self.inner);
-            inner.idle_since = None;
-            return;
-        }
         for name in names {
             let _ = self.trigger_wake_one(&name, false);
         }
@@ -919,7 +953,7 @@ impl IdleSleepController {
         }
         let action = {
             let mut inner = lock_unpoisoned(&self.inner);
-            inner.idle_since = None;
+            inner.reset_all_idle_timers();
             let st = inner.nodes.get_mut(name)?;
             match st.phase {
                 NodePhase::Awake if !force_wol => Action::AlreadyAwake,
@@ -1111,7 +1145,9 @@ impl IdleSleepController {
     }
 
     /// Wake target(s), optionally awaiting completion until `Awake` or `WakeFailed`.
-    /// Explicit manual wakes send WoL + probe even if state is currently `Awake`.
+    /// For targets currently in `Awake`, sends a non-disruptive WoL + `/health` check first and
+    /// only transitions to `Waking` (barring) if `/health` fails, so healthy TP groups are never
+    /// disturbed by a manual wake.
     pub async fn wake_targets(
         self: &Arc<Self>,
         target: Option<&str>,
@@ -1120,6 +1156,26 @@ impl IdleSleepController {
         let names = self.require_targets(target)?;
         let mut waiters = Vec::new();
         for name in &names {
+            let is_awake = {
+                let mut inner = lock_unpoisoned(&self.inner);
+                inner.reset_all_idle_timers();
+                inner
+                    .nodes
+                    .get(name)
+                    .is_some_and(|st| st.phase == NodePhase::Awake)
+            };
+            if is_awake {
+                if let Some(t) = self.targets.get(name).cloned() {
+                    let _ = self.transport.send_wake(&t, self.broadcast_addr).await;
+                    if self
+                        .transport
+                        .probe_health(&t.backend, HEALTH_PROBE_TIMEOUT)
+                        .await
+                    {
+                        continue;
+                    }
+                }
+            }
             if let Some(notify) = self.trigger_wake_one(name, true) {
                 waiters.push((name.clone(), notify));
             }
@@ -1194,16 +1250,21 @@ impl IdleSleepController {
     pub fn stats(&self) -> Value {
         let now = (self.clock)();
         let inner = lock_unpoisoned(&self.inner);
-        let idle_for_s = inner.idle_since.map(|since| (now - since).max(0.0));
+        let mut max_idle_for_s: Option<f64> = None;
         let mut nodes = serde_json::Map::new();
         for (name, target) in &self.targets {
             if let Some(st) = inner.nodes.get(name) {
+                let node_idle_for_s = st.idle_since.map(|since| (now - since).max(0.0));
+                if let Some(d) = node_idle_for_s {
+                    max_idle_for_s = Some(max_idle_for_s.map_or(d, |cur| cur.max(d)));
+                }
                 nodes.insert(
                     name.clone(),
                     json!({
                         "box": target.box_name,
                         "state": st.phase.as_str(),
                         "since": st.since,
+                        "idle_for_s": node_idle_for_s,
                         "last_error": st.last_error,
                     }),
                 );
@@ -1212,7 +1273,7 @@ impl IdleSleepController {
         json!({
             "enabled": self.enabled(),
             "idle_timeout_s": self.cfg.idle_timeout_s,
-            "idle_for_s": idle_for_s,
+            "idle_for_s": max_idle_for_s,
             "wake_on_request": self.cfg.wake_on_request,
             "sleeps_total": self.sleeps_total.load(Ordering::Relaxed),
             "wakes_total": self.wakes_total.load(Ordering::Relaxed),
@@ -1506,6 +1567,19 @@ mod tests {
         let err = ctl.control("sleep", Some("S2"), false).await.unwrap_err();
         assert_eq!(err.0, 409);
         assert!(err.1.contains("Latch"));
+
+        // Once Latch finishes after > idle_timeout_s, S2 must wait a FULL idle_timeout_s
+        // before auto-sleeping (never sleeping in the first gap between Latch jobs).
+        lock_unpoisoned(&host.latch_busy).insert("studio2".to_string(), false);
+        *lock_unpoisoned(&now) = 1055.0;
+        ctl.tick_once().await;
+        assert!(!ctl.is_barred("S2"), "must not sleep on first tick after Latch clears");
+        *lock_unpoisoned(&now) = 1064.0;
+        ctl.tick_once().await;
+        assert!(!ctl.is_barred("S2"), "must wait full 10s idle_timeout_s after Latch clears");
+        *lock_unpoisoned(&now) = 1066.0;
+        ctl.tick_once().await;
+        assert!(ctl.is_barred("S2"), "must sleep once full idle_timeout_s elapses after Latch clears");
     }
 
     #[tokio::test]

@@ -279,13 +279,8 @@ pub fn has_sleep_marker(layout_dir: &Path, group: &str) -> bool {
     fs::metadata(layout_dir.join(format!("sleep.{group}"))).is_ok()
 }
 
-/// Write `layout_dir/sleep.<group>` with its Unix dispatch timestamp so `ds41-tp2x2.sh reconcile`
-/// and router restarts preserve sleep state and honor the teardown settle window.
-pub fn write_sleep_marker(layout_dir: &Path, group: &str) -> std::io::Result<()> {
-    write_sleep_marker_ts(layout_dir, group, crate::types::unix_now_s())
-}
-
-/// Write `layout_dir/sleep.<group>` recording an explicit Unix timestamp `ts_s`.
+/// Write `layout_dir/sleep.<group>` recording an explicit Unix timestamp `ts_s` so
+/// `ds41-tp2x2.sh reconcile` and router restarts preserve sleep state and honor teardown settle.
 pub fn write_sleep_marker_ts(layout_dir: &Path, group: &str, ts_s: f64) -> std::io::Result<()> {
     let body = format!("{ts_s:.3}\n");
     crate::util::atomic_write_bytes(
