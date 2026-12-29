@@ -1188,6 +1188,14 @@
       if ((liveSampler && l.prefilling > 0) || (preRate || 0) > 50) prefillNodes += 1;
     }
 
+    for (const dn of dispNodes) {
+      const hostKey = dn && dn.name ? String(dn.name) : "";
+      if (!hostKey || hosts.has(hostKey)) continue;
+      const h = newHost(hostKey, {});
+      addBackendToHost(h, {}, false);
+      hosts.set(hostKey, h);
+    }
+
     const list = hosts.size ? Array.from(hosts.values()) : dispNodes.map((dn) => ({
       gpu: dn.gpu, cpu: dn.cpu, watts: dn.watts, temp: dn.temp,
       cpuCores: dn.cpu_cores, gpuCores: dn.gpu_cores, chip: dn.chip,
@@ -1459,11 +1467,11 @@
     return { chip: pick("chip"), cpuCores: pick("cpu_cores"), gpuCores: pick("gpu_cores"), memTotal: pick("mem_total_gb") };
   }
 
-  function nodeMetrics(name, groups, backends, layoutMap) {
+  function nodeMetrics(name, groups, backends, layoutMap, boxOverride) {
     const g = groups[name] || {};
     const b = backends[name] || {};
     const l = b.latest || {};
-    const boxName = b.box || g.box || name;
+    const boxName = boxOverride || b.box || g.box || name;
     const dn = findDisplayNode(name, boxName);
     const latch = latchState(g, layoutMap[name] || layoutMap[boxName] || null, dn);
     const isDown = Boolean(g.down || g.state === "down");
@@ -1511,7 +1519,7 @@
   }
 
   // Formed TP2/TP4 groups render as one chassis and followers inherit their leader's activity.
-  function tpUnits(names, groups, cl) {
+  function tpUnits(names, groups, cl, staticPeers) {
     const sw = switcherOf(cl);
     const memberToGroup = new Map();
     const add = (groupName, members) => {
@@ -1527,6 +1535,18 @@
     if (!memberToGroup.size && mode === "tp4" && leader && names.includes(String(leader))) {
       const live = names.filter((n) => !obj(groups[n]).down && obj(groups[n]).state !== "down");
       if (live.length >= 2) add("TP4", [String(leader), ...live.filter((n) => n !== String(leader))]);
+    }
+    if (!memberToGroup.size && Array.isArray(staticPeers) && staticPeers.length > 0) {
+      const configured = names.filter((n) => !staticPeers.includes(n));
+      const staticLeader = configured.length === 1
+        ? configured[0]
+        : (leader && configured.includes(String(leader)) ? String(leader) : null);
+      const isStaticTp = Boolean(
+        staticLeader && (/^T([248])$/i.test(staticLeader) || (cl && numOf(cl, "rdma_links") > 0))
+      );
+      if (isStaticTp) {
+        add(staticLeader, [staticLeader, ...staticPeers]);
+      }
     }
     return memberToGroup;
   }
@@ -1978,7 +1998,26 @@
     setLoaded("overview-nodes");
     const groups = (lastStats && lastStats.groups) || {};
     const backends = (lastBackends && lastBackends.backends) || {};
-    const names = nodeNamesOf(groups, backends);
+    const baseNames = nodeNamesOf(groups, backends);
+    const coveredBoxes = new Set();
+    for (const n of baseNames) {
+      coveredBoxes.add(n);
+      const box = obj(backends[n]).box || obj(groups[n]).box;
+      if (box) coveredBoxes.add(String(box));
+    }
+    const peerBoxMap = new Map();
+    const staticPeers = [];
+    for (const dn of displayNodes(lastDisplay)) {
+      const box = dn && dn.name ? String(dn.name) : "";
+      if (!box || coveredBoxes.has(box)) continue;
+      const m = /^studio(\d+)$/i.exec(box);
+      const shortTag = m ? "S" + m[1] : box;
+      const cardName = baseNames.includes(shortTag) || peerBoxMap.has(shortTag) ? box : shortTag;
+      peerBoxMap.set(cardName, box);
+      staticPeers.push(cardName);
+    }
+    staticPeers.sort();
+    const names = [...baseNames, ...staticPeers];
     if (leaseFormHolds(names, groups, backends) && !force) return;
     if (!names.length) {
       wrap.replaceChildren(div("panel empty-state", "No backends configured"));
@@ -1986,10 +2025,10 @@
     }
     const cl = obj(lastStats && lastStats.cluster);
     const layoutMap = statsLayoutMap();
-    const metrics = new Map(names.map((n) => [n, nodeMetrics(n, groups, backends, layoutMap)]));
+    const metrics = new Map(names.map((n) => [n, nodeMetrics(n, groups, backends, layoutMap, peerBoxMap.get(n))]));
     // Max capacities across nodes scale the segmented meters.
     const maxOf = (key) => Math.max(0, ...names.map((n) => metrics.get(n).hw[key] || 0));
-    const memberToGroup = tpUnits(names, groups, cl);
+    const memberToGroup = tpUnits(names, groups, cl, staticPeers);
     const view = {
       metrics, memberToGroup, draws: [],
       leaseEnabled: Boolean(cl.lease_enabled),
