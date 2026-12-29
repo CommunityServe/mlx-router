@@ -785,25 +785,16 @@ async fn handle_cluster_sleep(
     let Some(action) = payload.get("action").and_then(Value::as_str) else {
         return error_reply(StatusCode::BAD_REQUEST, "expected string action");
     };
-    let has_target = payload.get("target").is_some();
-    let has_node = payload.get("node").is_some();
-    if has_target && has_node {
-        return error_reply(
-            StatusCode::BAD_REQUEST,
-            "specify either target or node, not both",
-        );
-    }
-    let raw_target = payload.get("target").or_else(|| payload.get("node"));
-    let target = match raw_target {
+    let node = match payload.get("node") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => {
             let trimmed = s.trim();
             if trimmed.is_empty() {
-                return error_reply(StatusCode::BAD_REQUEST, "expected non-empty string target");
+                return error_reply(StatusCode::BAD_REQUEST, "expected non-empty string node");
             }
             Some(trimmed.to_string())
         }
-        Some(_) => return error_reply(StatusCode::BAD_REQUEST, "expected string target"),
+        Some(_) => return error_reply(StatusCode::BAD_REQUEST, "expected string node"),
     };
     let wait = match payload.get("wait") {
         None | Some(Value::Null) => false,
@@ -812,7 +803,7 @@ async fn handle_cluster_sleep(
     };
     match state
         .cluster
-        .control_sleep(action, target.as_deref(), wait)
+        .control_sleep(action, node.as_deref(), wait)
         .await
     {
         Ok(res) => json_reply(StatusCode::OK, &res),
@@ -2094,7 +2085,17 @@ async fn proxy_request(
     });
     let kind = RequestKind::classify(is_post, &ctx.path, sidecar_model);
     if kind.is_primary_generation() || matches!(kind, RequestKind::Sidecar { .. }) {
-        state.cluster.wake_for_request(pin_group.as_deref());
+        let auth_hdr = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        let x_api_key = parts
+            .headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok());
+        if models_sidecar_allowed(state.router.api_key(), auth_hdr, x_api_key, client_ip) {
+            state.cluster.wake_for_request(pin_group.as_deref());
+        }
     }
     let prompt_tokens = if kind.is_primary_generation() {
         body_bytes.len().div_ceil(4)
@@ -5963,8 +5964,6 @@ mod tests {
     struct FakeSleepCluster {
         sleeping: Mutex<Vec<String>>,
         wake_calls: Mutex<Vec<Option<String>>>,
-        control_calls: Mutex<Vec<(String, Option<String>, bool)>>,
-        wake_clears_sleep: std::sync::atomic::AtomicBool,
     }
 
     impl FakeSleepCluster {
@@ -5972,8 +5971,6 @@ mod tests {
             Arc::new(Self {
                 sleeping: Mutex::new(initial_sleeping.into_iter().map(str::to_string).collect()),
                 wake_calls: Mutex::new(Vec::new()),
-                control_calls: Mutex::new(Vec::new()),
-                wake_clears_sleep: std::sync::atomic::AtomicBool::new(true),
             })
         }
     }
@@ -5995,13 +5992,8 @@ mod tests {
             &self,
             action: &str,
             target: Option<&str>,
-            wait: bool,
+            _wait: bool,
         ) -> Result<Value, (u16, String)> {
-            self.control_calls.lock().unwrap().push((
-                action.to_string(),
-                target.map(str::to_string),
-                wait,
-            ));
             match action {
                 "status" => Ok(json!({
                     "enabled": true,
@@ -6016,18 +6008,13 @@ mod tests {
                     Ok(json!({"enabled": true, "sleeping": s.clone()}))
                 }
                 "wake" => {
-                    if self
-                        .wake_clears_sleep
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                    {
-                        let mut s = self.sleeping.lock().unwrap();
-                        if let Some(t) = target {
-                            s.retain(|x| x != t);
-                        } else {
-                            s.clear();
-                        }
+                    let mut s = self.sleeping.lock().unwrap();
+                    if let Some(t) = target {
+                        s.retain(|x| x != t);
+                    } else {
+                        s.clear();
                     }
-                    Ok(json!({"enabled": true, "sleeping": self.sleeping.lock().unwrap().clone()}))
+                    Ok(json!({"enabled": true, "sleeping": s.clone()}))
                 }
                 other => Err((400, format!("unsupported action {other}"))),
             }
@@ -6049,7 +6036,6 @@ mod tests {
         );
         let (addr, tx, handle) = spawn_test_server(state).await;
 
-        // GET /cluster/sleep -> 405 Method Not Allowed
         let (st, hdrs, _) = http_send(addr, "GET", "/cluster/sleep", &[], None)
             .await
             .unwrap();
@@ -6059,7 +6045,6 @@ mod tests {
             Some("POST")
         );
 
-        // POST /cluster/sleep status
         let (st, _, body) = http_send(
             addr,
             "POST",
@@ -6073,19 +6058,17 @@ mod tests {
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["sleeping"], json!(["S2"]));
 
-        // Specifying both target and node is rejected with 400
         let (st, _, _) = http_send(
             addr,
             "POST",
             "/cluster/sleep",
             &[("Content-Type", "application/json")],
-            Some(br#"{"action":"wake","target":"S2","node":"S2"}"#),
+            Some(br#"{"action":"wake","node":""}"#),
         )
         .await
         .unwrap();
         assert_eq!(st, 400);
 
-        // Incoming chat completion routes strictly to awake S1 (S2 is barred) and triggers wake_for_request
         let chat_body = br#"{"model":"test","messages":[{"role":"user","content":"hi"}]}"#;
         for _ in 0..4 {
             let (st, _, _) = http_send(
@@ -6103,7 +6086,6 @@ mod tests {
         assert_eq!(b2.seen_paths.lock().unwrap().len(), 0);
         assert_eq!(cluster.wake_calls.lock().unwrap().len(), 4);
 
-        // Pinning directly to sleeping S2 returns 503 while triggering wake_for_request(Some("S2"))
         let (st, _, _) = http_send(
             addr,
             "POST",
@@ -6122,7 +6104,6 @@ mod tests {
             Some(Some("S2".to_string()))
         );
 
-        // POST /cluster/sleep wake clears sleeping state; pinned S2 now succeeds
         let (st, _, _) = http_send(
             addr,
             "POST",

@@ -486,6 +486,7 @@ async fn shadow_mode_never_mutates_live_layout_under_four_active_decodes() {
         None,
         solver,
         Some(Arc::clone(&store)),
+        None,
     )
     .unwrap();
     sampler.set_solver_poll_hook(wired.sampler_poll_hook());

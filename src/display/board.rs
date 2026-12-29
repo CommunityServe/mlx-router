@@ -475,24 +475,22 @@ impl Board {
         Ok(())
     }
 
-    /// True if the latest fresh agent report for `name` indicates active Latch work or reservation.
+    /// True if `name` is Latch-busy or its Latch telemetry is missing/stale (fail-closed).
     pub fn is_node_latch_busy(&self, name: &str) -> bool {
         let now = (self.clock)();
         let Some(report) = self.reports.get(name) else {
-            return false;
+            return true;
         };
         if now - report.reading.seen > self.ttl_s.max(30.0) {
-            return false;
+            return true;
         }
-        report.reading.node.latch.as_ref().is_some_and(|latch| {
-            latch.isolated
-                || latch.gpu_reserved
-                || !latch.jobs.is_empty()
-                || latch
-                    .process_latch
-                    .as_deref()
-                    .is_some_and(|s| s != "free")
-        })
+        let Some(latch) = report.reading.node.latch.as_ref() else {
+            return true;
+        };
+        latch.isolated
+            || latch.gpu_reserved
+            || !latch.jobs.is_empty()
+            || latch.process_latch.as_deref() != Some("free")
     }
 
     pub fn apply_sampler_updates(&mut self, updates: Vec<(String, f64, NodeMetrics)>) {
@@ -1129,5 +1127,75 @@ mod tests {
         let stale = &board.nodes()[0];
         assert_eq!(stale.state, NodeState::Stale);
         assert!(stale.rdma_ports.is_none());
+    }
+
+    #[test]
+    fn latch_busy_fails_closed_on_missing_stale_null_and_active() {
+        let now = Arc::new(std::sync::Mutex::new(1000.0_f64));
+        let clk_now = Arc::clone(&now);
+        let clk: Clock = Arc::new(move || *clk_now.lock().unwrap());
+        let mut board = Board::new(
+            vec!["studio2".to_string()],
+            "rows",
+            None,
+            clk,
+            None,
+            10.0,
+            15.0,
+        )
+        .unwrap();
+
+        // Missing report fails closed.
+        assert!(board.is_node_latch_busy("studio2"));
+
+        // Report without latch object fails closed.
+        board
+            .ingest(&json!({"node": "studio2", "gpu": 1.0}))
+            .unwrap();
+        assert!(board.is_node_latch_busy("studio2"));
+
+        // Fresh report with process_latch == "free" and no active work is safe to sleep.
+        board
+            .ingest(&json!({
+                "node": "studio2",
+                "latch": {
+                    "isolated": false,
+                    "gpu_reserved": false,
+                    "process_latch": "free",
+                    "jobs": []
+                }
+            }))
+            .unwrap();
+        assert!(!board.is_node_latch_busy("studio2"));
+
+        // Active process_latch / gpu_reserved / isolated / jobs each block sleep.
+        for busy_latch in [
+            json!({"isolated": true, "gpu_reserved": false, "process_latch": "free", "jobs": []}),
+            json!({"isolated": false, "gpu_reserved": true, "process_latch": "free", "jobs": []}),
+            json!({"isolated": false, "gpu_reserved": false, "process_latch": "held", "jobs": []}),
+            json!({"isolated": false, "gpu_reserved": false, "process_latch": null, "jobs": []}),
+            json!({"isolated": false, "gpu_reserved": false, "process_latch": "free", "jobs": [{"name": "j1", "owner": "x", "state": "running"}]}),
+        ] {
+            board
+                .ingest(&json!({"node": "studio2", "latch": busy_latch}))
+                .unwrap();
+            assert!(board.is_node_latch_busy("studio2"), "expected busy for {busy_latch}");
+        }
+
+        // Fresh free report becomes busy again once stale (> max(ttl_s, 30.0)).
+        board
+            .ingest(&json!({
+                "node": "studio2",
+                "latch": {
+                    "isolated": false,
+                    "gpu_reserved": false,
+                    "process_latch": "free",
+                    "jobs": []
+                }
+            }))
+            .unwrap();
+        assert!(!board.is_node_latch_busy("studio2"));
+        *now.lock().unwrap() = 1031.0;
+        assert!(board.is_node_latch_busy("studio2"));
     }
 }

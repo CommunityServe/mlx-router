@@ -281,7 +281,6 @@ pub fn has_sleep_marker(layout_dir: &Path, group: &str) -> bool {
 
 /// Write `layout_dir/sleep.<group>` so `ds41-tp2x2.sh reconcile` and restarts know the box is sleeping.
 pub fn write_sleep_marker(layout_dir: &Path, group: &str) -> std::io::Result<()> {
-    fs::create_dir_all(layout_dir)?;
     crate::util::atomic_write_bytes(
         &layout_dir.join(format!("sleep.{group}")),
         b"sleep\n",

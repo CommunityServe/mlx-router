@@ -471,7 +471,12 @@ pub fn validate_config_value(raw: &Value) -> Result<AppConfig, ConfigError> {
     if let Some(v) = root.get("display") {
         validate_display(v, &mut cfg.display)?;
     }
-    validate_cluster(root.get("cluster"), &cfg.backends, &mut cfg.cluster)?;
+    validate_cluster(
+        root.get("cluster"),
+        &cfg.backends,
+        &cfg.display,
+        &mut cfg.cluster,
+    )?;
     if let Some(v) = root.get("sidecar") {
         validate_sidecar(v, &cfg.backends, &mut cfg.sidecar)?;
     }
@@ -690,6 +695,7 @@ fn validate_ha_dim(val: &Value, has_dim: bool) -> Result<HaDimConfig, ConfigErro
 fn validate_cluster(
     raw_cluster: Option<&Value>,
     backends: &[BackendConfig],
+    display: &DisplayConfig,
     cluster: &mut ClusterConfig,
 ) -> Result<(), ConfigError> {
     let mut members_overridden = false;
@@ -748,7 +754,7 @@ fn validate_cluster(
             prefill_stall_s: positive,
         });
         if let Some(v) = s.get("idle_sleep") {
-            validate_idle_sleep(v, backends, &mut cluster.idle_sleep)?;
+            validate_idle_sleep(v, backends, display, &mut cluster.idle_sleep)?;
         }
     }
 
@@ -802,33 +808,16 @@ fn validate_idle_sleep_nodes(
     let mut out = BTreeMap::new();
     for (name, node_val) in object(val, path)? {
         let node_path = format!("{path}.{name}");
-        let Some(backend) = backends.iter().find(|b| &b.name == name) else {
+        if !backends.iter().any(|b| &b.name == name) {
             return Err(err(format!(
                 "{node_path} does not match any configured backend"
             )));
-        };
+        }
         let s = Section::new(
             node_val,
             &node_path,
-            &[
-                "box",
-                "lan_ip",
-                "mac",
-                "alt_macs",
-                "ssh_host",
-                "wake_port",
-                "sleep_cmd",
-            ],
+            &["lan_ip", "mac", "alt_macs", "ssh_host", "wake_port"],
         )?;
-        let box_name = s.opt("box", opt_nonempty)?.flatten();
-        if let Some(ref bx) = box_name {
-            if !backend.box_name.is_empty() && backend.box_name != *bx {
-                return Err(err(format!(
-                    "{node_path}.box {bx:?} does not match backend {name:?} box {:?}",
-                    backend.box_name
-                )));
-            }
-        }
         let lan_ip = s
             .opt("lan_ip", nonempty)?
             .ok_or_else(|| err(format!("{node_path}.lan_ip is required")))?;
@@ -878,17 +867,14 @@ fn validate_idle_sleep_nodes(
                     ))
                 })?,
         };
-        let sleep_cmd = s.opt("sleep_cmd", opt_nonempty)?.flatten();
         out.insert(
             name.clone(),
             IdleSleepNodeConfig {
-                r#box: box_name,
                 lan_ip: lan_ip.trim().to_string(),
                 mac: mac.trim().to_string(),
                 alt_macs,
                 ssh_host: ssh_host.map(|h| h.trim().to_string()),
                 wake_port,
-                sleep_cmd,
             },
         );
     }
@@ -898,6 +884,7 @@ fn validate_idle_sleep_nodes(
 fn validate_idle_sleep(
     val: &Value,
     backends: &[BackendConfig],
+    display: &DisplayConfig,
     idle_sleep: &mut IdleSleepConfig,
 ) -> Result<(), ConfigError> {
     section!(val, "cluster.idle_sleep", idle_sleep, [], {
@@ -908,6 +895,7 @@ fn validate_idle_sleep(
         poll_interval_s: positive,
         broadcast_addr: nullable(ipv4_addr),
         wake_on_request: flag,
+        allow_without_latch_guard: flag,
         nodes: |v, path| validate_idle_sleep_nodes(v, path, backends),
     });
 
@@ -923,6 +911,25 @@ fn validate_idle_sleep(
         return Err(err(
             "cluster.idle_sleep.nodes must leave at least one backend awake",
         ));
+    }
+    if !idle_sleep.allow_without_latch_guard {
+        if !display.enabled {
+            return Err(err(
+                "cluster.idle_sleep requires display.enabled for fail-closed Latch telemetry (or set cluster.idle_sleep.allow_without_latch_guard: true)",
+            ));
+        }
+        for name in idle_sleep.nodes.keys() {
+            let bx = backends
+                .iter()
+                .find(|b| &b.name == name)
+                .map(|b| b.box_name.as_str())
+                .unwrap_or("");
+            if bx.is_empty() || !display.nodes.iter().any(|n| n == bx) {
+                return Err(err(format!(
+                    "cluster.idle_sleep.nodes.{name} requires backend box {bx:?} to be listed in display.nodes for Latch telemetry (or set cluster.idle_sleep.allow_without_latch_guard: true)"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -2126,6 +2133,10 @@ mod tests {
                 {"name": "S2", "url": "http://10.254.12.2:11312", "box": "studio2"},
                 {"name": "S3", "url": "http://10.254.13.3:11313", "box": "studio3"}
             ],
+            "display": {
+                "enabled": true,
+                "nodes": ["studio1", "studio2", "studio3"]
+            },
             "cluster": {
                 "enabled": true,
                 "idle_sleep": {
@@ -2138,7 +2149,6 @@ mod tests {
                     "wake_on_request": true,
                     "nodes": {
                         "S2": {
-                            "box": "studio2",
                             "lan_ip": "192.168.86.124",
                             "mac": "7c:d6:2c:06:47:e5",
                             "ssh_host": "studio2"
@@ -2155,6 +2165,7 @@ mod tests {
         });
         let cfg = validate_config_value(&valid).expect("valid idle_sleep config");
         assert!(cfg.cluster.idle_sleep.enabled);
+        assert!(!cfg.cluster.idle_sleep.allow_without_latch_guard);
         assert_eq!(cfg.cluster.idle_sleep.idle_timeout_s, 600.0);
         assert_eq!(
             cfg.cluster.idle_sleep.broadcast_addr.as_deref(),
@@ -2162,6 +2173,19 @@ mod tests {
         );
         assert_eq!(cfg.cluster.idle_sleep.nodes.len(), 2);
         assert_eq!(cfg.cluster.idle_sleep.nodes["S3"].alt_macs.len(), 1);
+
+        // Missing display coverage rejected unless allow_without_latch_guard is opted in
+        let mut no_display = valid.clone();
+        no_display["display"]["enabled"] = json!(false);
+        let err = validate_config_value(&no_display).unwrap_err();
+        assert!(err.0.contains("display.enabled"), "got: {}", err.0);
+        no_display["cluster"]["idle_sleep"]["allow_without_latch_guard"] = json!(true);
+        assert!(validate_config_value(&no_display).is_ok());
+
+        let mut missing_node_in_display = valid.clone();
+        missing_node_in_display["display"]["nodes"] = json!(["studio1", "studio2"]);
+        let err = validate_config_value(&missing_node_in_display).unwrap_err();
+        assert!(err.0.contains("display.nodes"), "got: {}", err.0);
 
         // Unknown key rejected with exact dotted path
         let mut bad_unknown = valid.clone();

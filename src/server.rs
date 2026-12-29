@@ -523,6 +523,7 @@ struct ClusterSleepHost {
     switcher_enabled: bool,
     sidecar: Option<Arc<SidecarPool>>,
     display: Option<Arc<DisplayService>>,
+    allow_without_latch_guard: bool,
     layout_dir: PathBuf,
 }
 
@@ -550,9 +551,13 @@ impl SleepHost for ClusterSleepHost {
     }
 
     fn is_latch_busy(&self, box_name: &str) -> bool {
-        self.display
-            .as_ref()
-            .is_some_and(|d| d.is_node_latch_busy(box_name))
+        if self.allow_without_latch_guard {
+            return false;
+        }
+        let Some(ref disp) = self.display else {
+            return true;
+        };
+        disp.is_node_latch_busy(box_name)
     }
 
     fn is_in_tp1_idle(&self, backend_name: &str) -> bool {
@@ -1662,32 +1667,11 @@ impl WiredCluster {
         sidecar: Option<Arc<SidecarPool>>,
     ) -> Result<Arc<Self>, String> {
         let solver = Arc::new(SolverEngine::new(cfg.cluster.switcher.solver.clone())?);
-        Self::new_with_deps(cfg, router, sampler, api_key, sidecar, solver, None)
-    }
-
-    pub fn new_with_deps(
-        cfg: &AppConfig,
-        router: Arc<Router>,
-        sampler: Option<Arc<dyn SamplerApi>>,
-        api_key: Option<String>,
-        sidecar: Option<Arc<SidecarPool>>,
-        solver: Arc<SolverEngine>,
-        stats_store: Option<Arc<StatsStore>>,
-    ) -> Result<Arc<Self>, String> {
-        Self::new_with_deps_and_display(
-            cfg,
-            router,
-            sampler,
-            api_key,
-            sidecar,
-            solver,
-            stats_store,
-            None,
-        )
+        Self::new_with_deps(cfg, router, sampler, api_key, sidecar, solver, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn new_with_deps_and_display(
+    pub fn new_with_deps(
         cfg: &AppConfig,
         router: Arc<Router>,
         sampler: Option<Arc<dyn SamplerApi>>,
@@ -1792,6 +1776,7 @@ impl WiredCluster {
                 switcher_enabled: cluster_cfg.switcher.enabled,
                 sidecar: sidecar.clone(),
                 display,
+                allow_without_latch_guard: cluster_cfg.idle_sleep.allow_without_latch_guard,
                 layout_dir: layout_dir.clone(),
             });
             let transport = Arc::new(SystemSleepTransport);
@@ -2607,7 +2592,7 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
             cfg.stats.db_path.is_some(),
             unix_now_s(),
         )?;
-        let wired = WiredCluster::new_with_deps_and_display(
+        let wired = WiredCluster::new_with_deps(
             &cfg,
             Arc::clone(&router),
             Some(Arc::clone(&sampler_api)),

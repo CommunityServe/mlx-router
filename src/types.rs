@@ -155,8 +155,6 @@ pub struct MirrorConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct IdleSleepNodeConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub r#box: Option<String>,
     pub lan_ip: String,
     pub mac: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -165,8 +163,6 @@ pub struct IdleSleepNodeConfig {
     pub ssh_host: Option<String>,
     #[serde(default = "default_idle_sleep_wake_port")]
     pub wake_port: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sleep_cmd: Option<String>,
 }
 
 fn default_idle_sleep_wake_port() -> u16 {
@@ -184,6 +180,8 @@ pub struct IdleSleepConfig {
     pub broadcast_addr: Option<String>,
     pub wake_on_request: bool,
     #[serde(default)]
+    pub allow_without_latch_guard: bool,
+    #[serde(default)]
     pub nodes: BTreeMap<String, IdleSleepNodeConfig>,
 }
 
@@ -197,6 +195,7 @@ impl Default for IdleSleepConfig {
             poll_interval_s: 5.0,
             broadcast_addr: None,
             wake_on_request: true,
+            allow_without_latch_guard: false,
             nodes: BTreeMap::new(),
         }
     }
