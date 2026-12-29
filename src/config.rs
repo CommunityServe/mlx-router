@@ -800,6 +800,14 @@ fn ipv4_addr(val: &Value, path: &str) -> Result<String, ConfigError> {
     Ok(raw.trim().to_string())
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_matches(['[', ']']);
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 fn validate_idle_sleep_nodes(
     val: &Value,
     path: &str,
@@ -808,10 +816,18 @@ fn validate_idle_sleep_nodes(
     let mut out = BTreeMap::new();
     for (name, node_val) in object(val, path)? {
         let node_path = format!("{path}.{name}");
-        if !backends.iter().any(|b| &b.name == name) {
+        let Some(backend) = backends.iter().find(|b| &b.name == name) else {
             return Err(err(format!(
                 "{node_path} does not match any configured backend"
             )));
+        };
+        if let Ok(spec) = BackendSpec::from_config(backend) {
+            if is_loopback_host(&spec.host) {
+                return Err(err(format!(
+                    "{node_path} targets loopback backend {:?}; router host cannot sleep itself",
+                    backend.url
+                )));
+            }
         }
         let s = Section::new(
             node_val,
@@ -821,10 +837,15 @@ fn validate_idle_sleep_nodes(
         let lan_ip = s
             .opt("lan_ip", nonempty)?
             .ok_or_else(|| err(format!("{node_path}.lan_ip is required")))?;
-        lan_ip
+        let parsed_ip = lan_ip
             .trim()
             .parse::<IpAddr>()
             .map_err(|_| err(format!("{node_path}.lan_ip must be a valid IP address")))?;
+        if parsed_ip.is_loopback() {
+            return Err(err(format!(
+                "{node_path}.lan_ip must not be a loopback address"
+            )));
+        }
         let mac = s
             .opt("mac", nonempty)?
             .ok_or_else(|| err(format!("{node_path}.mac is required")))?;
@@ -911,6 +932,13 @@ fn validate_idle_sleep(
         return Err(err(
             "cluster.idle_sleep.nodes must leave at least one backend awake",
         ));
+    }
+    if idle_sleep.wake_timeout_s <= crate::cluster::sleep::SLEEP_SETTLE_GRACE_S {
+        return Err(err(format!(
+            "cluster.idle_sleep.wake_timeout_s ({}) must be > {:.0}s sleep settle grace",
+            idle_sleep.wake_timeout_s,
+            crate::cluster::sleep::SLEEP_SETTLE_GRACE_S
+        )));
     }
     if !idle_sleep.allow_without_latch_guard {
         if !display.enabled {
@@ -2215,6 +2243,7 @@ mod tests {
 
         // Putting every backend in idle_sleep.nodes rejected
         let mut all_sleep = valid.clone();
+        all_sleep["backends"][0]["url"] = json!("http://10.254.11.1:11311");
         all_sleep["cluster"]["idle_sleep"]["nodes"]["S1"] = json!({
             "lan_ip": "192.168.86.111",
             "mac": "7c:d6:2c:0c:82:2f"
@@ -2225,6 +2254,23 @@ mod tests {
             "got: {}",
             err.0
         );
+
+        // Targeting loopback backend (router host itself) rejected even when other backends remain awake
+        let mut loopback_target = valid.clone();
+        loopback_target["cluster"]["idle_sleep"]["nodes"] = json!({
+            "S1": {
+                "lan_ip": "192.168.86.111",
+                "mac": "7c:d6:2c:0c:82:2f"
+            }
+        });
+        let err = validate_config_value(&loopback_target).unwrap_err();
+        assert!(err.0.contains("loopback"), "got: {}", err.0);
+
+        // wake_timeout_s <= SLEEP_SETTLE_GRACE_S rejected
+        let mut short_wake = valid.clone();
+        short_wake["cluster"]["idle_sleep"]["wake_timeout_s"] = json!(10);
+        let err = validate_config_value(&short_wake).unwrap_err();
+        assert!(err.0.contains("wake_timeout_s"), "got: {}", err.0);
 
         // Unknown backend rejected
         let mut unknown_backend = valid.clone();

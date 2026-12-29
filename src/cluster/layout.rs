@@ -279,13 +279,39 @@ pub fn has_sleep_marker(layout_dir: &Path, group: &str) -> bool {
     fs::metadata(layout_dir.join(format!("sleep.{group}"))).is_ok()
 }
 
-/// Write `layout_dir/sleep.<group>` so `ds41-tp2x2.sh reconcile` and restarts know the box is sleeping.
+/// Write `layout_dir/sleep.<group>` with its Unix dispatch timestamp so `ds41-tp2x2.sh reconcile`
+/// and router restarts preserve sleep state and honor the teardown settle window.
 pub fn write_sleep_marker(layout_dir: &Path, group: &str) -> std::io::Result<()> {
+    write_sleep_marker_ts(layout_dir, group, crate::types::unix_now_s())
+}
+
+/// Write `layout_dir/sleep.<group>` recording an explicit Unix timestamp `ts_s`.
+pub fn write_sleep_marker_ts(layout_dir: &Path, group: &str, ts_s: f64) -> std::io::Result<()> {
+    let body = format!("{ts_s:.3}\n");
     crate::util::atomic_write_bytes(
         &layout_dir.join(format!("sleep.{group}")),
-        b"sleep\n",
+        body.as_bytes(),
         None,
     )
+}
+
+/// Read the dispatch Unix timestamp stored in `layout_dir/sleep.<group>`, falling back to mtime.
+pub fn read_sleep_marker_ts(layout_dir: &Path, group: &str) -> Option<f64> {
+    let path = layout_dir.join(format!("sleep.{group}"));
+    if let Ok(text) = fs::read_to_string(&path) {
+        if let Ok(ts) = text.trim().parse::<f64>() {
+            if ts.is_finite() && ts > 0.0 {
+                return Some(ts);
+            }
+        }
+    }
+    fs::metadata(&path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs_f64())
 }
 
 /// Remove `layout_dir/sleep.<group>` if present.

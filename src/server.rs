@@ -581,6 +581,20 @@ impl SleepHost for ClusterSleepHost {
                 .is_some_and(|w| w > 1)
     }
 
+    fn other_serving_backends(&self, excluding: &str) -> Vec<String> {
+        self.router
+            .backend_specs()
+            .into_iter()
+            .filter(|b| {
+                b.name != excluding
+                    && !self.router.is_down(&b.name)
+                    && !is_drained(&self.layout_dir, &b.name)
+                    && !self.is_sidecar_active(&b.name)
+            })
+            .map(|b| b.name)
+            .collect()
+    }
+
     fn wake_switcher(&self) {
         if self.switcher_enabled {
             self.switcher.wake_loop();

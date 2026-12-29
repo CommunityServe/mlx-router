@@ -18,7 +18,9 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::process::Command;
 use tokio::sync::{watch, Notify};
 
-use crate::cluster::layout::{has_sleep_marker, remove_sleep_marker, write_sleep_marker};
+use crate::cluster::layout::{
+    has_sleep_marker, read_sleep_marker_ts, remove_sleep_marker, write_sleep_marker_ts,
+};
 use crate::types::{unix_now_s, BackendSpec, IdleSleepConfig, IdleSleepNodeConfig};
 use crate::util::{lock_unpoisoned, safe_duration_secs};
 
@@ -29,9 +31,11 @@ const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const WAKE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
 const TCP_NUDGE_TIMEOUT: Duration = Duration::from_millis(800);
-/// Minimum elapsed time after sleep dispatch before an unbroken healthy probe can confirm Awake
-/// without first observing the host go down (measured ~12-16 s on M5 Ultra for pmset + TB5 teardown).
-const SLEEP_SETTLE_GRACE_S: f64 = 20.0;
+const FAILED_SLEEP_BACKOFF_S: f64 = 60.0;
+/// Minimum elapsed time after sleep dispatch completes before an unbroken healthy probe can
+/// confirm Awake without first observing the host go down (measured ~12-16 s on M5 Ultra for
+/// pmset + TB5 teardown).
+pub const SLEEP_SETTLE_GRACE_S: f64 = 20.0;
 
 /// Wall-clock callback (injectable for deterministic unit tests).
 pub type SleepClock = Arc<dyn Fn() -> f64 + Send + Sync>;
@@ -129,8 +133,9 @@ pub struct SleepSendError {
     pub public: String,
     /// Full diagnostic detail for structured server logs only.
     pub detail: String,
-    /// True if the remote host may have already received the sleep command (e.g. SSH timeout),
-    /// requiring fail-closed transition to `Sleeping` rather than rolling back to `Awake`.
+    /// True if the remote host may have already received the sleep command (e.g. SSH timeout,
+    /// exit 255 transport drop, or signal termination), requiring fail-closed transition to
+    /// `Sleeping` rather than rolling back to `Awake`.
     pub indeterminate: bool,
 }
 
@@ -160,6 +165,8 @@ impl SleepTransport for SystemSleepTransport {
             .arg("ConnectTimeout=5")
             .arg("-o")
             .arg("StrictHostKeyChecking=yes")
+            .arg("-o")
+            .arg("ForwardAgent=no")
             .arg("--")
             .arg(&node.ssh_host)
             .arg(DEFAULT_SLEEP_CMD)
@@ -186,6 +193,9 @@ impl SleepTransport for SystemSleepTransport {
         } else {
             let code = output.status.code();
             let stderr = String::from_utf8_lossy(&output.stderr);
+            // SSH exits 255 on transport drop (which can happen after remote sleep started) and
+            // None on signal termination; treat both fail-closed as indeterminate.
+            let indeterminate = matches!(code, None | Some(255));
             Err(SleepSendError {
                 public: match code {
                     Some(c) => format!("ssh sleep failed (exit {c})"),
@@ -197,7 +207,7 @@ impl SleepTransport for SystemSleepTransport {
                     code,
                     stderr.trim()
                 ),
-                indeterminate: false,
+                indeterminate,
             })
         }
     }
@@ -259,6 +269,8 @@ pub trait SleepHost: Send + Sync {
     fn is_latch_busy(&self, box_name: &str) -> bool;
     fn is_in_tp1_idle(&self, backend_name: &str) -> bool;
     fn is_multi_node_pinned(&self) -> bool;
+    /// Backends other than `excluding` that are up, not operator-drained, and not sidecar-owned.
+    fn other_serving_backends(&self, excluding: &str) -> Vec<String>;
     fn wake_switcher(&self);
     fn mark_backend_sleeping(&self, backend_name: &str);
     fn mark_backend_awake(&self, backend_name: &str);
@@ -297,7 +309,9 @@ struct NodeState {
     phase: NodePhase,
     since: Option<f64>,
     generation: u64,
+    ssh_in_flight: bool,
     sleep_dispatched_at: Option<f64>,
+    retry_after: Option<f64>,
     last_error: Option<String>,
     wake_done: Arc<Notify>,
 }
@@ -308,7 +322,9 @@ impl NodeState {
             phase: NodePhase::Awake,
             since: None,
             generation: 0,
+            ssh_in_flight: false,
             sleep_dispatched_at: None,
+            retry_after: None,
             last_error: None,
             wake_done: Arc::new(Notify::new()),
         }
@@ -318,6 +334,14 @@ impl NodeState {
 struct SleepInner {
     nodes: BTreeMap<String, NodeState>,
     idle_since: Option<f64>,
+}
+
+impl SleepInner {
+    fn has_awake_other(&self, others: &[String]) -> bool {
+        others
+            .iter()
+            .any(|other| self.nodes.get(other).is_none_or(|st| !st.phase.is_barred()))
+    }
 }
 
 /// Manages idle-timeout sleep and on-demand Wake-on-LAN for worker cluster nodes.
@@ -439,7 +463,8 @@ impl IdleSleepController {
     }
 
     /// Reconcile persisted `layout_dir/sleep.<name>` markers on startup so restarts preserve
-    /// sleeping state and clear stale markers for boxes that are already awake.
+    /// sleeping state (including in-progress teardown inside `sleep_settle_s`) and clear stale
+    /// markers only after the settle window has elapsed on a healthy box.
     pub async fn reconcile_on_startup(&self) {
         if !self.enabled() {
             return;
@@ -449,10 +474,16 @@ impl IdleSleepController {
             if !has_sleep_marker(&self.layout_dir, name) {
                 continue;
             }
-            let healthy = self
-                .transport
-                .probe_health(&target.backend, HEALTH_PROBE_TIMEOUT)
-                .await;
+            let marker_ts = read_sleep_marker_ts(&self.layout_dir, name);
+            let within_settle =
+                marker_ts.is_some_and(|ts| (now - ts) < self.sleep_settle_s);
+            let healthy = if within_settle {
+                false
+            } else {
+                self.transport
+                    .probe_health(&target.backend, HEALTH_PROBE_TIMEOUT)
+                    .await
+            };
             if healthy {
                 remove_sleep_marker(&self.layout_dir, name);
                 self.host.log_event(json!({
@@ -465,8 +496,8 @@ impl IdleSleepController {
                     let mut inner = lock_unpoisoned(&self.inner);
                     if let Some(st) = inner.nodes.get_mut(name) {
                         st.phase = NodePhase::Sleeping;
-                        st.since = Some(now);
-                        st.sleep_dispatched_at = None;
+                        st.since = Some(marker_ts.unwrap_or(now));
+                        st.sleep_dispatched_at = within_settle.then_some(marker_ts.unwrap_or(now));
                         st.generation = st.generation.saturating_add(1);
                     }
                 }
@@ -475,6 +506,7 @@ impl IdleSleepController {
                     "ts": (self.clock)(),
                     "event": "idle_sleep_reconcile_sleeping",
                     "backend": name,
+                    "within_settle": within_settle,
                 }));
             }
         }
@@ -503,11 +535,10 @@ impl IdleSleepController {
             return;
         }
         let now = (self.clock)();
-        let cluster_busy = self
-            .targets
-            .keys()
-            .any(|name| self.blocker_for_node(name, true).is_some());
-        let due_targets: Vec<String> = {
+        let cluster_busy = self.host.total_inflight() > 0
+            || self.host.active_generations() > 0
+            || self.host.is_multi_node_pinned();
+        let awake_candidates: Vec<String> = {
             let mut inner = lock_unpoisoned(&self.inner);
             if cluster_busy {
                 inner.idle_since = None;
@@ -518,7 +549,10 @@ impl IdleSleepController {
                     inner
                         .nodes
                         .iter()
-                        .filter(|(_, st)| st.phase == NodePhase::Awake)
+                        .filter(|(_, st)| {
+                            st.phase == NodePhase::Awake
+                                && st.retry_after.is_none_or(|until| now >= until)
+                        })
                         .map(|(name, _)| name.clone())
                         .collect()
                 } else {
@@ -526,6 +560,12 @@ impl IdleSleepController {
                 }
             }
         };
+        // Only check per-node blockers on Awake targets so already-sleeping nodes (whose Latch
+        // reports go stale) never block other awake nodes from auto-sleeping.
+        let due_targets: Vec<String> = awake_candidates
+            .into_iter()
+            .filter(|name| self.blocker_for_node(name, true).is_none())
+            .collect();
         if !due_targets.is_empty() {
             let mut futs = Vec::with_capacity(due_targets.len());
             for name in due_targets {
@@ -560,7 +600,10 @@ impl IdleSleepController {
             return Some(format!("{name} is borrowed or operator-drained"));
         }
         if self.host.is_latch_busy(&target.box_name) {
-            return Some(format!("{} has active or unknown Latch state", target.box_name));
+            return Some(format!(
+                "{} has active or unknown Latch state",
+                target.box_name
+            ));
         }
         None
     }
@@ -578,11 +621,16 @@ impl IdleSleepController {
             return Err(reason);
         }
 
+        let others = self.host.other_serving_backends(name);
         let now = (self.clock)();
         let gen = {
             let mut inner = lock_unpoisoned(&self.inner);
-            let st = inner.nodes.get_mut(name).expect("target present in nodes");
-            match st.phase {
+            let current_phase = inner
+                .nodes
+                .get(name)
+                .expect("target present in nodes")
+                .phase;
+            match current_phase {
                 NodePhase::Sleeping => return Ok(()),
                 NodePhase::Draining | NodePhase::Dispatching => {
                     return Err(format!("{name} is already entering sleep"))
@@ -591,16 +639,37 @@ impl IdleSleepController {
                 NodePhase::WakeFailed => return Err(format!("{name} is in wake_failed state")),
                 NodePhase::Awake => {}
             }
+            if !inner.has_awake_other(&others) {
+                return Err(format!(
+                    "cannot sleep {name}: no other awake serving backend available"
+                ));
+            }
+            let st = inner.nodes.get_mut(name).expect("target present in nodes");
             st.generation = st.generation.saturating_add(1);
             st.phase = NodePhase::Draining;
             st.since = Some(now);
+            st.retry_after = None;
             st.last_error = None;
             st.generation
         };
 
-        if let Err(err) = write_sleep_marker(&self.layout_dir, name) {
+        if let Err(err) = write_sleep_marker_ts(&self.layout_dir, name, now) {
             self.abort_drain_to_awake(name, gen, Some("sleep marker write failed".to_string()));
             return Err(format!("failed to write sleep marker for {name}: {err}"));
+        }
+        // Re-check generation right after writing the marker so a wake that raced with the
+        // marker write never leaves a stale sleep.<name> file behind.
+        {
+            let inner = lock_unpoisoned(&self.inner);
+            let still_draining = inner
+                .nodes
+                .get(name)
+                .is_some_and(|st| st.generation == gen && st.phase == NodePhase::Draining);
+            if !still_draining {
+                drop(inner);
+                remove_sleep_marker(&self.layout_dir, name);
+                return Err(format!("{name} sleep aborted by concurrent wake"));
+            }
         }
         // Wake switcher immediately so forced_release dissolves any TP2/TP4 group involving this node.
         self.host.wake_switcher();
@@ -633,19 +702,33 @@ impl IdleSleepController {
             tokio::time::sleep(DRAIN_POLL_INTERVAL).await;
         }
 
-        // Transition Draining -> Dispatching BEFORE sending SSH so any concurrent wake from this
-        // point forward runs full WoL + settle-guarded health probing instead of aborting to Awake.
+        // Re-verify another serving backend is still awake before committing to SSH dispatch.
+        let others_before_ssh = self.host.other_serving_backends(name);
         let dispatch_ts = (self.clock)();
         {
             let mut inner = lock_unpoisoned(&self.inner);
-            let st = inner.nodes.get_mut(name).expect("target present in nodes");
-            if st.generation != gen || st.phase != NodePhase::Draining {
+            let still_draining = inner
+                .nodes
+                .get(name)
+                .is_some_and(|st| st.generation == gen && st.phase == NodePhase::Draining);
+            if !still_draining {
                 return Err(format!("{name} sleep aborted by concurrent wake"));
             }
+            if !inner.has_awake_other(&others_before_ssh) {
+                drop(inner);
+                let reason = format!(
+                    "cannot sleep {name}: no other awake serving backend available"
+                );
+                self.abort_drain_to_awake(name, gen, Some(reason.clone()));
+                return Err(reason);
+            }
+            let st = inner.nodes.get_mut(name).expect("target present in nodes");
             st.phase = NodePhase::Dispatching;
             st.since = Some(dispatch_ts);
+            st.ssh_in_flight = true;
             st.sleep_dispatched_at = Some(dispatch_ts);
         }
+        let _ = write_sleep_marker_ts(&self.layout_dir, name, dispatch_ts);
 
         let sleep_res = self.transport.send_sleep(&target).await;
         let finish_ts = (self.clock)();
@@ -654,6 +737,10 @@ impl IdleSleepController {
                 let committed = {
                     let mut inner = lock_unpoisoned(&self.inner);
                     let st = inner.nodes.get_mut(name).expect("target present in nodes");
+                    st.ssh_in_flight = false;
+                    // Restart settle clock at SSH completion so slow SSH + slow teardown cannot
+                    // exhaust sleep_settle_s before the host actually sleeps.
+                    st.sleep_dispatched_at = Some(finish_ts);
                     if st.generation == gen && st.phase == NodePhase::Dispatching {
                         st.phase = NodePhase::Sleeping;
                         st.since = Some(finish_ts);
@@ -665,9 +752,10 @@ impl IdleSleepController {
                     }
                 };
                 if !committed {
-                    // Concurrent wake already moved Dispatching -> Waking with sleep_dispatched_at intact.
+                    let _ = write_sleep_marker_ts(&self.layout_dir, name, finish_ts);
                     return Err(format!("{name} sleep superseded by concurrent wake"));
                 }
+                let _ = write_sleep_marker_ts(&self.layout_dir, name, finish_ts);
                 self.host.mark_backend_sleeping(name);
                 self.host.log_event(json!({
                     "ts": finish_ts,
@@ -679,11 +767,11 @@ impl IdleSleepController {
                 Ok(())
             }
             Err(err) if err.indeterminate => {
-                // SSH timed out after dispatch: fail closed to Sleeping so traffic is barred and
-                // later wakes send WoL rather than stranding a sleeping host as Awake.
                 let committed = {
                     let mut inner = lock_unpoisoned(&self.inner);
                     let st = inner.nodes.get_mut(name).expect("target present in nodes");
+                    st.ssh_in_flight = false;
+                    st.sleep_dispatched_at = Some(finish_ts);
                     if st.generation == gen && st.phase == NodePhase::Dispatching {
                         st.phase = NodePhase::Sleeping;
                         st.since = Some(finish_ts);
@@ -693,6 +781,7 @@ impl IdleSleepController {
                         false
                     }
                 };
+                let _ = write_sleep_marker_ts(&self.layout_dir, name, finish_ts);
                 if committed {
                     self.host.mark_backend_sleeping(name);
                 }
@@ -709,10 +798,12 @@ impl IdleSleepController {
                 let rolled_back = {
                     let mut inner = lock_unpoisoned(&self.inner);
                     let st = inner.nodes.get_mut(name).expect("target present in nodes");
+                    st.ssh_in_flight = false;
+                    st.sleep_dispatched_at = None;
                     if st.generation == gen && st.phase == NodePhase::Dispatching {
                         st.phase = NodePhase::Awake;
                         st.since = None;
-                        st.sleep_dispatched_at = None;
+                        st.retry_after = Some(finish_ts + FAILED_SLEEP_BACKOFF_S);
                         st.last_error = Some(err.public.clone());
                         true
                     } else {
@@ -782,7 +873,7 @@ impl IdleSleepController {
             return;
         }
         for name in names {
-            let _ = self.trigger_wake_one(&name);
+            let _ = self.trigger_wake_one(&name, false);
         }
     }
 
@@ -817,21 +908,30 @@ impl IdleSleepController {
         Ok(names)
     }
 
-    fn trigger_wake_one(self: &Arc<Self>, name: &str) -> Option<Arc<Notify>> {
+    fn trigger_wake_one(self: &Arc<Self>, name: &str, force_wol: bool) -> Option<Arc<Notify>> {
         let target = self.targets.get(name)?.clone();
         let now = (self.clock)();
         enum Action {
             AlreadyAwake,
             AbortedDrain,
             JoinExisting(Arc<Notify>),
-            SpawnNew(u64, Option<f64>, Arc<Notify>),
+            SpawnNew(u64, Arc<Notify>),
         }
         let action = {
             let mut inner = lock_unpoisoned(&self.inner);
             inner.idle_since = None;
             let st = inner.nodes.get_mut(name)?;
             match st.phase {
-                NodePhase::Awake => Action::AlreadyAwake,
+                NodePhase::Awake if !force_wol => Action::AlreadyAwake,
+                NodePhase::Awake => {
+                    st.generation = st.generation.saturating_add(1);
+                    st.phase = NodePhase::Waking;
+                    st.since = Some(now);
+                    st.sleep_dispatched_at = None;
+                    st.last_error = None;
+                    st.wake_done = Arc::new(Notify::new());
+                    Action::SpawnNew(st.generation, Arc::clone(&st.wake_done))
+                }
                 NodePhase::Draining => {
                     st.generation = st.generation.saturating_add(1);
                     st.phase = NodePhase::Awake;
@@ -848,11 +948,7 @@ impl IdleSleepController {
                     st.since = Some(now);
                     st.last_error = None;
                     st.wake_done = Arc::new(Notify::new());
-                    Action::SpawnNew(
-                        st.generation,
-                        st.sleep_dispatched_at,
-                        Arc::clone(&st.wake_done),
-                    )
+                    Action::SpawnNew(st.generation, Arc::clone(&st.wake_done))
                 }
             }
         };
@@ -865,13 +961,12 @@ impl IdleSleepController {
                 None
             }
             Action::JoinExisting(notify) => Some(notify),
-            Action::SpawnNew(gen, sleep_dispatched_at, notify) => {
+            Action::SpawnNew(gen, notify) => {
                 let ctl = Arc::clone(self);
                 let backend_name = name.to_string();
                 let waiter = Arc::clone(&notify);
                 tokio::spawn(async move {
-                    ctl.drive_wake(backend_name, target, gen, sleep_dispatched_at, notify)
-                        .await;
+                    ctl.drive_wake(backend_name, target, gen, notify).await;
                 });
                 Some(waiter)
             }
@@ -883,12 +978,11 @@ impl IdleSleepController {
         name: String,
         target: SleepNodeTarget,
         gen: u64,
-        sleep_dispatched_at: Option<f64>,
         notify: Arc<Notify>,
     ) {
         let wake_budget = safe_duration_secs(self.cfg.wake_timeout_s, 1.0, 600.0);
         let deadline = (self.clock)() + wake_budget.as_secs_f64();
-        let mut saw_down = sleep_dispatched_at.is_none();
+        let mut saw_down = false;
         let mut had_send_err = false;
         let mut last_send_detail: Option<String> = None;
 
@@ -922,33 +1016,41 @@ impl IdleSleepController {
                 .probe_health(&target.backend, HEALTH_PROBE_TIMEOUT)
                 .await
             {
-                let settled = saw_down
-                    || sleep_dispatched_at
-                        .is_none_or(|t| (self.clock)() - t >= self.sleep_settle_s);
-                if settled {
-                    let committed = {
-                        let mut inner = lock_unpoisoned(&self.inner);
-                        if let Some(st) = inner.nodes.get_mut(&name) {
-                            if st.generation == gen {
+                let now = (self.clock)();
+                let (settled, committed) = {
+                    let mut inner = lock_unpoisoned(&self.inner);
+                    if let Some(st) = inner.nodes.get_mut(&name) {
+                        if st.generation != gen {
+                            (true, false)
+                        } else {
+                            let is_settled = !st.ssh_in_flight
+                                && (saw_down
+                                    || st
+                                        .sleep_dispatched_at
+                                        .is_none_or(|t| now - t >= self.sleep_settle_s));
+                            if is_settled {
                                 st.phase = NodePhase::Awake;
                                 st.since = None;
                                 st.sleep_dispatched_at = None;
+                                st.retry_after = None;
                                 st.last_error = None;
-                                true
+                                (true, true)
                             } else {
-                                false
+                                (false, false)
                             }
-                        } else {
-                            false
                         }
-                    };
+                    } else {
+                        (true, false)
+                    }
+                };
+                if settled {
                     if committed {
                         remove_sleep_marker(&self.layout_dir, &name);
                         self.wakes_total.fetch_add(1, Ordering::Relaxed);
                         self.host.mark_backend_awake(&name);
                         self.host.wake_switcher();
                         self.host.log_event(json!({
-                            "ts": (self.clock)(),
+                            "ts": now,
                             "event": "idle_sleep_woke",
                             "backend": name,
                             "box": target.box_name,
@@ -1009,6 +1111,7 @@ impl IdleSleepController {
     }
 
     /// Wake target(s), optionally awaiting completion until `Awake` or `WakeFailed`.
+    /// Explicit manual wakes send WoL + probe even if state is currently `Awake`.
     pub async fn wake_targets(
         self: &Arc<Self>,
         target: Option<&str>,
@@ -1017,7 +1120,7 @@ impl IdleSleepController {
         let names = self.require_targets(target)?;
         let mut waiters = Vec::new();
         for name in &names {
-            if let Some(notify) = self.trigger_wake_one(name) {
+            if let Some(notify) = self.trigger_wake_one(name, true) {
                 waiters.push((name.clone(), notify));
             }
         }
@@ -1126,6 +1229,8 @@ mod tests {
     use tempfile::TempDir;
 
     struct FakeHost {
+        all_backends: Vec<String>,
+        drained_backends: Mutex<Vec<String>>,
         latch_busy: Mutex<HashMap<String, bool>>,
         marked_sleeping: Mutex<Vec<String>>,
         marked_awake: Mutex<Vec<String>>,
@@ -1133,7 +1238,13 @@ mod tests {
 
     impl FakeHost {
         fn new() -> Arc<Self> {
+            Self::with_backends(vec!["S1", "S2"])
+        }
+
+        fn with_backends(names: Vec<&str>) -> Arc<Self> {
             Arc::new(Self {
+                all_backends: names.into_iter().map(str::to_string).collect(),
+                drained_backends: Mutex::new(Vec::new()),
                 latch_busy: Mutex::new(HashMap::new()),
                 marked_sleeping: Mutex::new(Vec::new()),
                 marked_awake: Mutex::new(Vec::new()),
@@ -1154,8 +1265,10 @@ mod tests {
         fn is_sidecar_active(&self, _backend_name: &str) -> bool {
             false
         }
-        fn is_borrowed_or_operator_drained(&self, _backend_name: &str) -> bool {
-            false
+        fn is_borrowed_or_operator_drained(&self, backend_name: &str) -> bool {
+            lock_unpoisoned(&self.drained_backends)
+                .iter()
+                .any(|d| d == backend_name)
         }
         fn is_latch_busy(&self, box_name: &str) -> bool {
             *lock_unpoisoned(&self.latch_busy)
@@ -1167,6 +1280,14 @@ mod tests {
         }
         fn is_multi_node_pinned(&self) -> bool {
             false
+        }
+        fn other_serving_backends(&self, excluding: &str) -> Vec<String> {
+            let drained = lock_unpoisoned(&self.drained_backends);
+            self.all_backends
+                .iter()
+                .filter(|b| b.as_str() != excluding && !drained.iter().any(|d| d == *b))
+                .cloned()
+                .collect()
         }
         fn wake_switcher(&self) {}
         fn mark_backend_sleeping(&self, backend_name: &str) {
@@ -1185,15 +1306,14 @@ mod tests {
         sleep_err: Mutex<Option<SleepSendError>>,
         wake_heals: AtomicBool,
         sleep_delay: Mutex<Option<Duration>>,
-        /// Optional delay after `send_sleep` returns `Ok` before the host actually goes down
-        /// (models `nohup sh -c 'sleep 1; pmset sleepnow'`).
-        post_sleep_down_delay: Mutex<Option<Duration>>,
+        keep_healthy_after_sleep: AtomicBool,
     }
 
     impl FakeTransport {
         fn new() -> Arc<Self> {
             let mut healthy = HashMap::new();
             healthy.insert("S2".to_string(), true);
+            healthy.insert("S3".to_string(), true);
             Arc::new(Self {
                 sleep_calls: Mutex::new(Vec::new()),
                 wake_calls: Mutex::new(Vec::new()),
@@ -1201,7 +1321,7 @@ mod tests {
                 sleep_err: Mutex::new(None),
                 wake_heals: AtomicBool::new(true),
                 sleep_delay: Mutex::new(None),
-                post_sleep_down_delay: Mutex::new(None),
+                keep_healthy_after_sleep: AtomicBool::new(false),
             })
         }
     }
@@ -1217,12 +1337,7 @@ mod tests {
             if let Some(err) = lock_unpoisoned(&self.sleep_err).clone() {
                 return Err(err);
             }
-            if let Some(down_delay) = *lock_unpoisoned(&self.post_sleep_down_delay) {
-                let name = node.backend.name.clone();
-                let healthy_ptr = &self.healthy as *const Mutex<HashMap<String, bool>>;
-                let _ = (name, down_delay, healthy_ptr);
-                // Handled via explicit helper when testing delayed-down; keep healthy here.
-            } else {
+            if !self.keep_healthy_after_sleep.load(Ordering::SeqCst) {
                 lock_unpoisoned(&self.healthy).insert(node.backend.name.clone(), false);
             }
             Ok(())
@@ -1394,19 +1509,114 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconcile_on_startup_preserves_sleeping_and_clears_awake() {
+    async fn sleeping_node_stale_latch_does_not_block_other_awake_nodes() {
         let dir = TempDir::new().unwrap();
-        write_sleep_marker(dir.path(), "S2").unwrap();
+        let now = Arc::new(Mutex::new(1000.0f64));
+        let clock: SleepClock = {
+            let now_c = Arc::clone(&now);
+            Arc::new(move || *lock_unpoisoned(&now_c))
+        };
+        let backends = vec![
+            make_backend("S1", "http://127.0.0.1:11311", "studio1"),
+            make_backend("S2", "http://10.254.12.2:11312", "studio2"),
+            make_backend("S3", "http://10.254.13.3:11313", "studio3"),
+        ];
+        let mut cfg = make_cfg();
+        cfg.nodes.insert(
+            "S3".to_string(),
+            IdleSleepNodeConfig {
+                lan_ip: "192.168.86.103".to_string(),
+                mac: "c6:f2:6a:26:e7:5b".to_string(),
+                alt_macs: vec![],
+                ssh_host: None,
+                wake_port: 22,
+            },
+        );
+        let host = FakeHost::with_backends(vec!["S1", "S2", "S3"]);
+        let transport = FakeTransport::new();
+        let ctl = IdleSleepController::with_clock_and_timings(
+            cfg,
+            dir.path().to_path_buf(),
+            &backends,
+            Arc::clone(&host) as Arc<dyn SleepHost>,
+            Arc::clone(&transport) as Arc<dyn SleepTransport>,
+            clock,
+            6.0,
+            Duration::from_millis(10),
+        )
+        .unwrap();
+
+        // Put S2 to sleep first, then simulate S2's display agent going stale (latch_busy = true).
+        ctl.sleep_one("S2", false).await.unwrap();
+        lock_unpoisoned(&host.latch_busy).insert("studio2".to_string(), true);
+
+        ctl.tick_once().await;
+        *lock_unpoisoned(&now) = 1020.0;
+        ctl.tick_once().await;
+        assert!(ctl.is_barred("S3"), "S3 must auto-sleep even while S2 is sleeping with stale Latch");
+    }
+
+    #[tokio::test]
+    async fn runtime_guard_refuses_to_sleep_last_serving_backend() {
+        let dir = TempDir::new().unwrap();
+        let backends = vec![
+            make_backend("S1", "http://127.0.0.1:11311", "studio1"),
+            make_backend("S2", "http://10.254.12.2:11312", "studio2"),
+            make_backend("S3", "http://10.254.13.3:11313", "studio3"),
+        ];
+        let mut cfg = make_cfg();
+        cfg.nodes.insert(
+            "S3".to_string(),
+            IdleSleepNodeConfig {
+                lan_ip: "192.168.86.103".to_string(),
+                mac: "c6:f2:6a:26:e7:5b".to_string(),
+                alt_macs: vec![],
+                ssh_host: None,
+                wake_port: 22,
+            },
+        );
+        let host = FakeHost::with_backends(vec!["S1", "S2", "S3"]);
+        lock_unpoisoned(&host.drained_backends).push("S1".to_string());
+        let transport = FakeTransport::new();
+        let ctl = IdleSleepController::new(
+            cfg,
+            dir.path().to_path_buf(),
+            &backends,
+            Arc::clone(&host) as Arc<dyn SleepHost>,
+            Arc::clone(&transport) as Arc<dyn SleepTransport>,
+        )
+        .unwrap();
+
+        // With S1 drained, S2 can sleep because S3 is still awake, then S3 must refuse to sleep.
+        ctl.sleep_one("S2", false).await.unwrap();
+        let err = ctl.sleep_one("S3", false).await.unwrap_err();
+        assert!(err.contains("no other awake serving backend"), "got: {err}");
+        assert!(!ctl.is_barred("S3"));
+    }
+
+    #[tokio::test]
+    async fn reconcile_on_startup_honors_settle_window_and_clears_old_awake_marker() {
+        let dir = TempDir::new().unwrap();
+        let now = Arc::new(Mutex::new(1005.0f64));
+        let clock: SleepClock = {
+            let now_c = Arc::clone(&now);
+            Arc::new(move || *lock_unpoisoned(&now_c))
+        };
+        // Marker written 5 s ago (within 20 s settle window): even though /health is still 200,
+        // startup reconcile must adopt Sleeping and NOT delete the marker.
+        write_sleep_marker_ts(dir.path(), "S2", 1000.0).unwrap();
 
         let host = FakeHost::new();
         let transport = FakeTransport::new();
-        lock_unpoisoned(&transport.healthy).insert("S2".to_string(), false);
-        let ctl = IdleSleepController::new(
+        let ctl = IdleSleepController::with_clock_and_timings(
             make_cfg(),
             dir.path().to_path_buf(),
             &make_backends(),
             Arc::clone(&host) as Arc<dyn SleepHost>,
             Arc::clone(&transport) as Arc<dyn SleepTransport>,
+            Arc::clone(&clock),
+            20.0,
+            Duration::from_millis(10),
         )
         .unwrap();
         ctl.reconcile_on_startup().await;
@@ -1414,13 +1624,17 @@ mod tests {
         assert!(has_sleep_marker(dir.path(), "S2"));
         assert_eq!(ctl.stats()["nodes"]["S2"]["state"], json!("sleeping"));
 
-        lock_unpoisoned(&transport.healthy).insert("S2".to_string(), true);
-        let ctl2 = IdleSleepController::new(
+        // Past the 20 s settle window, a healthy box clears the stale marker.
+        *lock_unpoisoned(&now) = 1030.0;
+        let ctl2 = IdleSleepController::with_clock_and_timings(
             make_cfg(),
             dir.path().to_path_buf(),
             &make_backends(),
             Arc::clone(&host) as Arc<dyn SleepHost>,
             Arc::clone(&transport) as Arc<dyn SleepTransport>,
+            clock,
+            20.0,
+            Duration::from_millis(10),
         )
         .unwrap();
         ctl2.reconcile_on_startup().await;
@@ -1429,14 +1643,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ssh_failure_rolls_back_marker_and_sanitizes_public_error() {
+    async fn ssh_failure_rolls_back_sets_backoff_and_sanitizes_public_error() {
+        let dir = TempDir::new().unwrap();
+        let now = Arc::new(Mutex::new(1000.0f64));
+        let clock: SleepClock = {
+            let now_c = Arc::clone(&now);
+            Arc::new(move || *lock_unpoisoned(&now_c))
+        };
+        let host = FakeHost::new();
+        let transport = FakeTransport::new();
+        *lock_unpoisoned(&transport.sleep_err) = Some(SleepSendError {
+            public: "ssh sleep failed (exit 1)".to_string(),
+            detail: "sudo: password required (secret-path)".to_string(),
+            indeterminate: false,
+        });
+        let ctl = IdleSleepController::with_clock_and_timings(
+            make_cfg(),
+            dir.path().to_path_buf(),
+            &make_backends(),
+            Arc::clone(&host) as Arc<dyn SleepHost>,
+            Arc::clone(&transport) as Arc<dyn SleepTransport>,
+            clock,
+            6.0,
+            Duration::from_millis(10),
+        )
+        .unwrap();
+
+        let err = ctl.sleep_one("S2", false).await.unwrap_err();
+        assert_eq!(err, "ssh sleep failed (exit 1)");
+        assert!(!ctl.is_barred("S2"));
+        assert!(!has_sleep_marker(dir.path(), "S2"));
+        let last_err = ctl.stats()["nodes"]["S2"]["last_error"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!last_err.contains("secret-path"));
+
+        // Auto-sleep must respect backoff and not hammer SSH every poll tick.
+        ctl.tick_once().await;
+        *lock_unpoisoned(&now) = 1020.0;
+        ctl.tick_once().await;
+        assert_eq!(lock_unpoisoned(&transport.sleep_calls).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn indeterminate_ssh_error_fails_closed_to_sleeping() {
         let dir = TempDir::new().unwrap();
         let host = FakeHost::new();
         let transport = FakeTransport::new();
         *lock_unpoisoned(&transport.sleep_err) = Some(SleepSendError {
             public: "ssh sleep failed (exit 255)".to_string(),
-            detail: "ssh: connect to host studio2 port 22: Permission denied (secret-path)".to_string(),
-            indeterminate: false,
+            detail: "connection closed by remote host".to_string(),
+            indeterminate: true,
         });
         let ctl = IdleSleepController::new(
             make_cfg(),
@@ -1448,14 +1706,10 @@ mod tests {
         .unwrap();
 
         let err = ctl.sleep_one("S2", false).await.unwrap_err();
-        assert_eq!(err, "ssh sleep failed (exit 255)");
-        assert!(!ctl.is_barred("S2"));
-        assert!(!has_sleep_marker(dir.path(), "S2"));
-        let last_err = ctl.stats()["nodes"]["S2"]["last_error"]
-            .as_str()
-            .unwrap()
-            .to_string();
-        assert!(!last_err.contains("secret-path"));
+        assert!(err.contains("exit 255"));
+        assert!(ctl.is_barred("S2"));
+        assert!(has_sleep_marker(dir.path(), "S2"));
+        assert_eq!(ctl.stats()["nodes"]["S2"]["state"], json!("sleeping"));
     }
 
     #[tokio::test]
@@ -1486,13 +1740,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wake_immediately_after_delayed_sleep_waits_for_down_and_real_wake() {
-        // Models `nohup sh -c 'sleep 1; pmset sleepnow'`: SSH returns Ok while the box stays
-        // healthy briefly, then goes down, and only wakes on a WoL sent AFTER going down.
+    async fn wake_during_slow_ssh_restarts_settle_clock_on_ssh_return() {
         let dir = TempDir::new().unwrap();
         let host = FakeHost::new();
         let transport = FakeTransport::new();
-        *lock_unpoisoned(&transport.post_sleep_down_delay) = Some(Duration::from_millis(80));
+        *lock_unpoisoned(&transport.sleep_delay) = Some(Duration::from_millis(120));
+        transport
+            .keep_healthy_after_sleep
+            .store(true, Ordering::SeqCst);
         let ctl = IdleSleepController::with_clock_and_timings(
             make_cfg(),
             dir.path().to_path_buf(),
@@ -1500,27 +1755,51 @@ mod tests {
             Arc::clone(&host) as Arc<dyn SleepHost>,
             Arc::clone(&transport) as Arc<dyn SleepTransport>,
             Arc::new(unix_now_s),
-            0.5,
-            Duration::from_millis(20),
+            0.15,
+            Duration::from_millis(15),
         )
         .unwrap();
 
-        ctl.sleep_one("S2", false).await.unwrap();
-        assert!(ctl.is_barred("S2"));
-
-        // Request wake while S2 is still answering /health (before delayed pmset takes effect).
+        let ctl_c = Arc::clone(&ctl);
+        let sleep_task = tokio::spawn(async move { ctl_c.sleep_one("S2", false).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        // Wake lands while SSH is still in flight; drive_wake must wait for SSH to finish
+        // AND for the restarted 150 ms settle window (or down probe) before committing Awake.
         ctl.wake_for_request(Some("S2"));
+        let _ = sleep_task.await;
         tokio::time::sleep(Duration::from_millis(40)).await;
-        // Must STILL be waking/barred — must NOT accept stale pre-sleep 200 OK!
         assert!(ctl.is_barred("S2"));
         assert_eq!(ctl.stats()["nodes"]["S2"]["state"], json!("waking"));
 
-        // Simulate delayed pmset taking effect: box goes down, then next WoL wakes it.
+        // Host finally enters sleep, then next WoL wakes it cleanly.
         lock_unpoisoned(&transport.healthy).insert("S2".to_string(), false);
         let res = ctl.wake_targets(Some("S2"), true).await.unwrap();
         assert_eq!(res["nodes"]["S2"]["state"], json!("awake"));
         assert!(!ctl.is_barred("S2"));
-        assert!(!has_sleep_marker(dir.path(), "S2"));
+    }
+
+    #[tokio::test]
+    async fn explicit_wake_from_awake_still_sends_wol_and_probes() {
+        let dir = TempDir::new().unwrap();
+        let host = FakeHost::new();
+        let transport = FakeTransport::new();
+        lock_unpoisoned(&transport.healthy).insert("S2".to_string(), false);
+        let ctl = IdleSleepController::with_clock_and_timings(
+            make_cfg(),
+            dir.path().to_path_buf(),
+            &make_backends(),
+            Arc::clone(&host) as Arc<dyn SleepHost>,
+            Arc::clone(&transport) as Arc<dyn SleepTransport>,
+            Arc::new(unix_now_s),
+            0.1,
+            Duration::from_millis(15),
+        )
+        .unwrap();
+
+        // Even from Awake, manual POST /cluster/sleep wake sends WoL and restores a down box.
+        let res = ctl.wake_targets(Some("S2"), true).await.unwrap();
+        assert_eq!(res["nodes"]["S2"]["state"], json!("awake"));
+        assert!(!lock_unpoisoned(&transport.wake_calls).is_empty());
     }
 
     #[tokio::test]
@@ -1541,19 +1820,16 @@ mod tests {
         )
         .unwrap();
 
-        // Simulate HTTP client disconnecting mid-SSH during POST /cluster/sleep.
         let ctl_c = Arc::clone(&ctl);
         let req_handle = tokio::spawn(async move { ctl_c.control("sleep", Some("S2"), false).await });
         tokio::time::sleep(Duration::from_millis(30)).await;
         req_handle.abort();
         let _ = req_handle.await;
 
-        // Wait for owned background sleep task to finish SSH dispatch.
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(ctl.is_barred("S2"));
         assert_eq!(ctl.stats()["nodes"]["S2"]["state"], json!("sleeping"));
 
-        // Subsequent wake must send WoL and restore Awake.
         let res = ctl.wake_targets(Some("S2"), true).await.unwrap();
         assert_eq!(res["nodes"]["S2"]["state"], json!("awake"));
         assert!(!lock_unpoisoned(&transport.wake_calls).is_empty());
@@ -1566,8 +1842,8 @@ mod tests {
         let transport = FakeTransport::new();
         *lock_unpoisoned(&transport.sleep_delay) = Some(Duration::from_millis(80));
         *lock_unpoisoned(&transport.sleep_err) = Some(SleepSendError {
-            public: "ssh sleep failed (exit 255)".to_string(),
-            detail: "connection refused".to_string(),
+            public: "ssh sleep failed (exit 1)".to_string(),
+            detail: "sudo failed".to_string(),
             indeterminate: false,
         });
         let ctl = IdleSleepController::with_clock_and_timings(

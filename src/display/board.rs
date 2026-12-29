@@ -221,6 +221,8 @@ impl AgentRole {
 struct AgentReport {
     reading: Reading,
     role: AgentRole,
+    /// True iff raw `latch` JSON explicitly reports free/idle with exact types and empty `jobs`.
+    latch_idle_verified: bool,
 }
 
 /// Layout shown on the display: rotating, or fixed to one of [`LAYOUTS`].
@@ -320,6 +322,32 @@ fn parse_latch_job(item: &Value) -> Option<LatchJob> {
         mode: text_field(j, &["mode"], 32),
         blocked_by: text_field(j, &["blocked_by", "blockedBy"], 120),
     })
+}
+
+fn is_latch_idle_strict(val: Option<&Value>) -> bool {
+    let Some(obj) = val.and_then(Value::as_object) else {
+        return false;
+    };
+    let process_free = obj
+        .get("process_latch")
+        .or_else(|| obj.get("processLatch"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim() == "free");
+    let isolated_false = obj
+        .get("isolated")
+        .or_else(|| obj.get("isolatedTaskRunning"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    let gpu_reserved_false = obj
+        .get("gpu_reserved")
+        .or_else(|| obj.get("gpuReserved"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    let jobs_empty = obj
+        .get("jobs")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty);
+    process_free && isolated_false && gpu_reserved_false && jobs_empty
 }
 
 fn parse_latch_status(val: Option<&Value>) -> Option<LatchStatus> {
@@ -450,6 +478,7 @@ impl Board {
         node.latch = parse_latch_status(body.get("latch"));
         node.rdma_ports = parse_rdma_ports(body.get("rdma_ports"));
 
+        let latch_idle_verified = is_latch_idle_strict(body.get("latch"));
         let report = AgentReport {
             reading: Reading {
                 node,
@@ -470,12 +499,13 @@ impl Board {
             } else {
                 AgentRole::Standalone
             },
+            latch_idle_verified,
         };
         self.reports.insert(name.to_string(), report);
         Ok(())
     }
 
-    /// True if `name` is Latch-busy or its Latch telemetry is missing/stale (fail-closed).
+    /// True if `name` is Latch-busy or its Latch telemetry is missing, stale, or malformed (fail-closed).
     pub fn is_node_latch_busy(&self, name: &str) -> bool {
         let now = (self.clock)();
         let Some(report) = self.reports.get(name) else {
@@ -484,13 +514,7 @@ impl Board {
         if now - report.reading.seen > self.ttl_s.max(30.0) {
             return true;
         }
-        let Some(latch) = report.reading.node.latch.as_ref() else {
-            return true;
-        };
-        latch.isolated
-            || latch.gpu_reserved
-            || !latch.jobs.is_empty()
-            || latch.process_latch.as_deref() != Some("free")
+        !report.latch_idle_verified
     }
 
     pub fn apply_sampler_updates(&mut self, updates: Vec<(String, f64, NodeMetrics)>) {
@@ -1168,12 +1192,15 @@ mod tests {
             .unwrap();
         assert!(!board.is_node_latch_busy("studio2"));
 
-        // Active process_latch / gpu_reserved / isolated / jobs each block sleep.
+        // Active, missing, mistyped, or nameless-job Latch payloads all fail closed.
         for busy_latch in [
             json!({"isolated": true, "gpu_reserved": false, "process_latch": "free", "jobs": []}),
             json!({"isolated": false, "gpu_reserved": true, "process_latch": "free", "jobs": []}),
             json!({"isolated": false, "gpu_reserved": false, "process_latch": "held", "jobs": []}),
             json!({"isolated": false, "gpu_reserved": false, "process_latch": null, "jobs": []}),
+            json!({"process_latch": "free"}),
+            json!({"isolated": "yes", "gpu_reserved": 1, "process_latch": "free", "jobs": []}),
+            json!({"isolated": false, "gpu_reserved": false, "process_latch": "free", "jobs": [{"pid": 123}]}),
             json!({"isolated": false, "gpu_reserved": false, "process_latch": "free", "jobs": [{"name": "j1", "owner": "x", "state": "running"}]}),
         ] {
             board
