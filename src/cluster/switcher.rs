@@ -3053,6 +3053,7 @@ mod tests {
             tp4_floor_mib: 16384,
             hold_s: 30.0,
             tp2_floor_mib: 16384,
+            min_group_size: 1,
             groups: None,
             solver: crate::solver::SolverConfig::default(),
         }

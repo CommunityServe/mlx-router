@@ -418,6 +418,7 @@ fn group_cfg() -> SwitcherConfig {
         tp4_floor_mib: 16384,
         hold_s: HOLD_S,
         tp2_floor_mib: 16384,
+        min_group_size: 1,
         groups: Some(BTreeMap::from([
             ("T4".to_string(), group(&NAMES, "0.0.0.0:11440")),
             ("P12".to_string(), group(&["S1", "S2"], "10.254.12.1:11442")),
@@ -838,6 +839,36 @@ async fn escalating_concurrency_during_step_down_drain_tightens_without_cancelli
     assert!(rig.formed().is_empty(), "T4 should release straight into 4xTP1");
     assert!(within(w1).await.unwrap().is_ok());
     assert!(within(w2).await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn min_group_size_2_keeps_high_concurrency_in_2xtp2_while_preserving_safety_releases() {
+    let mut cfg = group_cfg();
+    cfg.min_group_size = 2;
+    let rig = Rig::build(cfg, [1; 4], |_, _| {});
+
+    // 0-1 concurrent still prefers TP4.
+    rig.settle(1).await;
+    assert_eq!(rig.formed(), only("T4", 1));
+    assert_eq!(rig.ctl.layout_mode_n().0, "tp4");
+
+    // 2, 5, and 64 concurrent all settle in 2xTP2 — never stepping down to 4xTP1 by demand.
+    rig.settle(5).await;
+    assert_eq!(rig.formed(), pairs(2, 3));
+    assert_eq!(rig.admitted(), ["S1", "S3"]);
+    assert_eq!(rig.ctl.layout_mode_n().0, "tp2");
+    rig.host.active.store(64, Ordering::Relaxed);
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), pairs(2, 3), "64 concurrent must remain in 2xTP2 when min_group_size=2");
+
+    // Safety release (borrow) and explicit manual tp1 pin still work normally.
+    rig.ctl.set_manual_mode("tp1").expect("manual tp1");
+    rig.tick().await;
+    assert!(rig.formed().is_empty(), "manual tp1 override must still release pairs");
+    rig.ctl.set_manual_mode("auto").expect("return to auto");
+    rig.tick().await;
+    assert_eq!(rig.formed(), pairs(4, 5), "returning to auto with high concurrency reforms 2xTP2");
 }
 
 #[tokio::test]

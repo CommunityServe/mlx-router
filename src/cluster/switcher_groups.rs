@@ -344,12 +344,18 @@ impl Drop for WaiterCount<'_> {
 }
 
 /// Widest group the live concurrency table allows:
-/// 0-1 concurrent generations prefer TP4, 2-4 fall back to 2xTP2, 5+ fall back to 4xTP1.
-fn widest_for(concurrent: u64) -> u32 {
-    match concurrent {
+/// 0-1 concurrent generations prefer TP4, 2-4 fall back to 2xTP2, 5+ fall back to 4xTP1
+/// (clamped below by `min_group_size`, so `min_group_size = 2` keeps 2+ on 2xTP2).
+fn widest_for(concurrent: u64, min_group_size: u32) -> u32 {
+    let base = match concurrent {
         0..=1 => u32::MAX,
         2..=4 => 2,
         _ => 0,
+    };
+    if min_group_size > 1 {
+        base.max(min_group_size)
+    } else {
+        base
     }
 }
 
@@ -1213,7 +1219,7 @@ impl SwitchController {
                 inner.control.set_step_down(None);
             }
             let live_concurrency = Self::live_concurrency_locked(&inner, active_generations);
-            let base_widest = widest_for(live_concurrency);
+            let base_widest = widest_for(live_concurrency, self.config.min_group_size);
             let effective_widest = match inner.control.step_down() {
                 Some((cap, until)) if now < until => base_widest.min(cap),
                 _ => base_widest,
