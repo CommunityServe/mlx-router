@@ -1163,7 +1163,9 @@ fn build_workload_snapshot_with_meta(
             if !covered.contains(&spec.name) {
                 current_groups.push(gs.clone());
             }
-            available_groups.push(gs);
+            if gs.leased_or_sidecar || ctx.cfg.switcher.min_group_size <= 1 {
+                available_groups.push(gs);
+            }
         }
     }
 
@@ -2670,6 +2672,7 @@ mod tests {
                     tp4_floor_mib: 16384,
                     hold_s: 30.0,
                     tp2_floor_mib: 16384,
+                    min_group_size: 1,
                     groups: None,
                     solver: crate::solver::SolverConfig::default(),
                 },

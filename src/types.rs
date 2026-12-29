@@ -278,6 +278,10 @@ pub struct SwitcherConfig {
     pub hold_s: f64,
     #[serde(default = "default_tp2_floor_mib")]
     pub tp2_floor_mib: u64,
+    /// Minimum demand-driven TP group width (`1`, `2`, or `4`). Setting `2` keeps 2+ concurrent
+    /// sessions on `2xTP2` instead of stepping down to `4xTP1` (while preserving safety/manual `tp1`).
+    #[serde(default = "default_min_group_size")]
+    pub min_group_size: u32,
     /// Fixed TP groups. `None` keeps the 2-state `4xTP1 <-> TP4` controller.
     #[serde(default)]
     pub groups: Option<BTreeMap<String, SwitchGroupConfig>>,
@@ -291,6 +295,10 @@ pub fn default_hold_s() -> f64 {
 
 pub fn default_tp2_floor_mib() -> u64 {
     16384
+}
+
+pub fn default_min_group_size() -> u32 {
+    1
 }
 
 /// One fixed TP group: `members` are backend names in rank order (rank 0 leads).
