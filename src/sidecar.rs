@@ -678,6 +678,10 @@ impl SidecarPool {
 
     fn scale_out_state(&self, cluster: &dyn ClusterApi) -> (bool, bool, Vec<String>) {
         let (drained, sleeping) = self.collect_drained_and_sleeping(cluster);
+        let has_wide_group = self
+            .order
+            .iter()
+            .any(|name| !drained.contains(name) && cluster.serving_width(name) > 1);
         let st = self.lock();
         let non_primary_count = st.boxes.values().filter(|p| !p.is_primary()).count();
         let awake_primary_count = st
@@ -690,11 +694,14 @@ impl SidecarPool {
             .iter()
             .filter(|name| !drained.contains(*name))
             .count();
-        let min_primary_keep = if self.order.len() <= 1 {
+        let min_primary_keep = if self.order.len() <= 1 || (total_awake_boxes <= 1 && has_wide_group)
+        {
             0
         } else if total_awake_boxes <= 1 {
-            // Never evict Primary from the sole awake box in a multi-box cluster (including the
-            // brief post-wake window before SwitchController polls and admits a woken worker).
+            // Never evict Primary from the sole awake standalone box in a multi-box cluster
+            // (including the brief post-wake window before SwitchController polls and admits
+            // a woken worker). Formed wide TP groups (TP2 on 2 boxes, TP4 on 4) have
+            // `serving_width > 1` so flipping the leader still releases the group.
             1
         } else {
             total_awake_boxes.div_ceil(2)
@@ -2173,8 +2180,28 @@ mod tests {
             .expect("must refuse to flip sole awake primary S1");
         assert!(!pool.is_sidecar_owned("S1"), "S1 must remain Primary (err={err})");
 
-        // Post-wake window before SwitchController admits S2: sleeping=[], is_drained("S2")=true.
-        // Must STILL refuse to evict Primary from S1!
+        // Formed wide TP group (TP2 on 2 boxes: S1 leads width=2, S2 follower is_drained=true,
+        // nothing sleeping): sidecar flip on S1 MUST still be allowed just like on main.
+        struct FormedTp2Cluster;
+        #[async_trait::async_trait]
+        impl ClusterApi for FormedTp2Cluster {
+            fn is_drained(&self, backend_name: &str) -> bool {
+                backend_name == "S2"
+            }
+            fn serving_width(&self, backend_name: &str) -> u32 {
+                if backend_name == "S1" { 2 } else { 1 }
+            }
+        }
+        let (chosen_tp2, guard_tp2) = pool
+            .acquire_for_sidecar(&router, &FormedTp2Cluster, "Qwen4", None, None)
+            .await
+            .expect("formed TP2 leader must still be flippable for sidecar");
+        assert_eq!(chosen_tp2.name, "S1");
+        drop(guard_tp2);
+        pool.reclaim_box_to_primary("S1").await.unwrap();
+
+        // Post-wake window before SwitchController admits S2: sleeping=[], is_drained("S2")=true,
+        // S1 standalone width=1. Must STILL refuse to evict Primary from S1!
         struct PostWakeUnadmittedCluster;
         #[async_trait::async_trait]
         impl ClusterApi for PostWakeUnadmittedCluster {

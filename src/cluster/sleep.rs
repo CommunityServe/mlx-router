@@ -1145,42 +1145,52 @@ impl IdleSleepController {
     }
 
     /// Wake target(s), optionally awaiting completion until `Awake` or `WakeFailed`.
-    /// For targets currently in `Awake`, sends a non-disruptive WoL + `/health` check first and
+    /// For targets currently in `Awake`, probes non-disruptively in an owned background task and
     /// only transitions to `Waking` (barring) if `/health` fails, so healthy TP groups are never
-    /// disturbed by a manual wake.
+    /// disturbed and early client disconnect cannot skip later sleeping targets.
     pub async fn wake_targets(
         self: &Arc<Self>,
         target: Option<&str>,
         wait: bool,
     ) -> Result<Value, (u16, String)> {
         let names = self.require_targets(target)?;
-        let mut waiters = Vec::new();
+        lock_unpoisoned(&self.inner).reset_all_idle_timers();
+        let mut waiters: Vec<(String, Arc<Notify>)> = Vec::new();
+        let mut awake_probes = Vec::new();
         for name in &names {
-            let is_awake = {
-                let mut inner = lock_unpoisoned(&self.inner);
-                inner.reset_all_idle_timers();
-                inner
-                    .nodes
-                    .get(name)
-                    .is_some_and(|st| st.phase == NodePhase::Awake)
-            };
+            let is_awake = lock_unpoisoned(&self.inner)
+                .nodes
+                .get(name)
+                .is_some_and(|st| st.phase == NodePhase::Awake);
             if is_awake {
-                if let Some(t) = self.targets.get(name).cloned() {
-                    let _ = self.transport.send_wake(&t, self.broadcast_addr).await;
-                    if self
-                        .transport
-                        .probe_health(&t.backend, HEALTH_PROBE_TIMEOUT)
-                        .await
-                    {
-                        continue;
+                let ctl = Arc::clone(self);
+                let backend_name = name.clone();
+                awake_probes.push(tokio::spawn(async move {
+                    if let Some(t) = ctl.targets.get(&backend_name).cloned() {
+                        let _ = ctl.transport.send_wake(&t, ctl.broadcast_addr).await;
+                        if ctl
+                            .transport
+                            .probe_health(&t.backend, HEALTH_PROBE_TIMEOUT)
+                            .await
+                        {
+                            return None;
+                        }
                     }
-                }
+                    ctl.trigger_wake_one(&backend_name, true)
+                        .map(|n| (backend_name, n))
+                }));
+                continue;
             }
             if let Some(notify) = self.trigger_wake_one(name, true) {
                 waiters.push((name.clone(), notify));
             }
         }
         if wait {
+            for handle in awake_probes {
+                if let Ok(Some(w)) = handle.await {
+                    waiters.push(w);
+                }
+            }
             let max_wait = safe_duration_secs(self.cfg.wake_timeout_s + 5.0, 2.0, 610.0);
             for (name, notify) in waiters {
                 let notified = notify.notified();
