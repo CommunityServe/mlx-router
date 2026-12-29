@@ -274,6 +274,26 @@ pub fn has_drain_file(layout_dir: &Path, group: &str) -> bool {
     fs::metadata(layout_dir.join(format!("drain.{group}"))).is_ok()
 }
 
+/// True if `layout_dir/sleep.<group>` exists (written by `IdleSleepController`).
+pub fn has_sleep_marker(layout_dir: &Path, group: &str) -> bool {
+    fs::metadata(layout_dir.join(format!("sleep.{group}"))).is_ok()
+}
+
+/// Write `layout_dir/sleep.<group>` so `ds41-tp2x2.sh reconcile` and restarts know the box is sleeping.
+pub fn write_sleep_marker(layout_dir: &Path, group: &str) -> std::io::Result<()> {
+    fs::create_dir_all(layout_dir)?;
+    crate::util::atomic_write_bytes(
+        &layout_dir.join(format!("sleep.{group}")),
+        b"sleep\n",
+        None,
+    )
+}
+
+/// Remove `layout_dir/sleep.<group>` if present.
+pub fn remove_sleep_marker(layout_dir: &Path, group: &str) {
+    let _ = fs::remove_file(layout_dir.join(format!("sleep.{group}")));
+}
+
 /// True if `group` is drained via `drain.<group>` or borrowed via `borrow.*`.
 pub fn is_drained(layout_dir: &Path, group: &str) -> bool {
     has_drain_file(layout_dir, group) || read_borrow(layout_dir, group).is_some()

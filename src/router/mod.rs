@@ -1393,6 +1393,16 @@ impl Router {
         core.mark_down_locked(name, now)
     }
 
+    /// Immediately clear down cooldown and error state for `name` (e.g. after a sleeping node wakes healthy).
+    pub fn clear_down(&self, name: &str) {
+        let mut core = self.core.lock().expect("router core poisoned");
+        if let Some(b) = core.backend_mut(name) {
+            b.reach = Reachability::Unprobed;
+            b.unready_count = 0;
+            b.clear_error();
+        }
+    }
+
     fn last_error(&self, name: &str) -> Option<String> {
         let core = self.core.lock().expect("router core poisoned");
         core.backend(name).and_then(|b| b.last_error.clone())

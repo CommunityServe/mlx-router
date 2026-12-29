@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -13,9 +13,9 @@ use crate::solver::SolverConfig;
 use crate::display::ha_dim::{build_template, parse_ws_url, DEFAULT_STALE_S};
 use crate::types::{
     AppConfig, BackendConfig, BackendSpec, ClusterConfig, DisplayConfig, FeedConfig, HaDimConfig,
-    MirrorConfig, MoverConfig, PeerFetchConfig, RdmaLinkConfig, RequestLogConfig, SamplerConfig,
-    SidecarConfig, StatsConfig, StickyConfig, SwitchGroupConfig, SwitcherConfig, TransportMode,
-    WatchdogConfig,
+    IdleSleepConfig, IdleSleepNodeConfig, MirrorConfig, MoverConfig, PeerFetchConfig,
+    RdmaLinkConfig, RequestLogConfig, SamplerConfig, SidecarConfig, StatsConfig, StickyConfig,
+    SwitchGroupConfig, SwitcherConfig, TransportMode, WatchdogConfig,
 };
 use crate::util::{expand_tilde, parse_listen, read_secret_file};
 
@@ -233,6 +233,7 @@ pub fn default_config() -> AppConfig {
                 stall_s: 120.0,
                 prefill_stall_s: 300.0,
             },
+            idle_sleep: IdleSleepConfig::default(),
         },
         stats: StatsConfig::default(),
         sidecar: SidecarConfig::default(),
@@ -696,7 +697,7 @@ fn validate_cluster(
 
     if let Some(val) = raw_cluster {
         let s = section!(val, "cluster", cluster,
-        ["members", "peer_fetch", "mover", "switcher", "watchdog"],
+        ["members", "peer_fetch", "mover", "switcher", "watchdog", "idle_sleep"],
         {
             enabled: flag,
             layout_dir: nonempty,
@@ -746,6 +747,9 @@ fn validate_cluster(
             stall_s: positive,
             prefill_stall_s: positive,
         });
+        if let Some(v) = s.get("idle_sleep") {
+            validate_idle_sleep(v, backends, &mut cluster.idle_sleep)?;
+        }
     }
 
     if !members_overridden {
@@ -779,6 +783,147 @@ fn validate_cluster(
         }
     }
 
+    Ok(())
+}
+
+fn ipv4_addr(val: &Value, path: &str) -> Result<String, ConfigError> {
+    let raw = nonempty(val, path)?;
+    raw.trim()
+        .parse::<Ipv4Addr>()
+        .map_err(|_| err(format!("{path} must be a valid IPv4 address")))?;
+    Ok(raw.trim().to_string())
+}
+
+fn validate_idle_sleep_nodes(
+    val: &Value,
+    path: &str,
+    backends: &[BackendConfig],
+) -> Result<BTreeMap<String, IdleSleepNodeConfig>, ConfigError> {
+    let mut out = BTreeMap::new();
+    for (name, node_val) in object(val, path)? {
+        let node_path = format!("{path}.{name}");
+        let Some(backend) = backends.iter().find(|b| &b.name == name) else {
+            return Err(err(format!(
+                "{node_path} does not match any configured backend"
+            )));
+        };
+        let s = Section::new(
+            node_val,
+            &node_path,
+            &[
+                "box",
+                "lan_ip",
+                "mac",
+                "alt_macs",
+                "ssh_host",
+                "wake_port",
+                "sleep_cmd",
+            ],
+        )?;
+        let box_name = s.opt("box", opt_nonempty)?.flatten();
+        if let Some(ref bx) = box_name {
+            if !backend.box_name.is_empty() && backend.box_name != *bx {
+                return Err(err(format!(
+                    "{node_path}.box {bx:?} does not match backend {name:?} box {:?}",
+                    backend.box_name
+                )));
+            }
+        }
+        let lan_ip = s
+            .opt("lan_ip", nonempty)?
+            .ok_or_else(|| err(format!("{node_path}.lan_ip is required")))?;
+        lan_ip
+            .trim()
+            .parse::<IpAddr>()
+            .map_err(|_| err(format!("{node_path}.lan_ip must be a valid IP address")))?;
+        let mac = s
+            .opt("mac", nonempty)?
+            .ok_or_else(|| err(format!("{node_path}.mac is required")))?;
+        crate::cluster::sleep::parse_mac(&mac)
+            .map_err(|e| err(format!("{node_path}.mac: {e}")))?;
+
+        let alt_macs = match s.get("alt_macs") {
+            None => Vec::new(),
+            Some(v) => {
+                let list = string_list(v, &format!("{node_path}.alt_macs"))?;
+                for (idx, alt) in list.iter().enumerate() {
+                    crate::cluster::sleep::parse_mac(alt)
+                        .map_err(|e| err(format!("{node_path}.alt_macs[{idx}]: {e}")))?;
+                }
+                list
+            }
+        };
+        let ssh_host = s.opt("ssh_host", opt_nonempty)?.flatten();
+        if let Some(ref host) = ssh_host {
+            let trimmed = host.trim();
+            if trimmed.starts_with('-')
+                || trimmed
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err(err(format!(
+                    "{node_path}.ssh_host must not start with '-' or contain whitespace/control characters"
+                )));
+            }
+        }
+        let wake_port = match s.get("wake_port") {
+            None => 22u16,
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    err(format!(
+                        "{node_path}.wake_port must be an integer between 1 and 65535"
+                    ))
+                })?,
+        };
+        let sleep_cmd = s.opt("sleep_cmd", opt_nonempty)?.flatten();
+        out.insert(
+            name.clone(),
+            IdleSleepNodeConfig {
+                r#box: box_name,
+                lan_ip: lan_ip.trim().to_string(),
+                mac: mac.trim().to_string(),
+                alt_macs,
+                ssh_host: ssh_host.map(|h| h.trim().to_string()),
+                wake_port,
+                sleep_cmd,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn validate_idle_sleep(
+    val: &Value,
+    backends: &[BackendConfig],
+    idle_sleep: &mut IdleSleepConfig,
+) -> Result<(), ConfigError> {
+    section!(val, "cluster.idle_sleep", idle_sleep, [], {
+        enabled: flag,
+        idle_timeout_s: positive,
+        drain_timeout_s: positive,
+        wake_timeout_s: positive,
+        poll_interval_s: positive,
+        broadcast_addr: nullable(ipv4_addr),
+        wake_on_request: flag,
+        nodes: |v, path| validate_idle_sleep_nodes(v, path, backends),
+    });
+
+    if !idle_sleep.enabled {
+        return Ok(());
+    }
+    if idle_sleep.nodes.is_empty() {
+        return Err(err(
+            "cluster.idle_sleep.nodes must not be empty when cluster.idle_sleep.enabled is true",
+        ));
+    }
+    if idle_sleep.nodes.len() >= backends.len() {
+        return Err(err(
+            "cluster.idle_sleep.nodes must leave at least one backend awake",
+        ));
+    }
     Ok(())
 }
 
@@ -1971,5 +2116,98 @@ mod tests {
                 "expected rejection for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn test_idle_sleep_config_validation() {
+        let valid = json!({
+            "backends": [
+                {"name": "S1", "url": "http://127.0.0.1:11311", "box": "studio1"},
+                {"name": "S2", "url": "http://10.254.12.2:11312", "box": "studio2"},
+                {"name": "S3", "url": "http://10.254.13.3:11313", "box": "studio3"}
+            ],
+            "cluster": {
+                "enabled": true,
+                "idle_sleep": {
+                    "enabled": true,
+                    "idle_timeout_s": 600,
+                    "drain_timeout_s": 20,
+                    "wake_timeout_s": 45,
+                    "poll_interval_s": 5,
+                    "broadcast_addr": "192.168.86.255",
+                    "wake_on_request": true,
+                    "nodes": {
+                        "S2": {
+                            "box": "studio2",
+                            "lan_ip": "192.168.86.124",
+                            "mac": "7c:d6:2c:06:47:e5",
+                            "ssh_host": "studio2"
+                        },
+                        "S3": {
+                            "lan_ip": "192.168.86.103",
+                            "mac": "c6:f2:6a:26:e7:5b",
+                            "alt_macs": ["7c:d6:2c:0a:9d:14"],
+                            "wake_port": 22
+                        }
+                    }
+                }
+            }
+        });
+        let cfg = validate_config_value(&valid).expect("valid idle_sleep config");
+        assert!(cfg.cluster.idle_sleep.enabled);
+        assert_eq!(cfg.cluster.idle_sleep.idle_timeout_s, 600.0);
+        assert_eq!(
+            cfg.cluster.idle_sleep.broadcast_addr.as_deref(),
+            Some("192.168.86.255")
+        );
+        assert_eq!(cfg.cluster.idle_sleep.nodes.len(), 2);
+        assert_eq!(cfg.cluster.idle_sleep.nodes["S3"].alt_macs.len(), 1);
+
+        // Unknown key rejected with exact dotted path
+        let mut bad_unknown = valid.clone();
+        bad_unknown["cluster"]["idle_sleep"]["bogus"] = json!(1);
+        let err = validate_config_value(&bad_unknown).unwrap_err();
+        assert!(err.0.contains("cluster.idle_sleep.bogus"), "got: {}", err.0);
+
+        // Unknown node key rejected with exact dotted path
+        let mut bad_node_key = valid.clone();
+        bad_node_key["cluster"]["idle_sleep"]["nodes"]["S2"]["extra"] = json!(true);
+        let err = validate_config_value(&bad_node_key).unwrap_err();
+        assert!(
+            err.0.contains("cluster.idle_sleep.nodes.S2.extra"),
+            "got: {}",
+            err.0
+        );
+
+        // Invalid MAC rejected
+        let mut bad_mac = valid.clone();
+        bad_mac["cluster"]["idle_sleep"]["nodes"]["S2"]["mac"] = json!("not-a-mac");
+        assert!(validate_config_value(&bad_mac).is_err());
+
+        // SSH option injection rejected
+        let mut bad_ssh = valid.clone();
+        bad_ssh["cluster"]["idle_sleep"]["nodes"]["S2"]["ssh_host"] = json!("-oProxyCommand=bad");
+        assert!(validate_config_value(&bad_ssh).is_err());
+
+        // Putting every backend in idle_sleep.nodes rejected
+        let mut all_sleep = valid.clone();
+        all_sleep["cluster"]["idle_sleep"]["nodes"]["S1"] = json!({
+            "lan_ip": "192.168.86.111",
+            "mac": "7c:d6:2c:0c:82:2f"
+        });
+        let err = validate_config_value(&all_sleep).unwrap_err();
+        assert!(
+            err.0.contains("leave at least one backend awake"),
+            "got: {}",
+            err.0
+        );
+
+        // Unknown backend rejected
+        let mut unknown_backend = valid.clone();
+        unknown_backend["cluster"]["idle_sleep"]["nodes"]["S9"] = json!({
+            "lan_ip": "192.168.86.199",
+            "mac": "7c:d6:2c:0c:82:99"
+        });
+        assert!(validate_config_value(&unknown_backend).is_err());
     }
 }

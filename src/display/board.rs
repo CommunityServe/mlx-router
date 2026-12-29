@@ -475,6 +475,26 @@ impl Board {
         Ok(())
     }
 
+    /// True if the latest fresh agent report for `name` indicates active Latch work or reservation.
+    pub fn is_node_latch_busy(&self, name: &str) -> bool {
+        let now = (self.clock)();
+        let Some(report) = self.reports.get(name) else {
+            return false;
+        };
+        if now - report.reading.seen > self.ttl_s.max(30.0) {
+            return false;
+        }
+        report.reading.node.latch.as_ref().is_some_and(|latch| {
+            latch.isolated
+                || latch.gpu_reserved
+                || !latch.jobs.is_empty()
+                || latch
+                    .process_latch
+                    .as_deref()
+                    .is_some_and(|s| s != "free")
+        })
+    }
+
     pub fn apply_sampler_updates(&mut self, updates: Vec<(String, f64, NodeMetrics)>) {
         for (name, ts, metrics) in updates {
             let reading = Reading::from_sampler(&name, ts, metrics);

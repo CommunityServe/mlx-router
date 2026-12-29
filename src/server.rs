@@ -29,6 +29,7 @@ use crate::cluster::peer_fetch::{
     PeerFetchLogFn, RdmaTransport, RelayTransport,
 };
 use crate::cluster::rdma_topology::{RdmaTopologyStore, TopologyOrigin};
+use crate::cluster::sleep::{IdleSleepController, SleepHost, SystemSleepTransport};
 use crate::cluster::switcher::{
     SolverReleaseOutcome, SwitchController, SwitchHost, SwitchSolverSnapshot,
 };
@@ -126,14 +127,16 @@ impl FeedApi for WiredFeed {
     }
 }
 
-/// Drained by a layout marker, or borrowed by the sidecar pool.
+/// Drained by a layout marker, borrowed by the sidecar pool, or sleeping/draining for idle sleep.
 fn borrowed_or_drained(
     layout_dir: &Path,
     sidecar: Option<&Arc<SidecarPool>>,
+    idle_sleep: Option<&Arc<IdleSleepController>>,
     backend_name: &str,
 ) -> bool {
     is_drained(layout_dir, backend_name)
         || sidecar.is_some_and(|s| s.is_sidecar_owned(backend_name))
+        || idle_sleep.is_some_and(|s| s.is_barred(backend_name))
 }
 
 /// Peer fetch is per box under grouped switching or with the switcher off; otherwise TP1 only.
@@ -174,6 +177,7 @@ struct ClusterSwitchHost {
     layout_dir: PathBuf,
     mover: OnceLock<Weak<Mover>>,
     sidecar: Option<Arc<SidecarPool>>,
+    idle_sleep: OnceLock<Weak<IdleSleepController>>,
 }
 
 impl ClusterSwitchHost {
@@ -225,7 +229,13 @@ impl SwitchHost for ClusterSwitchHost {
     }
 
     fn is_borrowed_or_drained(&self, backend_name: &str) -> bool {
-        borrowed_or_drained(&self.layout_dir, self.sidecar.as_ref(), backend_name)
+        let sleep = self.idle_sleep.get().and_then(Weak::upgrade);
+        borrowed_or_drained(
+            &self.layout_dir,
+            self.sidecar.as_ref(),
+            sleep.as_ref(),
+            backend_name,
+        )
     }
 
     fn is_backend_down(&self, backend_name: &str) -> bool {
@@ -285,6 +295,7 @@ struct ClusterMoverHost {
     switcher: Arc<SwitchController>,
     api_key: Option<String>,
     sidecar: Option<Arc<SidecarPool>>,
+    idle_sleep: Option<Arc<IdleSleepController>>,
 }
 
 impl ClusterMoverHost {
@@ -361,8 +372,12 @@ impl MoverHost for ClusterMoverHost {
                     .and_then(|o| o.get("down"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let drained =
-                    borrowed_or_drained(&self.layout_dir, self.sidecar.as_ref(), &spec.name);
+                let drained = borrowed_or_drained(
+                    &self.layout_dir,
+                    self.sidecar.as_ref(),
+                    self.idle_sleep.as_ref(),
+                    &spec.name,
+                );
                 let admits = !self.cfg.switcher.enabled || self.switcher.admits(&spec.name);
                 let tp_width = if self.cfg.switcher.enabled {
                     self.switcher.serving_width(&spec.name)
@@ -502,6 +517,86 @@ impl MoverHost for ClusterMoverHost {
     }
 }
 
+struct ClusterSleepHost {
+    router: Arc<Router>,
+    switcher: Arc<SwitchController>,
+    switcher_enabled: bool,
+    sidecar: Option<Arc<SidecarPool>>,
+    display: Option<Arc<DisplayService>>,
+    layout_dir: PathBuf,
+}
+
+impl SleepHost for ClusterSleepHost {
+    fn total_inflight(&self) -> u64 {
+        self.router.total_inflight()
+    }
+
+    fn active_generations(&self) -> u64 {
+        self.router.active_generations()
+    }
+
+    fn backend_inflight(&self, backend_name: &str) -> u64 {
+        self.router.inflight_of(&[backend_name.to_string()])
+    }
+
+    fn is_sidecar_active(&self, backend_name: &str) -> bool {
+        self.sidecar
+            .as_ref()
+            .is_some_and(|s| s.is_sidecar_owned(backend_name))
+    }
+
+    fn is_borrowed_or_operator_drained(&self, backend_name: &str) -> bool {
+        is_drained(&self.layout_dir, backend_name)
+    }
+
+    fn is_latch_busy(&self, box_name: &str) -> bool {
+        self.display
+            .as_ref()
+            .is_some_and(|d| d.is_node_latch_busy(box_name))
+    }
+
+    fn is_in_tp1_idle(&self, backend_name: &str) -> bool {
+        if self.router.inflight_of(&[backend_name.to_string()]) > 0 {
+            return false;
+        }
+        if !self.switcher_enabled {
+            return true;
+        }
+        !self.switcher.is_transitioning()
+            && !self.switcher.is_reserved(backend_name)
+            && !self.switcher.is_follower(backend_name)
+            && self.switcher.serving_width(backend_name) <= 1
+    }
+
+    fn is_multi_node_pinned(&self) -> bool {
+        self.switcher_enabled
+            && self
+                .switcher
+                .manual_pinned_width()
+                .is_some_and(|w| w > 1)
+    }
+
+    fn wake_switcher(&self) {
+        if self.switcher_enabled {
+            self.switcher.wake_loop();
+        }
+    }
+
+    fn mark_backend_sleeping(&self, backend_name: &str) {
+        let _ = self
+            .router
+            .mark_down(backend_name, "idle_sleep: sleeping");
+    }
+
+    fn mark_backend_awake(&self, backend_name: &str) {
+        self.router.clear_down(backend_name);
+    }
+
+    fn log_event(&self, event: Value) {
+        emit_structured_log(&event);
+    }
+}
+
 struct ClusterWatchdogHost {
     router: Arc<Router>,
 }
@@ -570,6 +665,7 @@ struct SolverRuntime {
     seen_restart_gen: Mutex<BTreeMap<String, u64>>,
     specs: Vec<BackendSpec>,
     sidecar: Option<Arc<SidecarPool>>,
+    idle_sleep: Option<Arc<IdleSleepController>>,
     layout_dir: PathBuf,
 }
 
@@ -579,6 +675,7 @@ impl SolverRuntime {
         stats_store: Option<Arc<StatsStore>>,
         specs: Vec<BackendSpec>,
         sidecar: Option<Arc<SidecarPool>>,
+        idle_sleep: Option<Arc<IdleSleepController>>,
         layout_dir: PathBuf,
     ) -> Self {
         let (obs_tx, obs_rx) = mpsc::sync_channel(SOLVER_OBS_CHANNEL_CAP);
@@ -592,6 +689,7 @@ impl SolverRuntime {
             seen_restart_gen: Mutex::new(BTreeMap::new()),
             specs,
             sidecar,
+            idle_sleep,
             layout_dir,
         }
     }
@@ -1318,6 +1416,10 @@ fn obs_matches_attribution(
             .sidecar
             .as_ref()
             .is_some_and(|sc| sc.is_sidecar_owned(instance_id))
+        || rt
+            .idle_sleep
+            .as_ref()
+            .is_some_and(|sl| sl.is_barred(instance_id))
     {
         return Err(ObsRejectReason::AttributionUnsafe);
     }
@@ -1536,6 +1638,7 @@ pub struct WiredCluster {
     admission: Arc<AdmissionQueue>,
     switcher: Arc<SwitchController>,
     watchdog: Arc<ProgressWatchdog>,
+    idle_sleep: Option<Arc<IdleSleepController>>,
     sampler: Option<Arc<dyn SamplerApi>>,
     solver_rt: Arc<SolverRuntime>,
 }
@@ -1570,6 +1673,29 @@ impl WiredCluster {
         sidecar: Option<Arc<SidecarPool>>,
         solver: Arc<SolverEngine>,
         stats_store: Option<Arc<StatsStore>>,
+    ) -> Result<Arc<Self>, String> {
+        Self::new_with_deps_and_display(
+            cfg,
+            router,
+            sampler,
+            api_key,
+            sidecar,
+            solver,
+            stats_store,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_deps_and_display(
+        cfg: &AppConfig,
+        router: Arc<Router>,
+        sampler: Option<Arc<dyn SamplerApi>>,
+        api_key: Option<String>,
+        sidecar: Option<Arc<SidecarPool>>,
+        solver: Arc<SolverEngine>,
+        stats_store: Option<Arc<StatsStore>>,
+        display: Option<Arc<DisplayService>>,
     ) -> Result<Arc<Self>, String> {
         let cluster_cfg = &cfg.cluster;
         let specs = router.backend_specs();
@@ -1641,6 +1767,7 @@ impl WiredCluster {
             layout_dir: layout_dir.clone(),
             mover: OnceLock::new(),
             sidecar: sidecar.clone(),
+            idle_sleep: OnceLock::new(),
         });
 
         let switcher = Arc::new(
@@ -1658,6 +1785,29 @@ impl WiredCluster {
         );
         switcher.load_switch_n();
 
+        let idle_sleep = if cluster_cfg.idle_sleep.enabled {
+            let sleep_host: Arc<dyn SleepHost> = Arc::new(ClusterSleepHost {
+                router: Arc::clone(&router),
+                switcher: Arc::clone(&switcher),
+                switcher_enabled: cluster_cfg.switcher.enabled,
+                sidecar: sidecar.clone(),
+                display,
+                layout_dir: layout_dir.clone(),
+            });
+            let transport = Arc::new(SystemSleepTransport);
+            let ctl = IdleSleepController::new(
+                cluster_cfg.idle_sleep.clone(),
+                layout_dir.clone(),
+                &specs,
+                sleep_host,
+                transport,
+            )?;
+            let _ = switch_host.idle_sleep.set(Arc::downgrade(&ctl));
+            Some(ctl)
+        } else {
+            None
+        };
+
         let mover_host = Arc::new(ClusterMoverHost {
             router: Arc::clone(&router),
             layout_dir: layout_dir.clone(),
@@ -1665,6 +1815,7 @@ impl WiredCluster {
             switcher: Arc::clone(&switcher),
             api_key: backend_api_key.or_else(|| api_key.clone()),
             sidecar: sidecar.clone(),
+            idle_sleep: idle_sleep.clone(),
         });
         let move_executor: Arc<dyn MoveTransferExecutor> =
             Arc::new(CoordinatorMoveExecutor::new(Arc::clone(&peer_fetch)));
@@ -1692,6 +1843,7 @@ impl WiredCluster {
             stats_store,
             specs,
             sidecar,
+            idle_sleep.clone(),
             layout_dir.clone(),
         ));
 
@@ -1707,6 +1859,7 @@ impl WiredCluster {
             admission,
             switcher,
             watchdog,
+            idle_sleep,
             sampler,
             solver_rt,
         }))
@@ -1806,6 +1959,9 @@ impl WiredCluster {
 
     /// Run one bounded startup poll + layout adoption before accepting HTTP traffic.
     pub async fn prime_switcher(&self) {
+        if let Some(ref sleep) = self.idle_sleep {
+            sleep.reconcile_on_startup().await;
+        }
         if self.cfg.switcher.enabled {
             self.switcher.prime_adopt(Duration::from_secs(2)).await;
         }
@@ -1839,6 +1995,13 @@ impl WiredCluster {
             let rx = shutdown.clone();
             handles.push(tokio::spawn(async move {
                 wd.run_until(rx).await;
+            }));
+        }
+        if let Some(ref sleep) = self.idle_sleep {
+            let ctl = Arc::clone(sleep);
+            let rx = shutdown.clone();
+            handles.push(tokio::spawn(async move {
+                ctl.run_until(rx).await;
             }));
         }
         if self.cfg.switcher.solver.policy != SolverPolicy::Legacy {
@@ -1950,6 +2113,13 @@ impl WiredCluster {
         out.insert("peer_fetch".into(), pf_stats);
         out.insert("mover".into(), self.mover.stats());
         out.insert("watchdog".into(), watchdog_stats);
+        out.insert(
+            "idle_sleep".into(),
+            self.idle_sleep
+                .as_ref()
+                .map(|s| s.stats())
+                .unwrap_or_else(|| json!({"enabled": false})),
+        );
         out.insert("layout".into(), layout);
         out.insert(
             "solver".into(),
@@ -1985,6 +2155,10 @@ impl ClusterApi for WiredCluster {
 
     fn is_drained(&self, backend_name: &str) -> bool {
         is_drained(&self.layout_dir, backend_name)
+            || self
+                .idle_sleep
+                .as_ref()
+                .is_some_and(|s| s.is_barred(backend_name))
             || (self.cfg.switcher.enabled
                 && (!self.switcher.admits(backend_name) || self.switcher.is_follower(backend_name)))
     }
@@ -2219,9 +2393,41 @@ impl ClusterApi for WiredCluster {
         if !self.cfg.switcher.enabled {
             return Err((404, "cluster switcher not enabled".to_string()));
         }
-        self.switcher
+        let res = self
+            .switcher
             .set_manual_mode(mode)
-            .map_err(|err| (400, err))
+            .map_err(|err| (400, err))?;
+        if matches!(mode.trim().to_ascii_lowercase().as_str(), "tp2" | "tp4") {
+            if let Some(ref sleep) = self.idle_sleep {
+                sleep.wake_nonblocking(None);
+            }
+        }
+        Ok(res)
+    }
+
+    fn sleeping_backends(&self) -> Vec<String> {
+        self.idle_sleep
+            .as_ref()
+            .map(|s| s.barred_backends())
+            .unwrap_or_default()
+    }
+
+    fn wake_for_request(&self, target: Option<&str>) {
+        if let Some(ref sleep) = self.idle_sleep {
+            sleep.wake_for_request(target);
+        }
+    }
+
+    async fn control_sleep(
+        &self,
+        action: &str,
+        target: Option<&str>,
+        wait: bool,
+    ) -> Result<Value, (u16, String)> {
+        let Some(ref sleep) = self.idle_sleep else {
+            return Err((404, "cluster idle_sleep not enabled".to_string()));
+        };
+        sleep.control(action, target, wait).await
     }
 
     fn lease_enabled(&self) -> bool {
@@ -2401,7 +2607,7 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
             cfg.stats.db_path.is_some(),
             unix_now_s(),
         )?;
-        let wired = WiredCluster::new_with_deps(
+        let wired = WiredCluster::new_with_deps_and_display(
             &cfg,
             Arc::clone(&router),
             Some(Arc::clone(&sampler_api)),
@@ -2409,6 +2615,7 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
             sidecar_pool.clone(),
             solver_engine,
             stats_store.clone(),
+            display.clone(),
         )?;
         if cfg.cluster.switcher.solver.policy != SolverPolicy::Legacy {
             let topo = wired.rdma_topology().snapshot();
@@ -2672,6 +2879,7 @@ mod tests {
                     stall_s: 10.0,
                     prefill_stall_s: 20.0,
                 },
+                idle_sleep: crate::types::IdleSleepConfig::default(),
             },
             stats: crate::types::StatsConfig {
                 enabled: false,
@@ -2706,6 +2914,7 @@ mod tests {
             layout_dir: dir.path().to_path_buf(),
             mover: OnceLock::new(),
             sidecar: None,
+            idle_sleep: OnceLock::new(),
         };
         {
             let _g1 = router.generation_guard();
@@ -2930,6 +3139,7 @@ mod tests {
             engine,
             None,
             specs,
+            None,
             None,
             dir.path().to_path_buf(),
         ));
@@ -4098,6 +4308,7 @@ mod tests {
             switcher,
             api_key: None,
             sidecar: None,
+            idle_sleep: None,
         };
         host.acquire_inflight("S1");
         let (guard, ()) = source_slot_then(&router, "S2", || ());
@@ -4518,6 +4729,7 @@ mod tests {
             Arc::clone(&engine),
             None,
             rt_base.specs.clone(),
+            None,
             None,
             dir.path().to_path_buf(),
         );
