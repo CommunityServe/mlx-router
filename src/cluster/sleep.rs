@@ -52,7 +52,7 @@ pub fn parse_mac(raw: &str) -> Result<[u8; 6], String> {
 /// Build a 102-byte Wake-on-LAN Magic Packet (`6 x 0xFF` + `16 x MAC`).
 pub fn build_magic_packet(mac: [u8; 6]) -> [u8; 102] {
     let mut pkt = [0xff; 102];
-    for chunk in pkt[6..].chunks_exact_mut(6) { chunk.copy_from_slice(&mac); }
+    pkt[6..].as_chunks_mut::<6>().0.fill(mac);
     pkt
 }
 
@@ -747,7 +747,7 @@ mod tests {
             assert!(parse_mac(bad).is_err());
         }
         let pkt = build_magic_packet(mac);
-        assert!(pkt[..6] == [0xff; 6] && pkt[6..].chunks_exact(6).all(|c| c == mac));
+        assert!(pkt[..6] == [0xff; 6] && pkt[6..].as_chunks::<6>().0 == [mac; 16]);
     }
 
     #[tokio::test]
