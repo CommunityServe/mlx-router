@@ -321,7 +321,7 @@ impl Rates {
             t: now,
             start: obj_num(g, "process_start_time_seconds"),
             gen: gauge("generation_tokens_live"),
-            pl: gauge("prefill_tokens_live"),
+            pl: uncached_prefill_live(m, gauge("prefill_tokens_live")),
             gen_total: obj_num(c, "generation_tokens_total").unwrap_or(0.0),
             pre_total: obj_num(c, "prefill_tokens_total").unwrap_or(0.0),
             dec_s: hist_num(h, "decode_time_seconds", "sum").unwrap_or(0.0),
@@ -394,6 +394,49 @@ impl Rates {
             .map(|pair| (field(&pair[1]) - field(&pair[0])).max(0.0))
             .sum();
         rounded(grown / span, 1)
+    }
+}
+
+/// Uncached live prefill tokens processed so cache restores do not inflate `prefill_tps`.
+///
+/// `sushi` reports cumulative cursor progress (including restored cached tokens) in both
+/// `gauges.prefill_tokens_live` and `sessions[].prefill.processed`. When prefilling sessions are
+/// present, prefer `sum(max(0, prefill.processed - prefill.cache))` (invariant even if a backend
+/// already subtracts cache from the gauge), falling back to `max(0, gauge_pl - sum(cached_tokens))`
+/// when only top-level `cached_tokens` is reported.
+fn uncached_prefill_live(m: &Value, gauge_pl: f64) -> f64 {
+    let Some(sessions) = m.get("sessions").and_then(Value::as_array) else {
+        return gauge_pl;
+    };
+    let mut saw_prefill = false;
+    let mut all_have_prefill_obj = true;
+    let mut uncached_from_sessions = 0.0_f64;
+    let mut cached_sum = 0.0_f64;
+    for s in sessions.iter().filter_map(Value::as_object) {
+        if s.get("phase").and_then(Value::as_str) != Some("prefill") {
+            continue;
+        }
+        saw_prefill = true;
+        let pre = s.get("prefill").and_then(Value::as_object);
+        let cache = pre
+            .and_then(|p| obj_num(Some(p), "cache"))
+            .or_else(|| obj_num(Some(s), "cached_tokens"))
+            .unwrap_or(0.0)
+            .max(0.0);
+        cached_sum += cache;
+        if let Some(processed) = pre.and_then(|p| obj_num(Some(p), "processed")) {
+            uncached_from_sessions += (processed - cache).max(0.0);
+        } else {
+            all_have_prefill_obj = false;
+        }
+    }
+    if !saw_prefill {
+        return gauge_pl;
+    }
+    if all_have_prefill_obj {
+        uncached_from_sessions
+    } else {
+        (gauge_pl - cached_sum).max(0.0)
     }
 }
 
@@ -2588,6 +2631,84 @@ mod tests {
         assert_eq!(s1_2["latest"]["prefill_last"], json!(4000.0));
         assert_eq!(s1_2["latest"]["prefill_last_age"], json!(1.0));
         assert_eq!(s1_2["series"]["prefill_tps"], json!([0.0, 4000.0, 0.0]));
+    }
+
+    #[tokio::test]
+    async fn cached_prefix_restore_does_not_inflate_live_prefill_tps() {
+        let now_bits = Arc::new(AtomicU64::new(100.0_f64.to_bits()));
+        let now_clone = Arc::clone(&now_bits);
+        let clock: ClockFn = Arc::new(move || f64::from_bits(now_clone.load(AtomicOrdering::SeqCst)));
+
+        let tick = Arc::new(AtomicU64::new(0));
+        let tick_c = Arc::clone(&tick);
+        let fetcher: FetcherFn = Arc::new(move |_spec, _api_key| {
+            let n = tick_c.fetch_add(1, AtomicOrdering::SeqCst);
+            Box::pin(async move {
+                // 180k prompt restoring 175k cached tokens:
+                // Tick 0: prefill starts (0 processed).
+                // Tick 1 (+1s): 175k restored from SSD cache, 0 uncached processed -> 0 tok/s!
+                // Tick 2 (+2s): 3,000 uncached tail tokens processed -> 1,500 tok/s over 2s span!
+                let (processed, cache) = match n {
+                    0 => (0, 0),
+                    1 => (175_000, 175_000),
+                    _ => (178_000, 175_000),
+                };
+                let payload = json!({
+                    "gauges": {
+                        "process_start_time_seconds": 10.0,
+                        "generation_tokens_live": 0,
+                        "prefill_tokens_live": processed,
+                        "prefill_tokens_expected": 180_000,
+                        "requests_running": 1,
+                        "requests_prefilling": 1,
+                    },
+                    "counters": {
+                        "generation_tokens_total": 0,
+                        "prefill_tokens_total": 0,
+                    },
+                    "histograms": {
+                        "decode_time_seconds": { "sum": 0.0 },
+                        "prefill_time_seconds": { "sum": 0.0 },
+                    },
+                    "sessions": [{
+                        "id": 1,
+                        "phase": "prefill",
+                        "context_tokens": 180_000,
+                        "cached_tokens": cache,
+                        "prefill": { "total": 180_000, "cache": cache, "processed": processed, "time_ms": n * 1000 }
+                    }]
+                });
+                (true, Some(payload), String::new())
+            })
+        });
+
+        let sampler = BackendSampler::new_with_hooks(
+            vec![spec("S1", "127.0.0.1", 11311, "studio1", Some(256.0))],
+            None,
+            1.0,
+            10,
+            fetcher,
+            clock,
+        );
+
+        sampler.sample_once().await;
+        now_bits.store(101.0_f64.to_bits(), AtomicOrdering::SeqCst);
+        sampler.sample_once().await;
+        let snap1 = sampler.snapshot();
+        assert_eq!(
+            snap1["backends"]["S1"]["latest"]["prefill_tps"],
+            json!(0.0),
+            "pure cache restore must report 0 prefill tok/s, not 175K tok/s"
+        );
+
+        now_bits.store(102.0_f64.to_bits(), AtomicOrdering::SeqCst);
+        sampler.sample_once().await;
+        let snap2 = sampler.snapshot();
+        assert_eq!(
+            snap2["backends"]["S1"]["latest"]["prefill_tps"],
+            json!(1500.0),
+            "only the 3,000 uncached tokens over 2s must count toward prefill_tps"
+        );
     }
 
     #[tokio::test]
