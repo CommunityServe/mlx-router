@@ -161,13 +161,11 @@ pub struct IdleSleepNodeConfig {
     pub alt_macs: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_host: Option<String>,
-    #[serde(default = "default_idle_sleep_wake_port")]
+    #[serde(default = "default_wake_port")]
     pub wake_port: u16,
 }
 
-fn default_idle_sleep_wake_port() -> u16 {
-    22
-}
+fn default_wake_port() -> u16 { 22 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct IdleSleepConfig {
@@ -188,15 +186,9 @@ pub struct IdleSleepConfig {
 impl Default for IdleSleepConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            idle_timeout_s: 900.0,
-            drain_timeout_s: 15.0,
-            wake_timeout_s: 60.0,
-            poll_interval_s: 5.0,
-            broadcast_addr: None,
-            wake_on_request: true,
-            allow_without_latch_guard: false,
-            nodes: BTreeMap::new(),
+            enabled: false, idle_timeout_s: 900.0, drain_timeout_s: 15.0, wake_timeout_s: 60.0,
+            poll_interval_s: 5.0, broadcast_addr: None, wake_on_request: true,
+            allow_without_latch_guard: false, nodes: BTreeMap::new(),
         }
     }
 }
@@ -754,22 +746,10 @@ pub trait ClusterApi: Send + Sync {
         0
     }
 
-    /// Backends currently draining, sleeping, waking, or wake-failed under `cluster.idle_sleep`.
-    fn sleeping_backends(&self) -> Vec<String> {
-        Vec::new()
-    }
-
-    /// Non-blocking wake trigger for incoming traffic (wakes `target` if specified, else all sleeping nodes).
+    fn sleeping_backends(&self) -> Vec<String> { Vec::new() }
     fn wake_for_request(&self, _target: Option<&str>) {}
-
-    /// Manual idle-sleep control (`"sleep"` | `"wake"` | `"status"`).
-    async fn control_sleep(
-        &self,
-        _action: &str,
-        _target: Option<&str>,
-        _wait: bool,
-    ) -> Result<Value, (u16, String)> {
-        Err((404, "cluster idle_sleep not enabled".to_string()))
+    async fn control_sleep(&self, _action: &str, _target: Option<&str>, _wait: bool) -> Result<Value, (u16, String)> {
+        Err((404, "cluster idle_sleep not enabled".into()))
     }
 }
 

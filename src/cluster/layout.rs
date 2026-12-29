@@ -274,42 +274,21 @@ pub fn has_drain_file(layout_dir: &Path, group: &str) -> bool {
     fs::metadata(layout_dir.join(format!("drain.{group}"))).is_ok()
 }
 
-/// True if `layout_dir/sleep.<group>` exists (written by `IdleSleepController`).
-pub fn has_sleep_marker(layout_dir: &Path, group: &str) -> bool {
-    fs::metadata(layout_dir.join(format!("sleep.{group}"))).is_ok()
-}
-
-/// Write `layout_dir/sleep.<group>` recording an explicit Unix timestamp `ts_s` so
-/// `ds41-tp2x2.sh reconcile` and router restarts preserve sleep state and honor teardown settle.
 pub fn write_sleep_marker_ts(layout_dir: &Path, group: &str, ts_s: f64) -> std::io::Result<()> {
-    let body = format!("{ts_s:.3}\n");
-    crate::util::atomic_write_bytes(
-        &layout_dir.join(format!("sleep.{group}")),
-        body.as_bytes(),
-        None,
-    )
+    crate::util::atomic_write_bytes(&layout_dir.join(format!("sleep.{group}")), format!("{ts_s:.3}\n").as_bytes(), None)
 }
 
-/// Read the dispatch Unix timestamp stored in `layout_dir/sleep.<group>`, falling back to mtime.
-pub fn read_sleep_marker_ts(layout_dir: &Path, group: &str) -> Option<f64> {
+/// Returns `Some(ts)` when `sleep.<group>` exists (falling back to file mtime or `None` ts), or `None` if absent.
+pub fn read_sleep_marker(layout_dir: &Path, group: &str) -> Option<Option<f64>> {
     let path = layout_dir.join(format!("sleep.{group}"));
-    if let Ok(text) = fs::read_to_string(&path) {
-        if let Ok(ts) = text.trim().parse::<f64>() {
-            if ts.is_finite() && ts > 0.0 {
-                return Some(ts);
-            }
-        }
-    }
-    fs::metadata(&path)
-        .ok()?
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .map(|d| d.as_secs_f64())
+    let meta = fs::metadata(&path).ok()?;
+    let ts = fs::read_to_string(&path).ok()
+        .and_then(|t| t.trim().parse::<f64>().ok())
+        .filter(|ts| ts.is_finite() && *ts > 0.0)
+        .or_else(|| meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs_f64()));
+    Some(ts)
 }
 
-/// Remove `layout_dir/sleep.<group>` if present.
 pub fn remove_sleep_marker(layout_dir: &Path, group: &str) {
     let _ = fs::remove_file(layout_dir.join(format!("sleep.{group}")));
 }

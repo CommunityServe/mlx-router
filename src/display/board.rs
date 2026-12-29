@@ -325,29 +325,12 @@ fn parse_latch_job(item: &Value) -> Option<LatchJob> {
 }
 
 fn is_latch_idle_strict(val: Option<&Value>) -> bool {
-    let Some(obj) = val.and_then(Value::as_object) else {
-        return false;
-    };
-    let process_free = obj
-        .get("process_latch")
-        .or_else(|| obj.get("processLatch"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| s.trim() == "free");
-    let isolated_false = obj
-        .get("isolated")
-        .or_else(|| obj.get("isolatedTaskRunning"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let gpu_reserved_false = obj
-        .get("gpu_reserved")
-        .or_else(|| obj.get("gpuReserved"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let jobs_empty = obj
-        .get("jobs")
-        .and_then(Value::as_array)
-        .is_some_and(Vec::is_empty);
-    process_free && isolated_false && gpu_reserved_false && jobs_empty
+    let Some(obj) = val.and_then(Value::as_object) else { return false };
+    let get = |a, b| obj.get(a).or_else(|| obj.get(b));
+    get("process_latch", "processLatch").and_then(Value::as_str).is_some_and(|s| s.trim() == "free")
+        && get("isolated", "isolatedTaskRunning").and_then(Value::as_bool) == Some(false)
+        && get("gpu_reserved", "gpuReserved").and_then(Value::as_bool) == Some(false)
+        && obj.get("jobs").and_then(Value::as_array).is_some_and(Vec::is_empty)
 }
 
 fn parse_latch_status(val: Option<&Value>) -> Option<LatchStatus> {
@@ -505,16 +488,12 @@ impl Board {
         Ok(())
     }
 
-    /// True if `name` is Latch-busy or its Latch telemetry is missing, stale, or malformed (fail-closed).
+    /// Fail-closed: true if Latch is busy, missing, stale, or malformed.
     pub fn is_node_latch_busy(&self, name: &str) -> bool {
         let now = (self.clock)();
-        let Some(report) = self.reports.get(name) else {
-            return true;
-        };
-        if now - report.reading.seen > self.ttl_s.max(30.0) {
-            return true;
-        }
-        !report.latch_idle_verified
+        self.reports.get(name).is_none_or(|r| {
+            !r.latch_idle_verified || now - r.reading.seen > self.ttl_s.max(30.0)
+        })
     }
 
     pub fn apply_sampler_updates(&mut self, updates: Vec<(String, f64, NodeMetrics)>) {
@@ -1158,42 +1137,16 @@ mod tests {
         let now = Arc::new(std::sync::Mutex::new(1000.0_f64));
         let clk_now = Arc::clone(&now);
         let clk: Clock = Arc::new(move || *clk_now.lock().unwrap());
-        let mut board = Board::new(
-            vec!["studio2".to_string()],
-            "rows",
-            None,
-            clk,
-            None,
-            10.0,
-            15.0,
-        )
-        .unwrap();
+        let mut board = Board::new(vec!["studio2".into()], "rows", None, clk, None, 10.0, 15.0).unwrap();
+        let free = json!({"isolated": false, "gpu_reserved": false, "process_latch": "free", "jobs": []});
 
-        // Missing report fails closed.
         assert!(board.is_node_latch_busy("studio2"));
-
-        // Report without latch object fails closed.
-        board
-            .ingest(&json!({"node": "studio2", "gpu": 1.0}))
-            .unwrap();
+        board.ingest(&json!({"node": "studio2", "gpu": 1.0})).unwrap();
         assert!(board.is_node_latch_busy("studio2"));
-
-        // Fresh report with process_latch == "free" and no active work is safe to sleep.
-        board
-            .ingest(&json!({
-                "node": "studio2",
-                "latch": {
-                    "isolated": false,
-                    "gpu_reserved": false,
-                    "process_latch": "free",
-                    "jobs": []
-                }
-            }))
-            .unwrap();
+        board.ingest(&json!({"node": "studio2", "latch": free})).unwrap();
         assert!(!board.is_node_latch_busy("studio2"));
 
-        // Active, missing, mistyped, or nameless-job Latch payloads all fail closed.
-        for busy_latch in [
+        for busy in [
             json!({"isolated": true, "gpu_reserved": false, "process_latch": "free", "jobs": []}),
             json!({"isolated": false, "gpu_reserved": true, "process_latch": "free", "jobs": []}),
             json!({"isolated": false, "gpu_reserved": false, "process_latch": "held", "jobs": []}),
@@ -1203,24 +1156,11 @@ mod tests {
             json!({"isolated": false, "gpu_reserved": false, "process_latch": "free", "jobs": [{"pid": 123}]}),
             json!({"isolated": false, "gpu_reserved": false, "process_latch": "free", "jobs": [{"name": "j1", "owner": "x", "state": "running"}]}),
         ] {
-            board
-                .ingest(&json!({"node": "studio2", "latch": busy_latch}))
-                .unwrap();
-            assert!(board.is_node_latch_busy("studio2"), "expected busy for {busy_latch}");
+            board.ingest(&json!({"node": "studio2", "latch": busy})).unwrap();
+            assert!(board.is_node_latch_busy("studio2"), "expected busy for {busy}");
         }
 
-        // Fresh free report becomes busy again once stale (> max(ttl_s, 30.0)).
-        board
-            .ingest(&json!({
-                "node": "studio2",
-                "latch": {
-                    "isolated": false,
-                    "gpu_reserved": false,
-                    "process_latch": "free",
-                    "jobs": []
-                }
-            }))
-            .unwrap();
+        board.ingest(&json!({"node": "studio2", "latch": free})).unwrap();
         assert!(!board.is_node_latch_busy("studio2"));
         *now.lock().unwrap() = 1031.0;
         assert!(board.is_node_latch_busy("studio2"));

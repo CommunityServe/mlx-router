@@ -602,27 +602,14 @@ impl SidecarPool {
             return Ok(warm);
         }
 
-        // Scale-out guard: exclude sleeping/drained boxes from the awake Primary floor so a
-        // sidecar request never evicts DS4.1 from the sole awake box while workers sleep.
-        let (mut allow_scale_out, mut has_non_primary, sleeping_workers) =
-            self.scale_out_state(cluster);
-        if !allow_scale_out && !has_non_primary && !sleeping_workers.is_empty() {
-            // Wake one sleeping sidecar-capable worker (prefer highest index) rather than
-            // evicting Primary from the last awake box.
-            if let Some(target) = self
-                .order
-                .iter()
-                .rev()
-                .find(|name| sleeping_workers.contains(*name))
-                .cloned()
-            {
+        // Scale-out guard: exclude sleeping/drained boxes so a sidecar request never evicts the
+        // sole awake Primary box while workers sleep; wake one sleeping worker instead.
+        let (mut allow_scale_out, mut has_non_primary, sleeping_workers) = self.scale_out_state(cluster);
+        if !allow_scale_out && !has_non_primary {
+            if let Some(target) = self.order.iter().rev().find(|n| sleeping_workers.contains(*n)).cloned() {
                 let _ = cluster.control_sleep("wake", Some(&target), true).await;
-                // Wait briefly for SwitchController to poll and admit the woken worker so
-                // rank_primary_candidates_for_flip can select it instead of failing.
                 for _ in 0..10 {
-                    if !cluster.is_drained(&target) {
-                        break;
-                    }
+                    if !cluster.is_drained(&target) { break; }
                     tokio::time::sleep(Duration::from_millis(200)).await;
                 }
                 (allow_scale_out, has_non_primary, _) = self.scale_out_state(cluster);
@@ -660,17 +647,13 @@ impl SidecarPool {
             })
     }
 
-    fn collect_drained_and_sleeping(
-        &self,
-        cluster: &dyn ClusterApi,
-    ) -> (HashSet<String>, Vec<String>) {
-        // Query cluster state strictly BEFORE acquiring `self.lock()` to prevent AB-BA deadlock
-        // with SwitchController (which acquires SwitchController::lock -> SidecarPool::lock).
+    fn collect_drained_and_sleeping(&self, cluster: &dyn ClusterApi) -> (HashSet<String>, Vec<String>) {
+        // Query cluster state strictly BEFORE `self.lock()` (SwitchController locks Switch -> SidecarPool).
         let sleeping = cluster.sleeping_backends();
         let mut drained: HashSet<String> = sleeping.iter().cloned().collect();
-        for name in &self.order {
-            if !drained.contains(name) && cluster.is_drained(name) {
-                drained.insert(name.clone());
+        for n in &self.order {
+            if !drained.contains(n) && cluster.is_drained(n) {
+                drained.insert(n.clone());
             }
         }
         (drained, sleeping)
@@ -678,39 +661,19 @@ impl SidecarPool {
 
     fn scale_out_state(&self, cluster: &dyn ClusterApi) -> (bool, bool, Vec<String>) {
         let (drained, sleeping) = self.collect_drained_and_sleeping(cluster);
-        let has_wide_group = self
-            .order
-            .iter()
-            .any(|name| !drained.contains(name) && cluster.serving_width(name) > 1);
+        let has_wide = self.order.iter().any(|n| !drained.contains(n) && cluster.serving_width(n) > 1);
         let st = self.lock();
-        let non_primary_count = st.boxes.values().filter(|p| !p.is_primary()).count();
-        let awake_primary_count = st
-            .boxes
-            .iter()
-            .filter(|(name, p)| p.is_primary() && !drained.contains(*name))
-            .count();
-        let total_awake_boxes = self
-            .order
-            .iter()
-            .filter(|name| !drained.contains(*name))
-            .count();
-        let min_primary_keep = if self.order.len() <= 1 || (total_awake_boxes <= 1 && has_wide_group)
-        {
+        let non_primary = st.boxes.values().filter(|p| !p.is_primary()).count();
+        let awake_primary = st.boxes.iter().filter(|(n, p)| p.is_primary() && !drained.contains(*n)).count();
+        let total_awake = self.order.iter().filter(|n| !drained.contains(*n)).count();
+        let min_keep = if self.order.len() <= 1 || (total_awake <= 1 && has_wide) {
             0
-        } else if total_awake_boxes <= 1 {
-            // Never evict Primary from the sole awake standalone box in a multi-box cluster
-            // (including the brief post-wake window before SwitchController polls and admits
-            // a woken worker). Formed wide TP groups (TP2 on 2 boxes, TP4 on 4) have
-            // `serving_width > 1` so flipping the leader still releases the group.
+        } else if total_awake <= 1 {
             1
         } else {
-            total_awake_boxes.div_ceil(2)
+            total_awake.div_ceil(2)
         };
-        (
-            awake_primary_count > min_primary_keep,
-            non_primary_count > 0,
-            sleeping,
-        )
+        (awake_primary > min_keep, non_primary > 0, sleeping)
     }
 
     /// Ensure at least one Primary box is available for a DS4.1 request:
@@ -867,13 +830,12 @@ impl SidecarPool {
             }
         }
 
-        // Query cluster/router outside `self.lock()` so `is_drained` (which takes SwitchController's
-        // lock) never nests inside SidecarPool's lock.
+        // Query cluster/router outside `self.lock()` to prevent Switch -> SidecarPool AB-BA deadlock.
         let (drained, _) = self.collect_drained_and_sleeping(cluster);
         let inflight_by_box: HashMap<&str, u64> = self
             .order
             .iter()
-            .map(|name| (name.as_str(), router.inflight_of(std::slice::from_ref(name))))
+            .map(|n| (n.as_str(), router.inflight_of(std::slice::from_ref(n))))
             .collect();
 
         let st = self.lock();
@@ -2109,148 +2071,67 @@ mod tests {
 
     #[tokio::test]
     async fn sidecar_never_evicts_sole_awake_primary_when_worker_sleeps_and_bars_pinned_sleep() {
-        struct SleepingCluster {
+        #[derive(Default)]
+        struct TestCluster {
             sleeping: std::sync::Mutex<Vec<String>>,
+            drained: Vec<&'static str>,
             wake_succeeds: bool,
+            wide_leader: Option<&'static str>,
+            reenter: Option<Arc<SidecarPool>>,
         }
         #[async_trait::async_trait]
-        impl ClusterApi for SleepingCluster {
-            fn is_drained(&self, backend_name: &str) -> bool {
-                self.sleeping
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|s| s == backend_name)
+        impl ClusterApi for TestCluster {
+            fn is_drained(&self, name: &str) -> bool {
+                if let Some(ref p) = self.reenter { let _ = p.is_sidecar_owned(name); }
+                self.drained.contains(&name) || self.sleeping.lock().unwrap().iter().any(|s| s == name)
             }
-            fn sleeping_backends(&self) -> Vec<String> {
-                self.sleeping.lock().unwrap().clone()
+            fn serving_width(&self, name: &str) -> u32 {
+                if self.wide_leader == Some(name) { 2 } else { 1 }
             }
-            async fn control_sleep(
-                &self,
-                action: &str,
-                target: Option<&str>,
-                _wait: bool,
-            ) -> Result<Value, (u16, String)> {
-                if action == "wake" && self.wake_succeeds {
-                    let mut s = self.sleeping.lock().unwrap();
-                    if let Some(t) = target {
-                        s.retain(|x| x != t);
-                    } else {
-                        s.clear();
-                    }
-                    return Ok(json!({"enabled": true}));
-                }
-                Err((409, "wake failed".to_string()))
+            fn sleeping_backends(&self) -> Vec<String> { self.sleeping.lock().unwrap().clone() }
+            async fn control_sleep(&self, action: &str, target: Option<&str>, _: bool) -> Result<Value, (u16, String)> {
+                if action != "wake" || !self.wake_succeeds { return Err((409, "wake failed".into())); }
+                let mut s = self.sleeping.lock().unwrap();
+                if let Some(t) = target { s.retain(|x| x != t); } else { s.clear(); }
+                Ok(json!({"enabled": true}))
             }
         }
 
-        let p = ok_engine(r#"{"data":[]}"#).await;
-        let s = ok_engine(r#"{"data":[]}"#).await;
+        let (p, s) = (ok_engine(r#"{"data":[]}"#).await, ok_engine(r#"{"data":[]}"#).await);
         let specs = vec![make_spec("S1", p), make_spec("S2", p)];
-        let mut backends = BTreeMap::new();
-        backends.insert("S1".to_string(), format!("http://127.0.0.1:{s}"));
-        backends.insert("S2".to_string(), format!("http://127.0.0.1:{s}"));
-        let cfg = SidecarConfig {
-            enabled: true,
-            models: vec!["Qwen4".to_string()],
-            primary_model: "DS41".to_string(),
-            idle_reclaim_s: 0.0,
-            backends,
-        };
+        let backends = BTreeMap::from([("S1".into(), format!("http://127.0.0.1:{s}")), ("S2".into(), format!("http://127.0.0.1:{s}"))]);
+        let cfg = SidecarConfig { enabled: true, models: vec!["Qwen4".into()], primary_model: "DS41".into(), idle_reclaim_s: 0.0, backends };
         let router = Router::builder(specs.clone()).build();
         let pool = SidecarPool::new(cfg, &specs, None).unwrap();
 
-        // Pinned request to sleeping S2 must be refused.
-        let sleeping_stuck = SleepingCluster {
-            sleeping: std::sync::Mutex::new(vec!["S2".to_string()]),
-            wake_succeeds: false,
-        };
-        let pinned_err = pool
-            .acquire_for_sidecar(&router, &sleeping_stuck, "Qwen4", None, Some("S2"))
-            .await
-            .err()
-            .expect("pinned sleeping backend must fail");
-        assert!(pinned_err.contains("drained or sleeping"), "got: {pinned_err}");
+        let stuck = TestCluster { sleeping: std::sync::Mutex::new(vec!["S2".into()]), ..Default::default() };
+        assert!(pool.acquire_for_sidecar(&router, &stuck, "Qwen4", None, Some("S2")).await.err().unwrap().contains("drained or sleeping"));
+        assert!(pool.acquire_for_sidecar(&router, &stuck, "Qwen4", None, None).await.is_err());
+        assert!(!pool.is_sidecar_owned("S1"));
 
-        // Unpinned sidecar request when S2 sleeps and fails to wake must NOT evict Primary from S1.
-        let err = pool
-            .acquire_for_sidecar(&router, &sleeping_stuck, "Qwen4", None, None)
-            .await
-            .err()
-            .expect("must refuse to flip sole awake primary S1");
-        assert!(!pool.is_sidecar_owned("S1"), "S1 must remain Primary (err={err})");
-
-        // Formed wide TP group (TP2 on 2 boxes: S1 leads width=2, S2 follower is_drained=true,
-        // nothing sleeping): sidecar flip on S1 MUST still be allowed just like on main.
-        struct FormedTp2Cluster;
-        #[async_trait::async_trait]
-        impl ClusterApi for FormedTp2Cluster {
-            fn is_drained(&self, backend_name: &str) -> bool {
-                backend_name == "S2"
-            }
-            fn serving_width(&self, backend_name: &str) -> u32 {
-                if backend_name == "S1" { 2 } else { 1 }
-            }
-        }
-        let (chosen_tp2, guard_tp2) = pool
-            .acquire_for_sidecar(&router, &FormedTp2Cluster, "Qwen4", None, None)
-            .await
-            .expect("formed TP2 leader must still be flippable for sidecar");
-        assert_eq!(chosen_tp2.name, "S1");
-        drop(guard_tp2);
+        // Formed TP2 leader (width=2, S2 follower drained) must still be flippable.
+        let tp2 = TestCluster { drained: vec!["S2"], wide_leader: Some("S1"), ..Default::default() };
+        let (chosen, g) = pool.acquire_for_sidecar(&router, &tp2, "Qwen4", None, None).await.unwrap();
+        assert_eq!(chosen.name, "S1");
+        drop(g);
         pool.reclaim_box_to_primary("S1").await.unwrap();
 
-        // Post-wake window before SwitchController admits S2: sleeping=[], is_drained("S2")=true,
-        // S1 standalone width=1. Must STILL refuse to evict Primary from S1!
-        struct PostWakeUnadmittedCluster;
-        #[async_trait::async_trait]
-        impl ClusterApi for PostWakeUnadmittedCluster {
-            fn is_drained(&self, backend_name: &str) -> bool {
-                backend_name == "S2"
-            }
-        }
-        let err = pool
-            .acquire_for_sidecar(&router, &PostWakeUnadmittedCluster, "Qwen4", None, None)
-            .await
-            .err()
-            .expect("must not evict sole awake Primary S1 while S2 is still unadmitted");
-        assert!(!pool.is_sidecar_owned("S1"), "S1 must remain Primary (err={err})");
+        // Post-wake unadmitted standalone S1 must NOT be evicted.
+        let unadmitted = TestCluster { drained: vec!["S2"], ..Default::default() };
+        assert!(pool.acquire_for_sidecar(&router, &unadmitted, "Qwen4", None, None).await.is_err());
+        assert!(!pool.is_sidecar_owned("S1"));
 
-        // Lock-order regression: cluster.is_drained re-entering SidecarPool::is_sidecar_owned must
-        // never deadlock (proves scale_out_state and rank_primary_candidates_for_flip never hold
-        // SidecarPool::lock across cluster.is_drained).
-        struct ReentrantCluster {
-            pool: Arc<SidecarPool>,
-        }
-        #[async_trait::async_trait]
-        impl ClusterApi for ReentrantCluster {
-            fn is_drained(&self, backend_name: &str) -> bool {
-                let _ = self.pool.is_sidecar_owned(backend_name);
-                false
-            }
-        }
-        let reentrant = ReentrantCluster {
-            pool: Arc::clone(&pool),
-        };
-        let (chosen, guard) = pool
-            .acquire_for_sidecar(&router, &reentrant, "Qwen4", None, None)
-            .await
-            .expect("re-entrant cluster.is_drained must not deadlock");
+        // Lock-order regression: cluster.is_drained re-entering SidecarPool::is_sidecar_owned must not deadlock.
+        let reentrant = TestCluster { reenter: Some(Arc::clone(&pool)), ..Default::default() };
+        let (chosen, g) = pool.acquire_for_sidecar(&router, &reentrant, "Qwen4", None, None).await.unwrap();
         assert_eq!(chosen.name, "S2");
-        drop(guard);
+        drop(g);
         pool.reclaim_box_to_primary("S2").await.unwrap();
 
-        // When wake succeeds, S2 wakes and flips to Sidecar while S1 stays Primary.
-        let sleeping_wakes = SleepingCluster {
-            sleeping: std::sync::Mutex::new(vec!["S2".to_string()]),
-            wake_succeeds: true,
-        };
-        let (chosen, _guard) = pool
-            .acquire_for_sidecar(&router, &sleeping_wakes, "Qwen4", None, None)
-            .await
-            .expect("should wake and flip S2");
+        // Successful wake flips S2 while keeping S1 Primary.
+        let wakes = TestCluster { sleeping: std::sync::Mutex::new(vec!["S2".into()]), wake_succeeds: true, ..Default::default() };
+        let (chosen, _g) = pool.acquire_for_sidecar(&router, &wakes, "Qwen4", None, None).await.unwrap();
         assert_eq!(chosen.name, "S2");
-        assert!(!pool.is_sidecar_owned("S1"));
-        assert!(pool.is_sidecar_owned("S2"));
+        assert!(!pool.is_sidecar_owned("S1") && pool.is_sidecar_owned("S2"));
     }
 }

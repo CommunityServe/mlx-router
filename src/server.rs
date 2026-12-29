@@ -230,12 +230,7 @@ impl SwitchHost for ClusterSwitchHost {
 
     fn is_borrowed_or_drained(&self, backend_name: &str) -> bool {
         let sleep = self.idle_sleep.get().and_then(Weak::upgrade);
-        borrowed_or_drained(
-            &self.layout_dir,
-            self.sidecar.as_ref(),
-            sleep.as_ref(),
-            backend_name,
-        )
+        borrowed_or_drained(&self.layout_dir, self.sidecar.as_ref(), sleep.as_ref(), backend_name)
     }
 
     fn is_backend_down(&self, backend_name: &str) -> bool {
@@ -372,12 +367,7 @@ impl MoverHost for ClusterMoverHost {
                     .and_then(|o| o.get("down"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let drained = borrowed_or_drained(
-                    &self.layout_dir,
-                    self.sidecar.as_ref(),
-                    self.idle_sleep.as_ref(),
-                    &spec.name,
-                );
+                let drained = borrowed_or_drained(&self.layout_dir, self.sidecar.as_ref(), self.idle_sleep.as_ref(), &spec.name);
                 let admits = !self.cfg.switcher.enabled || self.switcher.admits(&spec.name);
                 let tp_width = if self.cfg.switcher.enabled {
                     self.switcher.serving_width(&spec.name)
@@ -519,100 +509,48 @@ impl MoverHost for ClusterMoverHost {
 
 struct ClusterSleepHost {
     router: Arc<Router>,
-    switcher: Arc<SwitchController>,
-    switcher_enabled: bool,
+    switcher: Option<Arc<SwitchController>>,
     sidecar: Option<Arc<SidecarPool>>,
     display: Option<Arc<DisplayService>>,
     allow_without_latch_guard: bool,
     layout_dir: PathBuf,
 }
 
+impl ClusterSleepHost {
+    fn pinned_multi(&self) -> bool {
+        self.switcher.as_ref().is_some_and(|s| s.manual_pinned_width().is_some_and(|w| w > 1))
+    }
+}
+
 impl SleepHost for ClusterSleepHost {
-    fn total_inflight(&self) -> u64 {
-        self.router.total_inflight()
+    fn cluster_busy(&self) -> bool {
+        self.router.total_inflight() > 0 || self.router.active_generations() > 0 || self.pinned_multi()
     }
-
-    fn active_generations(&self) -> u64 {
-        self.router.active_generations()
+    fn node_blocker(&self, backend: &str, bx: &str) -> Option<&'static str> {
+        if self.pinned_multi() { Some("cluster manual mode pinned to multi-node TP") }
+        else if self.router.inflight_of(&[backend.to_string()]) > 0 { Some("backend has inflight requests") }
+        else if self.sidecar.as_ref().is_some_and(|s| s.is_sidecar_owned(backend)) { Some("backend is owned by sidecar") }
+        else if is_drained(&self.layout_dir, backend) { Some("backend is borrowed or operator-drained") }
+        else if !self.allow_without_latch_guard && self.display.as_ref().is_none_or(|d| d.is_node_latch_busy(bx)) {
+            Some("active or unknown Latch state")
+        } else { None }
     }
-
-    fn backend_inflight(&self, backend_name: &str) -> u64 {
-        self.router.inflight_of(&[backend_name.to_string()])
-    }
-
-    fn is_sidecar_active(&self, backend_name: &str) -> bool {
-        self.sidecar
-            .as_ref()
-            .is_some_and(|s| s.is_sidecar_owned(backend_name))
-    }
-
-    fn is_borrowed_or_operator_drained(&self, backend_name: &str) -> bool {
-        is_drained(&self.layout_dir, backend_name)
-    }
-
-    fn is_latch_busy(&self, box_name: &str) -> bool {
-        if self.allow_without_latch_guard {
-            return false;
-        }
-        let Some(ref disp) = self.display else {
-            return true;
-        };
-        disp.is_node_latch_busy(box_name)
-    }
-
-    fn is_in_tp1_idle(&self, backend_name: &str) -> bool {
-        if self.router.inflight_of(&[backend_name.to_string()]) > 0 {
-            return false;
-        }
-        if !self.switcher_enabled {
-            return true;
-        }
-        !self.switcher.is_transitioning()
-            && !self.switcher.is_reserved(backend_name)
-            && !self.switcher.is_follower(backend_name)
-            && self.switcher.serving_width(backend_name) <= 1
-    }
-
-    fn is_multi_node_pinned(&self) -> bool {
-        self.switcher_enabled
-            && self
-                .switcher
-                .manual_pinned_width()
-                .is_some_and(|w| w > 1)
-    }
-
-    fn other_serving_backends(&self, excluding: &str) -> Vec<String> {
-        self.router
-            .backend_specs()
-            .into_iter()
-            .filter(|b| {
-                b.name != excluding
-                    && !self.router.is_down(&b.name)
-                    && !is_drained(&self.layout_dir, &b.name)
-                    && !self.is_sidecar_active(&b.name)
+    fn is_in_tp1_idle(&self, backend: &str) -> bool {
+        self.router.inflight_of(&[backend.to_string()]) == 0
+            && self.switcher.as_ref().is_none_or(|s| {
+                !s.is_transitioning() && !s.is_reserved(backend) && !s.is_follower(backend) && s.serving_width(backend) <= 1
             })
-            .map(|b| b.name)
-            .collect()
     }
-
-    fn wake_switcher(&self) {
-        if self.switcher_enabled {
-            self.switcher.wake_loop();
-        }
+    fn other_serving_backends(&self, excluding: &str) -> Vec<String> {
+        self.router.backend_specs().into_iter()
+            .filter(|b| b.name != excluding && !self.router.is_down(&b.name)
+                && !is_drained(&self.layout_dir, &b.name)
+                && !self.sidecar.as_ref().is_some_and(|s| s.is_sidecar_owned(&b.name)))
+            .map(|b| b.name).collect()
     }
-
-    fn mark_backend_sleeping(&self, backend_name: &str) {
-        let _ = self
-            .router
-            .mark_down(backend_name, "idle_sleep: sleeping");
-    }
-
-    fn mark_backend_awake(&self, backend_name: &str) {
-        self.router.clear_down(backend_name);
-    }
-
-    fn log_event(&self, event: Value) {
-        emit_structured_log(&event);
+    fn wake_switcher(&self) { if let Some(ref s) = self.switcher { s.wake_loop(); } }
+    fn set_backend_sleeping(&self, backend: &str, sleeping: bool) {
+        if sleeping { let _ = self.router.mark_down(backend, "idle_sleep: sleeping"); } else { self.router.clear_down(backend); }
     }
 }
 
@@ -1435,10 +1373,7 @@ fn obs_matches_attribution(
             .sidecar
             .as_ref()
             .is_some_and(|sc| sc.is_sidecar_owned(instance_id))
-        || rt
-            .idle_sleep
-            .as_ref()
-            .is_some_and(|sl| sl.is_barred(instance_id))
+        || rt.idle_sleep.as_ref().is_some_and(|sl| sl.is_barred(instance_id))
     {
         return Err(ObsRejectReason::AttributionUnsafe);
     }
@@ -1785,27 +1720,18 @@ impl WiredCluster {
 
         let idle_sleep = if cluster_cfg.idle_sleep.enabled {
             let sleep_host: Arc<dyn SleepHost> = Arc::new(ClusterSleepHost {
-                router: Arc::clone(&router),
-                switcher: Arc::clone(&switcher),
-                switcher_enabled: cluster_cfg.switcher.enabled,
-                sidecar: sidecar.clone(),
-                display,
+                router: Arc::clone(&router), switcher: cluster_cfg.switcher.enabled.then(|| Arc::clone(&switcher)),
+                sidecar: sidecar.clone(), display,
                 allow_without_latch_guard: cluster_cfg.idle_sleep.allow_without_latch_guard,
                 layout_dir: layout_dir.clone(),
             });
-            let transport = Arc::new(SystemSleepTransport);
             let ctl = IdleSleepController::new(
-                cluster_cfg.idle_sleep.clone(),
-                layout_dir.clone(),
-                &specs,
-                sleep_host,
-                transport,
+                cluster_cfg.idle_sleep.clone(), layout_dir.clone(), &specs,
+                sleep_host, Arc::new(SystemSleepTransport),
             )?;
             let _ = switch_host.idle_sleep.set(Arc::downgrade(&ctl));
             Some(ctl)
-        } else {
-            None
-        };
+        } else { None };
 
         let mover_host = Arc::new(ClusterMoverHost {
             router: Arc::clone(&router),
@@ -1997,11 +1923,8 @@ impl WiredCluster {
             }));
         }
         if let Some(ref sleep) = self.idle_sleep {
-            let ctl = Arc::clone(sleep);
-            let rx = shutdown.clone();
-            handles.push(tokio::spawn(async move {
-                ctl.run_until(rx).await;
-            }));
+            let (ctl, rx) = (Arc::clone(sleep), shutdown.clone());
+            handles.push(tokio::spawn(async move { ctl.run_until(rx).await }));
         }
         if self.cfg.switcher.solver.policy != SolverPolicy::Legacy {
             let router = Arc::clone(&self.router);
@@ -2112,13 +2035,7 @@ impl WiredCluster {
         out.insert("peer_fetch".into(), pf_stats);
         out.insert("mover".into(), self.mover.stats());
         out.insert("watchdog".into(), watchdog_stats);
-        out.insert(
-            "idle_sleep".into(),
-            self.idle_sleep
-                .as_ref()
-                .map(|s| s.stats())
-                .unwrap_or_else(|| json!({"enabled": false})),
-        );
+        out.insert("idle_sleep".into(), self.idle_sleep.as_ref().map_or_else(|| json!({"enabled": false}), |s| s.stats()));
         out.insert("layout".into(), layout);
         out.insert(
             "solver".into(),
@@ -2154,10 +2071,7 @@ impl ClusterApi for WiredCluster {
 
     fn is_drained(&self, backend_name: &str) -> bool {
         is_drained(&self.layout_dir, backend_name)
-            || self
-                .idle_sleep
-                .as_ref()
-                .is_some_and(|s| s.is_barred(backend_name))
+            || self.idle_sleep.as_ref().is_some_and(|s| s.is_barred(backend_name))
             || (self.cfg.switcher.enabled
                 && (!self.switcher.admits(backend_name) || self.switcher.is_follower(backend_name)))
     }
@@ -2392,41 +2306,26 @@ impl ClusterApi for WiredCluster {
         if !self.cfg.switcher.enabled {
             return Err((404, "cluster switcher not enabled".to_string()));
         }
-        let res = self
-            .switcher
-            .set_manual_mode(mode)
-            .map_err(|err| (400, err))?;
+        let res = self.switcher.set_manual_mode(mode).map_err(|err| (400, err))?;
         if matches!(mode.trim().to_ascii_lowercase().as_str(), "tp2" | "tp4") {
-            if let Some(ref sleep) = self.idle_sleep {
-                sleep.wake_nonblocking(None);
-            }
+            if let Some(ref sleep) = self.idle_sleep { sleep.wake_nonblocking(None); }
         }
         Ok(res)
     }
 
     fn sleeping_backends(&self) -> Vec<String> {
-        self.idle_sleep
-            .as_ref()
-            .map(|s| s.barred_backends())
-            .unwrap_or_default()
+        self.idle_sleep.as_ref().map_or_else(Vec::new, |s| s.barred_backends())
     }
 
     fn wake_for_request(&self, target: Option<&str>) {
-        if let Some(ref sleep) = self.idle_sleep {
-            sleep.wake_for_request(target);
-        }
+        if let Some(ref sleep) = self.idle_sleep { sleep.wake_for_request(target); }
     }
 
-    async fn control_sleep(
-        &self,
-        action: &str,
-        target: Option<&str>,
-        wait: bool,
-    ) -> Result<Value, (u16, String)> {
-        let Some(ref sleep) = self.idle_sleep else {
-            return Err((404, "cluster idle_sleep not enabled".to_string()));
-        };
-        sleep.control(action, target, wait).await
+    async fn control_sleep(&self, action: &str, target: Option<&str>, wait: bool) -> Result<Value, (u16, String)> {
+        match self.idle_sleep {
+            Some(ref sleep) => sleep.control(action, target, wait).await,
+            None => Err((404, "cluster idle_sleep not enabled".into())),
+        }
     }
 
     fn lease_enabled(&self) -> bool {
