@@ -1131,7 +1131,11 @@ fn build_workload_snapshot_with_meta(
         let transfer_open = if in_formed_group {
             // A TP>1 follower currently reports `transfer_open == false` solely because it is not
             // admitting while linked; once split back to TP1 it opens for peer transfers if healthy.
-            healthy && !leased_or_sidecar && cfg.peer_fetch.enabled
+            healthy
+                && !leased_or_sidecar
+                && !b_state.is_some_and(|s| s.unresolved)
+                && cfg.peer_fetch.enabled
+                && fetch_on(&rt.layout_dir)
         } else {
             b_state.is_none_or(|s| s.transfer_open)
         };
@@ -1163,7 +1167,7 @@ fn build_workload_snapshot_with_meta(
             if !covered.contains(&spec.name) {
                 current_groups.push(gs.clone());
             }
-            if gs.leased_or_sidecar || ctx.cfg.switcher.min_group_size <= 1 {
+            if ctx.cfg.switcher.min_group_size <= 1 {
                 available_groups.push(gs);
             }
         }
@@ -1174,6 +1178,9 @@ fn build_workload_snapshot_with_meta(
     for g in &sw_snap.groups {
         if let Some(retained) = formed_by_name.get(&g.name) {
             available_groups.push(retained.clone());
+            continue;
+        }
+        if g.members.len() < ctx.cfg.switcher.min_group_size as usize {
             continue;
         }
         let boxes: Vec<String> = g
@@ -3438,7 +3445,8 @@ mod tests {
 
     #[test]
     fn tp2_split_candidate_uses_realistic_preamble_and_opens_follower_transfer() {
-        let (_dir, rt, cfg) = test_solver_runtime(&["S1", "S2", "S3", "S4"], true);
+        let (dir, rt, cfg) = test_solver_runtime(&["S1", "S2", "S3", "S4"], true);
+        std::fs::write(dir.path().join("fetch.on"), "").unwrap();
         let mut sw = clean_sw_snap(&["S1", "S2", "S3", "S4"]);
         // Live P12+S3+S4 state: S2 is a TP2 follower so live `transfer_open == false`,
         // while P12 (S1+S2) is formed and healthy.
@@ -3507,6 +3515,96 @@ mod tests {
         assert!(
             tp1.total_s < cur.total_s && tp1.adv > 0.0,
             "4xTP1 must beat P12+S3+S4 under 8 concurrent jobs (cur={cur:?}, tp1={tp1:?})"
+        );
+
+        // Unresolved follower or missing fetch.on must keep transfer_open false.
+        let mut sw_unres = sw.clone();
+        sw_unres.backend_states.get_mut("S2").unwrap().unresolved = true;
+        let wl_unres = build_workload_snapshot(&rt, &cfg, &topo, &r_snap, &sw_unres, Some(1000.0));
+        let s2_unres = wl_unres
+            .candidates
+            .iter()
+            .find(|c| c.id == "S1+S2+S3+S4")
+            .unwrap()
+            .groups
+            .iter()
+            .find(|g| g.name == "S2")
+            .unwrap();
+        assert!(!s2_unres.transfer_open, "unresolved follower must not open transfer_open");
+
+        std::fs::remove_file(dir.path().join("fetch.on")).unwrap();
+        let wl_no_fetch = build_workload_snapshot(&rt, &cfg, &topo, &r_snap, &sw, Some(1000.0));
+        let s2_no_fetch = wl_no_fetch
+            .candidates
+            .iter()
+            .find(|c| c.id == "S1+S2+S3+S4")
+            .unwrap()
+            .groups
+            .iter()
+            .find(|g| g.name == "S2")
+            .unwrap();
+        assert!(!s2_no_fetch.transfer_open, "missing fetch.on must not open transfer_open");
+
+        // min_group_size = 2 excludes 4xTP1 while keeping 2xTP2 + T4; min_group_size = 4 excludes
+        // 2xTP2 as well so only T4 remains from a 4xTP1 start (and P12+P34 is excluded from T4).
+        let mut cfg_min2 = cfg.clone();
+        cfg_min2.switcher.min_group_size = 2;
+        let mut sw_pairs = clean_sw_snap(&["S1", "S2", "S3", "S4"]);
+        sw_pairs.groups = vec![
+            crate::cluster::switcher::GroupSolverSnapshot {
+                name: "P12".to_string(),
+                members: vec!["S1".to_string(), "S2".to_string()],
+                leader: "S1".to_string(),
+                formed: false,
+                formed_topology: None,
+                room_mib: Some(25_000),
+                transfer_open: true,
+                healthy: true,
+                leased_or_sidecar: false,
+            },
+            crate::cluster::switcher::GroupSolverSnapshot {
+                name: "P34".to_string(),
+                members: vec!["S3".to_string(), "S4".to_string()],
+                leader: "S3".to_string(),
+                formed: false,
+                formed_topology: None,
+                room_mib: Some(25_000),
+                transfer_open: true,
+                healthy: true,
+                leased_or_sidecar: false,
+            },
+            crate::cluster::switcher::GroupSolverSnapshot {
+                name: "T4".to_string(),
+                members: vec!["S1".into(), "S2".into(), "S3".into(), "S4".into()],
+                leader: "S1".to_string(),
+                formed: false,
+                formed_topology: None,
+                room_mib: Some(25_000),
+                transfer_open: true,
+                healthy: true,
+                leased_or_sidecar: false,
+            },
+        ];
+        let wl_min2 = build_workload_snapshot(&rt, &cfg_min2, &topo, &r_snap, &sw_pairs, Some(1000.0));
+        assert!(
+            !wl_min2.candidates.iter().any(|c| c.id == "S1+S2+S3+S4"),
+            "min_group_size=2 must exclude standalone TP1 candidates"
+        );
+        assert!(
+            wl_min2.candidates.iter().any(|c| c.id == "P12+P34"),
+            "min_group_size=2 must keep 2xTP2 candidate, got {:?}",
+            wl_min2.candidates.iter().map(|c| c.id.as_str()).collect::<Vec<_>>()
+        );
+        let mut cfg_min4 = cfg_min2.clone();
+        cfg_min4.switcher.min_group_size = 4;
+        let wl_min4 = build_workload_snapshot(&rt, &cfg_min4, &topo, &r_snap, &sw_pairs, Some(1000.0));
+        assert!(
+            !wl_min4.candidates.iter().any(|c| c.id == "P12+P34"),
+            "min_group_size=4 must exclude 2xTP2 candidates"
+        );
+        assert!(
+            wl_min4.candidates.iter().any(|c| c.id == "T4"),
+            "min_group_size=4 must keep T4 candidate"
         );
     }
 

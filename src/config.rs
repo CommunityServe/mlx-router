@@ -755,6 +755,19 @@ fn validate_cluster(
     }
 
     let switcher = &mut cluster.switcher;
+    if switcher.min_group_size > 1 {
+        let has_matching_group = switcher.groups.as_ref().is_some_and(|groups| {
+            groups
+                .values()
+                .any(|g| g.members.len() as u32 == switcher.min_group_size)
+        });
+        if !has_matching_group {
+            return Err(err(format!(
+                "cluster.switcher.min_group_size ({}) requires cluster.switcher.groups with at least one {}-member group",
+                switcher.min_group_size, switcher.min_group_size
+            )));
+        }
+    }
     if switcher.solver.policy != crate::solver::SolverPolicy::Legacy
         && (!switcher.enabled || switcher.groups.is_none())
     {
@@ -1988,5 +2001,51 @@ mod tests {
                 "expected rejection for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn min_group_size_requires_matching_configured_group() {
+        let backends = json!([
+            {"name": "S1", "url": "http://127.0.0.1:11311", "box": "studio1"},
+            {"name": "S2", "url": "http://127.0.0.1:11312", "box": "studio2"},
+            {"name": "S3", "url": "http://127.0.0.1:11313", "box": "studio3"},
+            {"name": "S4", "url": "http://127.0.0.1:11314", "box": "studio4"}
+        ]);
+        // min_group_size = 2 without groups -> rejected
+        assert!(validate_config_value(&json!({
+            "backends": backends,
+            "cluster": {"switcher": {"min_group_size": 2}}
+        }))
+        .is_err());
+        // min_group_size = 2 with T4-only groups -> rejected
+        assert!(validate_config_value(&json!({
+            "backends": backends,
+            "cluster": {"switcher": {
+                "min_group_size": 2,
+                "groups": {"T4": {"members": ["S1", "S2", "S3", "S4"], "coordinator": "10.0.0.1:11440"}}
+            }}
+        }))
+        .is_err());
+        // min_group_size = 4 with pairs-only groups -> rejected
+        assert!(validate_config_value(&json!({
+            "backends": backends,
+            "cluster": {"switcher": {
+                "min_group_size": 4,
+                "groups": {"P12": {"members": ["S1", "S2"], "coordinator": "10.0.0.1:11442"}}
+            }}
+        }))
+        .is_err());
+        // min_group_size = 2 with P12 + T4 -> accepted
+        assert!(validate_config_value(&json!({
+            "backends": backends,
+            "cluster": {"switcher": {
+                "min_group_size": 2,
+                "groups": {
+                    "P12": {"members": ["S1", "S2"], "coordinator": "10.0.0.1:11442"},
+                    "T4": {"members": ["S1", "S2", "S3", "S4"], "coordinator": "10.0.0.1:11440"}
+                }
+            }}
+        }))
+        .is_ok());
     }
 }

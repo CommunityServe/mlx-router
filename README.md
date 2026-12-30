@@ -81,7 +81,7 @@ Static concurrency thresholds break down across mixed prefill/decode workloads, 
 | `prior.rs` | Weak hardware-seeded roofline priors (`sigma_log = 0.8-1.0`, straggler-anchored across heterogeneous nodes). No pre-baked model benchmark tables. Resets when `engine_build` changes. |
 | `model.rs` | Three decoupled Joseph-form block-diagonal EKF sub-models (7 core params) plus `t_p0` EWMA (`ttft_ms - fetch_ms`) and L2-shrunk `delta_inst`. Aggregates `3-5 s` linear-space windows, vetoes pure decode via monotonic `prefill_tokens_total` delta, checks unchanged `router_id` cohorts (with lossless `req:<id>` fallback up to 256 chars when engines omit `router_id`), applies Huber clamping (`\|z\| <= 3.5`), trust region (`<= 0.5`), full Loewner PSD bound (`P_prior - P >= 0`), and CUSUM drift blending. |
 | `sim.rs` | Routing-faithful uncensored mean flow-time simulator (`H = 30 s` arrival window, drained to empty with per-arrival cap `MAX_FLOW_S = 600 s`). Models transition preamble once (drain, blackout, KV transfer/re-prefill, partial multi-group timeout), `B_mem(P_cur) = 0` (cap `10 s`), `transfer_open` gating, and a synthetic `32k/256` solo prompt when idle. Requires `FullMesh` and matching `(name, members, width, leader, signature)` retention rules. |
-| `policy.rs` | Anti-thrash leaky bucket (`EMA tau = 3 s`, `8% / 6 s` step-down, `15% / 15 s` step-up, `0.5/s` leak, `30 s` min dwell, sliding cap `<= 2` demand switches/hr). Classifies direction by admitting leader count (`max_slots > 0`). Tracks action-owned tenure, waiter tripwires, exponential release backoff, and fail-closed idle-probe preconditions. |
+| `policy.rs` | Anti-thrash leaky bucket (`EMA tau = 3 s`, `8% / 6 s` step-down, `15% / 15 s` step-up, `0.5/s` leak, `30 s` min dwell). Classifies direction by admitting leader count (`max_slots > 0`). Tracks action-owned tenure, waiter tripwires, exponential release backoff, and fail-closed idle-probe preconditions. |
 | `audit.rs` | Pre-update calibration sketches (`64` buckets, `signed_err_pct_sum`, `ape_sum`, `z_cov_1sig_hits`/`z_cov_2sig_hits`, `max_abs_z`, `extrapolation_count`), rate-limited `PredictionMissEvent` (`128` keys, `z_score`, control-char stripped), and post-switch regret verdicts (`Right`, `Wrong`, `Cancelled`, `InconclusiveHighUncertainty`). |
 | `mod.rs` | `SolverConfig` (`#[serde(deny_unknown_fields)]`), `SolverState`, `SolverEngine` (`Mutex` -> `RwLock` snapshot lock order, `catch_unwind` -> permanent `legacy` fallback latch with generation-acked tombstone), tick-only engine clock, fail-closed `allowed_signatures`, and `SolverStatsSnapshot::public_summary()` emitting only `{policy, mode, healthy}`. |
 
@@ -294,6 +294,7 @@ Full configuration schema with defaults (verified against [`src/config.rs`](src/
       "recover_hold_max": 32,
       "tp2_floor_mib": 16384,
       "tp4_floor_mib": 16384,
+      "min_group_size": 1,
       "groups": null,
       "solver": {
         "policy": "legacy",

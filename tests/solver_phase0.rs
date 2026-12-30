@@ -1276,7 +1276,7 @@ fn rollback_rejected_action_restores_switch_budget_and_dwell() {
         }
         ts += 1.0;
     }
-    assert_eq!(rejected, 3, "must still propose after 2 rejected proposals (2/hr cap not burned)");
+    assert_eq!(rejected, 3, "must still propose after 2 rejected proposals");
 
     // Wrong-ID rollback must be a no-op; rolling back a real StepDown restores last_action,
     // min_dwell_s, and calm_until_s so a subsequent StepUp fires before calm_s elapses.

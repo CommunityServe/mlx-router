@@ -1250,8 +1250,9 @@ fn extract_explicit_repo_from_text(text: &str) -> Option<String> {
 
 fn is_global_skill_or_config_path(tok: &str) -> bool {
     let lower = tok.to_ascii_lowercase();
-    lower.contains("/skills/")
-        || lower.ends_with("/skill.md")
+    lower.contains("/.agents/skills/")
+        || lower.contains("/.claude/skills/")
+        || lower.contains("/.gemini/skills/")
         || lower.contains("/aim-configs/")
         || lower.ends_with("/aim-configs")
 }
@@ -1259,8 +1260,13 @@ fn is_global_skill_or_config_path(tok: &str) -> bool {
 fn extract_git_path_repo_from_text(text: &str) -> Option<String> {
     let slice = slice_to_max_bytes(text, MAX_REPO_SCAN_BYTES);
     slice.match_indices("/git/").find_map(|(pos, _)| {
-        let line_start = slice[..pos].rfind('\n').map_or(0, |i| i + 1);
-        scan_path_token(&slice[line_start..])
+        let tok_start = slice[..pos]
+            .rfind(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '`' | '(' | '[' | '<' | ',' | ';')
+            })
+            .map_or(0, |i| i + 1);
+        scan_path_token(&slice[tok_start..])
             .filter(|tok| tok.contains("/git/") && !is_global_skill_or_config_path(tok))
             .and_then(repo_from_path)
     })
@@ -1409,27 +1415,38 @@ fn find_repo_in_context(
     msgs: &[Value],
     extractor: fn(&str) -> Option<String>,
 ) -> Option<String> {
-    let mut budget = MAX_REPO_SCAN_BYTES;
-    let system = msgs
-        .iter()
-        .filter(|m| matches!(role_of(m), "system" | "developer"));
-    // Check recent tail user turns before early user turns so compacted long sessions
-    // (e.g. omp's `<system-reminder>Today: ...; current working directory: '...'`) and
-    // mid-session `cd`s resolve to the live workspace.
+    fn scan<'a>(
+        iter: impl Iterator<Item = &'a Value>,
+        extractor: fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        let mut budget = MAX_REPO_SCAN_BYTES;
+        iter.into_iter()
+            .find_map(|c| find_repo_in_value(c, extractor, &mut budget))
+    }
+    let sys = obj.get("system").into_iter().chain(
+        msgs.iter()
+            .filter(|m| matches!(role_of(m), "system" | "developer"))
+            .filter_map(|m| m.get("content")),
+    );
+    if let Some(repo) = scan(sys, extractor) {
+        return Some(repo);
+    }
+    // Tail user turns first: compacted sessions and mid-session `cd`s put the live cwd there.
     let tail_user = msgs
         .iter()
         .rev()
         .filter(|m| role_of(m) == "user")
-        .take(4);
-    let early_user = msgs.iter().filter(|m| role_of(m) == "user").take(4);
-    let contents = system
-        .chain(tail_user)
-        .chain(early_user)
+        .take(4)
         .filter_map(|m| m.get("content"));
-    obj.get("system")
-        .into_iter()
-        .chain(contents)
-        .find_map(|c| find_repo_in_value(c, extractor, &mut budget))
+    if let Some(repo) = scan(tail_user, extractor) {
+        return Some(repo);
+    }
+    let early_user = msgs
+        .iter()
+        .filter(|m| role_of(m) == "user")
+        .take(4)
+        .filter_map(|m| m.get("content"));
+    scan(early_user, extractor)
 }
 
 fn extract_conv_context(obj: &Map<String, Value>) -> (Option<String>, Option<String>, Option<u32>) {
@@ -1440,7 +1457,7 @@ fn extract_conv_context(obj: &Map<String, Value>) -> (Option<String>, Option<Str
         .map_or(&[][..], Vec::as_slice);
     let turns = (!msgs.is_empty()).then_some(msgs.len() as u32);
 
-    // Pass 1: explicit workspace/cwd headers across system, developer, and early user turns
+    // Pass 1: explicit workspace/cwd headers across system, developer, and user turns
     // before falling back to any /git/ path (which can match global skills like aim-configs).
     let repo = find_repo_in_context(obj, msgs, extract_explicit_repo_from_text)
         .or_else(|| find_repo_in_context(obj, msgs, extract_git_path_repo_from_text));
@@ -1730,6 +1747,41 @@ mod tests {
                 .repo
                 .as_deref(),
             Some("aim-configs")
+        );
+
+        // User repos containing /skills/ or SKILL.md, a second /git/ path on the same line after
+        // aim-configs, and early_user after a huge tail turn must all resolve properly.
+        for (text, want) in [
+            ("editing /Users/samuelreed/git/oss/my-app/src/skills/loader.rs", "my-app"),
+            ("editing /Users/samuelreed/git/oss/skills/README.md", "skills"),
+            ("editing /Users/samuelreed/git/oss/my-app/SKILL.md", "my-app"),
+            (
+                "Skills: foo (/Users/samuelreed/git/aim-configs/skills/foo/SKILL.md) repo (/Users/samuelreed/git/oss/mlx-router/src/main.rs)",
+                "mlx-router",
+            ),
+        ] {
+            let req = serde_json::json!({ "messages": [{"role": "user", "content": text}] });
+            assert_eq!(
+                extract_request_meta(&HeaderMap::new(), Some(&req), None).repo.as_deref(),
+                Some(want),
+                "case: {text}"
+            );
+        }
+        let huge = "x".repeat(300_000);
+        let req_huge_tail = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "Active Workspaces:\n- /Users/samuelreed/git/oss/real-repo"},
+                {"role": "user", "content": "t2"},
+                {"role": "user", "content": "t3"},
+                {"role": "user", "content": "t4"},
+                {"role": "user", "content": huge},
+            ]
+        });
+        assert_eq!(
+            extract_request_meta(&HeaderMap::new(), Some(&req_huge_tail), None)
+                .repo
+                .as_deref(),
+            Some("real-repo")
         );
     }
 

@@ -347,16 +347,12 @@ impl Drop for WaiterCount<'_> {
 /// 0-1 concurrent generations prefer TP4, 2-4 fall back to 2xTP2, 5+ fall back to 4xTP1
 /// (clamped below by `min_group_size`, so `min_group_size = 2` keeps 2+ on 2xTP2).
 fn widest_for(concurrent: u64, min_group_size: u32) -> u32 {
-    let base = match concurrent {
+    match concurrent {
         0..=1 => u32::MAX,
         2..=4 => 2,
         _ => 0,
-    };
-    if min_group_size > 1 {
-        base.max(min_group_size)
-    } else {
-        base
     }
+    .max(min_group_size)
 }
 
 impl SwitchController {
@@ -1640,9 +1636,13 @@ impl SwitchController {
     ) -> Result<(), Vec<Unfit>> {
         let mut unfit = Vec::new();
         let mut ok = true;
+        if self.config.min_group_size > 1 && targets.is_empty() {
+            return Err(unfit);
+        }
         for name in targets {
             let g = self.group(name).expect("validated by solver_target_groups");
-            if self.width_cap(g.size()).is_none()
+            if (!inner.formed().contains_key(&g.name) && g.size() < self.config.min_group_size)
+                || self.width_cap(g.size()).is_none()
                 || self.group_pinned(inner, &g.name)
                 || !g.members.iter().all(|m| self.member_healthy(inner, m))
             {
@@ -1823,8 +1823,13 @@ impl SwitchController {
         let mut releases: Vec<Release> = Vec::new();
         for (g, n) in self.formed_snapshot() {
             let forced = self.forced_release(&g, switch_on, prompt.holds(&g), &borrows);
+            let demand_below_min = !manual_active
+                && self.config.min_group_size > 1
+                && target_width < self.config.min_group_size
+                && g.size() >= self.config.min_group_size;
             let demand = (due
                 && counter_ok
+                && !demand_below_min
                 && !target.contains(&g.name)
                 && self.wider_target_ready_for_step_up(&g, &target, &borrows, manual_active))
             .then_some(release_reason);
@@ -1836,11 +1841,16 @@ impl SwitchController {
             .iter()
             .any(|(g, _, reason)| *reason == ReleaseReason::Demand && target_width < g.size())
         {
+            let latch_cap = if self.config.min_group_size > 1 {
+                target_width.max(self.config.min_group_size)
+            } else {
+                target_width
+            };
             let mut inner = self.lock();
             let until = now + self.config.down_drain_s + self.config.hold_s;
             let latch = match inner.control.step_down() {
-                Some((prev, prev_until)) if now < prev_until => (prev.min(target_width), until.max(prev_until)),
-                _ => (target_width, until),
+                Some((prev, prev_until)) if now < prev_until => (prev.min(latch_cap), until.max(prev_until)),
+                _ => (latch_cap, until),
             };
             inner.control.set_step_down(Some(latch));
         }
@@ -3158,6 +3168,15 @@ impl SwitchController {
                     .and_then(|vals| vals.into_iter().min());
                 let transfer_open = if !grouped {
                     true
+                } else if formed {
+                    let leader = g.leader();
+                    self.spec(leader).is_some_and(|b| {
+                        inner.support(leader) == Support::Supported
+                            && inner.polled(leader)
+                            && !inner.reserved.contains_key(leader)
+                            && !self.unresolved(&inner, leader)
+                            && self.member_open(&inner, b)
+                    })
                 } else {
                     self.member_ready_allowing(&inner, g.leader(), |_| false)
                 };
