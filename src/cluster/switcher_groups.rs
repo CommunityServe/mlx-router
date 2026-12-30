@@ -3021,12 +3021,22 @@ impl SwitchController {
             self.host.preimport_from(leader, &followers, self.tuning.preimport_s).await
         };
 
-        // Never step up automatically on demand when preimport left warm follower sessions
-        // unmoved (`cold > 0`); forcing a 200K+ session cold on the leader costs far more than
-        // staying in TP1 until the session finishes or becomes exportable.
+        // Never step up automatically on demand from plain TP1 when preimport left warm tagged
+        // follower sessions unmoved (`candidates - untagged > moved`); forcing a 200K+ session
+        // cold on the leader costs far more than staying in TP1. Skip this gate when `handoffs`
+        // is non-empty (already-formed subgroups were released for a 2xTP2 -> TP4 transition) so
+        // we never strand the cluster in 4xTP1, and ignore `untagged` (sid-less) keys which
+        // cannot be preimported.
+        let tagged_candidates = pre
+            .get("candidates")
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+            .saturating_sub(pre.get("untagged").and_then(Value::as_u64).unwrap_or(0));
+        let moved = pre.get("moved").and_then(Value::as_u64).unwrap_or(0);
         if reason == "demand"
+            && handoffs.is_empty()
             && pre.get("enabled").and_then(Value::as_bool) == Some(true)
-            && pre.get("cold").and_then(Value::as_u64).unwrap_or(0) > 0
+            && tagged_candidates > moved
         {
             self.skip_form(g, "preimport_cold", json!({ "preimport": pre }));
             return "skipped:preimport_cold".to_string();

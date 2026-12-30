@@ -4906,4 +4906,35 @@ async fn demand_step_up_skips_when_preimport_leaves_cold_sessions_while_manual_f
     rig.ctl.set_manual_mode("tp2").expect("manual tp2");
     rig.tick().await;
     assert_eq!(rig.ctl.layout_mode_n().0, "tp2", "manual tp2 must still form even when preimport reports cold > 0");
+
+    // Returning to auto with active=1 (2xTP2 -> TP4 handoff) MUST NOT strand the cluster in 4xTP1
+    // even if preimport leaves a cold session; nor may untagged-only cold keys block TP1 -> TP2.
+    rig.ctl.set_manual_mode("auto").expect("return to auto");
+    rig.host.active.store(1, Ordering::Relaxed);
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(
+        rig.ctl.layout_mode_n().0,
+        "tp4",
+        "2xTP2 -> TP4 handoff must not strand cluster in 4xTP1"
+    );
+
+    // Untagged-only cold count (`candidates == untagged == 1, moved == 0`) must NOT block TP1 -> TP2.
+    let rig2 = Rig::build(group_cfg(), [1; 4], |_, boxes| {
+        for n in NAMES {
+            boxes.insert(n.into(), FakeBox::tp1());
+        }
+    });
+    rig2.host.active.store(2, Ordering::Relaxed);
+    *rig2.host.preimport_from_hook.lock().unwrap() = Some(Arc::new(|_leader, _sources, _| {
+        json!({"enabled": true, "candidates": 1, "moved": 0, "cold": 1, "untagged": 1})
+    }));
+    rig2.tick().await;
+    rig2.advance(HOLD_S + 1.0);
+    rig2.tick().await;
+    assert_eq!(
+        rig2.ctl.layout_mode_n().0,
+        "tp2",
+        "untagged-only cold count must not block automatic TP1 -> TP2 step-up"
+    );
 }
