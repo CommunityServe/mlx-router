@@ -18,7 +18,9 @@ use crate::types::{unix_now_s, BackendSpec, IdleSleepConfig, IdleSleepNodeConfig
 use crate::util::{emit_structured_log, lock_unpoisoned, safe_duration_secs};
 
 const DEFAULT_SLEEP_CMD: &str = "nohup sh -c 'sleep 1; sudo -n pmset sleepnow' >/dev/null 2>&1 </dev/null &";
+const DEFAULT_WAKE_PROMOTE_CMD: &str = "/usr/bin/caffeinate -u -t 2";
 const SSH_SLEEP_TIMEOUT: Duration = Duration::from_secs(10);
+const SSH_WAKE_PROMOTE_TIMEOUT: Duration = Duration::from_secs(10);
 const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const WAKE_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -82,17 +84,24 @@ pub struct SleepSendError { pub public: String, pub detail: String, pub indeterm
 pub trait SleepTransport: Send + Sync {
     async fn send_sleep(&self, node: &SleepNodeTarget) -> Result<(), SleepSendError>;
     async fn send_wake(&self, node: &SleepNodeTarget, broadcast: Option<Ipv4Addr>) -> Result<(), String>;
+    /// Promote a WoL-woken node from macOS DarkWake to FullWake so `pmset sleep 0` keeps it awake.
+    async fn promote_wake(&self, node: &SleepNodeTarget) -> Result<(), String>;
     async fn probe_health(&self, backend: &BackendSpec) -> bool;
 }
 
 #[derive(Debug, Default)]
 pub struct SystemSleepTransport;
 
+fn ssh_cmd(host: &str, remote_cmd: &str) -> Command {
+    let mut cmd = Command::new("ssh");
+    cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes", "-o", "ForwardAgent=no", "--", host, remote_cmd]).kill_on_drop(true);
+    cmd
+}
+
 #[async_trait]
 impl SleepTransport for SystemSleepTransport {
     async fn send_sleep(&self, node: &SleepNodeTarget) -> Result<(), SleepSendError> {
-        let mut cmd = Command::new("ssh");
-        cmd.args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=yes", "-o", "ForwardAgent=no", "--", &node.ssh_host, DEFAULT_SLEEP_CMD]).kill_on_drop(true);
+        let mut cmd = ssh_cmd(&node.ssh_host, DEFAULT_SLEEP_CMD);
         let fail = |public: String, detail: String, indeterminate| Err(SleepSendError { public, detail, indeterminate });
         let out = match tokio::time::timeout(SSH_SLEEP_TIMEOUT, cmd.output()).await {
             Ok(Ok(o)) if o.status.success() => return Ok(()),
@@ -117,6 +126,16 @@ impl SleepTransport for SystemSleepTransport {
         }
         let _ = tokio::time::timeout(TCP_NUDGE_TIMEOUT, TcpStream::connect(SocketAddr::new(node.lan_ip, node.wake_port))).await;
         if sent { Ok(()) } else { Err(last_err.unwrap_or_else(|| "failed to send WoL magic packet".into())) }
+    }
+
+    async fn promote_wake(&self, node: &SleepNodeTarget) -> Result<(), String> {
+        let mut cmd = ssh_cmd(&node.ssh_host, DEFAULT_WAKE_PROMOTE_CMD);
+        match tokio::time::timeout(SSH_WAKE_PROMOTE_TIMEOUT, cmd.output()).await {
+            Ok(Ok(o)) if o.status.success() => Ok(()),
+            Ok(Ok(o)) => Err(format!("ssh wake promote {} (exit {:?}): {}", node.ssh_host, o.status.code(), String::from_utf8_lossy(&o.stderr).trim())),
+            Ok(Err(e)) => Err(format!("ssh wake promote spawn {}: {e}", node.ssh_host)),
+            Err(_) => Err(format!("ssh wake promote timed out on {}", node.ssh_host)),
+        }
     }
 
     async fn probe_health(&self, backend: &BackendSpec) -> bool { crate::router::probe_health(backend, HEALTH_PROBE_TIMEOUT).await.is_ok() }
@@ -246,7 +265,7 @@ impl IdleSleepController {
         for (name, target) in &self.targets {
             let Some(marker_ts) = read_sleep_marker(&self.layout_dir, name) else { continue };
             let within_settle = marker_ts.is_some_and(|ts| (now - ts) < self.sleep_settle_s);
-            if !within_settle && self.transport.probe_health(&target.backend).await {
+            if !within_settle && self.transport.probe_health(&target.backend).await && self.transport.promote_wake(target).await.is_ok() {
                 remove_sleep_marker(&self.layout_dir, name);
                 emit_structured_log(&json!({"ts": (self.clock)(), "event": "idle_sleep_reconcile_awake", "backend": name}));
             } else {
@@ -487,31 +506,46 @@ impl IdleSleepController {
     async fn drive_wake(&self, name: String, target: SleepNodeTarget, gen: u64, notify: Arc<Notify>) {
         let budget = safe_duration_secs(self.cfg.wake_timeout_s, 1.0, 600.0);
         let deadline = (self.clock)() + budget.as_secs_f64();
-        let (mut saw_down, mut last_send_detail, bx) = (false, None, &target.backend.box_name);
+        let (mut saw_down, mut last_send_detail, mut last_promote_detail, bx) = (false, None, None, &target.backend.box_name);
         emit_structured_log(&json!({"ts": (self.clock)(), "event": "idle_sleep_wake_started", "backend": name, "box": bx}));
 
         loop {
             if !self.in_phase(&name, gen, NodePhase::Waking) { break; }
             if let Err(err) = self.transport.send_wake(&target, self.broadcast_addr).await { last_send_detail = Some(err); }
             if self.transport.probe_health(&target.backend).await {
-                let now = (self.clock)();
-                let mut state = self.lock();
-                let st = state.nodes.get_mut(&name).unwrap();
-                if st.generation != gen { break; }
-                if !st.ssh_in_flight && (saw_down || st.sleep_dispatched_at.is_none_or(|t| now - t >= self.sleep_settle_s)) {
-                    st.clear_awake(None);
-                    state.wakes_total += 1;
-                    drop(state);
-                    self.host.set_backend_sleeping(&name, false);
-                    self.restore_awake(&name);
-                    emit_structured_log(&json!({"ts": now, "event": "idle_sleep_woke", "backend": name, "box": bx}));
-                    break;
+                let ready = {
+                    let state = self.lock();
+                    let Some(st) = state.nodes.get(&name) else { break };
+                    if st.generation != gen || st.phase != NodePhase::Waking { break; }
+                    !st.ssh_in_flight && (saw_down || st.sleep_dispatched_at.is_none_or(|t| (self.clock)() - t >= self.sleep_settle_s))
+                };
+                if ready {
+                    match self.transport.promote_wake(&target).await {
+                        Ok(()) => {
+                            let now = (self.clock)();
+                            let mut state = self.lock();
+                            let Some(st) = state.nodes.get_mut(&name) else { break };
+                            if st.generation != gen || st.phase != NodePhase::Waking || st.ssh_in_flight { break; }
+                            st.clear_awake(None);
+                            state.wakes_total += 1;
+                            drop(state);
+                            self.host.set_backend_sleeping(&name, false);
+                            self.restore_awake(&name);
+                            emit_structured_log(&json!({"ts": now, "event": "idle_sleep_woke", "backend": name, "box": bx}));
+                            break;
+                        }
+                        Err(err) => { last_promote_detail = Some(err); }
+                    }
                 }
             } else { saw_down = true; }
 
             if (self.clock)() >= deadline {
-                let suffix = if last_send_detail.is_some() { "(WoL send error)" } else { "after WoL" };
-                let public_err = format!("{name} did not become healthy within {:.0}s {suffix}", budget.as_secs_f64());
+                let public_err = if last_promote_detail.is_some() {
+                    format!("{name} did not promote from DarkWake within {:.0}s", budget.as_secs_f64())
+                } else {
+                    let suffix = if last_send_detail.is_some() { "(WoL send error)" } else { "after WoL" };
+                    format!("{name} did not become healthy within {:.0}s {suffix}", budget.as_secs_f64())
+                };
                 let ts = (self.clock)();
                 let mut state = self.lock();
                 if state.nodes.get_mut(&name).is_some_and(|st| {
@@ -521,7 +555,8 @@ impl IdleSleepController {
                 }) {
                     state.wake_failures += 1;
                     drop(state);
-                    emit_structured_log(&json!({"ts": ts, "event": "idle_sleep_wake_failed", "backend": name, "box": bx, "error": public_err, "detail": last_send_detail}));
+                    let detail = last_promote_detail.or(last_send_detail);
+                    emit_structured_log(&json!({"ts": ts, "event": "idle_sleep_wake_failed", "backend": name, "box": bx, "error": public_err, "detail": detail}));
                 }
                 break;
             }
@@ -540,7 +575,7 @@ impl IdleSleepController {
                 awake_probes.push(tokio::spawn(async move {
                     if let Some(t) = ctl.targets.get(&bname).cloned() {
                         let _ = ctl.transport.send_wake(&t, ctl.broadcast_addr).await;
-                        if ctl.transport.probe_health(&t.backend).await { return None; }
+                        if ctl.transport.probe_health(&t.backend).await && ctl.transport.promote_wake(&t).await.is_ok() { return None; }
                     }
                     ctl.trigger_wake_one(&bname, true).map(|n| (bname, n))
                 }));
@@ -646,8 +681,10 @@ mod tests {
     struct FakeTransport {
         sleep_calls: Mutex<Vec<String>>,
         wake_calls: Mutex<Vec<String>>,
+        promote_calls: Mutex<Vec<String>>,
         healthy: Mutex<HashMap<String, bool>>,
         sleep_err: Mutex<Option<SleepSendError>>,
+        promote_err: Mutex<Option<String>>,
         wake_heals: AtomicBool,
         sleep_delay: Mutex<Option<Duration>>,
         keep_healthy_after_sleep: AtomicBool,
@@ -670,6 +707,11 @@ mod tests {
             if self.wake_heals.load(Ordering::SeqCst) {
                 lock_unpoisoned(&self.healthy).entry(node.backend.name.clone()).and_modify(|h| *h = true).or_insert(true);
             }
+            Ok(())
+        }
+        async fn promote_wake(&self, node: &SleepNodeTarget) -> Result<(), String> {
+            lock_unpoisoned(&self.promote_calls).push(node.backend.name.clone());
+            if let Some(err) = lock_unpoisoned(&self.promote_err).clone() { return Err(err); }
             Ok(())
         }
         async fn probe_health(&self, backend: &BackendSpec) -> bool {
@@ -722,9 +764,9 @@ mod tests {
                 tp1_polls_left: Mutex::new(0), busy_on_wake_switcher: Mutex::new(None), busy_on_tp1_dissolve: Mutex::new(None),
             });
             let transport = Arc::new(FakeTransport {
-                sleep_calls: Mutex::new(vec![]), wake_calls: Mutex::new(vec![]), healthy: Mutex::new(healthy),
-                sleep_err: Mutex::new(None), wake_heals: AtomicBool::new(true),
-                sleep_delay: Mutex::new(None), keep_healthy_after_sleep: AtomicBool::new(false),
+                sleep_calls: Mutex::new(vec![]), wake_calls: Mutex::new(vec![]), promote_calls: Mutex::new(vec![]),
+                healthy: Mutex::new(healthy), sleep_err: Mutex::new(None), promote_err: Mutex::new(None),
+                wake_heals: AtomicBool::new(true), sleep_delay: Mutex::new(None), keep_healthy_after_sleep: AtomicBool::new(false),
             });
             let mut ctl = Arc::try_unwrap(IdleSleepController::new(
                 cfg, dir.path().to_path_buf(), &specs,
@@ -765,7 +807,7 @@ mod tests {
         let res = h.ctl.wake_targets(Some("S2"), true).await.unwrap();
         assert!(!h.ctl.is_barred("S2") && !h.has_marker("S2"));
         assert_eq!((&res["nodes"]["S2"]["state"], &res["wakes_total"]), (&json!("awake"), &json!(1)));
-        assert_eq!(lock_unpoisoned(&h.host.marked_awake).as_slice(), &["S2"]);
+        assert_eq!((lock_unpoisoned(&h.transport.promote_calls).as_slice(), lock_unpoisoned(&h.host.marked_awake).as_slice()), (&["S2".into()][..], &["S2".into()][..]));
     }
 
     #[tokio::test]
@@ -930,5 +972,25 @@ mod tests {
         let err = h2.ctl.sleep_one("S2", false).await.unwrap_err();
         assert!(err.contains("Latch") && !h2.ctl.is_barred("S2") && !h2.has_marker("S2"));
         assert!(lock_unpoisoned(&h2.transport.sleep_calls).is_empty());
+    }
+
+    #[tokio::test]
+    async fn darkwake_promote_failure_fails_closed_in_wake_and_reconcile() {
+        let h = Harness::new(&["S2"], false, 0.05, 0.25);
+        *lock_unpoisoned(&h.transport.promote_err) = Some("ssh promote failed (secret-stderr)".into());
+        h.ctl.sleep_one("S2", false).await.unwrap();
+        let stats = h.ctl.wake_targets(Some("S2"), true).await.unwrap();
+        let last_err = stats["nodes"]["S2"]["last_error"].as_str().unwrap();
+        assert!(h.ctl.is_barred("S2") && h.has_marker("S2"));
+        assert_eq!((&stats["nodes"]["S2"]["state"], &stats["wake_failures"]), (&json!("wake_failed"), &json!(1)));
+        assert!(last_err.contains("DarkWake") && !last_err.contains("secret-stderr"));
+        assert!(lock_unpoisoned(&h.host.marked_awake).is_empty());
+
+        let h2 = Harness::new(&["S2"], true, 20.0, 5.0);
+        h2.set_now(1030.0);
+        *lock_unpoisoned(&h2.transport.promote_err) = Some("ssh promote failed".into());
+        write_sleep_marker_ts(h2.dir.path(), "S2", 1000.0).unwrap();
+        h2.ctl.reconcile_on_startup().await;
+        assert!(h2.ctl.is_barred("S2") && h2.has_marker("S2"));
     }
 }
