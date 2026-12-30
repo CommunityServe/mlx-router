@@ -1598,7 +1598,7 @@ mod tests {
             sc_one.transition_s
         );
 
-        // Two jobs homed on S3 (max_slots=1) and one on S4: overflow onto S1/S2 must wait 12.5s
+        // Three jobs homed on S3 (max_slots=1): overflow onto S1/S2 must wait 12.5s
         // instead of executing on splitting S1/S2 at t=0.
         let overflow_jobs = vec![
             SimJob {
@@ -1644,6 +1644,17 @@ mod tests {
             mk_group("S2", vec!["s2"], s1.clone(), 8, 200_000, 100_000),
             g_s3_only,
         ]);
+        let sc_cur3 = simulate_partition(
+            &p_cur3,
+            &p_cur3,
+            &overflow_jobs,
+            30.0,
+            &models,
+            &edges,
+            RoutingPolicy::ActualLegacyRouter,
+            &tr,
+            None,
+        );
         let sc_spill = simulate_partition(
             &p_cur3,
             &p_split3,
@@ -1659,6 +1670,26 @@ mod tests {
             sc_spill.transition_s >= 12.5 * (2.0 / 3.0) - 0.1,
             "2 of 3 jobs spilling onto non-retained S1/S2 must pay 12.5s preamble, got {}",
             sc_spill.transition_s
+        );
+        // If spilled jobs illegally executed on S1/S2 at t=0, sc_spill.total_s would be ~12.5*2/3s
+        // shorter than a zero-preamble split; verify the full 12.5s delay appears in total_s too.
+        let sc_zero = simulate_partition(
+            &p_cur3,
+            &p_split3,
+            &overflow_jobs,
+            30.0,
+            &models,
+            &edges,
+            RoutingPolicy::ActualLegacyRouter,
+            &TransitionParams::default(),
+            None,
+        );
+        assert!(
+            sc_spill.total_s >= sc_zero.total_s + 12.5 * (2.0 / 3.0) - 0.5,
+            "spilled jobs must actually wait 12.5s in total_s (cur={}, spill={}, zero={})",
+            sc_cur3.total_s,
+            sc_spill.total_s,
+            sc_zero.total_s
         );
     }
 }

@@ -4826,10 +4826,10 @@ async fn min_group_size_blocks_below_min_collapse_and_solver_targets() {
         Err(StandDownReason::TargetUnfit)
     );
 
-    // Formed P12 in solver_switch_snapshot reports transfer_open = true when leader is ready.
+    // Formed P12 in solver_switch_snapshot matches SwitchController::transfer_open (false while formed).
     let prig = Rig::with_pairs().await;
     let snap = prig.ctl.solver_switch_snapshot();
     let p12 = snap.groups.iter().find(|g| g.name == "P12").unwrap();
     assert!(p12.formed);
-    assert!(p12.transfer_open, "formed group leader must report transfer_open=true");
+    assert!(!p12.transfer_open, "formed group transfer_open must match SwitchController::transfer_open");
 }

@@ -3458,7 +3458,7 @@ mod tests {
             formed: true,
             formed_topology: None,
             room_mib: Some(25_000),
-            transfer_open: true,
+            transfer_open: false,
             healthy: true,
             leased_or_sidecar: false,
         }];

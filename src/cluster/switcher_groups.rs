@@ -1841,11 +1841,7 @@ impl SwitchController {
             .iter()
             .any(|(g, _, reason)| *reason == ReleaseReason::Demand && target_width < g.size())
         {
-            let latch_cap = if self.config.min_group_size > 1 {
-                target_width.max(self.config.min_group_size)
-            } else {
-                target_width
-            };
+            let latch_cap = target_width.max(self.config.min_group_size);
             let mut inner = self.lock();
             let until = now + self.config.down_drain_s + self.config.hold_s;
             let latch = match inner.control.step_down() {
@@ -3168,15 +3164,6 @@ impl SwitchController {
                     .and_then(|vals| vals.into_iter().min());
                 let transfer_open = if !grouped {
                     true
-                } else if formed {
-                    let leader = g.leader();
-                    self.spec(leader).is_some_and(|b| {
-                        inner.support(leader) == Support::Supported
-                            && inner.polled(leader)
-                            && !inner.reserved.contains_key(leader)
-                            && !self.unresolved(&inner, leader)
-                            && self.member_open(&inner, b)
-                    })
                 } else {
                     self.member_ready_allowing(&inner, g.leader(), |_| false)
                 };

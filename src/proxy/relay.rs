@@ -1265,7 +1265,7 @@ fn extract_git_path_repo_from_text(text: &str) -> Option<String> {
                 c.is_whitespace()
                     || matches!(c, '"' | '\'' | '`' | '(' | '[' | '<' | ',' | ';')
             })
-            .map_or(0, |i| i + 1);
+            .map_or(0, |i| i + slice[i..].chars().next().map_or(1, char::len_utf8));
         scan_path_token(&slice[tok_start..])
             .filter(|tok| tok.contains("/git/") && !is_global_skill_or_config_path(tok))
             .and_then(repo_from_path)
@@ -1416,12 +1416,11 @@ fn find_repo_in_context(
     extractor: fn(&str) -> Option<String>,
 ) -> Option<String> {
     fn scan<'a>(
-        iter: impl Iterator<Item = &'a Value>,
+        mut iter: impl Iterator<Item = &'a Value>,
         extractor: fn(&str) -> Option<String>,
     ) -> Option<String> {
         let mut budget = MAX_REPO_SCAN_BYTES;
-        iter.into_iter()
-            .find_map(|c| find_repo_in_value(c, extractor, &mut budget))
+        iter.find_map(|c| find_repo_in_value(c, extractor, &mut budget))
     }
     let sys = obj.get("system").into_iter().chain(
         msgs.iter()
@@ -1757,6 +1756,14 @@ mod tests {
             ("editing /Users/samuelreed/git/oss/my-app/SKILL.md", "my-app"),
             (
                 "Skills: foo (/Users/samuelreed/git/aim-configs/skills/foo/SKILL.md) repo (/Users/samuelreed/git/oss/mlx-router/src/main.rs)",
+                "mlx-router",
+            ),
+            (
+                "see\u{00A0}/Users/samuelreed/git/oss/mlx-router/src/main.rs",
+                "mlx-router",
+            ),
+            (
+                "see\u{3000}/Users/samuelreed/git/oss/mlx-router/src/main.rs",
                 "mlx-router",
             ),
         ] {
