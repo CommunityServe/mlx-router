@@ -4873,3 +4873,37 @@ async fn sleeping_pair_resolves_grouped_startup_adoption_and_invalidates_credits
         "sleeping transition must invalidate pre-sleep prompt credits"
     );
 }
+
+#[tokio::test]
+async fn demand_step_up_skips_when_preimport_leaves_cold_sessions_while_manual_forms() {
+    let rig = Rig::build(group_cfg(), [1; 4], |_, boxes| {
+        for n in NAMES {
+            boxes.insert(n.into(), FakeBox::tp1());
+        }
+    });
+    // Start in 4xTP1 with 2 active sessions so automatic demand wants to form 2xTP2 (P12 + P34).
+    rig.host.active.store(2, Ordering::Relaxed);
+    *rig.host.preimport_from_hook.lock().unwrap() = Some(Arc::new(|_leader, _sources, _| {
+        json!({"enabled": true, "candidates": 1, "moved": 0, "cold": 1})
+    }));
+
+    rig.tick().await;
+    rig.advance(31.0);
+    rig.tick().await;
+
+    assert!(
+        rig.formed().is_empty(),
+        "automatic demand step-up must stay in TP1 when preimport leaves warm sessions cold"
+    );
+    let skipped = rig.host.events.lock().unwrap().iter().any(|e| {
+        e.get("event").and_then(Value::as_str) == Some("switch_skipped")
+            && e.get("reason").and_then(Value::as_str) == Some("preimport_cold")
+    });
+    assert!(skipped, "must emit switch_skipped with reason preimport_cold");
+
+    // Explicit manual operator pin MUST still form even if preimport reports cold > 0.
+    rig.advance(group_cfg().backoff_s + 1.0);
+    rig.ctl.set_manual_mode("tp2").expect("manual tp2");
+    rig.tick().await;
+    assert_eq!(rig.ctl.layout_mode_n().0, "tp2", "manual tp2 must still form even when preimport reports cold > 0");
+}

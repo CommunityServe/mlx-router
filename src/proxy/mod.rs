@@ -2947,6 +2947,7 @@ async fn proxy_request(
     };
     let mut last_refusal: Option<(BackendSpec, HeaderMap, Bytes)> = None;
     let mut allow_spill = true;
+    let mut last_failed_spill_dst: Option<String> = None;
     let mut fetch_phase = if kind.is_primary_chat() {
         FetchPhase::Pending
     } else {
@@ -3201,9 +3202,13 @@ async fn proxy_request(
 
         // Peer KV-cache fetch when moving sticky key off a previous backend.
         let mut cache_landed = false;
+        let mut should_cool_spill = false;
         let mut fetch_outcome: Option<String> = None;
         if let (FetchPhase::Pending, Some(k), Some(src)) = (fetch_phase, key.as_deref(), &prev) {
-            if src.name != backend.name && state.cluster.fetch_enabled() {
+            let same_failed_dst =
+                last_failed_spill_dst.as_deref() == Some(backend.name.as_str());
+            if src.name != backend.name && !same_failed_dst && state.cluster.fetch_enabled() {
+                trail.fetch = FetchNote::None;
                 let sid = state.router.fetch_sid_for_chain(
                     k,
                     session_id.as_deref(),
@@ -3226,10 +3231,20 @@ async fn proxy_request(
                 };
                 if let Some(res) = fetched {
                     let ms = res.total_ms;
-                    let imported = res.ok || (!res.memory_refused && res.duplicate);
-                    cache_landed = imported;
+                    let verdict = crate::cluster::mover::MoveVerdict::of(&res);
+                    cache_landed = verdict == crate::cluster::mover::MoveVerdict::Flip;
+                    // Only cool down `(key, src)` when the source itself cannot export the
+                    // session; transient/skipped/dst-capacity refusals must not suppress spills
+                    // to other healthy backends.
+                    should_cool_spill = !cache_landed
+                        && !res.memory_refused
+                        && (verdict == crate::cluster::mover::MoveVerdict::Unmovable
+                            || matches!(
+                                res.outcome.as_str(),
+                                "cache_miss" | "offer_404" | "export_404"
+                            ));
                     fetch_outcome = Some(res.outcome.clone());
-                    trail.fetch = if imported {
+                    trail.fetch = if cache_landed {
                         if let Some(cr) = credit {
                             state.router.remember_imported_prompt(
                                 k,
@@ -3253,10 +3268,13 @@ async fn proxy_request(
             }
         }
         // Never send a voluntary spill cold when peer KV transfer did not land on `backend`:
-        // revert the provisional home back to `prev` and re-pick with spilling disabled.
+        // release the speculative `dst` slot (keeping `table[k]` untouched on warm `src`) and
+        // re-pick with spilling disabled.
         if is_spill && !cache_landed {
             if let (Some(k), Some(src)) = (key.as_deref(), prev.as_ref()) {
-                state.router.note_spill_failed(k, &src.name);
+                if should_cool_spill {
+                    state.router.note_spill_failed(k, &src.name);
+                }
                 crate::util::emit_structured_log(&json!({
                     "ts": unix_now_s(),
                     "event": "route_spill_abort",
@@ -3269,15 +3287,26 @@ async fn proxy_request(
                     "outcome": fetch_outcome,
                 }));
             }
+            last_failed_spill_dst = Some(backend.name.clone());
             holds.abandon_pick();
             trail.moved_from = None;
-            trail.fetch = FetchNote::None;
             origin = RetryOrigin::Unpicked;
             allow_spill = false;
-            fetch_phase = FetchPhase::Done;
             continue;
         }
+        if is_spill && cache_landed {
+            if let Some(k) = key.as_deref() {
+                let claim =
+                    state
+                        .router
+                        .commit_spill_claim(k, &backend.name, kind.is_primary_chat());
+                holds.route_claim.chain(Some(claim));
+            }
+        }
         let route_moved = prev.as_ref().is_some_and(|src| src.name != backend.name);
+        if !route_moved {
+            trail.fetch = FetchNote::None;
+        }
         if let Some(src) = prev.as_ref().filter(|src| src.name != backend.name) {
             let (live_mode, live_n) = state.cluster.layout_mode_n();
             let snapshot = state.router.route_debug_snapshot(state.cluster.as_ref());
@@ -8021,6 +8050,187 @@ mod tests {
         assert_eq!(st4b, 200);
         assert_eq!(s1_hits.load(Ordering::SeqCst), 6);
         assert_eq!(s2_hits.load(Ordering::SeqCst), 1);
+
+        let _ = (
+            tx.send(true),
+            s1_tx.send(true),
+            s2_tx.send(true),
+            handle.await,
+            s1_h.await,
+            s2_h.await,
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_request_during_failing_spill_stays_on_warm_home_and_verdicts_behave() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::sync::Notify;
+
+        async fn spawn_counting_backend(
+            hits: Arc<AtomicUsize>,
+        ) -> (std::net::SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, mut rx) = watch::channel(false);
+            let h = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => break,
+                        res = listener.accept() => {
+                            let Ok((mut sock, _)) = res else { break; };
+                            let hits = Arc::clone(&hits);
+                            tokio::spawn(async move {
+                                let mut buf = vec![0u8; 4096];
+                                let _ = sock.read(&mut buf).await;
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                let payload = r#"{"id":"c","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":64,"completion_tokens":4,"prompt_tokens_details":{"cached_tokens":64}}}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    payload.len(),
+                                    payload
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            });
+                        }
+                    }
+                }
+            });
+            (addr, tx, h)
+        }
+
+        struct GatedSpillCluster {
+            gate: Arc<Notify>,
+            entered: Arc<Notify>,
+            block_first: AtomicBool,
+            next_res: std::sync::Mutex<Option<crate::types::PeerFetchResult>>,
+            fetch_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl ClusterApi for GatedSpillCluster {
+            fn fetch_enabled(&self) -> bool {
+                true
+            }
+            async fn peer_fetch(
+                &self,
+                _key: &str,
+                _sid: &str,
+                _src: &BackendSpec,
+                _dst: &BackendSpec,
+                _auth_headers: &HeaderMap,
+            ) -> Option<crate::types::PeerFetchResult> {
+                self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+                if self.block_first.swap(false, Ordering::SeqCst) {
+                    self.entered.notify_one();
+                    self.gate.notified().await;
+                }
+                self.next_res.lock().unwrap().clone()
+            }
+        }
+
+        let mk_res = |ok: bool, outcome: &str, memory_refused: bool, duplicate: bool| {
+            crate::types::PeerFetchResult {
+                ok,
+                transport: "rdma".to_string(),
+                stage: (!ok).then(|| "pull".to_string()),
+                outcome: outcome.to_string(),
+                message: String::new(),
+                bytes: if ok { 1024 } else { 0 },
+                offer_ms: Some(1.0),
+                transfer_ms: ok.then_some(1.0),
+                attach_ms: ok.then_some(0.5),
+                total_ms: 2.5,
+                terminal: !ok,
+                memory_refused,
+                duplicate,
+            }
+        };
+
+        let s1_hits = Arc::new(AtomicUsize::new(0));
+        let s2_hits = Arc::new(AtomicUsize::new(0));
+        let (s1_addr, s1_tx, s1_h) = spawn_counting_backend(Arc::clone(&s1_hits)).await;
+        let (s2_addr, s2_tx, s2_h) = spawn_counting_backend(Arc::clone(&s2_hits)).await;
+
+        let router = Router::builder(vec![
+            make_spec("S1", s1_addr.port(), "studio1"),
+            make_spec("S2", s2_addr.port(), "studio2"),
+        ])
+        .prober(StaticProber::new(&[("S1", true), ("S2", true)]))
+        .build();
+        let gate = Arc::new(Notify::new());
+        let entered = Arc::new(Notify::new());
+        let cluster = Arc::new(GatedSpillCluster {
+            gate: Arc::clone(&gate),
+            entered: Arc::clone(&entered),
+            block_first: AtomicBool::new(true),
+            next_res: std::sync::Mutex::new(Some(mk_res(false, "import_no_room", true, true))),
+            fetch_calls: AtomicUsize::new(0),
+        });
+        let mut state = ProxyState::new(Arc::clone(&router));
+        state.cluster = Arc::clone(&cluster) as Arc<dyn ClusterApi>;
+        let state = Arc::new(state);
+        let (addr, tx, handle) = spawn_test_server(Arc::clone(&state)).await;
+
+        let seed_hdrs = [
+            ("Content-Type", "application/json"),
+            (SESSION_KEY_HEADER, "sess-race"),
+            (PIN_GROUP_HEADER, "S1"),
+        ];
+        let hdrs = [
+            ("Content-Type", "application/json"),
+            (SESSION_KEY_HEADER, "sess-race"),
+        ];
+        let chat = br#"{"model":"ds41","messages":[{"role":"user","content":"turn a"}]}"#;
+        let (st0, _, _) = http_send(addr, "POST", "/v1/chat/completions", &seed_hdrs, Some(chat))
+            .await
+            .unwrap();
+        assert_eq!(st0, 200);
+        assert_eq!(s1_hits.load(Ordering::SeqCst), 1);
+
+        assert!(router.acquire_inflight("S1"));
+        let busy_s1 = router.wrap_acquired_inflight_with_phase("S1", false);
+
+        // Request A enters async peer_fetch(S1 -> S2) which will return memory_refused+duplicate
+        // (must NOT commit and must NOT cool down S1).
+        let req_a = tokio::spawn(async move {
+            let hdrs = [
+                ("Content-Type", "application/json"),
+                (SESSION_KEY_HEADER, "sess-race"),
+            ];
+            http_send(addr, "POST", "/v1/chat/completions", &hdrs, Some(chat))
+                .await
+                .unwrap()
+        });
+        entered.notified().await;
+
+        // While A is blocked in peer_fetch, S2 holds A's inflight slot and sticky home MUST stay S1,
+        // so concurrent Request B for the same key routes straight to warm S1 (0 hits on S2!).
+        let (st_b, _, _) = http_send(addr, "POST", "/v1/chat/completions", &hdrs, Some(chat))
+            .await
+            .unwrap();
+        assert_eq!(st_b, 200);
+        assert_eq!(s1_hits.load(Ordering::SeqCst), 2, "concurrent B must stay on warm S1");
+        assert_eq!(s2_hits.load(Ordering::SeqCst), 0, "concurrent B must never touch cold S2");
+
+        gate.notify_one();
+        let (st_a, _, _) = req_a.await.unwrap();
+        assert_eq!(st_a, 200);
+        assert_eq!(s1_hits.load(Ordering::SeqCst), 3, "aborted A must also fall back to warm S1");
+        assert_eq!(s2_hits.load(Ordering::SeqCst), 0, "memory_refused+duplicate must abort spill");
+
+        // Because import_no_room is a dst capacity refusal (not a source export error), S1 is NOT
+        // cooled down; a subsequent duplicate=true && memory_refused=false fetch MUST commit to S2!
+        *cluster.next_res.lock().unwrap() = Some(mk_res(false, "pull_409", false, true));
+        let (st_c, _, _) = http_send(addr, "POST", "/v1/chat/completions", &hdrs, Some(chat))
+            .await
+            .unwrap();
+        assert_eq!(st_c, 200);
+        assert_eq!(
+            s2_hits.load(Ordering::SeqCst),
+            1,
+            "non-source failure must not cool down spills, and duplicate without memory_refused must land on S2"
+        );
+        drop(busy_s1);
 
         let _ = (
             tx.send(true),

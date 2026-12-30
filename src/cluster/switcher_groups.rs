@@ -3021,6 +3021,17 @@ impl SwitchController {
             self.host.preimport_from(leader, &followers, self.tuning.preimport_s).await
         };
 
+        // Never step up automatically on demand when preimport left warm follower sessions
+        // unmoved (`cold > 0`); forcing a 200K+ session cold on the leader costs far more than
+        // staying in TP1 until the session finishes or becomes exportable.
+        if reason == "demand"
+            && pre.get("enabled").and_then(Value::as_bool) == Some(true)
+            && pre.get("cold").and_then(Value::as_u64).unwrap_or(0) > 0
+        {
+            self.skip_form(g, "preimport_cold", json!({ "preimport": pre }));
+            return "skipped:preimport_cold".to_string();
+        }
+
         if let Some(reason) = self.stand_down_reason(g, true) {
             return reason;
         }

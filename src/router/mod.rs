@@ -894,11 +894,10 @@ impl RouterCore {
         let prev_home = if prev_confirmed.is_some() {
             None
         } else {
-            existing
-                .as_ref()
-                .and_then(SessionRecord::prev_home)
-                .map(str::to_string)
-                .or(prior_table_home)
+            match existing.as_ref() {
+                Some(rec) => rec.prev_home().map(str::to_string),
+                None => prior_table_home,
+            }
         };
         let gen = self.next_session_gen();
         let demand = match &prev_confirmed {
@@ -1845,24 +1844,35 @@ impl Router {
             if let (true, Some(k), Some(dst), Some(home)) =
                 (is_spill, key, chosen.as_ref(), prev.as_ref())
             {
-                let now = self.now();
-                let committed = {
-                    let mut core = self.core.lock().expect("router core poisoned");
-                    if core.table.get(k).map(String::as_str) == Some(home.name.as_str()) {
-                        Some(core.record_provisional_locked(k, &dst.name, demand, now))
-                    } else {
-                        None
-                    }
+                // Keep `core.table[k]` pointed at warm `home` while `peer_fetch` runs async so
+                // concurrent requests for `k` never hijack cold `dst` or defeat rollback. Call
+                // `commit_spill_claim` once the cache actually lands on `dst`.
+                let still_homed = {
+                    let core = self.core.lock().expect("router core poisoned");
+                    core.table.get(k).map(String::as_str) == Some(home.name.as_str())
                 };
-                let Some(claim) = committed else {
+                if !still_homed {
                     self.release_inflight(&dst.name);
                     continue;
-                };
-                return (chosen, prev, Some(claim), true);
+                }
+                return (chosen, prev, None, true);
             }
             return (chosen, prev, claim, false);
         }
         (None, prev, None, false)
+    }
+
+    /// Commit a provisional sticky-table claim for a voluntary spill AFTER `peer_fetch` landed
+    /// the session's KV cache on `dst`.
+    pub fn commit_spill_claim(&self, key: &str, dst: &str, is_chat: bool) -> RouteClaim {
+        let demand = if is_chat {
+            SessionDemand::ChatBranches
+        } else {
+            SessionDemand::Single
+        };
+        let now = self.now();
+        let mut core = self.core.lock().expect("router core poisoned");
+        core.record_provisional_locked(key, dst, demand, now)
     }
 
     /// Record a brief cooldown against voluntary spills of `key` off `home` after a failed
@@ -5885,8 +5895,19 @@ mod tests {
         assert!(is_spill, "busy S1 with idle S2 should attempt voluntary spill");
         assert_eq!(chosen.as_ref().map(|b| b.name.as_str()), Some("S2"));
         assert_eq!(prev.as_ref().map(|b| b.name.as_str()), Some("S1"));
+        assert!(claim.is_none(), "voluntary spill must defer committing home until peer_fetch lands");
+        {
+            let core = r.core.lock().unwrap();
+            assert_eq!(
+                core.table.get("k-persisted").map(String::as_str),
+                Some("S1"),
+                "sticky home must stay on warm S1 while peer_fetch is pending"
+            );
+        }
 
-        r.revert_route_claim(Some("k-persisted"), claim);
+        // Once committed after peer_fetch, reverting must still restore persisted S1, not erase it.
+        let committed = r.commit_spill_claim("k-persisted", "S2", true);
+        r.revert_route_claim(Some("k-persisted"), Some(committed));
         r.release_inflight("S2");
 
         let core = r.core.lock().unwrap();
@@ -5896,6 +5917,32 @@ mod tests {
             "reverting a provisional spill on a persisted sticky key must restore S1, not erase it"
         );
         assert!(!core.sessions.contains_key("k-persisted"));
+        drop(core);
+
+        // Unconfirmed brand-new provisional pick must NOT be promoted into prev_home when another
+        // provisional pick supersedes it and both later revert.
+        let (c_a, _, claim_a, _) = r.pick_route_for_request_with_spill(
+            Some("k-unconfirmed"),
+            &HashSet::new(),
+            false,
+            Some("S1"),
+            &FetchCluster,
+            &|| Vec::new(),
+            false,
+            PrefillHint::ShortOrDecode,
+            false,
+        );
+        assert_eq!(c_a.as_ref().map(|b| b.name.as_str()), Some("S1"));
+        let claim_b = r.commit_spill_claim("k-unconfirmed", "S2", false);
+        r.revert_route_claim(Some("k-unconfirmed"), Some(claim_b));
+        r.revert_route_claim(Some("k-unconfirmed"), claim_a);
+        r.release_inflight("S1");
+        let core = r.core.lock().unwrap();
+        assert!(
+            core.table.get("k-unconfirmed").is_none(),
+            "reverting unconfirmed provisional picks must not leave a stale table entry"
+        );
+        assert!(!core.sessions.contains_key("k-unconfirmed"));
     }
 
     #[test]
