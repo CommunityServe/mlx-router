@@ -295,7 +295,7 @@
     authState.status === "ok" && authState.role === "client" && Boolean(authState.rights && authState.rights.dashboard);
 
   function clearTelemetryBanners() {
-    for (const src of ["stats", "backends", "requests", "display", "statsHistory", "keys"]) {
+    for (const src of ["stats", "backends", "requests", "display", "statsHistory", "keys", "cache"]) {
       sourceErrors.delete(src);
     }
     renderBanners();
@@ -399,6 +399,7 @@
         lastKeysData = null;
         revokeImgBlob($("overview-pixo-img"));
         setBanner("auth", null);
+        setBanner("cache", null);
         applyAuthUI();
         return false;
       }
@@ -2171,6 +2172,26 @@
 
   const nodeNamesOf = (groups, backends) => Array.from(new Set([...Object.keys(groups), ...Object.keys(backends)])).sort();
 
+  function cacheAnomalyGroups(stats) {
+    const ca = stats && stats.cache_anomaly;
+    if (!ca || !ca.active || !ca.groups || typeof ca.groups !== "object") return [];
+    return Object.keys(ca.groups).sort();
+  }
+
+  function syncCacheAnomalyBanner(stats) {
+    const groups = cacheAnomalyGroups(stats);
+    if (!groups.length) {
+      setBanner("cache", null);
+      return;
+    }
+    const detail = groups.map((g) => {
+      const info = obj(stats.cache_anomaly.groups[g]);
+      const n = Number(info.consecutive_misses) || 0;
+      return n ? g + " (" + n + " repeat misses)" : g;
+    }).join(", ");
+    setBanner("cache", "0% prefix cache hit rate on repeat sessions — " + detail, "warn");
+  }
+
   // Router health only; sampler failures never raise the header pill.
   function renderAnomalyPill() {
     const pill = $("header-anomaly");
@@ -2178,8 +2199,12 @@
     const names = nodeNamesOf(groups, (lastBackends && lastBackends.backends) || {});
     if (!pill) return;
     const down = names.filter((n) => obj(groups[n]).down || obj(groups[n]).state === "down");
-    if (down.length) pill.textContent = (names.length - down.length) + "/" + names.length + " · " + down.join(", ") + " down";
-    pill.hidden = !down.length;
+    const cacheGroups = cacheAnomalyGroups(lastStats);
+    const parts = [];
+    if (down.length) parts.push((names.length - down.length) + "/" + names.length + " · " + down.join(", ") + " down");
+    if (cacheGroups.length) parts.push("0% cache · " + cacheGroups.join(", "));
+    if (parts.length) pill.textContent = parts.join(" · ");
+    pill.hidden = !parts.length;
   }
 
   // Returns true when an open lease form must keep the current cards.
@@ -4557,6 +4582,7 @@
       statsPollOk = true;
       lastStats = data;
       setBanner("stats", null);
+      syncCacheAnomalyBanner(data);
       renderHeader(data);
       dirty.add("stats");
     },
