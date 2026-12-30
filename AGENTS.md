@@ -41,7 +41,7 @@ ssh studio1 'set -euo pipefail
 '
 ```
 
-`mlx-router` drains for up to 3 seconds on `SIGTERM` (`SHUTDOWN_DRAIN_TIMEOUT`), so always wait for `:11234` to clear before invoking `ds41-tp2x2.sh router` (otherwise startup fails with `EADDRINUSE`). `~/bench/ds41-tp2x2.sh` regenerates `~/.mlx-router/router.json` on router start; preserve per-backend hardware metadata (`chip`, `cpu_cores`, `gpu_cores`, `mem_total_gb`) and any live `display.ha_dim` settings there rather than hand-editing `~/.mlx-router/router.json` alone.
+`mlx-router` drains for up to 3 seconds on `SIGTERM` (`SHUTDOWN_DRAIN_TIMEOUT`), so always wait for `:11234` to clear before invoking `ds41-tp2x2.sh router` (otherwise startup fails with `EADDRINUSE`). `~/bench/ds41-tp2x2.sh` regenerates `~/.mlx-router/router.json` on router start; preserve per-backend hardware metadata (`chip`, `cpu_cores`, `gpu_cores`, `mem_total_gb`), `cluster.idle_sleep`, and any live `display.ha_dim` settings there rather than hand-editing `~/.mlx-router/router.json` alone.
 
 ## Dashboard assets (`mlx_router/dashboard/`)
 
@@ -68,3 +68,9 @@ ssh studio1 'set -euo pipefail
 - `reconcile_on_startup()` probes every sidecar's `/v1/models` before serving traffic so router restarts preserve live `Sidecar` ownership and never route Primary traffic onto a box holding sidecar models.
 - `~/bench/model-lock.py` on all 4 Studios allows registered `ds41-group-M*.pid` sidecars only when `/v1/models` reports zero loaded models and `bytes_resident == 0` (fail-closed otherwise).
 - Remember to keep the `sidecar` block in `~/bench/ds41-tp2x2.sh` / `~/.mlx-router/router.json` aligned with the live sidecar ports and model IDs (`Qwen4-35B-A3B-oQ4e-mtp`, `dust-research-v1-9b-mlx`).
+
+## Idle sleep and DarkWake promotion (`src/cluster/sleep.rs`)
+
+- `IdleSleepController` keeps the router host (`S1` / `studio1`) always awake in `tp1` while sleeping idle worker Studios (`S2`–`S4`) after `idle_timeout_s` via `sudo -n pmset sleepnow` over TB5 SSH (`10.254.12.2` / `10.254.13.3` / `10.254.14.4`, `StrictHostKeyChecking=yes`), guarded by strict fail-closed Latch idle checks (`display.enabled` + all target boxes in `display.nodes`) and a runtime last-serving-backend guard.
+- **macOS `DarkWake` → `FullWake` invariant**: Wake-on-LAN (`E_RX_IP_PACKET`) wakes macOS into `DarkWake`, NOT `FullWake` — `pmset sleep 0` does not keep a `DarkWake` host awake, so `powerd` re-sleeps after ~10 s (`acwakelinger`) into a 15-minute maintenance-sleep loop even while `/health` answers 200. `SleepTransport::promote_wake` (`/usr/bin/caffeinate -u -t 2` over SSH, producing `DarkWake to FullWake from Deep Idle [CDNVA]`) MUST succeed fail-closed in `drive_wake`, `reconcile_on_startup`, and explicit `wake_targets` before marking a node `Awake`.
+- Timestamped `sleep.<name>` markers under `cluster.layout_dir` persist across router restarts (including on `WakeFailed`) and enforce `SLEEP_SETTLE_GRACE_S = 20.0` so an early `/health` probe during the ~10–16 s sleep transition never prematurely clears a sleeping node.
