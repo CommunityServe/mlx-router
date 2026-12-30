@@ -124,6 +124,7 @@ enum TailState {
 struct StreamTail {
     tail_buf: Vec<u8>,
     line: SseLineState,
+    first_event: bool,
     first_token: FirstToken,
     usage: StreamUsage,
     model: Option<String>,
@@ -257,6 +258,26 @@ fn sse_payload(line: &[u8]) -> Option<&str> {
     (!payload.is_empty() && payload != "[DONE]").then_some(payload)
 }
 
+/// True for SSE keepalive/heartbeat lines that should not trip streaming `ttfb_ms`
+/// (`: keepalive` comments, blank delimiters, and Anthropic `ping` events).
+fn is_sse_keepalive_line(trimmed: &[u8]) -> bool {
+    if trimmed.is_empty() || trimmed.starts_with(b":") {
+        return true;
+    }
+    if let Some(ev) = trimmed.strip_prefix(b"event:") {
+        return ev.trim_ascii() == b"ping";
+    }
+    if let Some(payload) = sse_payload(trimmed) {
+        if payload.contains("\"ping\"") {
+            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(payload) {
+                return obj.len() == 1
+                    && obj.get("type").and_then(Value::as_str) == Some("ping");
+            }
+        }
+    }
+    false
+}
+
 fn clean_model<'a>(names: impl IntoIterator<Item = Option<&'a Value>>) -> Option<String> {
     let name = names.into_iter().flatten().find_map(Value::as_str)?.trim();
     (!name.is_empty()).then(|| name.chars().take(128).collect())
@@ -325,6 +346,7 @@ impl StreamTail {
             return;
         }
         self.line = SseLineState::Overflowed;
+        self.first_event = true;
         if self.first_token == FirstToken::Pending {
             self.first_token = FirstToken::Lost;
         }
@@ -340,6 +362,11 @@ impl StreamTail {
     }
 
     fn inspect_line(&mut self, line: &[u8]) {
+        let trimmed = strip_cr(line).trim_ascii();
+        if is_sse_keepalive_line(trimmed) {
+            return;
+        }
+        self.first_event = true;
         if let Some(raw_data) = strip_cr(line).strip_prefix(b"data:") {
             if raw_data.trim_ascii() == b"[DONE]" {
                 self.terminal_seen = true;
@@ -480,6 +507,13 @@ impl UsageTail {
         match &self.state {
             TailState::Stream(stream) => Some(stream),
             TailState::Buffered(_) => None,
+        }
+    }
+
+    pub fn has_first_event(&self) -> bool {
+        match &self.state {
+            TailState::Buffered(_) => true,
+            TailState::Stream(stream) => stream.first_event,
         }
     }
 
@@ -918,10 +952,10 @@ pub fn start_streaming_relay_cancellable(
                     };
                     bytes_from_upstream += data.len() as u64;
                     let now = router.now();
-                    if ttfb_ms.is_none() {
+                    tail.feed(data);
+                    if ttfb_ms.is_none() && tail.has_first_event() {
                         ttfb_ms = Some((now - t0) * 1000.0);
                     }
-                    tail.feed(data);
                     if ttft_ms.is_none() && tail.has_first_token() {
                         ttft_ms = Some((now - t0) * 1000.0);
                     }
@@ -969,9 +1003,9 @@ pub fn start_streaming_relay_cancellable(
                     if expected_len.is_some_and(|cl| bytes_from_upstream < cl) {
                         break RelayEnd::UpstreamCut;
                     }
-                    if ttft_ms.is_none() {
+                    if ttfb_ms.is_none() || ttft_ms.is_none() {
                         tail.flush_sse_line();
-                        if tail.has_first_token() {
+                        if ttft_ms.is_none() && tail.has_first_token() {
                             ttft_ms = Some((router.now() - t0) * 1000.0);
                         }
                     }
@@ -2051,5 +2085,27 @@ mod tests {
         assert_eq!(tail.first_token, FirstToken::Lost);
         tail.feed(b"\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n");
         assert_eq!(tail.delta_chunks, 1);
+    }
+
+    #[test]
+    fn sse_keepalives_and_pings_do_not_trigger_first_event() {
+        let mut openai = UsageTail::new(true);
+        openai.feed(b": keepalive\n\n");
+        assert!(!openai.has_first_event());
+        assert!(!openai.has_first_token());
+        openai.feed(b": ping\r\n\r\n");
+        assert!(!openai.has_first_event());
+        openai.feed(b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n");
+        assert!(openai.has_first_event());
+        assert!(!openai.has_first_token());
+
+        let mut anthropic = UsageTail::new(true);
+        anthropic.feed(b"event: ping\ndata: {\"type\":\"ping\"}\n\n");
+        assert!(!anthropic.has_first_event());
+        anthropic.feed(b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n");
+        assert!(anthropic.has_first_event());
+
+        let buffered = UsageTail::new(false);
+        assert!(buffered.has_first_event());
     }
 }

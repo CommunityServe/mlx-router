@@ -321,7 +321,7 @@ impl Rates {
             t: now,
             start: obj_num(g, "process_start_time_seconds"),
             gen: gauge("generation_tokens_live"),
-            pl: gauge("prefill_tokens_live"),
+            pl: uncached_prefill_live(m, gauge("prefill_tokens_live")),
             gen_total: obj_num(c, "generation_tokens_total").unwrap_or(0.0),
             pre_total: obj_num(c, "prefill_tokens_total").unwrap_or(0.0),
             dec_s: hist_num(h, "decode_time_seconds", "sum").unwrap_or(0.0),
@@ -394,6 +394,53 @@ impl Rates {
             .map(|pair| (field(&pair[1]) - field(&pair[0])).max(0.0))
             .sum();
         rounded(grown / span, 1)
+    }
+}
+
+/// Uncached live prefill tokens processed so cache restores do not inflate `prefill_tps`.
+///
+/// `sushi` reports cumulative cursor progress (including restored cached tokens) in both
+/// `gauges.prefill_tokens_live` and `sessions[].prefill.processed`. When prefilling sessions are
+/// present, prefer `sum(max(0, prefill.processed - prefill.cache))` (invariant even if a backend
+/// already subtracts cache from the gauge), falling back to `max(0, gauge_pl - sum(cached_tokens))`
+/// when only top-level `cached_tokens` is reported.
+fn uncached_prefill_live(m: &Value, gauge_pl: f64) -> f64 {
+    let Some(sessions) = m.get("sessions").and_then(Value::as_array) else {
+        return gauge_pl;
+    };
+    let req_prefilling = obj_num(m.get("gauges").and_then(Value::as_object), "requests_prefilling")
+        .unwrap_or(0.0);
+    let mut prefill_count = 0usize;
+    let mut all_have_prefill_obj = true;
+    let mut uncached_from_sessions = 0.0_f64;
+    let mut cached_sum = 0.0_f64;
+    for s in sessions.iter().filter_map(Value::as_object) {
+        if !s
+            .get("phase")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p.eq_ignore_ascii_case("prefill"))
+        {
+            continue;
+        }
+        prefill_count += 1;
+        let pre = s.get("prefill").and_then(Value::as_object);
+        let pre_cache = pre.and_then(|p| obj_num(Some(p), "cache")).unwrap_or(0.0).max(0.0);
+        let top_cache = obj_num(Some(s), "cached_tokens").unwrap_or(0.0).max(0.0);
+        let cache = pre_cache.max(top_cache);
+        cached_sum += cache;
+        if let Some(processed) = pre.and_then(|p| obj_num(Some(p), "processed")) {
+            uncached_from_sessions += (processed - cache).max(0.0);
+        } else {
+            all_have_prefill_obj = false;
+        }
+    }
+    if prefill_count == 0 {
+        return gauge_pl;
+    }
+    if all_have_prefill_obj && (prefill_count as f64) >= req_prefilling {
+        uncached_from_sessions
+    } else {
+        (gauge_pl - cached_sum).max(uncached_from_sessions)
     }
 }
 
@@ -2591,6 +2638,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cached_prefix_restore_does_not_inflate_live_prefill_tps() {
+        let now_bits = Arc::new(AtomicU64::new(100.0_f64.to_bits()));
+        let now_clone = Arc::clone(&now_bits);
+        let clock: ClockFn = Arc::new(move || f64::from_bits(now_clone.load(AtomicOrdering::SeqCst)));
+
+        let tick = Arc::new(AtomicU64::new(0));
+        let tick_c = Arc::clone(&tick);
+        let fetcher: FetcherFn = Arc::new(move |_spec, _api_key| {
+            let n = tick_c.fetch_add(1, AtomicOrdering::SeqCst);
+            Box::pin(async move {
+                let (processed, cache) = match n {
+                    0 => (0, 0),
+                    1 => (175_000, 175_000),
+                    _ => (178_000, 175_000),
+                };
+                let payload = json!({
+                    "gauges": {
+                        "process_start_time_seconds": 10.0,
+                        "generation_tokens_live": 0,
+                        "prefill_tokens_live": processed,
+                        "prefill_tokens_expected": 180_000,
+                        "requests_running": 1,
+                        "requests_prefilling": 1,
+                    },
+                    "counters": {
+                        "generation_tokens_total": 0,
+                        "prefill_tokens_total": 0,
+                    },
+                    "histograms": {
+                        "decode_time_seconds": { "sum": 0.0 },
+                        "prefill_time_seconds": { "sum": 0.0 },
+                    },
+                    "sessions": [{
+                        "id": 1,
+                        "phase": "prefill",
+                        "context_tokens": 180_000,
+                        "cached_tokens": cache,
+                        "prefill": { "total": 180_000, "cache": cache, "processed": processed, "time_ms": n * 1000 }
+                    }]
+                });
+                (true, Some(payload), String::new())
+            })
+        });
+
+        let sampler = BackendSampler::new_with_hooks(
+            vec![spec("S1", "127.0.0.1", 11311, "studio1", Some(256.0))],
+            None,
+            1.0,
+            10,
+            fetcher,
+            clock,
+        );
+
+        sampler.sample_once().await;
+        now_bits.store(101.0_f64.to_bits(), AtomicOrdering::SeqCst);
+        sampler.sample_once().await;
+        let snap1 = sampler.snapshot();
+        assert_eq!(
+            snap1["backends"]["S1"]["latest"]["prefill_tps"],
+            json!(0.0),
+            "pure cache restore must report 0 prefill tok/s, not 175K tok/s"
+        );
+
+        now_bits.store(102.0_f64.to_bits(), AtomicOrdering::SeqCst);
+        sampler.sample_once().await;
+        let snap2 = sampler.snapshot();
+        assert_eq!(
+            snap2["backends"]["S1"]["latest"]["prefill_tps"],
+            json!(1500.0),
+            "only the 3,000 uncached tokens over 2s must count toward prefill_tps"
+        );
+    }
+
+    #[tokio::test]
     async fn non_200_response_reports_status_without_reading_body() {
         let (client, mut server) = tokio::io::duplex(4096);
         let srv = tokio::spawn(async move {
@@ -2821,5 +2942,60 @@ mod tests {
         assert_eq!(polls[1].sessions[0].router_id.as_deref(), Some(format!("req:{id_b}").as_str()));
         assert_ne!(polls[0].sessions[0].router_id, polls[1].sessions[0].router_id);
         assert_eq!(polls[2].sessions[0].router_id, None);
+    }
+
+    #[test]
+    fn uncached_prefill_live_handles_zero_cache_shadow_partial_mixed_and_case() {
+        // prefill.cache: 0 must not shadow non-zero top-level cached_tokens.
+        let m_zero_shadow = json!({
+            "gauges": { "requests_prefilling": 1 },
+            "sessions": [{
+                "phase": "prefill",
+                "cached_tokens": 175_000,
+                "prefill": { "cache": 0, "processed": 175_000 }
+            }]
+        });
+        assert_eq!(uncached_prefill_live(&m_zero_shadow, 175_000.0), 0.0);
+
+        // Case-insensitive phase matching.
+        let m_upper = json!({
+            "gauges": { "requests_prefilling": 1 },
+            "sessions": [{
+                "phase": "PREFILL",
+                "cached_tokens": 175_000,
+                "prefill": { "cache": 175_000, "processed": 178_000 }
+            }]
+        });
+        assert_eq!(uncached_prefill_live(&m_upper, 178_000.0), 3_000.0);
+
+        // Partial sessions (requests_prefilling=2, only 1 session listed) must fall back to gauge.
+        let m_partial = json!({
+            "gauges": { "requests_prefilling": 2 },
+            "sessions": [{
+                "phase": "prefill",
+                "prefill": { "cache": 0, "processed": 0 }
+            }]
+        });
+        assert_eq!(uncached_prefill_live(&m_partial, 100_000.0), 100_000.0);
+
+        // Fallback branch (no prefill.processed, top-level cached_tokens only) subtracts cache from gauge.
+        let m_fallback = json!({
+            "gauges": { "requests_prefilling": 1 },
+            "sessions": [{
+                "phase": "prefill",
+                "cached_tokens": 175_000
+            }]
+        });
+        assert_eq!(uncached_prefill_live(&m_fallback, 178_500.0), 3_500.0);
+
+        // Mixed session shapes with gauge already excluding cache never drop below session uncached work.
+        let m_mixed = json!({
+            "gauges": { "requests_prefilling": 2 },
+            "sessions": [
+                { "phase": "prefill", "prefill": { "cache": 0, "processed": 2_000 } },
+                { "phase": "prefill", "cached_tokens": 50_000 }
+            ]
+        });
+        assert_eq!(uncached_prefill_live(&m_mixed, 4_000.0), 2_000.0);
     }
 }
