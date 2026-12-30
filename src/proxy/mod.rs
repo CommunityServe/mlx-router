@@ -1032,7 +1032,7 @@ async fn handle_local_get(
             let cache_anomaly = state
                 .cache_anomaly
                 .lock()
-                .map(|mut t| t.snapshot(unix_now_s()))
+                .map(|mut t| t.snapshot(unix_now_s(), principal.is_superuser()))
                 .unwrap_or_else(|_| json!({"active": false}));
             if let Some(obj) = report.as_object_mut() {
                 obj.insert("cache_anomaly".to_string(), cache_anomaly);
@@ -1838,6 +1838,7 @@ struct RequestLogCtx {
     api_key_id: Option<String>,
     api_key_name: Option<String>,
     key_hash: Option<String>,
+    anomaly_session_key: Option<String>,
     prompt_tail: Option<String>,
     meta: RequestMeta,
     inflight: BTreeMap<String, u64>,
@@ -2151,10 +2152,11 @@ impl RequestLogCtx {
             && end.status.is_some_and(|s| (200..300).contains(&s));
         if clean_2xx_post {
             if let (Some(group), Some((Some(prompt_toks), Some(cached_toks), _)), Some(sess)) =
-                (end.group, normalized, self.key_hash.as_deref())
+                (end.group, normalized, self.anomaly_session_key.as_deref())
             {
                 if let Ok(mut tracker) = self.cache_anomaly.lock() {
                     tracker.record_completion(
+                        self.ts_start,
                         ts_end,
                         group,
                         sess,
@@ -2722,6 +2724,8 @@ async fn proxy_request(
     let key_hash = key
         .as_deref()
         .map(|k| hex::encode(&Sha256::digest(k.as_bytes())[..8]));
+    let anomaly_session_key =
+        cache_anomaly::anomaly_session_key(&parts.headers, decoded_req.as_ref(), key_hash.as_deref());
     let (mode, n) = state.cluster.layout_mode_n();
     let ctx = RequestLogCtx {
         router: Arc::clone(&state.router),
@@ -2747,6 +2751,7 @@ async fn proxy_request(
         api_key_name: client_id.as_ref().map(|c| c.name.clone()),
         meta: extract_request_meta(&parts.headers, decoded_req.as_ref(), key_hash.as_deref()),
         key_hash,
+        anomaly_session_key,
         prompt_tail: decoded_req
             .as_ref()
             .filter(|_| is_post)
@@ -7656,10 +7661,11 @@ mod tests {
         let health: Value = serde_json::from_slice(&hraw).unwrap();
         assert!(health.get("cache_anomaly").is_none());
 
-        // Non-generation POST (/v1/embeddings) and unrelated conversations sharing `user`
-        // must never trigger an anomaly.
+        // Non-generation POST (/v1/embeddings — carrying messages so only GENERATION_PATHS blocks
+        // it) and unrelated conversations sharing `user`, Anthropic top-level `system`, or
+        // distinct image_url blocks must never trigger an anomaly.
         cached_reply.store(0, Ordering::Relaxed);
-        let embed = br#"{"model":"embed","input":"hello"}"#;
+        let embed = br#"{"model":"embed","messages":[{"role":"user","content":"embed guard"}]}"#;
         for _ in 0..5 {
             assert_eq!(
                 http_send(addr, "POST", "/v1/embeddings", &hdrs, Some(embed))
@@ -7674,7 +7680,11 @@ mod tests {
             let body = json!({
                 "model": "ds41",
                 "user": "shared-account",
-                "messages": [{"role": "user", "content": format!("distinct conversation {i}")}]
+                "system": format!("distinct doc {i}"),
+                "messages": [{"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": format!("data:img-{i}")}},
+                    {"type": "text", "text": "Describe."}
+                ]}]
             })
             .to_string();
             assert_eq!(
@@ -7694,6 +7704,26 @@ mod tests {
         let (_, _, raw) = http_send(addr, "GET", "/stats.json", &[], None).await.unwrap();
         let stats: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(stats["cache_anomaly"]["active"], json!(false));
+
+        // /v1/responses with explicit X-Session-Key MUST trigger on repeat 0% hits.
+        let resp_hdrs = [
+            ("Content-Type", "application/json"),
+            (SESSION_KEY_HEADER, "codex-resp-1"),
+        ];
+        let resp_body = br#"{"model":"ds41","input":"analyze repo"}"#;
+        for _ in 0..4 {
+            assert_eq!(
+                http_send(addr, "POST", "/v1/responses", &resp_hdrs, Some(resp_body))
+                    .await
+                    .unwrap()
+                    .0,
+                200
+            );
+        }
+        let (_, _, hraw) = http_send(addr, "GET", "/health", &[], None).await.unwrap();
+        let health: Value = serde_json::from_slice(&hraw).unwrap();
+        assert_eq!(health["cache_anomaly"], json!(true));
+        assert_eq!(health["cache_anomaly_groups"], json!(["S1"]));
 
         let _ = (tx.send(true), b_tx.send(true), handle.await, srv.await);
     }
