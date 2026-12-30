@@ -189,12 +189,30 @@ pub enum Reachability {
     Down { until: f64 },
 }
 
+/// Uncached prompt-token threshold above which a request is treated as a long prefill for
+/// phase-aware backend routing (`>= 5k` tokens avoid interleaving with active decoders).
+pub const LONG_PREFILL_TOKENS: usize = 5_000;
+
+/// Routing phase hint for separating long prefills from active decodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrefillHint {
+    ShortOrDecode,
+    LongPrefill,
+}
+
+const PHASE_NONE: u8 = 0;
+const PHASE_LONG_PREFILL: u8 = 1;
+const PHASE_DECODING: u8 = 2;
+const PHASE_DROPPED: u8 = 3;
+
 /// Live state and counters for a single configured backend.
 #[derive(Debug, Clone)]
 pub struct BackendState {
     pub spec: BackendSpec,
     pub inflight: u64,
     pub transfer_inflight: u64,
+    pub prefilling_long: u64,
+    pub decoding: u64,
     pub routed: u64,
     pub failed: u64,
     pub cut: u64,
@@ -216,6 +234,8 @@ impl BackendState {
             spec,
             inflight: 0,
             transfer_inflight: 0,
+            prefilling_long: 0,
+            decoding: 0,
             routed: 0,
             failed: 0,
             cut: 0,
@@ -717,26 +737,59 @@ impl RouterCore {
         &self,
         candidate_indices: &[usize],
         serving_widths: &[u32],
+        hint: PrefillHint,
         now: f64,
     ) -> Option<usize> {
         let counts = self.session_counts_locked(now);
         candidate_indices
             .iter()
             .copied()
-            .min_by_key(|&idx| self.backend_load_key(idx, &counts, serving_widths))
+            .min_by_key(|&idx| self.backend_load_key(idx, &counts, serving_widths, hint))
     }
 
-    /// Ordering key for load balancing: fewest inflight, then fewest substantial/active sessions,
-    /// then widest serving group, then fewest routed.
+    /// Phase compatibility rank for a candidate backend (lower is preferred):
+    /// idle always wins (`0`), then same-phase peers (`1`: prefill with prefill, decode with
+    /// decode), then non-conflicting (`2`), then opposite-phase (`3`).
+    fn backend_phase_rank(b: &BackendState, hint: PrefillHint) -> u8 {
+        if b.inflight == 0 {
+            return 0;
+        }
+        match hint {
+            PrefillHint::LongPrefill => {
+                if b.prefilling_long > 0 && b.decoding == 0 {
+                    if b.inflight < 4 { 1 } else { 2 }
+                } else if b.decoding == 0 {
+                    2
+                } else {
+                    3
+                }
+            }
+            PrefillHint::ShortOrDecode => {
+                if b.decoding > 0 && b.prefilling_long == 0 {
+                    if b.inflight < 4 { 1 } else { 2 }
+                } else if b.prefilling_long == 0 {
+                    2
+                } else {
+                    3
+                }
+            }
+        }
+    }
+
+    /// Ordering key for load balancing: phase compatibility (idle -> same phase -> non-conflicting
+    /// -> opposite phase), then fewest inflight, fewest substantial/active sessions, widest serving
+    /// group, then fewest routed.
     fn backend_load_key(
         &self,
         idx: usize,
         (active, substantial): &(HashMap<String, usize>, HashMap<String, usize>),
         serving_widths: &[u32],
-    ) -> (u64, usize, usize, std::cmp::Reverse<u32>, u64) {
+        hint: PrefillHint,
+    ) -> (u8, u64, usize, usize, std::cmp::Reverse<u32>, u64) {
         let b = &self.backends[idx];
         let width = serving_widths.get(idx).copied().unwrap_or(1).max(1);
         (
+            Self::backend_phase_rank(b, hint),
             b.inflight,
             substantial.get(&b.spec.name).copied().unwrap_or(0),
             active.get(&b.spec.name).copied().unwrap_or(0),
@@ -832,6 +885,7 @@ impl RouterCore {
         now: f64,
         demand: SessionDemand,
         defer_spill_commit: bool,
+        hint: PrefillHint,
     ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, bool) {
         let prev_name = key.and_then(|k| self.table.get(k).cloned());
         let prev = prev_name
@@ -857,6 +911,8 @@ impl RouterCore {
                 let counts = self.session_counts_locked(now);
                 let substantial = &counts.1;
                 let home_inf = self.backends[home_idx].inflight;
+                let home_dec = self.backends[home_idx].decoding;
+                let home_long = self.backends[home_idx].prefilling_long;
                 let home_act = substantial
                     .get(&self.backends[home_idx].spec.name)
                     .copied()
@@ -865,9 +921,10 @@ impl RouterCore {
                     .iter()
                     .copied()
                     .filter(|&i| i != home_idx && open.get(i).copied().unwrap_or(false))
-                    .min_by_key(|&i| self.backend_load_key(i, &counts, serving_widths));
+                    .min_by_key(|&i| self.backend_load_key(i, &counts, serving_widths, hint));
                 let spill = best_other.filter(|&other_idx| {
                     let other_inf = self.backends[other_idx].inflight;
+                    let other_dec = self.backends[other_idx].decoding;
                     let other_act = substantial
                         .get(&self.backends[other_idx].spec.name)
                         .copied()
@@ -877,6 +934,11 @@ impl RouterCore {
                         || (home_inf >= 1
                             && home_inf > other_inf
                             && home_act >= other_act + 2)
+                        || (hint == PrefillHint::LongPrefill
+                            && home_dec > 0
+                            && home_long == 0
+                            && other_dec == 0
+                            && other_inf <= home_inf)
                 });
                 match spill {
                     Some(other_idx) => (Some(other_idx), true),
@@ -886,14 +948,16 @@ impl RouterCore {
             (Some(home_idx), _) => (Some(home_idx), false),
             (None, _) => {
                 let idx = if key.is_some() {
-                    self.lightest_with_widths_locked(live_indices, serving_widths, now)
+                    self.lightest_with_widths_locked(live_indices, serving_widths, hint, now)
                 } else {
                     live_indices.iter().copied().min_by_key(|&i| {
+                        let b = &self.backends[i];
                         let width = serving_widths.get(i).copied().unwrap_or(1).max(1);
                         (
-                            self.backends[i].inflight,
+                            Self::backend_phase_rank(b, hint),
+                            b.inflight,
                             std::cmp::Reverse(width),
-                            self.backends[i].routed,
+                            b.routed,
                         )
                     })
                 };
@@ -971,19 +1035,89 @@ impl RouterCore {
     }
 }
 
+/// Handle for promoting an active [`InflightGuard`] from prefill into decode phase once the
+/// first non-keepalive token arrives from the backend.
+#[derive(Clone)]
+pub struct BackendPhaseHandle {
+    router: Arc<Router>,
+    backend_name: String,
+    phase: Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl BackendPhaseHandle {
+    /// Transitions the owned inflight request into decoding (`decoding += 1`, releasing any
+    /// `prefilling_long` count). Safe to call repeatedly; no-op once dropped or already decoding.
+    pub fn mark_decoding(&self) {
+        use std::sync::atomic::Ordering;
+        let cur = self.phase.load(Ordering::Relaxed);
+        if cur == PHASE_DECODING || cur == PHASE_DROPPED {
+            return;
+        }
+        let mut core = self.router.core.lock().expect("router core poisoned");
+        let cur = self.phase.load(Ordering::Acquire);
+        if cur == PHASE_DECODING || cur == PHASE_DROPPED {
+            return;
+        }
+        self.phase.store(PHASE_DECODING, Ordering::Release);
+        if let Some(b) = core.backend_mut(&self.backend_name) {
+            if cur == PHASE_LONG_PREFILL {
+                b.prefilling_long = b.prefilling_long.saturating_sub(1);
+            }
+            b.decoding = b.decoding.saturating_add(1);
+        }
+    }
+}
+
 /// RAII inflight slot guard for `PeerFetch` / `Mover` / proxy requests.
 pub struct InflightGuard {
     router: Arc<Router>,
     backend_name: String,
     is_transfer: bool,
+    phase: Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl InflightGuard {
+    pub fn phase_handle(&self) -> BackendPhaseHandle {
+        BackendPhaseHandle {
+            router: Arc::clone(&self.router),
+            backend_name: self.backend_name.clone(),
+            phase: Arc::clone(&self.phase),
+        }
+    }
+
+    /// Promotes an unphased inflight guard into `PHASE_LONG_PREFILL` (e.g. when branch claim
+    /// allocates a cold SID whose uncached prompt crosses `LONG_PREFILL_TOKENS`).
+    pub fn promote_to_long_prefill(&self) {
+        use std::sync::atomic::Ordering;
+        if self.phase.load(Ordering::Relaxed) != PHASE_NONE {
+            return;
+        }
+        let mut core = self.router.core.lock().expect("router core poisoned");
+        if self.phase.load(Ordering::Acquire) != PHASE_NONE {
+            return;
+        }
+        if let Some(b) = core.backend_mut(&self.backend_name) {
+            b.prefilling_long = b.prefilling_long.saturating_add(1);
+            self.phase.store(PHASE_LONG_PREFILL, Ordering::Release);
+        }
+    }
 }
 
 impl Drop for InflightGuard {
     fn drop(&mut self) {
-        if self.is_transfer {
-            self.router.release_transfer_inflight(&self.backend_name);
-        } else {
-            self.router.release_inflight(&self.backend_name);
+        use std::sync::atomic::Ordering;
+        let mut core = self.router.core.lock().expect("router core poisoned");
+        let prev = self.phase.swap(PHASE_DROPPED, Ordering::AcqRel);
+        if let Some(b) = core.backend_mut(&self.backend_name) {
+            b.inflight = b.inflight.saturating_sub(1);
+            if self.is_transfer {
+                b.transfer_inflight = b.transfer_inflight.saturating_sub(1);
+            }
+            match prev {
+                PHASE_LONG_PREFILL => b.prefilling_long = b.prefilling_long.saturating_sub(1),
+                PHASE_DECODING => b.decoding = b.decoding.saturating_sub(1),
+                _ => {}
+            }
         }
     }
 }
@@ -1304,7 +1438,8 @@ impl Router {
 
     /// RAII inflight guard for `PeerFetch` / `Mover` / cluster tasks.
     pub fn inflight_guard(self: &Arc<Self>, name: &str) -> Option<InflightGuard> {
-        self.acquire_inflight(name).then(|| self.wrap_acquired_inflight(name))
+        self.acquire_inflight(name)
+            .then(|| self.wrap_acquired_inflight_with_phase(name, false))
     }
 
     /// RAII transfer safety-hold guard for `PeerFetch` / `Mover`.
@@ -1313,21 +1448,46 @@ impl Router {
             router: Arc::clone(self),
             backend_name: name.to_string(),
             is_transfer: true,
+            phase: Arc::new(std::sync::atomic::AtomicU8::new(PHASE_NONE)),
         })
     }
 
-    /// Wrap an inflight slot already acquired by `pick_route` into an RAII `InflightGuard`.
-    pub fn wrap_acquired_inflight(self: &Arc<Self>, name: &str) -> InflightGuard {
+    /// Wrap an already-acquired inflight slot with optional long-prefill phase accounting.
+    pub fn wrap_acquired_inflight_with_phase(
+        self: &Arc<Self>,
+        name: &str,
+        is_long_prefill: bool,
+    ) -> InflightGuard {
+        let initial = if is_long_prefill {
+            let mut core = self.core.lock().expect("router core poisoned");
+            if let Some(b) = core.backend_mut(name) {
+                b.prefilling_long = b.prefilling_long.saturating_add(1);
+                PHASE_LONG_PREFILL
+            } else {
+                PHASE_NONE
+            }
+        } else {
+            PHASE_NONE
+        };
         InflightGuard {
             router: Arc::clone(self),
             backend_name: name.to_string(),
             is_transfer: false,
+            phase: Arc::new(std::sync::atomic::AtomicU8::new(initial)),
         }
     }
 
     /// Alias matching v1 `router.done(b)`.
     pub fn done(&self, name: &str) {
         let _ = self.release_inflight(name);
+    }
+
+    #[cfg(test)]
+    pub fn backend_phase_counts(&self, name: &str) -> (u64, u64, u64) {
+        let core = self.core.lock().expect("router core poisoned");
+        core.backend(name)
+            .map(|b| (b.inflight, b.prefilling_long, b.decoding))
+            .unwrap_or((0, 0, 0))
     }
 
     /// RAII guard for active generation concurrency tracking; also updates the peak since the
@@ -1460,8 +1620,16 @@ impl Router {
             &HashSet::new(),
             now,
         );
-        let (chosen, prev, _, _) =
-            core.pick_locked_with_claim(key, &live, &[], None, now, SessionDemand::Single, false);
+        let (chosen, prev, _, _) = core.pick_locked_with_claim(
+            key,
+            &live,
+            &[],
+            None,
+            now,
+            SessionDemand::Single,
+            false,
+            PrefillHint::ShortOrDecode,
+        );
         if chosen.is_some() {
             if let Some(rec) = key.and_then(|k| core.sessions.get_mut(k)) {
                 rec.confirm();
@@ -1505,6 +1673,32 @@ impl Router {
         barred: &dyn Fn() -> Vec<String>,
         is_chat: bool,
     ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>) {
+        self.pick_route_for_request_with_hint(
+            key,
+            skip,
+            strict_live,
+            pin_group,
+            cluster,
+            barred,
+            is_chat,
+            PrefillHint::ShortOrDecode,
+        )
+    }
+
+    /// Same as [`Self::pick_route_for_request`], using `hint` to separate long prefills
+    /// (`>= 5k` uncached tokens) from decoding backends.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pick_route_for_request_with_hint(
+        &self,
+        key: Option<&str>,
+        skip: &HashSet<String>,
+        strict_live: bool,
+        pin_group: Option<&str>,
+        cluster: &dyn ClusterApi,
+        barred: &dyn Fn() -> Vec<String>,
+        is_chat: bool,
+        hint: PrefillHint,
+    ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>) {
         let demand = if is_chat {
             SessionDemand::ChatBranches
         } else {
@@ -1524,6 +1718,7 @@ impl Router {
                 demand,
                 allow_spill,
                 true,
+                hint,
             );
             prev = before;
             let spill_home = is_spill
@@ -1578,6 +1773,7 @@ impl Router {
         demand: SessionDemand,
         allow_spill: bool,
         defer_spill_commit: bool,
+        hint: PrefillHint,
     ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, bool) {
         let names = self.backend_names_vec();
         let drained: HashSet<String> = names.iter().filter(|n| cluster.is_drained(n)).cloned().collect();
@@ -1608,6 +1804,7 @@ impl Router {
             now,
             demand,
             defer_spill_commit,
+            hint,
         )
     }
 
@@ -2127,7 +2324,8 @@ impl Router {
             &HashSet::new(),
             now,
         );
-        let chosen_idx = core.lightest_with_widths_locked(&live, &[], now)?;
+        let chosen_idx =
+            core.lightest_with_widths_locked(&live, &[], PrefillHint::ShortOrDecode, now)?;
         let chosen_spec = core.backends[chosen_idx].spec.clone();
 
         core.set_home(key, &chosen_spec.name);
@@ -4619,6 +4817,7 @@ mod tests {
             SessionDemand::ChatBranches,
             true,
             false,
+            PrefillHint::ShortOrDecode,
         );
         assert_eq!(active_a.unwrap().name, "S3");
         let (spilled_c, _, claim_c, _) = r.pick_from_snapshot(
@@ -4630,6 +4829,7 @@ mod tests {
             SessionDemand::ChatBranches,
             true,
             false,
+            PrefillHint::ShortOrDecode,
         );
         assert_eq!(
             spilled_c.unwrap().name,
@@ -5276,5 +5476,200 @@ mod tests {
         r.release_inflight("S3");
         drop(_h2);
         drop(_h1);
+    }
+
+    #[test]
+    fn phase_aware_routing_mixes_long_prefills_and_decodes_separately() {
+        let r = Arc::new(
+            Router::builder(vec![
+                make_spec("S1", 11311, "studio1"),
+                make_spec("S2", 11312, "studio2"),
+            ])
+            .build(),
+        );
+        let cluster = NoopCluster;
+        let skip = HashSet::new();
+
+        // 1. S1 gets a request that enters Decoding; S2 gets a LongPrefill (>= 5k).
+        let (b1, _, _) = r.pick_route_for_request_with_hint(
+            Some("dec1"),
+            &skip,
+            false,
+            Some("S1"),
+            &cluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::ShortOrDecode,
+        );
+        assert_eq!(b1.unwrap().name, "S1");
+        let g1 = r.wrap_acquired_inflight_with_phase("S1", false);
+        g1.phase_handle().mark_decoding();
+        g1.phase_handle().mark_decoding(); // idempotent
+
+        let (b2, _, _) = r.pick_route_for_request_with_hint(
+            Some("pref1"),
+            &skip,
+            false,
+            Some("S2"),
+            &cluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::LongPrefill,
+        );
+        assert_eq!(b2.unwrap().name, "S2");
+        let g2 = r.wrap_acquired_inflight_with_phase("S2", true);
+
+        // 2. A new LongPrefill must mix with S2 (prefill + prefill), NOT S1 (decoding).
+        let (b3, _, _) = r.pick_route_for_request_with_hint(
+            Some("pref2"),
+            &skip,
+            false,
+            None,
+            &cluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::LongPrefill,
+        );
+        assert_eq!(b3.unwrap().name, "S2");
+        let g3 = r.wrap_acquired_inflight_with_phase("S2", true);
+
+        // 3. A new ShortOrDecode must mix with S1 (decode + decode), NOT S2 (prefilling).
+        let (b4, _, _) = r.pick_route_for_request_with_hint(
+            Some("dec2"),
+            &skip,
+            false,
+            None,
+            &cluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::ShortOrDecode,
+        );
+        assert_eq!(b4.unwrap().name, "S1");
+        let g4 = r.wrap_acquired_inflight_with_phase("S1", false);
+
+        // 4. With fetch disabled, homed LongPrefill stays sticky (avoids discarding un-fetchable KV).
+        //    With fetch enabled (RDMA KV transfer), homed LongPrefill voluntarily spills off
+        //    decoding home S1 onto prefilling S2, while ShortOrDecode (< 5k) stays sticky on S1.
+        {
+            let mut core = r.core.lock().unwrap();
+            core.set_home("homed-long", "S1");
+            core.set_home("homed-short", "S1");
+        }
+        let (b5_nofetch, _, _) = r.pick_route_for_request_with_hint(
+            Some("homed-long"),
+            &skip,
+            false,
+            None,
+            &cluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::LongPrefill,
+        );
+        assert_eq!(
+            b5_nofetch.unwrap().name,
+            "S1",
+            "without KV fetch enabled, homed long prefill stays on home to keep cached prefix"
+        );
+        r.release_inflight("S1");
+
+        struct FetchCluster;
+        impl ClusterApi for FetchCluster {
+            fn fetch_enabled(&self) -> bool {
+                true
+            }
+        }
+        let fetch_cluster = FetchCluster;
+        let (b5, _, _) = r.pick_route_for_request_with_hint(
+            Some("homed-long"),
+            &skip,
+            false,
+            None,
+            &fetch_cluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::LongPrefill,
+        );
+        assert_eq!(
+            b5.unwrap().name,
+            "S2",
+            "with KV fetch enabled, long uncached prefill spills off decoding home S1 onto prefilling S2"
+        );
+        r.release_inflight("S2");
+
+        let (b6, _, _) = r.pick_route_for_request_with_hint(
+            Some("homed-short"),
+            &skip,
+            false,
+            None,
+            &fetch_cluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::ShortOrDecode,
+        );
+        assert_eq!(
+            b6.unwrap().name,
+            "S1",
+            "short/warm prefill (< 5k) must stay sticky on decoding home S1"
+        );
+        r.release_inflight("S1");
+
+        // 5. Transition g2 from LongPrefill -> Decoding and verify exact counter cleanup on drop.
+        g2.phase_handle().mark_decoding();
+        {
+            let core = r.core.lock().unwrap();
+            assert_eq!(core.backend("S1").unwrap().decoding, 1);
+            assert_eq!(core.backend("S1").unwrap().prefilling_long, 0);
+            assert_eq!(core.backend("S2").unwrap().decoding, 1);
+            assert_eq!(core.backend("S2").unwrap().prefilling_long, 1);
+        }
+
+        // 6. Bounded phase-spill: never spill off a home onto a heavier peer (avoids overload
+        //    and static-workload ping-pong onto non-decoding/non-streaming peers).
+        let mut s2_extra = Vec::new();
+        for _ in 0..5 {
+            assert!(r.acquire_inflight("S2"));
+            s2_extra.push(r.wrap_acquired_inflight_with_phase("S2", true));
+        }
+        // S1 has 1 decode (inflight=1); S2 has inflight=7 -> homed-long stays on S1.
+        let (b_bounded, _, _) = r.pick_route_for_request_with_hint(
+            Some("homed-long"),
+            &skip,
+            false,
+            None,
+            &fetch_cluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::LongPrefill,
+        );
+        assert_eq!(b_bounded.unwrap().name, "S1", "must not spill onto busier peer S2");
+        r.release_inflight("S1");
+        drop(s2_extra);
+
+        // 7. promote_to_long_prefill updates an unphased guard (e.g. cold diverging branch).
+        assert!(r.acquire_inflight("S1"));
+        let g_promo = r.wrap_acquired_inflight_with_phase("S1", false);
+        g_promo.promote_to_long_prefill();
+        {
+            let core = r.core.lock().unwrap();
+            assert_eq!(core.backend("S1").unwrap().prefilling_long, 1);
+        }
+        drop(g_promo);
+        {
+            let core = r.core.lock().unwrap();
+            assert_eq!(core.backend("S1").unwrap().prefilling_long, 0);
+        }
+        let stale_handle = g3.phase_handle();
+        drop(g1);
+        drop(g2);
+        drop(g3);
+        drop(g4);
+        stale_handle.mark_decoding(); // must be a strict no-op after drop
+        let core = r.core.lock().unwrap();
+        for name in ["S1", "S2"] {
+            let b = core.backend(name).unwrap();
+            assert_eq!(b.inflight, 0);
+            assert_eq!(b.decoding, 0);
+            assert_eq!(b.prefilling_long, 0);
+        }
     }
 }

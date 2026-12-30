@@ -124,6 +124,7 @@ enum TailState {
 struct StreamTail {
     tail_buf: Vec<u8>,
     line: SseLineState,
+    first_event: bool,
     first_token: FirstToken,
     usage: StreamUsage,
     model: Option<String>,
@@ -257,6 +258,26 @@ fn sse_payload(line: &[u8]) -> Option<&str> {
     (!payload.is_empty() && payload != "[DONE]").then_some(payload)
 }
 
+/// True for SSE keepalive/heartbeat lines that should not trip streaming `ttfb_ms`
+/// (`: keepalive` comments, blank delimiters, and Anthropic `ping` events).
+fn is_sse_keepalive_line(trimmed: &[u8]) -> bool {
+    if trimmed.is_empty() || trimmed.starts_with(b":") {
+        return true;
+    }
+    if let Some(ev) = trimmed.strip_prefix(b"event:") {
+        return ev.trim_ascii() == b"ping";
+    }
+    if let Some(payload) = sse_payload(trimmed) {
+        if payload.contains("\"ping\"") {
+            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(payload) {
+                return obj.len() == 1
+                    && obj.get("type").and_then(Value::as_str) == Some("ping");
+            }
+        }
+    }
+    false
+}
+
 fn clean_model<'a>(names: impl IntoIterator<Item = Option<&'a Value>>) -> Option<String> {
     let name = names.into_iter().flatten().find_map(Value::as_str)?.trim();
     (!name.is_empty()).then(|| name.chars().take(128).collect())
@@ -325,6 +346,7 @@ impl StreamTail {
             return;
         }
         self.line = SseLineState::Overflowed;
+        self.first_event = true;
         if self.first_token == FirstToken::Pending {
             self.first_token = FirstToken::Lost;
         }
@@ -340,6 +362,11 @@ impl StreamTail {
     }
 
     fn inspect_line(&mut self, line: &[u8]) {
+        let trimmed = strip_cr(line).trim_ascii();
+        if is_sse_keepalive_line(trimmed) {
+            return;
+        }
+        self.first_event = true;
         if let Some(raw_data) = strip_cr(line).strip_prefix(b"data:") {
             if raw_data.trim_ascii() == b"[DONE]" {
                 self.terminal_seen = true;
@@ -480,6 +507,13 @@ impl UsageTail {
         match &self.state {
             TailState::Stream(stream) => Some(stream),
             TailState::Buffered(_) => None,
+        }
+    }
+
+    pub fn has_first_event(&self) -> bool {
+        match &self.state {
+            TailState::Buffered(_) => true,
+            TailState::Stream(stream) => stream.first_event,
         }
     }
 
@@ -918,10 +952,10 @@ pub fn start_streaming_relay_cancellable(
                     };
                     bytes_from_upstream += data.len() as u64;
                     let now = router.now();
-                    if ttfb_ms.is_none() {
+                    tail.feed(data);
+                    if ttfb_ms.is_none() && tail.has_first_event() {
                         ttfb_ms = Some((now - t0) * 1000.0);
                     }
-                    tail.feed(data);
                     if ttft_ms.is_none() && tail.has_first_token() {
                         ttft_ms = Some((now - t0) * 1000.0);
                     }
@@ -969,9 +1003,9 @@ pub fn start_streaming_relay_cancellable(
                     if expected_len.is_some_and(|cl| bytes_from_upstream < cl) {
                         break RelayEnd::UpstreamCut;
                     }
-                    if ttft_ms.is_none() {
+                    if ttfb_ms.is_none() || ttft_ms.is_none() {
                         tail.flush_sse_line();
-                        if tail.has_first_token() {
+                        if ttft_ms.is_none() && tail.has_first_token() {
                             ttft_ms = Some((router.now() - t0) * 1000.0);
                         }
                     }
@@ -1248,12 +1282,26 @@ fn extract_explicit_repo_from_text(text: &str) -> Option<String> {
     None
 }
 
+fn is_global_skill_or_config_path(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    lower.contains("/.agents/skills/")
+        || lower.contains("/.claude/skills/")
+        || lower.contains("/.gemini/skills/")
+        || lower.contains("/aim-configs/")
+        || lower.ends_with("/aim-configs")
+}
+
 fn extract_git_path_repo_from_text(text: &str) -> Option<String> {
     let slice = slice_to_max_bytes(text, MAX_REPO_SCAN_BYTES);
     slice.match_indices("/git/").find_map(|(pos, _)| {
-        let line_start = slice[..pos].rfind('\n').map_or(0, |i| i + 1);
-        scan_path_token(&slice[line_start..])
-            .filter(|tok| tok.contains("/git/"))
+        let tok_start = slice[..pos]
+            .rfind(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '"' | '\'' | '`' | '(' | '[' | '<' | ',' | ';')
+            })
+            .map_or(0, |i| i + slice[i..].chars().next().map_or(1, char::len_utf8));
+        scan_path_token(&slice[tok_start..])
+            .filter(|tok| tok.contains("/git/") && !is_global_skill_or_config_path(tok))
             .and_then(repo_from_path)
     })
 }
@@ -1401,16 +1449,37 @@ fn find_repo_in_context(
     msgs: &[Value],
     extractor: fn(&str) -> Option<String>,
 ) -> Option<String> {
-    let mut budget = MAX_REPO_SCAN_BYTES;
-    let system = msgs
+    fn scan<'a>(
+        mut iter: impl Iterator<Item = &'a Value>,
+        extractor: fn(&str) -> Option<String>,
+    ) -> Option<String> {
+        let mut budget = MAX_REPO_SCAN_BYTES;
+        iter.find_map(|c| find_repo_in_value(c, extractor, &mut budget))
+    }
+    let sys = obj.get("system").into_iter().chain(
+        msgs.iter()
+            .filter(|m| matches!(role_of(m), "system" | "developer"))
+            .filter_map(|m| m.get("content")),
+    );
+    if let Some(repo) = scan(sys, extractor) {
+        return Some(repo);
+    }
+    // Tail user turns first: compacted sessions and mid-session `cd`s put the live cwd there.
+    let tail_user = msgs
         .iter()
-        .filter(|m| matches!(role_of(m), "system" | "developer"));
-    let early_user = msgs.iter().filter(|m| role_of(m) == "user").take(4);
-    let contents = system.chain(early_user).filter_map(|m| m.get("content"));
-    obj.get("system")
-        .into_iter()
-        .chain(contents)
-        .find_map(|c| find_repo_in_value(c, extractor, &mut budget))
+        .rev()
+        .filter(|m| role_of(m) == "user")
+        .take(4)
+        .filter_map(|m| m.get("content"));
+    if let Some(repo) = scan(tail_user, extractor) {
+        return Some(repo);
+    }
+    let early_user = msgs
+        .iter()
+        .filter(|m| role_of(m) == "user")
+        .take(4)
+        .filter_map(|m| m.get("content"));
+    scan(early_user, extractor)
 }
 
 fn extract_conv_context(obj: &Map<String, Value>) -> (Option<String>, Option<String>, Option<u32>) {
@@ -1421,7 +1490,7 @@ fn extract_conv_context(obj: &Map<String, Value>) -> (Option<String>, Option<Str
         .map_or(&[][..], Vec::as_slice);
     let turns = (!msgs.is_empty()).then_some(msgs.len() as u32);
 
-    // Pass 1: explicit workspace/cwd headers across system, developer, and early user turns
+    // Pass 1: explicit workspace/cwd headers across system, developer, and user turns
     // before falling back to any /git/ path (which can match global skills like aim-configs).
     let repo = find_repo_in_context(obj, msgs, extract_explicit_repo_from_text)
         .or_else(|| find_repo_in_context(obj, msgs, extract_git_path_repo_from_text));
@@ -1667,6 +1736,93 @@ mod tests {
         assert_eq!(
             extract_repo_from_text("Read/Write Working directory: /Users/samuelreed/git/oss/mlx-router").as_deref(),
             Some("mlx-router")
+        );
+    }
+
+    #[test]
+    fn extract_request_meta_finds_omp_tail_cwd_and_ignores_global_aim_configs_skills() {
+        let mut messages = vec![
+            serde_json::json!({"role": "user", "content": "Prior model work/tool state available. MUST build on prior work; NEVER duplicate prior work."}),
+            serde_json::json!({"role": "user", "content": "turn 2"}),
+            serde_json::json!({"role": "user", "content": "turn 3"}),
+            serde_json::json!({"role": "user", "content": "turn 4"}),
+            serde_json::json!({"role": "user", "content": "turn 5"}),
+            serde_json::json!({
+                "role": "user",
+                "content": "<system-reminder>\nToday: 2026-12-28; current working directory: '/Users/samuelreed/git/oss/tribes'. Do not repeat this information in your reply.\n</system-reminder>\nrun baseline"
+            }),
+        ];
+        let req = serde_json::json!({
+            "system": "Skills:\n- foo (/Users/samuelreed/git/aim-configs/skills/foo/SKILL.md)",
+            "messages": messages,
+        });
+        let meta = extract_request_meta(&HeaderMap::new(), Some(&req), None);
+        assert_eq!(meta.repo.as_deref(), Some("tribes"));
+
+        // Without an explicit cwd, global aim-configs skill paths must not produce a false badge.
+        messages.pop();
+        let req_no_cwd = serde_json::json!({
+            "system": "Skills:\n- foo (/Users/samuelreed/git/aim-configs/skills/foo/SKILL.md)",
+            "messages": messages,
+        });
+        assert_eq!(
+            extract_request_meta(&HeaderMap::new(), Some(&req_no_cwd), None).repo,
+            None
+        );
+
+        // Explicit cwd inside aim-configs still resolves to aim-configs.
+        let req_real_aim = serde_json::json!({
+            "system": "Working directory: /Users/samuelreed/git/aim-configs\n",
+            "messages": [{"role": "user", "content": "edit skill"}]
+        });
+        assert_eq!(
+            extract_request_meta(&HeaderMap::new(), Some(&req_real_aim), None)
+                .repo
+                .as_deref(),
+            Some("aim-configs")
+        );
+
+        // User repos containing /skills/ or SKILL.md, a second /git/ path on the same line after
+        // aim-configs, and early_user after a huge tail turn must all resolve properly.
+        for (text, want) in [
+            ("editing /Users/samuelreed/git/oss/my-app/src/skills/loader.rs", "my-app"),
+            ("editing /Users/samuelreed/git/oss/skills/README.md", "skills"),
+            ("editing /Users/samuelreed/git/oss/my-app/SKILL.md", "my-app"),
+            (
+                "Skills: foo (/Users/samuelreed/git/aim-configs/skills/foo/SKILL.md) repo (/Users/samuelreed/git/oss/mlx-router/src/main.rs)",
+                "mlx-router",
+            ),
+            (
+                "see\u{00A0}/Users/samuelreed/git/oss/mlx-router/src/main.rs",
+                "mlx-router",
+            ),
+            (
+                "see\u{3000}/Users/samuelreed/git/oss/mlx-router/src/main.rs",
+                "mlx-router",
+            ),
+        ] {
+            let req = serde_json::json!({ "messages": [{"role": "user", "content": text}] });
+            assert_eq!(
+                extract_request_meta(&HeaderMap::new(), Some(&req), None).repo.as_deref(),
+                Some(want),
+                "case: {text}"
+            );
+        }
+        let huge = "x".repeat(300_000);
+        let req_huge_tail = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "Active Workspaces:\n- /Users/samuelreed/git/oss/real-repo"},
+                {"role": "user", "content": "t2"},
+                {"role": "user", "content": "t3"},
+                {"role": "user", "content": "t4"},
+                {"role": "user", "content": huge},
+            ]
+        });
+        assert_eq!(
+            extract_request_meta(&HeaderMap::new(), Some(&req_huge_tail), None)
+                .repo
+                .as_deref(),
+            Some("real-repo")
         );
     }
 
@@ -1929,5 +2085,27 @@ mod tests {
         assert_eq!(tail.first_token, FirstToken::Lost);
         tail.feed(b"\ndata: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n");
         assert_eq!(tail.delta_chunks, 1);
+    }
+
+    #[test]
+    fn sse_keepalives_and_pings_do_not_trigger_first_event() {
+        let mut openai = UsageTail::new(true);
+        openai.feed(b": keepalive\n\n");
+        assert!(!openai.has_first_event());
+        assert!(!openai.has_first_token());
+        openai.feed(b": ping\r\n\r\n");
+        assert!(!openai.has_first_event());
+        openai.feed(b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n");
+        assert!(openai.has_first_event());
+        assert!(!openai.has_first_token());
+
+        let mut anthropic = UsageTail::new(true);
+        anthropic.feed(b"event: ping\ndata: {\"type\":\"ping\"}\n\n");
+        assert!(!anthropic.has_first_event());
+        anthropic.feed(b"event: message_start\ndata: {\"type\":\"message_start\"}\n\n");
+        assert!(anthropic.has_first_event());
+
+        let buffered = UsageTail::new(false);
+        assert!(buffered.has_first_event());
     }
 }

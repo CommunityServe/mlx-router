@@ -555,6 +555,23 @@ fn simulate_once(
     } else {
         transition.preamble_s()
     };
+    let retained_group_names: BTreeSet<&str> = candidate
+        .groups
+        .iter()
+        .filter(|g| is_retained_group(p_cur, g))
+        .map(|g| g.name.as_str())
+        .collect();
+    let group_ready_s: Vec<f64> = candidate
+        .groups
+        .iter()
+        .map(|g| {
+            if is_current || retained_group_names.contains(g.name.as_str()) {
+                0.0
+            } else {
+                preamble_s
+            }
+        })
+        .collect();
 
     let old_leader_by_group: BTreeMap<&str, &str> = p_cur
         .groups
@@ -599,8 +616,13 @@ fn simulate_once(
     let queue_push = |job: SimJob,
                           queued: &mut Vec<QueuedJob>,
                           sticky_home: &BTreeMap<String, usize>| {
-        let eligible_s = if preamble_s > job.arrival_s {
-            preamble_s
+        let on_retained = job
+            .home_group
+            .as_deref()
+            .is_some_and(|hn| retained_group_names.contains(hn));
+        let job_preamble = if on_retained { 0.0 } else { preamble_s };
+        let eligible_s = if job_preamble > job.arrival_s {
+            job_preamble
         } else {
             job.arrival_s
         };
@@ -730,6 +752,11 @@ fn simulate_once(
                 }
             }
 
+            let admitting_now: Vec<usize> = admitting
+                .iter()
+                .copied()
+                .filter(|&i| t + EPS_T >= group_ready_s[i])
+                .collect();
             let mut admitted_any = false;
             let mut qi = 0usize;
             while qi < queued.len() {
@@ -748,7 +775,7 @@ fn simulate_once(
                 }
                 let Some(chosen_idx) = pick_group(
                     candidate,
-                    &admitting,
+                    &admitting_now,
                     &running,
                     &mut inflight_scratch,
                     &mut substantial_scratch,
@@ -795,8 +822,9 @@ fn simulate_once(
                     }
                 }
 
-                let transition_wait = (qj.eligible_s - qj.job.arrival_s).max(0.0);
-                let queue_wait = (t - qj.eligible_s).max(0.0);
+                let ready_at = qj.eligible_s.max(group_ready_s[chosen_idx]);
+                let transition_wait = (ready_at - qj.job.arrival_s).max(0.0);
+                let queue_wait = (t - ready_at).max(0.0);
                 let startup_s = if prefill_rem > EPS_TOK {
                     group_models[chosen_idx].t_p0_s.max(0.0)
                 } else {
@@ -871,6 +899,9 @@ fn simulate_once(
             if qj.eligible_s > t + EPS_T {
                 dt = dt.min(qj.eligible_s - t);
             }
+        }
+        if !queued.is_empty() && t + EPS_T < preamble_s {
+            dt = dt.min(preamble_s - t);
         }
         for rj in &running {
             let cap_dt = (rj.arrival_s + MAX_FLOW_S - t).max(0.0);
@@ -1507,5 +1538,158 @@ mod tests {
 
     fn s_z() -> UnitSignature {
         sig_for(&[("s1", "M5 Ultra", 80, 512)], 0)
+    }
+
+    #[test]
+    fn retained_group_runs_at_t0_while_spilled_jobs_wait_for_preamble() {
+        let s1 = sig_for(&[("s1", "M5 Ultra", 80, 512)], 1);
+        let s2 = sig_for(&[("s1", "M5 Ultra", 80, 512), ("s2", "M5 Ultra", 80, 512)], 2);
+        let g_p12 = mk_group("P12", vec!["s1", "s2"], s2.clone(), 8, 200_000, 100_000);
+        let g_s1 = mk_group("S1", vec!["s1"], s1.clone(), 8, 200_000, 100_000);
+        let g_s2 = mk_group("S2", vec!["s2"], s1.clone(), 8, 200_000, 100_000);
+        let mut g_s3 = mk_group("S3", vec!["s3"], s1.clone(), 1, 200_000, 100_000);
+        g_s3.max_slots = 1;
+        let g_s4 = mk_group("S4", vec!["s4"], s1.clone(), 8, 200_000, 100_000);
+
+        let p_cur = Partition::from_groups(vec![g_p12, g_s3.clone(), g_s4.clone()]);
+        let p_split = Partition::from_groups(vec![g_s1, g_s2, g_s3, g_s4]);
+        let mut models: BoundedLruMap<UnitSignature, UnitModel> =
+            BoundedLruMap::new(16, DEFAULT_TTL_S);
+        models.insert(s1.clone(), UnitModel::from_signature(&s1), 0.0);
+        models.insert(s2.clone(), UnitModel::from_signature(&s2), 0.0);
+        let edges: BoundedLruMap<EdgeKey, EdgeTransferModel> = BoundedLruMap::new(16, DEFAULT_TTL_S);
+        let tr = TransitionParams {
+            drain_s: 12.0,
+            down_drain_s: 60.0,
+            preimport_s: 0.0,
+            quiesce_s: 0.25,
+            t1_t3_s: 0.25,
+            kv_miss_overhead_s: 0.0,
+            p_timeout: 0.0,
+        };
+        assert!((tr.preamble_s() - 12.5).abs() < 1e-6);
+
+        // Single job on retained S3 runs immediately with zero transition wait.
+        let one_retained = vec![SimJob {
+            id: 1,
+            sticky_key: Some("k1".into()),
+            home_group: Some("S3".into()),
+            arrival_s: 0.0,
+            prefill_remaining: 0.0,
+            decode_remaining: 200.0,
+            ctx_tokens: 1024.0,
+            kv_bytes: 0,
+            is_active: true,
+        }];
+        let sc_one = simulate_partition(
+            &p_cur,
+            &p_split,
+            &one_retained,
+            30.0,
+            &models,
+            &edges,
+            RoutingPolicy::ActualLegacyRouter,
+            &tr,
+            None,
+        );
+        assert!(
+            sc_one.transition_s < 1e-6,
+            "retained-home job on retained S3 must pay zero transition preamble, got {}",
+            sc_one.transition_s
+        );
+
+        // Three jobs homed on S3 (max_slots=1): overflow onto S1/S2 must wait 12.5s
+        // instead of executing on splitting S1/S2 at t=0.
+        let overflow_jobs = vec![
+            SimJob {
+                id: 1,
+                sticky_key: Some("k1".into()),
+                home_group: Some("S3".into()),
+                arrival_s: 0.0,
+                prefill_remaining: 0.0,
+                decode_remaining: 5000.0,
+                ctx_tokens: 1024.0,
+                kv_bytes: 0,
+                is_active: true,
+            },
+            SimJob {
+                id: 2,
+                sticky_key: Some("k2".into()),
+                home_group: Some("S3".into()),
+                arrival_s: 0.0,
+                prefill_remaining: 0.0,
+                decode_remaining: 5000.0,
+                ctx_tokens: 1024.0,
+                kv_bytes: 0,
+                is_active: true,
+            },
+            SimJob {
+                id: 3,
+                sticky_key: Some("k3".into()),
+                home_group: Some("S3".into()),
+                arrival_s: 0.0,
+                prefill_remaining: 0.0,
+                decode_remaining: 5000.0,
+                ctx_tokens: 1024.0,
+                kv_bytes: 0,
+                is_active: true,
+            },
+        ];
+        // With only S3 retained (drop S4 so overflow must target non-retained S1/S2):
+        let g_p34_only = mk_group("P34", vec!["s1", "s2"], s2.clone(), 8, 200_000, 100_000);
+        let g_s3_only = mk_group("S3", vec!["s3"], s1.clone(), 1, 200_000, 100_000);
+        let p_cur3 = Partition::from_groups(vec![g_p34_only, g_s3_only.clone()]);
+        let p_split3 = Partition::from_groups(vec![
+            mk_group("S1", vec!["s1"], s1.clone(), 8, 200_000, 100_000),
+            mk_group("S2", vec!["s2"], s1.clone(), 8, 200_000, 100_000),
+            g_s3_only,
+        ]);
+        let sc_cur3 = simulate_partition(
+            &p_cur3,
+            &p_cur3,
+            &overflow_jobs,
+            30.0,
+            &models,
+            &edges,
+            RoutingPolicy::ActualLegacyRouter,
+            &tr,
+            None,
+        );
+        let sc_spill = simulate_partition(
+            &p_cur3,
+            &p_split3,
+            &overflow_jobs,
+            30.0,
+            &models,
+            &edges,
+            RoutingPolicy::ActualLegacyRouter,
+            &tr,
+            None,
+        );
+        assert!(
+            sc_spill.transition_s >= 12.5 * (2.0 / 3.0) - 0.1,
+            "2 of 3 jobs spilling onto non-retained S1/S2 must pay 12.5s preamble, got {}",
+            sc_spill.transition_s
+        );
+        // If spilled jobs illegally executed on S1/S2 at t=0, sc_spill.total_s would be ~12.5*2/3s
+        // shorter than a zero-preamble split; verify the full 12.5s delay appears in total_s too.
+        let sc_zero = simulate_partition(
+            &p_cur3,
+            &p_split3,
+            &overflow_jobs,
+            30.0,
+            &models,
+            &edges,
+            RoutingPolicy::ActualLegacyRouter,
+            &TransitionParams::default(),
+            None,
+        );
+        assert!(
+            sc_spill.total_s >= sc_zero.total_s + 12.5 * (2.0 / 3.0) - 0.5,
+            "spilled jobs must actually wait 12.5s in total_s (cur={}, spill={}, zero={})",
+            sc_cur3.total_s,
+            sc_spill.total_s,
+            sc_zero.total_s
+        );
     }
 }

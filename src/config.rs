@@ -224,6 +224,7 @@ pub fn default_config() -> AppConfig {
                 tp4_floor_mib: 16384,
                 hold_s: 30.0,
                 tp2_floor_mib: 16384,
+                min_group_size: 1,
                 groups: None,
                 solver: SolverConfig::default(),
             },
@@ -744,6 +745,7 @@ fn validate_cluster(
             tp4_floor_mib: uint,
             hold_s: non_negative,
             tp2_floor_mib: uint,
+            min_group_size: validate_min_group_size,
             groups: |v, _| validate_switch_groups(v, backends),
             solver: validate_solver,
         });
@@ -763,6 +765,19 @@ fn validate_cluster(
     }
 
     let switcher = &mut cluster.switcher;
+    if switcher.min_group_size > 1 {
+        let has_matching_group = switcher.groups.as_ref().is_some_and(|groups| {
+            groups
+                .values()
+                .any(|g| g.members.len() as u32 == switcher.min_group_size)
+        });
+        if !has_matching_group {
+            return Err(err(format!(
+                "cluster.switcher.min_group_size ({}) requires cluster.switcher.groups with at least one {}-member group",
+                switcher.min_group_size, switcher.min_group_size
+            )));
+        }
+    }
     if switcher.solver.policy != crate::solver::SolverPolicy::Legacy
         && (!switcher.enabled || switcher.groups.is_none())
     {
@@ -981,6 +996,14 @@ fn validate_switch_coordinator(val: &Value, path: &str) -> Result<String, Config
         return Err(err(format!("{path} must be host:port, got {raw:?}")));
     }
     Ok(raw)
+}
+
+fn validate_min_group_size(val: &Value, path: &str) -> Result<u32, ConfigError> {
+    let n = uint(val, path)?;
+    match n {
+        1 | 2 | 4 => Ok(n as u32),
+        _ => Err(err(format!("{path} must be 1, 2, or 4, got {n}"))),
+    }
 }
 
 fn validate_switch_group(
@@ -1688,6 +1711,7 @@ mod tests {
             "cluster": {"switcher": {
                 "hold_s": 12.5,
                 "tp2_floor_mib": 8192,
+                "min_group_size": 2,
                 "groups": {
                     "T4":  {"members": ["S1", "S2", "S3", "S4"], "coordinator": "0.0.0.0:11440"},
                     "P12": {"members": ["S1", "S2"], "coordinator": "10.254.12.1:11442"},
@@ -1699,6 +1723,12 @@ mod tests {
         let sw = &cfg.cluster.switcher;
         assert_eq!(sw.hold_s, 12.5);
         assert_eq!(sw.tp2_floor_mib, 8192);
+        assert_eq!(sw.min_group_size, 2);
+        let bad_min = validate_config_value(&json!({
+            "backends": four_backends(),
+            "cluster": {"switcher": {"min_group_size": 3}},
+        }));
+        assert!(bad_min.is_err(), "min_group_size=3 must be rejected");
         let groups = sw.groups.as_ref().unwrap();
         assert_eq!(
             groups.keys().map(String::as_str).collect::<Vec<_>>(),
@@ -1710,7 +1740,7 @@ mod tests {
 
         // A config written before groups existed still deserializes: the new fields default.
         let mut raw = serde_json::to_value(&default_config().cluster.switcher).unwrap();
-        for k in ["hold_s", "tp2_floor_mib", "groups"] {
+        for k in ["hold_s", "tp2_floor_mib", "min_group_size", "groups"] {
             raw.as_object_mut().unwrap().remove(k);
         }
         let old: SwitcherConfig = serde_json::from_value(raw).unwrap();
@@ -2111,5 +2141,51 @@ mod tests {
         opt_in["display"]["enabled"] = json!(false);
         opt_in["cluster"]["idle_sleep"]["allow_without_latch_guard"] = json!(true);
         assert!(validate_config_value(&opt_in).is_ok());
+    }
+
+    #[test]
+    fn min_group_size_requires_matching_configured_group() {
+        let backends = json!([
+            {"name": "S1", "url": "http://127.0.0.1:11311", "box": "studio1"},
+            {"name": "S2", "url": "http://127.0.0.1:11312", "box": "studio2"},
+            {"name": "S3", "url": "http://127.0.0.1:11313", "box": "studio3"},
+            {"name": "S4", "url": "http://127.0.0.1:11314", "box": "studio4"}
+        ]);
+        // min_group_size = 2 without groups -> rejected
+        assert!(validate_config_value(&json!({
+            "backends": backends,
+            "cluster": {"switcher": {"min_group_size": 2}}
+        }))
+        .is_err());
+        // min_group_size = 2 with T4-only groups -> rejected
+        assert!(validate_config_value(&json!({
+            "backends": backends,
+            "cluster": {"switcher": {
+                "min_group_size": 2,
+                "groups": {"T4": {"members": ["S1", "S2", "S3", "S4"], "coordinator": "10.0.0.1:11440"}}
+            }}
+        }))
+        .is_err());
+        // min_group_size = 4 with pairs-only groups -> rejected
+        assert!(validate_config_value(&json!({
+            "backends": backends,
+            "cluster": {"switcher": {
+                "min_group_size": 4,
+                "groups": {"P12": {"members": ["S1", "S2"], "coordinator": "10.0.0.1:11442"}}
+            }}
+        }))
+        .is_err());
+        // min_group_size = 2 with P12 + T4 -> accepted
+        assert!(validate_config_value(&json!({
+            "backends": backends,
+            "cluster": {"switcher": {
+                "min_group_size": 2,
+                "groups": {
+                    "P12": {"members": ["S1", "S2"], "coordinator": "10.0.0.1:11442"},
+                    "T4": {"members": ["S1", "S2", "S3", "S4"], "coordinator": "10.0.0.1:11440"}
+                }
+            }}
+        }))
+        .is_ok());
     }
 }

@@ -2600,6 +2600,121 @@ async function showTab(name) {
   await byId.get("key-clear").trigger("click");
   await tick();
   assert(!banners().includes("requests render"), "the render banner must clear after a good payload");
+
+  // Display-only mode (backends={}) must keep display dec/pre/mem KPIs instead of blanking them.
+  const dispOnlyNodes = [
+    { name: "studio1", gpu: 40, cpu: 10, mem: 60, watts: 80, temp: 45, dec: 42.5, pre: 1200, tp: null },
+    { name: "studio2", gpu: 20, cpu: 5, mem: 40, watts: 45, temp: 35, dec: 12.0, pre: 300, tp: null },
+  ];
+  override = (url) => {
+    if (url === "/backends.json") return untagged({ backends: {} });
+    if (url === "/stats.json") return untagged({ groups: {}, cluster: {} });
+    if (url === "/display/state.json") return untagged({ nodes: dispOnlyNodes });
+    return undefined;
+  };
+  await byId.get("key-clear").trigger("click");
+  await tick();
+  const dispKpiText = byId.get("overview-cluster-kpis").textContent;
+  assert(dispKpiText.includes("Decode55tok/s"), "display-only dec KPI must stay populated, got: " + dispKpiText);
+  assert(dispKpiText.includes("1.5K"), "display-only pre KPI must stay populated, got: " + dispKpiText);
+  assert(dispKpiText.includes("50%"), "display-only mem KPI must stay populated, got: " + dispKpiText);
+
+  // Static TP4 (T4 + studio2..4 display peers) renders 4 cards inside one TP4 chassis with no
+  // broken Lease button on synthetic peers, and duplicate display nodes are deduped.
+  override = (url) => {
+    if (url === "/backends.json") {
+      return untagged({
+        backends: {
+          T4: { name: "T4", box: "studio1", chip: "M5 Ultra", cpu_cores: 30, gpu_cores: 64, mem_total_gb: 256, live: { running: 1, prefilling: 0, decode_tps: 80, prefill_tps: 0 } },
+        },
+      });
+    }
+    if (url === "/stats.json") {
+      return untagged({
+        groups: { T4: { box: "studio1", inflight: 1, down: false } },
+        cluster: { enabled: false, mode: "tp4", leader: "T4", rdma_links: 6, lease_enabled: true },
+      });
+    }
+    if (url === "/display/state.json") {
+      return untagged({
+        nodes: [
+          { name: "studio1", gpu: 80, cpu: 10, mem: 70, watts: 200, temp: 55, source: "agent", mem_total_gb: 256 },
+          { name: "studio2", gpu: 75, cpu: 8, mem: 68, watts: 190, temp: 50, source: "agent", mem_total_gb: 256 },
+          { name: "studio2", gpu: 75, cpu: 8, mem: 68, watts: 190, temp: 50, source: "agent", mem_total_gb: 256 },
+          { name: "studio3", gpu: 75, cpu: 8, mem: 68, watts: 190, temp: 50, source: "agent", mem_total_gb: 256 },
+          { name: "studio4", gpu: 75, cpu: 8, mem: 68, watts: 190, temp: 50, source: "agent", mem_total_gb: 256 },
+        ],
+      });
+    }
+    return undefined;
+  };
+  await byId.get("key-clear").trigger("click");
+  await tick();
+  const tpChassisEls = byId.get("overview-nodes").querySelectorAll(".tp-group-chassis");
+  assert.strictEqual(tpChassisEls.length, 1, "static T4 must render 1 TP4 chassis");
+  const staticLeaseBtns = byId.get("overview-nodes").querySelectorAll(".node-lease-btn");
+  assert.strictEqual(staticLeaseBtns.length, 1, "only real backend T4 (not synthetic peers S2..S4) may render a Lease button");
+
+  // TP1 cluster with RDMA cables must NOT falsely group peers into a TP chassis.
+  override = (url) => {
+    if (url === "/backends.json") {
+      return untagged({
+        backends: {
+          S1: { name: "S1", box: "studio1", live: { running: 0, prefilling: 0 } },
+        },
+      });
+    }
+    if (url === "/stats.json") {
+      return untagged({
+        groups: { S1: { box: "studio1", inflight: 0, down: false } },
+        cluster: { enabled: true, mode: "tp1", leader: "S1", rdma_links: 6, lease_enabled: false },
+      });
+    }
+    if (url === "/display/state.json") {
+      return untagged({
+        nodes: [
+          { name: "studio1", gpu: 0, cpu: 2, mem: 30, watts: 20, temp: 30 },
+          { name: "studio2", gpu: 0, cpu: 2, mem: 30, watts: 20, temp: 30 },
+        ],
+      });
+    }
+    return undefined;
+  };
+  await byId.get("key-clear").trigger("click");
+  await tick();
+  assert.strictEqual(
+    byId.get("overview-nodes").querySelectorAll(".tp-group-chassis").length,
+    0,
+    "TP1 cluster with RDMA cables must not fabricate a TP chassis"
+  );
+
+  // Mobile stack mode (<= 760px): disables absolute RGL inline positioning & drag hijack, then restores desktop RGL.
+  const mobGrid = byId.get("overview-rgl-grid");
+  const mobGen = byId.get("overview-panel-gen");
+  const origWidth = mobGrid.clientWidth;
+  mobGrid.clientWidth = 366;
+  await byId.get("theme-toggle").trigger("click");
+  await tick();
+  assert.strictEqual(mobGrid.classList.contains("is-mobile-stack"), true, "narrow viewport must activate mobile stack");
+  assert.strictEqual(mobGrid.getAttribute("style"), null, "mobile stack must clear inline RGL grid height");
+  assert.strictEqual(mobGen.getAttribute("style"), null, "mobile stack must clear inline RGL item positioning");
+  let prevented = false;
+  const dragHead = mobGen.querySelector(".rgl-drag-handle") || mobGen;
+  await mobGrid.trigger("pointerdown", {
+    target: dragHead,
+    button: 0,
+    clientX: 40,
+    clientY: 40,
+    preventDefault() { prevented = true; },
+  });
+  assert.strictEqual(prevented, false, "mobile stack must not hijack pointerdown on panel headers");
+  assert.strictEqual(mobGrid.classList.contains("is-interacting"), false, "mobile stack must not enter drag state");
+  mobGrid.clientWidth = origWidth;
+  await byId.get("theme-toggle").trigger("click");
+  await tick();
+  assert.strictEqual(mobGrid.classList.contains("is-mobile-stack"), false, "desktop width must exit mobile stack");
+  assert(mobGrid.getAttribute("style") && mobGrid.getAttribute("style").includes("height:"), "desktop width must restore RGL grid height");
+  assert(mobGen.getAttribute("style") && mobGen.getAttribute("style").includes("translate3d"), "desktop width must restore RGL item positioning");
 })();
 """
         proc = subprocess.run(
