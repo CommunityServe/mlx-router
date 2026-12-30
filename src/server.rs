@@ -1127,7 +1127,18 @@ fn build_workload_snapshot_with_meta(
             .copied()
             .unwrap_or(true);
         let healthy = b_state.is_none_or(|s| s.healthy) && router_healthy;
-        let transfer_open = b_state.is_none_or(|s| s.transfer_open);
+        let in_formed_group = covered.contains(&spec.name);
+        let transfer_open = if in_formed_group {
+            // A TP>1 follower currently reports `transfer_open == false` solely because it is not
+            // admitting while linked; once split back to TP1 it opens for peer transfers if healthy.
+            healthy
+                && !leased_or_sidecar
+                && !b_state.is_some_and(|s| s.unresolved)
+                && cfg.peer_fetch.enabled
+                && fetch_on(&rt.layout_dir)
+        } else {
+            b_state.is_none_or(|s| s.transfer_open)
+        };
         let mem_gb = meta_map
             .get(&spec.name)
             .and_then(|m| m.mem_total_gb)
@@ -1156,7 +1167,9 @@ fn build_workload_snapshot_with_meta(
             if !covered.contains(&spec.name) {
                 current_groups.push(gs.clone());
             }
-            available_groups.push(gs);
+            if ctx.cfg.switcher.min_group_size <= 1 {
+                available_groups.push(gs);
+            }
         }
     }
 
@@ -1165,6 +1178,9 @@ fn build_workload_snapshot_with_meta(
     for g in &sw_snap.groups {
         if let Some(retained) = formed_by_name.get(&g.name) {
             available_groups.push(retained.clone());
+            continue;
+        }
+        if g.members.len() < ctx.cfg.switcher.min_group_size as usize {
             continue;
         }
         let boxes: Vec<String> = g
@@ -1269,11 +1285,11 @@ fn build_workload_snapshot_with_meta(
         candidates,
         jobs,
         transition: TransitionParams {
-            drain_s: cfg.switcher.down_drain_s.max(0.0),
+            drain_s: 0.0,
             down_drain_s: cfg.switcher.down_drain_s.max(0.0),
-            preimport_s: 0.5,
-            quiesce_s: 0.5,
-            t1_t3_s: 1.5,
+            preimport_s: 0.1,
+            quiesce_s: 0.1,
+            t1_t3_s: 0.3,
             p_timeout: 0.0,
             kv_miss_overhead_s: 0.0,
         },
@@ -2684,6 +2700,7 @@ mod tests {
                     tp4_floor_mib: 16384,
                     hold_s: 30.0,
                     tp2_floor_mib: 16384,
+                    min_group_size: 1,
                     groups: None,
                     solver: crate::solver::SolverConfig::default(),
                 },
@@ -3424,6 +3441,171 @@ mod tests {
         assert_eq!(g2.room_mib, 42_000, "live ModeReport room_mib must override total RAM");
         assert_eq!(g1.max_slots, 32);
         assert_eq!(g2.max_slots, 32);
+    }
+
+    #[test]
+    fn tp2_split_candidate_uses_realistic_preamble_and_opens_follower_transfer() {
+        let (dir, rt, cfg) = test_solver_runtime(&["S1", "S2", "S3", "S4"], true);
+        std::fs::write(dir.path().join("fetch.on"), "").unwrap();
+        let mut sw = clean_sw_snap(&["S1", "S2", "S3", "S4"]);
+        // Live P12+S3+S4 state: S2 is a TP2 follower so live `transfer_open == false`,
+        // while P12 (S1+S2) is formed and healthy.
+        sw.backend_states.get_mut("S2").unwrap().transfer_open = false;
+        sw.groups = vec![crate::cluster::switcher::GroupSolverSnapshot {
+            name: "P12".to_string(),
+            members: vec!["S1".to_string(), "S2".to_string()],
+            leader: "S1".to_string(),
+            formed: true,
+            formed_topology: None,
+            room_mib: Some(25_000),
+            transfer_open: false,
+            healthy: true,
+            leased_or_sidecar: false,
+        }];
+        let mut backend_inflight = BTreeMap::new();
+        backend_inflight.insert("S1".to_string(), 4);
+        backend_inflight.insert("S3".to_string(), 2);
+        backend_inflight.insert("S4".to_string(), 2);
+        let r_snap = RouterSolverSnapshot {
+            now_s: 1000.0,
+            active_generations: 8,
+            backend_inflight,
+            backend_healthy: BTreeMap::new(),
+            sticky_sessions: vec![],
+        };
+        let topo = full_mesh_4();
+        let wl = build_workload_snapshot(&rt, &cfg, &topo, &r_snap, &sw, Some(1000.0));
+        assert!(
+            wl.transition.preamble_s() < 2.0,
+            "transition preamble must not bake in 60s down_drain_s ceiling: got {}",
+            wl.transition.preamble_s()
+        );
+        let tp1_cand = wl
+            .candidates
+            .iter()
+            .find(|c| c.id == "S1+S2+S3+S4")
+            .expect("4xTP1 candidate must exist");
+        let s2_tp1 = tp1_cand
+            .groups
+            .iter()
+            .find(|g| g.name == "S2")
+            .expect("S2 must exist in 4xTP1 candidate");
+        assert!(
+            s2_tp1.transfer_open,
+            "healthy TP2 follower must open transfer_open when split to TP1"
+        );
+        let out = rt.engine.tick(&wl);
+        let cur = out
+            .scores
+            .iter()
+            .find(|(id, _)| id == "P12+S3+S4")
+            .map(|(_, s)| s)
+            .expect("current partition scored");
+        let tp1 = out
+            .scores
+            .iter()
+            .find(|(id, _)| id == "S1+S2+S3+S4")
+            .map(|(_, s)| s)
+            .expect("4xTP1 partition scored");
+        assert!(
+            tp1.transition_s < 1.0,
+            "retained S3/S4 jobs must not pay transition preamble: got {}",
+            tp1.transition_s
+        );
+        assert!(
+            tp1.total_s < cur.total_s && tp1.adv > 0.0,
+            "4xTP1 must beat P12+S3+S4 under 8 concurrent jobs (cur={cur:?}, tp1={tp1:?})"
+        );
+
+        // Unresolved follower or missing fetch.on must keep transfer_open false.
+        let mut sw_unres = sw.clone();
+        sw_unres.backend_states.get_mut("S2").unwrap().unresolved = true;
+        let wl_unres = build_workload_snapshot(&rt, &cfg, &topo, &r_snap, &sw_unres, Some(1000.0));
+        let s2_unres = wl_unres
+            .candidates
+            .iter()
+            .find(|c| c.id == "S1+S2+S3+S4")
+            .unwrap()
+            .groups
+            .iter()
+            .find(|g| g.name == "S2")
+            .unwrap();
+        assert!(!s2_unres.transfer_open, "unresolved follower must not open transfer_open");
+
+        std::fs::remove_file(dir.path().join("fetch.on")).unwrap();
+        let wl_no_fetch = build_workload_snapshot(&rt, &cfg, &topo, &r_snap, &sw, Some(1000.0));
+        let s2_no_fetch = wl_no_fetch
+            .candidates
+            .iter()
+            .find(|c| c.id == "S1+S2+S3+S4")
+            .unwrap()
+            .groups
+            .iter()
+            .find(|g| g.name == "S2")
+            .unwrap();
+        assert!(!s2_no_fetch.transfer_open, "missing fetch.on must not open transfer_open");
+
+        // min_group_size = 2 excludes 4xTP1 while keeping 2xTP2 + T4; min_group_size = 4 excludes
+        // 2xTP2 as well so only T4 remains from a 4xTP1 start (and P12+P34 is excluded from T4).
+        let mut cfg_min2 = cfg.clone();
+        cfg_min2.switcher.min_group_size = 2;
+        let mut sw_pairs = clean_sw_snap(&["S1", "S2", "S3", "S4"]);
+        sw_pairs.groups = vec![
+            crate::cluster::switcher::GroupSolverSnapshot {
+                name: "P12".to_string(),
+                members: vec!["S1".to_string(), "S2".to_string()],
+                leader: "S1".to_string(),
+                formed: false,
+                formed_topology: None,
+                room_mib: Some(25_000),
+                transfer_open: true,
+                healthy: true,
+                leased_or_sidecar: false,
+            },
+            crate::cluster::switcher::GroupSolverSnapshot {
+                name: "P34".to_string(),
+                members: vec!["S3".to_string(), "S4".to_string()],
+                leader: "S3".to_string(),
+                formed: false,
+                formed_topology: None,
+                room_mib: Some(25_000),
+                transfer_open: true,
+                healthy: true,
+                leased_or_sidecar: false,
+            },
+            crate::cluster::switcher::GroupSolverSnapshot {
+                name: "T4".to_string(),
+                members: vec!["S1".into(), "S2".into(), "S3".into(), "S4".into()],
+                leader: "S1".to_string(),
+                formed: false,
+                formed_topology: None,
+                room_mib: Some(25_000),
+                transfer_open: true,
+                healthy: true,
+                leased_or_sidecar: false,
+            },
+        ];
+        let wl_min2 = build_workload_snapshot(&rt, &cfg_min2, &topo, &r_snap, &sw_pairs, Some(1000.0));
+        assert!(
+            !wl_min2.candidates.iter().any(|c| c.id == "S1+S2+S3+S4"),
+            "min_group_size=2 must exclude standalone TP1 candidates"
+        );
+        assert!(
+            wl_min2.candidates.iter().any(|c| c.id == "P12+P34"),
+            "min_group_size=2 must keep 2xTP2 candidate, got {:?}",
+            wl_min2.candidates.iter().map(|c| c.id.as_str()).collect::<Vec<_>>()
+        );
+        let mut cfg_min4 = cfg_min2.clone();
+        cfg_min4.switcher.min_group_size = 4;
+        let wl_min4 = build_workload_snapshot(&rt, &cfg_min4, &topo, &r_snap, &sw_pairs, Some(1000.0));
+        assert!(
+            !wl_min4.candidates.iter().any(|c| c.id == "P12+P34"),
+            "min_group_size=4 must exclude 2xTP2 candidates"
+        );
+        assert!(
+            wl_min4.candidates.iter().any(|c| c.id == "T4"),
+            "min_group_size=4 must keep T4 candidate"
+        );
     }
 
     #[test]

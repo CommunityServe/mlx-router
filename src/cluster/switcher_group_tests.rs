@@ -418,6 +418,7 @@ fn group_cfg() -> SwitcherConfig {
         tp4_floor_mib: 16384,
         hold_s: HOLD_S,
         tp2_floor_mib: 16384,
+        min_group_size: 1,
         groups: Some(BTreeMap::from([
             ("T4".to_string(), group(&NAMES, "0.0.0.0:11440")),
             ("P12".to_string(), group(&["S1", "S2"], "10.254.12.1:11442")),
@@ -838,6 +839,36 @@ async fn escalating_concurrency_during_step_down_drain_tightens_without_cancelli
     assert!(rig.formed().is_empty(), "T4 should release straight into 4xTP1");
     assert!(within(w1).await.unwrap().is_ok());
     assert!(within(w2).await.unwrap().is_ok());
+}
+
+#[tokio::test]
+async fn min_group_size_2_keeps_high_concurrency_in_2xtp2_while_preserving_safety_releases() {
+    let mut cfg = group_cfg();
+    cfg.min_group_size = 2;
+    let rig = Rig::build(cfg, [1; 4], |_, _| {});
+
+    // 0-1 concurrent still prefers TP4.
+    rig.settle(1).await;
+    assert_eq!(rig.formed(), only("T4", 1));
+    assert_eq!(rig.ctl.layout_mode_n().0, "tp4");
+
+    // 2, 5, and 64 concurrent all settle in 2xTP2 — never stepping down to 4xTP1 by demand.
+    rig.settle(5).await;
+    assert_eq!(rig.formed(), pairs(2, 3));
+    assert_eq!(rig.admitted(), ["S1", "S3"]);
+    assert_eq!(rig.ctl.layout_mode_n().0, "tp2");
+    rig.host.active.store(64, Ordering::Relaxed);
+    rig.advance(HOLD_S + 1.0);
+    rig.tick().await;
+    assert_eq!(rig.formed(), pairs(2, 3), "64 concurrent must remain in 2xTP2 when min_group_size=2");
+
+    // Safety release (borrow) and explicit manual tp1 pin still work normally.
+    rig.ctl.set_manual_mode("tp1").expect("manual tp1");
+    rig.tick().await;
+    assert!(rig.formed().is_empty(), "manual tp1 override must still release pairs");
+    rig.ctl.set_manual_mode("auto").expect("return to auto");
+    rig.tick().await;
+    assert_eq!(rig.formed(), pairs(4, 5), "returning to auto with high concurrency reforms 2xTP2");
 }
 
 #[tokio::test]
@@ -4745,4 +4776,60 @@ async fn fit_to_form_refuses_mismatched_build_id_and_allows_absent() {
     inner.polls.get_mut("S1").unwrap().report.as_mut().unwrap().build_id = Some(String::new());
     inner.polls.get_mut("S2").unwrap().report.as_mut().unwrap().build_id = Some("   ".to_string());
     assert!(rig.ctl.fit_to_form(&inner, Some(g), false).is_ok());
+}
+
+#[tokio::test]
+async fn min_group_size_blocks_below_min_collapse_and_solver_targets() {
+    // Transiently unfit pairs with min_group_size = 2 must hold T4 rather than collapsing to 4xTP1
+    // or latching step_down = (0, ...).
+    let mut cfg = group_cfg();
+    cfg.min_group_size = 2;
+    let rig = Rig::build(cfg, [1; 4], |_, boxes| {
+        for n in NAMES {
+            boxes.insert(n.into(), FakeBox::tp1());
+        }
+    });
+    rig.settle(1).await;
+    assert_eq!(rig.formed(), only("T4", 1));
+
+    // Drop room_mib so P12/P34 are transiently unfit for formation, and raise concurrency to 5.
+    for n in NAMES {
+        rig.with_box(n, |b| b.room_mib = 100);
+    }
+    rig.host.active.store(5, Ordering::Relaxed);
+    rig.tick().await;
+    rig.advance(31.0);
+    rig.tick().await;
+    assert_eq!(
+        rig.formed(),
+        only("T4", 1),
+        "transiently unfit pairs must hold T4 instead of collapsing to 4xTP1"
+    );
+
+    // Solver mode with min_group_size = 4 must reject 2xTP2 targets in accept_solver_action.
+    let mut scfg = solver_group_cfg();
+    scfg.min_group_size = 4;
+    let srig = Rig::build(scfg, [1; 4], |_, boxes| {
+        for n in NAMES {
+            boxes.insert(n.into(), FakeBox::tp1());
+        }
+    });
+    srig.tick().await;
+    let pair_act = solver_action(&srig, 1, &["P12", "P34"], 2, 1);
+    assert_eq!(
+        srig.ctl.accept_solver_action(pair_act, 1),
+        Err(StandDownReason::TargetUnfit)
+    );
+    let tp1_act = solver_action(&srig, 2, &[], 1, 2);
+    assert_eq!(
+        srig.ctl.accept_solver_action(tp1_act, 2),
+        Err(StandDownReason::TargetUnfit)
+    );
+
+    // Formed P12 in solver_switch_snapshot matches SwitchController::transfer_open (false while formed).
+    let prig = Rig::with_pairs().await;
+    let snap = prig.ctl.solver_switch_snapshot();
+    let p12 = snap.groups.iter().find(|g| g.name == "P12").unwrap();
+    assert!(p12.formed);
+    assert!(!p12.transfer_open, "formed group transfer_open must match SwitchController::transfer_open");
 }

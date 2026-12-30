@@ -26,7 +26,7 @@ use crate::solver::model::{
 };
 use crate::solver::policy::{
     classify_direction, LeakyBucket, ReleaseBackoffState, SolverAction, SwitchDirection,
-    WaiterSnapshot, DEMAND_SWITCH_WINDOW_S, MAX_DEMAND_SWITCHES_PER_HOUR,
+    WaiterSnapshot,
 };
 use crate::solver::signature::{
     BoundedLruMap, EdgeKey, EdgeTransferModel, UnitSignature, DEFAULT_TTL_S,
@@ -286,7 +286,6 @@ pub struct TickOutcome {
 #[derive(Debug, Clone)]
 struct PendingProposalPrev {
     action_id: u64,
-    pushed_ts: f64,
     prev_last_switch_s: Option<f64>,
     prev_calm_until_s: Option<f64>,
     prev_last_action: Option<SolverAction>,
@@ -320,7 +319,6 @@ pub struct SolverState {
     pub last_tick_s: Option<f64>,
     pub last_switch_s: Option<f64>,
     pub calm_until_s: Option<f64>,
-    pub demand_switch_times: VecDeque<f64>,
     pub allowed_signatures: BTreeSet<UnitSignature>,
     models: BoundedLruMap<UnitSignature, UnitModel>,
     edges: BoundedLruMap<EdgeKey, EdgeTransferModel>,
@@ -364,7 +362,6 @@ impl SolverState {
             last_tick_s: None,
             last_switch_s: None,
             calm_until_s: None,
-            demand_switch_times: VecDeque::new(),
             allowed_signatures: BTreeSet::new(),
             models: BoundedLruMap::new(MAX_UNIT_SIGNATURES, DEFAULT_TTL_S),
             edges: BoundedLruMap::new(MAX_EDGE_MODELS, DEFAULT_TTL_S),
@@ -440,11 +437,6 @@ impl SolverState {
             || self.calm_until_s.is_some_and(|t| !t.is_finite())
         {
             return Err("non-finite or out-of-range timer state in restored solver".to_string());
-        }
-        if self.demand_switch_times.len() > MAX_DEMAND_SWITCHES_PER_HOUR
-            || self.demand_switch_times.iter().any(|t| !t.is_finite() || !(0.0..=MAX_VALID_TS_S).contains(t))
-        {
-            return Err("invalid demand_switch_times in restored solver".to_string());
         }
         Ok(())
     }
@@ -1075,16 +1067,6 @@ impl SolverState {
         self.union_partition_signatures(&candidates);
     }
 
-    fn prune_switch_history(&mut self, now_s: f64) {
-        while let Some(&oldest) = self.demand_switch_times.front() {
-            if !oldest.is_finite() || now_s - oldest >= DEMAND_SWITCH_WINDOW_S {
-                self.demand_switch_times.pop_front();
-            } else {
-                break;
-            }
-        }
-    }
-
     pub fn tick(&mut self, workload: &WorkloadSnapshot) -> TickOutcome {
         if self.fallback_latched {
             return TickOutcome {
@@ -1125,7 +1107,6 @@ impl SolverState {
         // `tick` is the sole writer of `engine_clock_s` and always registers active signatures.
         self.engine_clock_s = Some(workload.now_s);
         self.prune_expired(workload.now_s);
-        self.prune_switch_history(workload.now_s);
         let candidates = Self::eligible_candidates(&workload.current_partition, &workload.candidates);
         self.register_partition_signatures(&candidates);
 
@@ -1338,9 +1319,8 @@ impl SolverState {
             || self
                 .calm_until_s
                 .is_none_or(|until| until.is_finite() && workload.now_s >= until);
-        let rate_ok = self.demand_switch_times.len() < MAX_DEMAND_SWITCHES_PER_HOUR;
 
-        let Some(confirmed_dir) = confirmed.filter(|_| dwell_ok && calm_ok && rate_ok) else {
+        let Some(confirmed_dir) = confirmed.filter(|_| dwell_ok && calm_ok) else {
             return TickOutcome {
                 decision: TickDecision::KeepCurrent,
                 scores: out_scores,
@@ -1355,7 +1335,6 @@ impl SolverState {
         let prev_calm_until_s = self.calm_until_s;
         let prev_last_action = self.last_action.clone();
         self.last_switch_s = Some(workload.now_s);
-        self.demand_switch_times.push_back(workload.now_s);
         if confirmed_dir == SwitchDirection::StepDown {
             self.calm_until_s = Some(workload.now_s + workload.calm_s);
         }
@@ -1375,7 +1354,6 @@ impl SolverState {
         self.last_action = Some(action.clone());
         self.pending_proposal_prev = Some(PendingProposalPrev {
             action_id: id,
-            pushed_ts: workload.now_s,
             prev_last_switch_s,
             prev_calm_until_s,
             prev_last_action,
@@ -1395,9 +1373,6 @@ impl SolverState {
         if prev.action_id != action_id {
             self.pending_proposal_prev = Some(prev);
             return false;
-        }
-        if self.demand_switch_times.back() == Some(&prev.pushed_ts) {
-            self.demand_switch_times.pop_back();
         }
         self.last_switch_s = prev.prev_last_switch_s;
         self.calm_until_s = prev.prev_calm_until_s;
@@ -1878,7 +1853,7 @@ mod tests {
         st.bucket.confirm_up_s = 0.0;
         assert!(st.validate_restored(100.0).is_err());
         st.bucket.confirm_up_s = st.config.confirm_up_s;
-        st.demand_switch_times.push_back(f64::INFINITY);
+        st.last_switch_s = Some(f64::INFINITY);
         assert!(st.validate_restored(100.0).is_err());
     }
 }
