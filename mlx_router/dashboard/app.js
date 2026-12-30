@@ -4565,6 +4565,7 @@
 
   function statsFailed(message, level, action) {
     statsPollOk = false;
+    setBanner("cache", null);
     setBanner("stats", message, level, action);
     dirty.add("stats");
   }

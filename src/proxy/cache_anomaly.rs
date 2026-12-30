@@ -11,10 +11,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Value, json};
 
-pub const DEFAULT_MIN_PROMPT_TOKENS: u64 = 4096;
-pub const DEFAULT_CONSECUTIVE_MISS_THRESHOLD: u64 = 3;
-pub const DEFAULT_SESSION_WINDOW_S: f64 = 1800.0;
-pub const DEFAULT_ALERT_TTL_S: f64 = 1800.0;
+const DEFAULT_MIN_PROMPT_TOKENS: u64 = 4096;
+const DEFAULT_CONSECUTIVE_MISS_THRESHOLD: u64 = 3;
+const DEFAULT_SESSION_WINDOW_S: f64 = 1800.0;
+const DEFAULT_ALERT_TTL_S: f64 = 1800.0;
 const MAX_TRACKED_SESSIONS: usize = 512;
 
 #[derive(Debug, Clone)]
@@ -31,7 +31,6 @@ struct GroupAnomalyState {
     last_ts: f64,
     last_prompt_tokens: u64,
     last_model: Option<String>,
-    last_session_id: Option<String>,
 }
 
 /// Pure in-memory tracker (no background thread or timer; stale entries expire on read/write).
@@ -73,7 +72,6 @@ impl CacheAnomalyTracker {
         }
     }
 
-    /// Record a clean 2xx POST completion with known prompt & cached token counts.
     pub fn record_completion(
         &mut self,
         ts: f64,
@@ -135,14 +133,12 @@ impl CacheAnomalyTracker {
         let entry = self.groups.entry(group.to_string()).or_default();
         if entry.consecutive_misses == 0 {
             entry.since_ts = Some(ts);
-            entry.uncached_tokens = 0;
         }
         entry.consecutive_misses = entry.consecutive_misses.saturating_add(1);
         entry.uncached_tokens = entry.uncached_tokens.saturating_add(prompt_tokens);
         entry.last_ts = ts;
         entry.last_prompt_tokens = prompt_tokens;
         entry.last_model = model.map(str::to_string);
-        entry.last_session_id = Some(session_id.to_string());
     }
 
     fn prune_stale(&mut self, now: f64) {
@@ -152,7 +148,6 @@ impl CacheAnomalyTracker {
         self.groups.retain(|_, g| (now - g.last_ts) <= ttl);
     }
 
-    /// Names of groups currently in an active 0%-cache-hit anomaly state.
     pub fn active_group_names(&mut self, now: f64) -> Vec<String> {
         self.prune_stale(now);
         self.groups
@@ -162,7 +157,6 @@ impl CacheAnomalyTracker {
             .collect()
     }
 
-    /// Snapshot JSON for `/stats.json` (and `/health` when active).
     pub fn snapshot(&mut self, now: f64) -> Value {
         self.prune_stale(now);
         let mut active_groups = serde_json::Map::new();
@@ -217,14 +211,12 @@ mod tests {
     #[test]
     fn three_repeat_zero_hits_trigger_and_single_hit_clears() {
         let mut t = CacheAnomalyTracker::default();
-        // Turn 1: cold seed (ignored as anomaly)
+        // Cold seed (ignored as anomaly)
         t.record_completion(1000.0, "S1", "sess-a", Some("ds41"), 50_000, 0);
-        // Turns 2 & 3: 2 consecutive repeat misses (below threshold 3)
         t.record_completion(1010.0, "S1", "sess-a", Some("ds41"), 51_000, 0);
         t.record_completion(1020.0, "S1", "sess-a", Some("ds41"), 52_000, 0);
         assert_eq!(t.snapshot(1021.0)["active"], json!(false));
 
-        // Turn 4: 3rd consecutive repeat miss -> triggers!
         t.record_completion(1030.0, "S1", "sess-a", Some("ds41"), 53_000, 0);
         let snap = t.snapshot(1031.0);
         assert_eq!(snap["active"], json!(true));
@@ -237,7 +229,6 @@ mod tests {
         assert_eq!(snap["groups"]["S1"]["last_model"], json!("ds41"));
         assert_eq!(t.active_group_names(1031.0), vec!["S1".to_string()]);
 
-        // Turn 5: repeat hit -> clears immediately!
         t.record_completion(1040.0, "S1", "sess-a", Some("ds41"), 54_000, 53_000);
         assert_eq!(t.snapshot(1041.0)["active"], json!(false));
         assert!(t.active_group_names(1041.0).is_empty());
