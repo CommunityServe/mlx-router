@@ -317,12 +317,18 @@ pub struct ConfirmedSession {
     pub gen: u64,
 }
 
+/// Cooldown after a failed voluntary spill before trying to spill the same key off the same home again.
+const SPILL_FAIL_COOLDOWN_S: f64 = 60.0;
+
 #[derive(Debug, Clone)]
 pub enum SessionStatus {
-    /// Routed but not yet answered; `fallback` is what a rollback restores.
+    /// Routed but not yet answered; `fallback` or `prev_home` is what a rollback restores.
     Provisional {
         demand: SessionDemand,
         fallback: Option<ConfirmedSession>,
+        /// Prior sticky-table home when no confirmed `SessionRecord` existed (e.g. loaded from
+        /// `sticky.json` or pruned after idle), so rollback never erases a warm home.
+        prev_home: Option<String>,
     },
     Confirmed(SessionDemand),
 }
@@ -355,6 +361,13 @@ impl SessionRecord {
         }
     }
 
+    fn prev_home(&self) -> Option<&str> {
+        match &self.status {
+            SessionStatus::Provisional { prev_home, .. } => prev_home.as_deref(),
+            SessionStatus::Confirmed(_) => None,
+        }
+    }
+
     fn confirm(&mut self) {
         self.status = SessionStatus::Confirmed(self.demand());
     }
@@ -363,8 +376,18 @@ impl SessionRecord {
     fn move_to(&mut self, backend: &str, gen: u64) {
         self.backend = backend.to_string();
         self.gen = gen;
-        if let SessionStatus::Provisional { fallback: Some(prior), .. } = &mut self.status {
-            prior.backend = backend.to_string();
+        if let SessionStatus::Provisional {
+            fallback,
+            prev_home,
+            ..
+        } = &mut self.status
+        {
+            if let Some(prior) = fallback {
+                prior.backend = backend.to_string();
+            }
+            if prev_home.is_some() {
+                *prev_home = Some(backend.to_string());
+            }
         }
     }
 }
@@ -511,6 +534,7 @@ pub struct RouterCore {
     pub key_refusals: IndexMap<String, HashSet<String>>,
     convs: IndexMap<String, ConvEntry>,
     inflight_branches: HashMap<String, HashMap<String, InflightBranchEntry>>,
+    spill_cooldown: HashMap<String, (String, f64)>,
     pub records: VecDeque<TrafficRecord>,
     pub total_bytes_in: u64,
     pub total_bytes_out: u64,
@@ -533,6 +557,7 @@ impl RouterCore {
             key_refusals: IndexMap::new(),
             convs: IndexMap::new(),
             inflight_branches: HashMap::new(),
+            spill_cooldown: HashMap::new(),
             records: VecDeque::with_capacity(history_size.min(1024)),
             total_bytes_in: 0,
             total_bytes_out: 0,
@@ -849,6 +874,12 @@ impl RouterCore {
         }
     }
 
+    fn is_spill_cooled_down_locked(&self, key: &str, home: &str, now: f64) -> bool {
+        self.spill_cooldown
+            .get(key)
+            .is_some_and(|(h, until)| *until > now && h == home)
+    }
+
     fn record_provisional_locked(
         &mut self,
         key: &str,
@@ -856,9 +887,19 @@ impl RouterCore {
         demand: SessionDemand,
         now: f64,
     ) -> RouteClaim {
+        let prior_table_home = self.table.get(key).cloned();
         self.set_home(key, chosen_name);
         let existing = self.sessions.shift_remove(key);
         let prev_confirmed = existing.as_ref().and_then(SessionRecord::last_confirmed);
+        let prev_home = if prev_confirmed.is_some() {
+            None
+        } else {
+            existing
+                .as_ref()
+                .and_then(SessionRecord::prev_home)
+                .map(str::to_string)
+                .or(prior_table_home)
+        };
         let gen = self.next_session_gen();
         let demand = match &prev_confirmed {
             Some(prior) if prior.demand == SessionDemand::Single => SessionDemand::Single,
@@ -870,6 +911,7 @@ impl RouterCore {
             status: SessionStatus::Provisional {
                 demand,
                 fallback: prev_confirmed,
+                prev_home,
             },
             gen,
         };
@@ -909,7 +951,15 @@ impl RouterCore {
 
         let (chosen_idx, is_spill) = match (prev_live_idx, spill_open) {
             (Some(home_idx), Some(open))
-                if live_indices.len() > 1 && open.get(home_idx).copied().unwrap_or(false) =>
+                if live_indices.len() > 1
+                    && open.get(home_idx).copied().unwrap_or(false)
+                    && !key.is_some_and(|k| {
+                        self.is_spill_cooled_down_locked(
+                            k,
+                            &self.backends[home_idx].spec.name,
+                            now,
+                        )
+                    }) =>
             {
                 let counts = self.session_counts_locked(now);
                 let substantial = &counts.1;
@@ -1717,6 +1767,41 @@ impl Router {
         is_chat: bool,
         hint: PrefillHint,
     ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>) {
+        let (chosen, prev, claim, _) = self.pick_route_for_request_with_spill(
+            key,
+            skip,
+            strict_live,
+            pin_group,
+            cluster,
+            barred,
+            is_chat,
+            hint,
+            true,
+        );
+        (chosen, prev, claim)
+    }
+
+    /// Pick a route, returning `(chosen, prev, claim, is_spill)` where `is_spill` is `true` iff
+    /// the request was voluntarily spilled off a live, admitting sticky home. Passing
+    /// `allow_spill = false` pins the request to its live home (used after a failed spill fetch).
+    #[allow(clippy::too_many_arguments)]
+    pub fn pick_route_for_request_with_spill(
+        &self,
+        key: Option<&str>,
+        skip: &HashSet<String>,
+        strict_live: bool,
+        pin_group: Option<&str>,
+        cluster: &dyn ClusterApi,
+        barred: &dyn Fn() -> Vec<String>,
+        is_chat: bool,
+        hint: PrefillHint,
+        allow_spill: bool,
+    ) -> (
+        Option<BackendSpec>,
+        Option<BackendSpec>,
+        Option<RouteClaim>,
+        bool,
+    ) {
         let demand = if is_chat {
             SessionDemand::ChatBranches
         } else {
@@ -1725,7 +1810,7 @@ impl Router {
         let mut prev = None;
         let max_attempts = self.backend_specs().len();
         for attempt in 0..=max_attempts {
-            let allow_spill = attempt < max_attempts;
+            let attempt_allow_spill = allow_spill && attempt < max_attempts;
             let avoid: HashSet<String> = skip.iter().cloned().chain(barred()).collect();
             let (chosen, before, claim, is_spill) = self.pick_from_snapshot(
                 key,
@@ -1734,7 +1819,7 @@ impl Router {
                 pin_group,
                 cluster,
                 demand,
-                allow_spill,
+                attempt_allow_spill,
                 true,
                 hint,
             );
@@ -1773,11 +1858,33 @@ impl Router {
                     self.release_inflight(&dst.name);
                     continue;
                 };
-                return (chosen, prev, Some(claim));
+                return (chosen, prev, Some(claim), true);
             }
-            return (chosen, prev, claim);
+            return (chosen, prev, claim, false);
         }
-        (None, prev, None)
+        (None, prev, None, false)
+    }
+
+    /// Record a brief cooldown against voluntary spills of `key` off `home` after a failed
+    /// peer-fetch so unexportable sessions (e.g. multimodal or >512 MiB) stay warm on `home`
+    /// without repeating doomed offer round-trips every turn.
+    pub fn note_spill_failed(&self, key: &str, home: &str) {
+        let now = self.now();
+        let mut core = self.core.lock().expect("router core poisoned");
+        core.spill_cooldown.retain(|_, (_, until)| *until > now);
+        let max_entries = core.sticky_size.max(256);
+        if core.spill_cooldown.len() >= max_entries && !core.spill_cooldown.contains_key(key) {
+            if let Some(oldest_key) = core
+                .spill_cooldown
+                .iter()
+                .min_by(|a, b| a.1 .1.total_cmp(&b.1 .1))
+                .map(|(k, _)| k.clone())
+            {
+                core.spill_cooldown.remove(&oldest_key);
+            }
+        }
+        core.spill_cooldown
+            .insert(key.to_string(), (home.to_string(), now + SPILL_FAIL_COOLDOWN_S));
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2397,6 +2504,9 @@ impl Router {
         if let Some(prev) = rec.last_confirmed() {
             core.set_home(k, &prev.backend);
             lru_put(&mut core.sessions, k, prev.into(), usize::MAX);
+        } else if let Some(prev_home) = rec.prev_home().map(str::to_string) {
+            core.set_home(k, &prev_home);
+            core.sessions.shift_remove(k);
         } else if !core.has_inflight_branch_locked(k) {
             core.table.remove(k);
             core.sessions.shift_remove(k);
@@ -4950,7 +5060,11 @@ mod tests {
         let (_, _, second) = chat_pick();
         assert!(matches!(
             r.core.lock().unwrap().sessions["k"].status,
-            SessionStatus::Provisional { demand: SessionDemand::Single, fallback: Some(_) }
+            SessionStatus::Provisional {
+                demand: SessionDemand::Single,
+                fallback: Some(_),
+                ..
+            }
         ));
 
         for claim in [second, first] {
@@ -5734,5 +5848,114 @@ mod tests {
             assert_eq!(b.decoding, 0);
             assert_eq!(b.prefilling_long, 0);
         }
+    }
+
+    #[test]
+    fn revert_route_claim_restores_sticky_table_home_without_confirmed_session() {
+        struct FetchCluster;
+        impl ClusterApi for FetchCluster {
+            fn fetch_enabled(&self) -> bool {
+                true
+            }
+        }
+        let r = Router::builder(vec![
+            make_spec("S1", 11311, "studio1"),
+            make_spec("S2", 11312, "studio2"),
+        ])
+        .build();
+        {
+            let mut core = r.core.lock().unwrap();
+            core.set_home("k-persisted", "S1");
+            assert!(!core.sessions.contains_key("k-persisted"));
+        }
+        assert!(r.acquire_inflight("S1"));
+        let _busy_s1 = r.wrap_acquired_inflight_with_phase("S1", false);
+
+        let (chosen, prev, claim, is_spill) = r.pick_route_for_request_with_spill(
+            Some("k-persisted"),
+            &HashSet::new(),
+            false,
+            None,
+            &FetchCluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::ShortOrDecode,
+            true,
+        );
+        assert!(is_spill, "busy S1 with idle S2 should attempt voluntary spill");
+        assert_eq!(chosen.as_ref().map(|b| b.name.as_str()), Some("S2"));
+        assert_eq!(prev.as_ref().map(|b| b.name.as_str()), Some("S1"));
+
+        r.revert_route_claim(Some("k-persisted"), claim);
+        r.release_inflight("S2");
+
+        let core = r.core.lock().unwrap();
+        assert_eq!(
+            core.table.get("k-persisted").map(String::as_str),
+            Some("S1"),
+            "reverting a provisional spill on a persisted sticky key must restore S1, not erase it"
+        );
+        assert!(!core.sessions.contains_key("k-persisted"));
+    }
+
+    #[test]
+    fn spill_cooldown_suppresses_repeat_voluntary_spill_until_home_changes() {
+        struct FetchCluster;
+        impl ClusterApi for FetchCluster {
+            fn fetch_enabled(&self) -> bool {
+                true
+            }
+        }
+        let r = Router::builder(vec![
+            make_spec("S1", 11311, "studio1"),
+            make_spec("S2", 11312, "studio2"),
+        ])
+        .build();
+        {
+            let mut core = r.core.lock().unwrap();
+            core.set_home("k-cool", "S1");
+        }
+        assert!(r.acquire_inflight("S1"));
+        let busy_s1 = r.wrap_acquired_inflight_with_phase("S1", false);
+
+        r.note_spill_failed("k-cool", "S1");
+        let (chosen, _, claim, is_spill) = r.pick_route_for_request_with_spill(
+            Some("k-cool"),
+            &HashSet::new(),
+            false,
+            None,
+            &FetchCluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::ShortOrDecode,
+            true,
+        );
+        assert!(!is_spill, "cooled-down key must not re-attempt voluntary spill off S1");
+        assert_eq!(chosen.as_ref().map(|b| b.name.as_str()), Some("S1"));
+        r.revert_route_claim(Some("k-cool"), claim);
+        r.release_inflight("S1");
+        drop(busy_s1);
+
+        {
+            let mut core = r.core.lock().unwrap();
+            core.set_home("k-cool", "S2");
+        }
+        assert!(r.acquire_inflight("S2"));
+        let _busy_s2 = r.wrap_acquired_inflight_with_phase("S2", false);
+        let (chosen2, _, claim2, is_spill2) = r.pick_route_for_request_with_spill(
+            Some("k-cool"),
+            &HashSet::new(),
+            false,
+            None,
+            &FetchCluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::ShortOrDecode,
+            true,
+        );
+        assert!(is_spill2, "cooldown for S1 must not block spilling off new home S2");
+        assert_eq!(chosen2.as_ref().map(|b| b.name.as_str()), Some("S1"));
+        r.revert_route_claim(Some("k-cool"), claim2);
+        r.release_inflight("S1");
     }
 }
