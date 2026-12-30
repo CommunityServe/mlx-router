@@ -1,5 +1,6 @@
 //! HTTP/1.1 proxy, route table, static dashboard serving, auth, and streaming relay.
 
+pub mod cache_anomaly;
 pub mod relay;
 
 use std::collections::{BTreeMap, HashSet};
@@ -41,6 +42,7 @@ use relay::{
     start_streaming_relay_cancellable, Buffered400, ProxyBody, RelayEnd, RelayOutcome,
     RelayPhase, RelayProgress, RequestMeta, UsageTail, PIN_GROUP_HEADER, SESSION_KEY_HEADER,
 };
+use cache_anomaly::CacheAnomalyTracker;
 use crate::feed::tail::REQUEST_ID_HEADER;
 
 use crate::feed::auth::{check_api_key, metrics_for_caller};
@@ -261,6 +263,7 @@ pub struct ProxyState {
     pub backend_api_key: Option<String>,
     pub solver_completion: Option<SolverCompletionHook>,
     pub priority_gate: Arc<PriorityGate>,
+    pub cache_anomaly: Arc<std::sync::Mutex<CacheAnomalyTracker>>,
     pub read_timeout: Duration,
     pub prompt_tail_chars: usize,
 }
@@ -279,6 +282,7 @@ impl ProxyState {
             backend_api_key: None,
             solver_completion: None,
             priority_gate: Arc::new(PriorityGate::new(DEFAULT_LOW_PRIORITY_YIELD)),
+            cache_anomaly: Arc::new(std::sync::Mutex::new(CacheAnomalyTracker::default())),
             read_timeout: Duration::from_secs(3600),
             prompt_tail_chars: PROMPT_TAIL_CHARS,
         }
@@ -314,6 +318,14 @@ impl ProxyState {
 
     pub fn with_solver_completion(mut self, hook: SolverCompletionHook) -> Self {
         self.solver_completion = Some(hook);
+        self
+    }
+
+    pub fn with_cache_anomaly(
+        mut self,
+        tracker: Arc<std::sync::Mutex<CacheAnomalyTracker>>,
+    ) -> Self {
+        self.cache_anomaly = tracker;
         self
     }
 
@@ -975,8 +987,19 @@ async fn handle_local_get(
             with_header(resp, header::CONTENT_LENGTH, "0")
         }
         "/health" => {
+            let now = unix_now_s();
+            let anomaly_groups = state
+                .cache_anomaly
+                .lock()
+                .map(|mut t| t.active_group_names(now))
+                .unwrap_or_default();
             if state.router.any_healthy().await {
-                json_reply(StatusCode::OK, &json!({"status": "ok"}))
+                let mut body = json!({"status": "ok"});
+                if !anomaly_groups.is_empty() {
+                    body["cache_anomaly"] = json!(true);
+                    body["cache_anomaly_groups"] = json!(anomaly_groups);
+                }
+                json_reply(StatusCode::OK, &body)
             } else {
                 let body = json!({"status": "no backend"});
                 json_reply(StatusCode::SERVICE_UNAVAILABLE, &body)
@@ -1014,6 +1037,14 @@ async fn handle_local_get(
                 report["load_5m"] = load;
             }
             report["priority"] = state.priority_gate.stats();
+            let cache_anomaly = state
+                .cache_anomaly
+                .lock()
+                .map(|mut t| t.snapshot(unix_now_s()))
+                .unwrap_or_else(|_| json!({"active": false}));
+            if let Some(obj) = report.as_object_mut() {
+                obj.insert("cache_anomaly".to_string(), cache_anomaly);
+            }
             polled_json_reply(headers, &report)
         }
         "/stats/history.json" if !principal.can_dashboard() => deny_dashboard(&principal),
@@ -1804,6 +1835,7 @@ struct RequestLogCtx {
     feed: Arc<dyn FeedApi>,
     stats_store: Option<Arc<StatsStore>>,
     solver_completion: Option<SolverCompletionHook>,
+    cache_anomaly: Arc<std::sync::Mutex<CacheAnomalyTracker>>,
     rid: String,
     method: Method,
     path: String,
@@ -2109,16 +2141,44 @@ impl RequestLogCtx {
         if let Some(creation) = creation.and_then(Value::as_u64) {
             entry["cache_creation_tokens"] = creation.into();
         }
+        let prompt_incomplete = self.path == "/v1/messages"
+            && entry
+                .get("stats_prompt_tokens")
+                .and_then(Value::as_u64)
+                .is_none()
+            && entry
+                .get("cache_creation_tokens")
+                .and_then(Value::as_u64)
+                .is_none();
+        let clean_2xx_post = self.method == Method::POST
+            && !end.kind.is_error(end.status)
+            && !end.kind.refused()
+            && !end.kind.client_gone()
+            && !prompt_incomplete
+            && end.status.is_some_and(|s| (200..300).contains(&s));
+        if clean_2xx_post {
+            if let (Some(group), Some((Some(prompt_toks), cached_toks, _))) = (end.group, normalized)
+            {
+                let sess = meta
+                    .session_id
+                    .as_deref()
+                    .or(self.key_hash.as_deref())
+                    .unwrap_or("");
+                if !sess.is_empty() {
+                    if let Ok(mut tracker) = self.cache_anomaly.lock() {
+                        tracker.record_completion(
+                            ts_end,
+                            group,
+                            sess,
+                            meta.model.as_deref(),
+                            prompt_toks,
+                            cached_toks.unwrap_or(0),
+                        );
+                    }
+                }
+            }
+        }
         if let Some(ref hook) = self.solver_completion {
-            let prompt_incomplete = self.path == "/v1/messages"
-                && entry
-                    .get("stats_prompt_tokens")
-                    .and_then(Value::as_u64)
-                    .is_none()
-                && entry
-                    .get("cache_creation_tokens")
-                    .and_then(Value::as_u64)
-                    .is_none();
             if let Some(report) = build_solver_completion_report(
                 &self.method,
                 ts_end,
@@ -2681,6 +2741,7 @@ async fn proxy_request(
         feed: Arc::clone(&state.feed),
         stats_store: state.stats_store.clone(),
         solver_completion: state.solver_completion.clone(),
+        cache_anomaly: Arc::clone(&state.cache_anomaly),
         rid: next_request_id(),
         method: method.clone(),
         path,
@@ -7498,5 +7559,119 @@ mod tests {
         let _ = tx.send(true);
         let _ = handle.await;
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn cache_anomaly_triggers_on_repeat_zero_hits_and_clears_on_hit() {
+        let cached_reply = Arc::new(AtomicU64::new(0));
+        let cached_reply_srv = Arc::clone(&cached_reply);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = listener.local_addr().unwrap();
+        let (b_tx, mut b_rx) = watch::channel(false);
+        let srv = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = b_rx.changed() => break,
+                    acc = listener.accept() => {
+                        let Ok((mut sock, _)) = acc else { break; };
+                        let cached = cached_reply_srv.load(Ordering::Relaxed);
+                        tokio::spawn(async move {
+                            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                            let mut buf = vec![0u8; 16384];
+                            let _ = sock.read(&mut buf).await;
+                            let payload = json!({
+                                "id": "chatcmpl-test",
+                                "object": "chat.completion",
+                                "model": "ds41",
+                                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                                "usage": {
+                                    "prompt_tokens": 8192,
+                                    "completion_tokens": 4,
+                                    "prompt_tokens_details": {"cached_tokens": cached}
+                                }
+                            }).to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let router = Router::builder(vec![make_spec("S1", backend_addr.port(), "studio1")])
+            .prober(StaticProber::new(&[("S1", true)]))
+            .build();
+        let state = Arc::new(ProxyState::new(Arc::clone(&router)));
+        let (addr, tx, handle) = spawn_test_server(Arc::clone(&state)).await;
+
+        let hdrs = [
+            ("Content-Type", "application/json"),
+            (SESSION_KEY_HEADER, "sess-cache-test"),
+        ];
+        let chat = br#"{"model":"ds41","messages":[{"role":"user","content":"hello"}]}"#;
+
+        // Turn 1 (cold seed) + Turns 2 & 3 (2 repeat misses, below threshold 3): still inactive.
+        for _ in 0..3 {
+            assert_eq!(
+                http_send(addr, "POST", "/v1/chat/completions", &hdrs, Some(chat))
+                    .await
+                    .unwrap()
+                    .0,
+                200
+            );
+        }
+        let (st, _, raw) = http_send(addr, "GET", "/stats.json", &[], None).await.unwrap();
+        assert_eq!(st, 200);
+        let stats: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(stats["cache_anomaly"]["active"], json!(false));
+
+        let (hst, _, hraw) = http_send(addr, "GET", "/health", &[], None).await.unwrap();
+        assert_eq!(hst, 200);
+        let health: Value = serde_json::from_slice(&hraw).unwrap();
+        assert!(health.get("cache_anomaly").is_none());
+
+        // Turn 4 (3rd consecutive repeat miss): triggers anomaly on /stats.json and /health!
+        assert_eq!(
+            http_send(addr, "POST", "/v1/chat/completions", &hdrs, Some(chat))
+                .await
+                .unwrap()
+                .0,
+            200
+        );
+        let (_, _, raw) = http_send(addr, "GET", "/stats.json", &[], None).await.unwrap();
+        let stats: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(stats["cache_anomaly"]["active"], json!(true));
+        assert_eq!(
+            stats["cache_anomaly"]["groups"]["S1"]["consecutive_misses"],
+            json!(3)
+        );
+        let (hst, _, hraw) = http_send(addr, "GET", "/health", &[], None).await.unwrap();
+        assert_eq!(hst, 200);
+        let health: Value = serde_json::from_slice(&hraw).unwrap();
+        assert_eq!(health["cache_anomaly"], json!(true));
+        assert_eq!(health["cache_anomaly_groups"], json!(["S1"]));
+
+        // Turn 5 (cached_tokens > 0): immediately clears anomaly!
+        cached_reply.store(8000, Ordering::Relaxed);
+        assert_eq!(
+            http_send(addr, "POST", "/v1/chat/completions", &hdrs, Some(chat))
+                .await
+                .unwrap()
+                .0,
+            200
+        );
+        let (_, _, raw) = http_send(addr, "GET", "/stats.json", &[], None).await.unwrap();
+        let stats: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(stats["cache_anomaly"]["active"], json!(false));
+        let (_, _, hraw) = http_send(addr, "GET", "/health", &[], None).await.unwrap();
+        let health: Value = serde_json::from_slice(&hraw).unwrap();
+        assert!(health.get("cache_anomaly").is_none());
+
+        let _ = (tx.send(true), b_tx.send(true), handle.await, srv.await);
+    }
     }
 }

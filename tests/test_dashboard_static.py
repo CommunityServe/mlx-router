@@ -559,6 +559,7 @@ let mirrorEnabled = false;
 let leaseAlreadyReleased = false;
 let clusterPayload = null;
 let sidecarPayload = null;
+let cacheAnomalyPayload = null;
 let displayS1MemPct = 50;
 let groupsOverride = null;
 let seriesOverride = null;
@@ -680,6 +681,9 @@ async function fakeFetch(url, opts) {
         }
         if (sidecarPayload !== null) {
           base.sidecar = sidecarPayload;
+        }
+        if (cacheAnomalyPayload !== null) {
+          base.cache_anomaly = cacheAnomalyPayload;
         }
         return base;
       },
@@ -1150,6 +1154,25 @@ async function showTab(name) {
   const ovNodesText = byId.get("overview-nodes").textContent;
   assert(ovNodesText.includes("metrics off"), "expected metrics off badge on sampler failure");
   assert(!ovNodesText.includes("DOWN"), "healthy backend with sampler error must not show DOWN");
+
+  // Active cache_anomaly on /stats.json must raise #header-anomaly pill and #banners warning, then clear when inactive
+  cacheAnomalyPayload = {
+    active: true,
+    threshold: 3,
+    min_prompt_tokens: 4096,
+    groups: { S1: { consecutive_misses: 4, uncached_tokens: 400000, last_prompt_tokens: 100000, last_model: "ds41" } },
+  };
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(byId.get("header-anomaly").hidden, false, "cache_anomaly must show header-anomaly pill");
+  assert(byId.get("header-anomaly").textContent.includes("0% cache"), "header-anomaly must mention 0% cache");
+  assert(byId.get("banners").textContent.includes("0% prefix cache hit rate"), "banners must warn on cache_anomaly");
+  cacheAnomalyPayload = { active: false, threshold: 3, min_prompt_tokens: 4096, groups: {} };
+  await intervalCb();
+  await new Promise(r => setTimeout(r, 20));
+  assert.strictEqual(byId.get("header-anomaly").hidden, true, "clearing cache_anomaly must hide header-anomaly pill");
+  assert(!byId.get("banners").textContent.includes("0% prefix cache hit rate"), "clearing cache_anomaly must clear banner");
+  cacheAnomalyPayload = null;
 
   // Fixed-cadence sparkline history behavior:
   // 1) One sample per tick when both /backends.json and /display/state.json succeed,
