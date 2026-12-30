@@ -408,21 +408,25 @@ fn uncached_prefill_live(m: &Value, gauge_pl: f64) -> f64 {
     let Some(sessions) = m.get("sessions").and_then(Value::as_array) else {
         return gauge_pl;
     };
-    let mut saw_prefill = false;
+    let req_prefilling = obj_num(m.get("gauges").and_then(Value::as_object), "requests_prefilling")
+        .unwrap_or(0.0);
+    let mut prefill_count = 0usize;
     let mut all_have_prefill_obj = true;
     let mut uncached_from_sessions = 0.0_f64;
     let mut cached_sum = 0.0_f64;
     for s in sessions.iter().filter_map(Value::as_object) {
-        if s.get("phase").and_then(Value::as_str) != Some("prefill") {
+        if !s
+            .get("phase")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p.eq_ignore_ascii_case("prefill"))
+        {
             continue;
         }
-        saw_prefill = true;
+        prefill_count += 1;
         let pre = s.get("prefill").and_then(Value::as_object);
-        let cache = pre
-            .and_then(|p| obj_num(Some(p), "cache"))
-            .or_else(|| obj_num(Some(s), "cached_tokens"))
-            .unwrap_or(0.0)
-            .max(0.0);
+        let pre_cache = pre.and_then(|p| obj_num(Some(p), "cache")).unwrap_or(0.0).max(0.0);
+        let top_cache = obj_num(Some(s), "cached_tokens").unwrap_or(0.0).max(0.0);
+        let cache = pre_cache.max(top_cache);
         cached_sum += cache;
         if let Some(processed) = pre.and_then(|p| obj_num(Some(p), "processed")) {
             uncached_from_sessions += (processed - cache).max(0.0);
@@ -430,13 +434,13 @@ fn uncached_prefill_live(m: &Value, gauge_pl: f64) -> f64 {
             all_have_prefill_obj = false;
         }
     }
-    if !saw_prefill {
+    if prefill_count == 0 {
         return gauge_pl;
     }
-    if all_have_prefill_obj {
+    if all_have_prefill_obj && (prefill_count as f64) >= req_prefilling {
         uncached_from_sessions
     } else {
-        (gauge_pl - cached_sum).max(0.0)
+        (gauge_pl - cached_sum).max(uncached_from_sessions)
     }
 }
 
@@ -2644,10 +2648,6 @@ mod tests {
         let fetcher: FetcherFn = Arc::new(move |_spec, _api_key| {
             let n = tick_c.fetch_add(1, AtomicOrdering::SeqCst);
             Box::pin(async move {
-                // 180k prompt restoring 175k cached tokens:
-                // Tick 0: prefill starts (0 processed).
-                // Tick 1 (+1s): 175k restored from SSD cache, 0 uncached processed -> 0 tok/s!
-                // Tick 2 (+2s): 3,000 uncached tail tokens processed -> 1,500 tok/s over 2s span!
                 let (processed, cache) = match n {
                     0 => (0, 0),
                     1 => (175_000, 175_000),
@@ -2942,5 +2942,60 @@ mod tests {
         assert_eq!(polls[1].sessions[0].router_id.as_deref(), Some(format!("req:{id_b}").as_str()));
         assert_ne!(polls[0].sessions[0].router_id, polls[1].sessions[0].router_id);
         assert_eq!(polls[2].sessions[0].router_id, None);
+    }
+
+    #[test]
+    fn uncached_prefill_live_handles_zero_cache_shadow_partial_mixed_and_case() {
+        // prefill.cache: 0 must not shadow non-zero top-level cached_tokens.
+        let m_zero_shadow = json!({
+            "gauges": { "requests_prefilling": 1 },
+            "sessions": [{
+                "phase": "prefill",
+                "cached_tokens": 175_000,
+                "prefill": { "cache": 0, "processed": 175_000 }
+            }]
+        });
+        assert_eq!(uncached_prefill_live(&m_zero_shadow, 175_000.0), 0.0);
+
+        // Case-insensitive phase matching.
+        let m_upper = json!({
+            "gauges": { "requests_prefilling": 1 },
+            "sessions": [{
+                "phase": "PREFILL",
+                "cached_tokens": 175_000,
+                "prefill": { "cache": 175_000, "processed": 178_000 }
+            }]
+        });
+        assert_eq!(uncached_prefill_live(&m_upper, 178_000.0), 3_000.0);
+
+        // Partial sessions (requests_prefilling=2, only 1 session listed) must fall back to gauge.
+        let m_partial = json!({
+            "gauges": { "requests_prefilling": 2 },
+            "sessions": [{
+                "phase": "prefill",
+                "prefill": { "cache": 0, "processed": 0 }
+            }]
+        });
+        assert_eq!(uncached_prefill_live(&m_partial, 100_000.0), 100_000.0);
+
+        // Fallback branch (no prefill.processed, top-level cached_tokens only) subtracts cache from gauge.
+        let m_fallback = json!({
+            "gauges": { "requests_prefilling": 1 },
+            "sessions": [{
+                "phase": "prefill",
+                "cached_tokens": 175_000
+            }]
+        });
+        assert_eq!(uncached_prefill_live(&m_fallback, 178_500.0), 3_500.0);
+
+        // Mixed session shapes with gauge already excluding cache never drop below session uncached work.
+        let m_mixed = json!({
+            "gauges": { "requests_prefilling": 2 },
+            "sessions": [
+                { "phase": "prefill", "prefill": { "cache": 0, "processed": 2_000 } },
+                { "phase": "prefill", "cached_tokens": 50_000 }
+            ]
+        });
+        assert_eq!(uncached_prefill_live(&m_mixed, 4_000.0), 2_000.0);
     }
 }

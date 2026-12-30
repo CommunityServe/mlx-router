@@ -2233,8 +2233,10 @@ async fn proxy_request(
                 }
                 out
             };
+            let home_skipped = home.as_deref().is_some_and(|h| skip.contains(h));
+            let pick_uncached = if home_skipped { prompt_tokens } else { uncached_now() };
             let prefill_hint =
-                if kind.is_primary_generation() && uncached_now() >= LONG_PREFILL_TOKENS {
+                if kind.is_primary_generation() && pick_uncached >= LONG_PREFILL_TOKENS {
                     PrefillHint::LongPrefill
                 } else {
                     PrefillHint::ShortOrDecode
@@ -2339,6 +2341,11 @@ async fn proxy_request(
                 holds.abandon_pick();
                 skip.insert(backend.name.clone());
                 continue;
+            }
+            if kind.is_primary_generation() && uncached >= LONG_PREFILL_TOKENS {
+                if let Some(ref guard) = holds.inflight {
+                    guard.promote_to_long_prefill();
+                }
             }
         }
 
@@ -5894,5 +5901,117 @@ mod tests {
             assert_eq!(resp.headers()[header::CACHE_CONTROL], "private, no-cache");
             assert!(resp.into_body().collect().await.unwrap().to_bytes().is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn streaming_keepalives_delay_ttfb_and_progress_transitions_long_prefill_to_decoding() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = listener.local_addr().unwrap();
+        let (prefill_tx, mut prefill_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (decode_tx, mut decode_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let release_rx_srv = release_rx.clone();
+        let srv = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 65_536];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                )
+                .await;
+            // Leading SSE keepalive comment + Anthropic ping event must NOT trigger ttfb_ms or decoding.
+            let ping = b": keepalive\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\n";
+            let c1 = format!("{:x}\r\n", ping.len());
+            let _ = sock.write_all(c1.as_bytes()).await;
+            let _ = sock.write_all(ping).await;
+            let _ = sock.write_all(b"\r\n").await;
+            let _ = sock.flush().await;
+            let _ = prefill_tx.try_send(());
+            tokio::time::sleep(Duration::from_millis(60)).await;
+
+            // Emit real token delta -> triggers both ttfb_ms and mark_decoding().
+            let tok = b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+            let c2 = format!("{:x}\r\n", tok.len());
+            let _ = sock.write_all(c2.as_bytes()).await;
+            let _ = sock.write_all(tok).await;
+            let _ = sock.write_all(b"\r\n").await;
+            let _ = sock.flush().await;
+            let _ = decode_tx.try_send(());
+
+            let mut rel = release_rx_srv;
+            while !*rel.borrow() {
+                if rel.changed().await.is_err() {
+                    break;
+                }
+            }
+            let done = b"data: [DONE]\n\n";
+            let c3 = format!("{:x}\r\n", done.len());
+            let _ = sock.write_all(c3.as_bytes()).await;
+            let _ = sock.write_all(done).await;
+            let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
+        });
+
+        let router = Router::builder(vec![make_spec("A", backend_addr.port(), "studio1")])
+            .prober(StaticProber::new(&[("A", true)]))
+            .build();
+        let state = Arc::new(ProxyState::new(Arc::clone(&router)));
+        let (addr, tx, handle) = spawn_test_server(Arc::clone(&state)).await;
+
+        let long_prompt = "a ".repeat(12_000);
+        let body = serde_json::json!({
+            "stream": true,
+            "messages": [{"role": "user", "content": long_prompt}]
+        })
+        .to_string()
+        .into_bytes();
+        let req_task = tokio::spawn(async move {
+            http_send(addr, "POST", "/v1/chat/completions", &[], Some(&body))
+                .await
+                .unwrap()
+        });
+
+        prefill_rx.recv().await.expect("keepalive sent");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        {
+            let (_, prefilling_long, decoding) = router.backend_phase_counts("A");
+            assert_eq!(prefilling_long, 1, "keepalive must leave request in prefilling_long");
+            assert_eq!(decoding, 0, "keepalive must not promote request to decoding");
+        }
+
+        decode_rx.recv().await.expect("first token sent");
+        let mut promoted = false;
+        for _ in 0..40 {
+            let (_, prefilling_long, decoding) = router.backend_phase_counts("A");
+            if decoding == 1 && prefilling_long == 0 {
+                promoted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(promoted, "first real token must transition prefilling_long -> decoding");
+
+        let _ = release_tx.send(true);
+        let (st, _, _) = req_task.await.unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(router.backend_phase_counts("A"), (0, 0, 0));
+
+        let (_, _, rec_raw) = http_send(addr, "GET", "/requests.json?limit=5", &[], None)
+            .await
+            .unwrap();
+        let rec_json: Value = serde_json::from_slice(&rec_raw).unwrap();
+        let ttfb = rec_json["recent"][0]["ttfb_ms"].as_f64().expect("ttfb_ms");
+        assert!(
+            ttfb >= 50.0,
+            "ttfb_ms ({ttfb}) must wait past 60ms keepalive delay until first real SSE event"
+        );
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+        let _ = srv.await;
     }
 }

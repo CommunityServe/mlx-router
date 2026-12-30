@@ -1188,12 +1188,14 @@
       if ((liveSampler && l.prefilling > 0) || (preRate || 0) > 50) prefillNodes += 1;
     }
 
-    for (const dn of dispNodes) {
-      const hostKey = dn && dn.name ? String(dn.name) : "";
-      if (!hostKey || hosts.has(hostKey)) continue;
-      const h = newHost(hostKey, {});
-      addBackendToHost(h, {}, false);
-      hosts.set(hostKey, h);
+    if (hosts.size) {
+      for (const dn of dispNodes) {
+        const hostKey = dn.name ? String(dn.name) : "";
+        if (!hostKey || hosts.has(hostKey)) continue;
+        const h = newHost(hostKey, {});
+        addBackendToHost(h, {}, false);
+        hosts.set(hostKey, h);
+      }
     }
 
     const list = hosts.size ? Array.from(hosts.values()) : dispNodes.map((dn) => ({
@@ -1536,16 +1538,19 @@
       const live = names.filter((n) => !obj(groups[n]).down && obj(groups[n]).state !== "down");
       if (live.length >= 2) add("TP4", [String(leader), ...live.filter((n) => n !== String(leader))]);
     }
-    if (!memberToGroup.size && Array.isArray(staticPeers) && staticPeers.length > 0) {
+    if (!memberToGroup.size && staticPeers.length) {
       const configured = names.filter((n) => !staticPeers.includes(n));
       const staticLeader = configured.length === 1
         ? configured[0]
         : (leader && configured.includes(String(leader)) ? String(leader) : null);
-      const isStaticTp = Boolean(
-        staticLeader && (/^T([248])$/i.test(staticLeader) || (cl && numOf(cl, "rdma_links") > 0))
-      );
-      if (isStaticTp) {
-        add(staticLeader, [staticLeader, ...staticPeers]);
+      const nameWidthMatch = staticLeader ? /^T([248])$/i.exec(staticLeader) : null;
+      const modeWidthMatch = /^tp([248])$/i.exec(mode);
+      const declaredWidth = nameWidthMatch
+        ? Number(nameWidthMatch[1])
+        : (modeWidthMatch ? Number(modeWidthMatch[1]) : 0);
+      if (staticLeader && declaredWidth >= 2) {
+        const peerSlice = staticPeers.slice(0, declaredWidth - 1);
+        if (peerSlice.length) add(staticLeader, [staticLeader, ...peerSlice]);
       }
     }
     return memberToGroup;
@@ -1936,7 +1941,7 @@
           div({ className: "cache-ring-wrap", title: "5m prefix cache hit rate" },
             ringCanvas, span(null, live.hitRate != null ? (live.hitRate * 100).toFixed(1) + "%" : "—")))),
       nodeFoot(rm, tp, live, clientLabel),
-      leaseBar(name, rm, view.leaseEnabled));
+      leaseBar(name, rm, view.leaseEnabled && !(view.syntheticPeers && view.syntheticPeers.has(name))));
   }
 
   function tpChassis(grp, view) {
@@ -2000,16 +2005,27 @@
     const backends = (lastBackends && lastBackends.backends) || {};
     const baseNames = nodeNamesOf(groups, backends);
     const coveredBoxes = new Set();
+    let hasExplicitBox = false;
     for (const n of baseNames) {
       coveredBoxes.add(n);
       const box = obj(backends[n]).box || obj(groups[n]).box;
-      if (box) coveredBoxes.add(String(box));
+      if (box) {
+        coveredBoxes.add(String(box));
+        hasExplicitBox = true;
+      }
     }
     const peerBoxMap = new Map();
     const staticPeers = [];
-    for (const dn of displayNodes(lastDisplay)) {
-      const box = dn && dn.name ? String(dn.name) : "";
+    const dispList = displayNodes(lastDisplay);
+    // When a single static TP backend omits `box`, treat the first display node as its host so
+    // it is not duplicated as a fifth card.
+    if (!hasExplicitBox && baseNames.length === 1 && dispList.length && dispList[0].name) {
+      coveredBoxes.add(String(dispList[0].name));
+    }
+    for (const dn of dispList) {
+      const box = dn.name ? String(dn.name) : "";
       if (!box || coveredBoxes.has(box)) continue;
+      coveredBoxes.add(box);
       const m = /^studio(\d+)$/i.exec(box);
       const shortTag = m ? "S" + m[1] : box;
       const cardName = baseNames.includes(shortTag) || peerBoxMap.has(shortTag) ? box : shortTag;
@@ -2032,6 +2048,7 @@
     const view = {
       metrics, memberToGroup, draws: [],
       leaseEnabled: Boolean(cl.lease_enabled),
+      syntheticPeers: new Set(staticPeers),
       max: { gpu: maxOf("gpuCores"), cpu: maxOf("cpuCores"), mem: maxOf("memTotal") },
     };
     const emitted = new Set();

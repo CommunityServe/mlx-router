@@ -193,10 +193,9 @@ pub enum Reachability {
 /// phase-aware backend routing (`>= 5k` tokens avoid interleaving with active decoders).
 pub const LONG_PREFILL_TOKENS: usize = 5_000;
 
-/// Routing phase hint for separating long prefills (`>= 5k` uncached tokens) from active decodes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Routing phase hint for separating long prefills from active decodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrefillHint {
-    #[default]
     ShortOrDecode,
     LongPrefill,
 }
@@ -758,7 +757,7 @@ impl RouterCore {
         match hint {
             PrefillHint::LongPrefill => {
                 if b.prefilling_long > 0 && b.decoding == 0 {
-                    1
+                    if b.inflight < 4 { 1 } else { 2 }
                 } else if b.decoding == 0 {
                     2
                 } else {
@@ -767,7 +766,7 @@ impl RouterCore {
             }
             PrefillHint::ShortOrDecode => {
                 if b.decoding > 0 && b.prefilling_long == 0 {
-                    1
+                    if b.inflight < 4 { 1 } else { 2 }
                 } else if b.prefilling_long == 0 {
                     2
                 } else {
@@ -913,6 +912,7 @@ impl RouterCore {
                 let substantial = &counts.1;
                 let home_inf = self.backends[home_idx].inflight;
                 let home_dec = self.backends[home_idx].decoding;
+                let home_long = self.backends[home_idx].prefilling_long;
                 let home_act = substantial
                     .get(&self.backends[home_idx].spec.name)
                     .copied()
@@ -934,7 +934,11 @@ impl RouterCore {
                         || (home_inf >= 1
                             && home_inf > other_inf
                             && home_act >= other_act + 2)
-                        || (hint == PrefillHint::LongPrefill && home_dec > 0 && other_dec == 0)
+                        || (hint == PrefillHint::LongPrefill
+                            && home_dec > 0
+                            && home_long == 0
+                            && other_dec == 0
+                            && other_inf <= home_inf)
                 });
                 match spill {
                     Some(other_idx) => (Some(other_idx), true),
@@ -1031,7 +1035,6 @@ impl RouterCore {
     }
 }
 
-/// RAII inflight slot guard for `PeerFetch` / `Mover` / proxy requests.
 /// Handle for promoting an active [`InflightGuard`] from prefill into decode phase once the
 /// first non-keepalive token arrives from the backend.
 #[derive(Clone)]
@@ -1065,6 +1068,7 @@ impl BackendPhaseHandle {
     }
 }
 
+/// RAII inflight slot guard for `PeerFetch` / `Mover` / proxy requests.
 pub struct InflightGuard {
     router: Arc<Router>,
     backend_name: String,
@@ -1078,6 +1082,23 @@ impl InflightGuard {
             router: Arc::clone(&self.router),
             backend_name: self.backend_name.clone(),
             phase: Arc::clone(&self.phase),
+        }
+    }
+
+    /// Promotes an unphased inflight guard into `PHASE_LONG_PREFILL` (e.g. when branch claim
+    /// allocates a cold SID whose uncached prompt crosses `LONG_PREFILL_TOKENS`).
+    pub fn promote_to_long_prefill(&self) {
+        use std::sync::atomic::Ordering;
+        if self.phase.load(Ordering::Relaxed) != PHASE_NONE {
+            return;
+        }
+        let mut core = self.router.core.lock().expect("router core poisoned");
+        if self.phase.load(Ordering::Acquire) != PHASE_NONE {
+            return;
+        }
+        if let Some(b) = core.backend_mut(&self.backend_name) {
+            b.prefilling_long = b.prefilling_long.saturating_add(1);
+            self.phase.store(PHASE_LONG_PREFILL, Ordering::Release);
         }
     }
 }
@@ -1417,7 +1438,8 @@ impl Router {
 
     /// RAII inflight guard for `PeerFetch` / `Mover` / cluster tasks.
     pub fn inflight_guard(self: &Arc<Self>, name: &str) -> Option<InflightGuard> {
-        self.acquire_inflight(name).then(|| self.wrap_acquired_inflight(name))
+        self.acquire_inflight(name)
+            .then(|| self.wrap_acquired_inflight_with_phase(name, false))
     }
 
     /// RAII transfer safety-hold guard for `PeerFetch` / `Mover`.
@@ -1430,13 +1452,7 @@ impl Router {
         })
     }
 
-    /// Wrap an inflight slot already acquired by `pick_route` into an RAII `InflightGuard`.
-    pub fn wrap_acquired_inflight(self: &Arc<Self>, name: &str) -> InflightGuard {
-        self.wrap_acquired_inflight_with_phase(name, false)
-    }
-
-    /// Wrap an already-acquired inflight slot with optional long-prefill (`>= 5k` uncached)
-    /// phase accounting.
+    /// Wrap an already-acquired inflight slot with optional long-prefill phase accounting.
     pub fn wrap_acquired_inflight_with_phase(
         self: &Arc<Self>,
         name: &str,
@@ -1464,6 +1480,14 @@ impl Router {
     /// Alias matching v1 `router.done(b)`.
     pub fn done(&self, name: &str) {
         let _ = self.release_inflight(name);
+    }
+
+    #[cfg(test)]
+    pub fn backend_phase_counts(&self, name: &str) -> (u64, u64, u64) {
+        let core = self.core.lock().expect("router core poisoned");
+        core.backend(name)
+            .map(|b| (b.inflight, b.prefilling_long, b.decoding))
+            .unwrap_or((0, 0, 0))
     }
 
     /// RAII guard for active generation concurrency tracking; also updates the peak since the
@@ -5589,6 +5613,42 @@ mod tests {
             assert_eq!(core.backend("S1").unwrap().prefilling_long, 0);
             assert_eq!(core.backend("S2").unwrap().decoding, 1);
             assert_eq!(core.backend("S2").unwrap().prefilling_long, 1);
+        }
+
+        // 6. Bounded phase-spill: never spill off a home onto a heavier peer (avoids overload
+        //    and static-workload ping-pong onto non-decoding/non-streaming peers).
+        let mut s2_extra = Vec::new();
+        for _ in 0..5 {
+            assert!(r.acquire_inflight("S2"));
+            s2_extra.push(r.wrap_acquired_inflight_with_phase("S2", true));
+        }
+        // S1 has 1 decode (inflight=1); S2 has inflight=7 -> homed-long stays on S1.
+        let (b_bounded, _, _) = r.pick_route_for_request_with_hint(
+            Some("homed-long"),
+            &skip,
+            false,
+            None,
+            &fetch_cluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::LongPrefill,
+        );
+        assert_eq!(b_bounded.unwrap().name, "S1", "must not spill onto busier peer S2");
+        r.release_inflight("S1");
+        drop(s2_extra);
+
+        // 7. promote_to_long_prefill updates an unphased guard (e.g. cold diverging branch).
+        assert!(r.acquire_inflight("S1"));
+        let g_promo = r.wrap_acquired_inflight_with_phase("S1", false);
+        g_promo.promote_to_long_prefill();
+        {
+            let core = r.core.lock().unwrap();
+            assert_eq!(core.backend("S1").unwrap().prefilling_long, 1);
+        }
+        drop(g_promo);
+        {
+            let core = r.core.lock().unwrap();
+            assert_eq!(core.backend("S1").unwrap().prefilling_long, 0);
         }
         let stale_handle = g3.phase_handle();
         drop(g1);
