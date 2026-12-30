@@ -34,6 +34,7 @@
   ];
   const RGL_BREAKPOINTS = { lg: 1080, sm: 0 };
   const RGL_COLS = { lg: 12, sm: 6 };
+  const RGL_MOBILE_STACK_MAX_W = 760;
   const RGL_ROW_H = 28;
   const RGL_MARGIN = [18, 18];
   const RGL_PADDING = [0, 0];
@@ -2967,6 +2968,7 @@
   function measureGrowCanvasHeight(canvas, fallback) {
     if (!canvas) return fallback;
     const grid = $("overview-rgl-grid");
+    if (grid && grid.classList.contains("is-mobile-stack")) return fallback;
     const parent = canvas.parentNode;
     const slot = parent && parent.classList && parent.classList.contains("rgl-canvas-slot") ? parent : null;
     if (grid && grid.classList.contains("is-rgl-ready") && slot && slot.clientHeight >= 40) {
@@ -5363,7 +5365,19 @@
     };
     const rows = rgl.bottom(compacted);
     const height = rows > 0 ? rows * RGL_ROW_H + Math.max(0, rows - 1) * RGL_MARGIN[1] + RGL_PADDING[1] * 2 : 320;
+    const isMobileStack = width <= RGL_MOBILE_STACK_MAX_W;
+    grid.classList.toggle("is-mobile-stack", isMobileStack);
     grid.classList.add("is-rgl-ready");
+    if (isMobileStack) {
+      grid.removeAttribute("style");
+      for (const item of compacted) {
+        const node = itemsById.get(item.i);
+        if (node) node.removeAttribute("style");
+      }
+      syncWideControls(itemsById.get("requests"), null, null, cols);
+      if (redrawCharts && activeTab === "overview") scheduleDraw("overviewCharts", redrawOverviewChartCanvasesOnly);
+      return { bp, cols, posParams, compacted };
+    }
     grid.setAttribute("style", "height:" + Math.round(height) + "px");
 
     let reqItem = null;
@@ -5483,7 +5497,8 @@
 
   function onGridPointerDown(ev) {
     const target = ev.target;
-    if (rglLocked || !target || typeof target.closest !== "function") return;
+    const grid = $("overview-rgl-grid");
+    if (rglLocked || (grid && grid.classList.contains("is-mobile-stack")) || !target || typeof target.closest !== "function") return;
     const resizeHandle = target.closest(".rgl-resize-handle");
     const handle = resizeHandle || target.closest(".rgl-drag-handle");
     if (!handle) return;

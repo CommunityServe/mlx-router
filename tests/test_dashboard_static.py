@@ -2687,6 +2687,34 @@ async function showTab(name) {
     0,
     "TP1 cluster with RDMA cables must not fabricate a TP chassis"
   );
+
+  // Mobile stack mode (<= 760px): disables absolute RGL inline positioning & drag hijack, then restores desktop RGL.
+  const mobGrid = byId.get("overview-rgl-grid");
+  const mobGen = byId.get("overview-panel-gen");
+  const origWidth = mobGrid.clientWidth;
+  mobGrid.clientWidth = 366;
+  await byId.get("theme-toggle").trigger("click");
+  await tick();
+  assert.strictEqual(mobGrid.classList.contains("is-mobile-stack"), true, "narrow viewport must activate mobile stack");
+  assert.strictEqual(mobGrid.getAttribute("style"), null, "mobile stack must clear inline RGL grid height");
+  assert.strictEqual(mobGen.getAttribute("style"), null, "mobile stack must clear inline RGL item positioning");
+  let prevented = false;
+  const dragHead = mobGen.querySelector(".rgl-drag-handle") || mobGen;
+  await mobGrid.trigger("pointerdown", {
+    target: dragHead,
+    button: 0,
+    clientX: 40,
+    clientY: 40,
+    preventDefault() { prevented = true; },
+  });
+  assert.strictEqual(prevented, false, "mobile stack must not hijack pointerdown on panel headers");
+  assert.strictEqual(mobGrid.classList.contains("is-interacting"), false, "mobile stack must not enter drag state");
+  mobGrid.clientWidth = origWidth;
+  await byId.get("theme-toggle").trigger("click");
+  await tick();
+  assert.strictEqual(mobGrid.classList.contains("is-mobile-stack"), false, "desktop width must exit mobile stack");
+  assert(mobGrid.getAttribute("style") && mobGrid.getAttribute("style").includes("height:"), "desktop width must restore RGL grid height");
+  assert(mobGen.getAttribute("style") && mobGen.getAttribute("style").includes("translate3d"), "desktop width must restore RGL item positioning");
 })();
 """
         proc = subprocess.run(
