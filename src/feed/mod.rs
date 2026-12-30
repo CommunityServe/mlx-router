@@ -140,6 +140,14 @@ impl Default for RequestFeed {
     }
 }
 
+/// Outcome of a key-scoped cancel request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopedCancel {
+    Cancelled,
+    NotLive,
+    Forbidden,
+}
+
 impl RequestFeed {
     /// Create a `RequestFeed` retaining up to `size` recent finished entries.
     pub fn new(size: usize) -> Self {
@@ -182,6 +190,23 @@ impl RequestFeed {
             true
         } else {
             false
+        }
+    }
+
+    /// Signal a single live request to abort only if it belongs to `owner_key_id`.
+    pub fn cancel_request_for_key(&self, rid: &str, owner_key_id: &str) -> ScopedCancel {
+        let st = lock(&self.state);
+        let Some(row) = st.inflight.get(rid) else {
+            return ScopedCancel::NotLive;
+        };
+        if row.get("api_key_id").and_then(Value::as_str) != Some(owner_key_id) {
+            return ScopedCancel::Forbidden;
+        }
+        if let Some(tx) = st.cancels.get(rid) {
+            let _ = tx.send(true);
+            ScopedCancel::Cancelled
+        } else {
+            ScopedCancel::NotLive
         }
     }
 
@@ -302,6 +327,38 @@ impl RequestFeed {
             inflight,
             recent,
             seeded: st.seeded,
+        }
+    }
+
+    /// Snapshot inflight and recent rows strictly owned by `api_key_id`.
+    pub fn snapshot_for_key(&self, limit: usize, api_key_id: &str) -> FeedSnapshot {
+        let now = (self.clock)();
+        let st = lock(&self.state);
+        let mut live: Vec<(f64, Value)> = st
+            .inflight
+            .values()
+            .filter(|row| row.get("api_key_id").and_then(Value::as_str) == Some(api_key_id))
+            .map(|row| {
+                let ts_start = row.get("ts_start").and_then(Value::as_f64).unwrap_or(0.0);
+                let mut cloned = row.clone();
+                cloned.insert("age_s".to_string(), json!(round_dp(now - ts_start, 1)));
+                (ts_start, Value::Object(cloned))
+            })
+            .collect();
+        live.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let inflight = live.into_iter().map(|(_, v)| v).collect();
+        let recent = st
+            .recent
+            .iter()
+            .rev()
+            .filter(|row| row.get("api_key_id").and_then(Value::as_str) == Some(api_key_id))
+            .take(limit)
+            .cloned()
+            .collect();
+        FeedSnapshot {
+            inflight,
+            recent,
+            seeded: 0,
         }
     }
 }

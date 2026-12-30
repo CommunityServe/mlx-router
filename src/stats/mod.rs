@@ -162,6 +162,10 @@ pub struct HistoryQuery {
     pub member: Option<String>,
     pub member_missing: bool,
     pub session: Option<String>,
+    pub api_key_id: Option<String>,
+    /// True when forced server-side for a non-su client key (scopes coverage, filter options,
+    /// and hides cluster-wide power & other keys' breakdowns).
+    pub scoped_to_key: bool,
     pub now: f64,
 }
 
@@ -194,6 +198,7 @@ pub struct RequestStatsRow {
     pub member: Option<String>,
     pub session_id: Option<String>,
     pub sticky_key: Option<String>,
+    pub api_key_id: Option<String>,
     pub ua: Option<String>,
     pub group_name: Option<String>,
     pub mode: Option<String>,
@@ -356,11 +361,23 @@ impl HistoryCache {
             member,
             member_missing,
             session,
+            api_key_id,
+            scoped_to_key,
             now: _,
         } = q;
         format!(
             "{:?}",
-            (window, model, model_missing, swarm, member, member_missing, session)
+            (
+                window,
+                model,
+                model_missing,
+                swarm,
+                member,
+                member_missing,
+                session,
+                api_key_id,
+                scoped_to_key
+            )
         )
     }
 
@@ -1198,6 +1215,7 @@ fn open_and_init_db(path: Option<&Path>) -> Result<Connection, String> {
              bytes_out INTEGER NOT NULL DEFAULT 0,
              active_wh REAL,
              prompt_tokens_incomplete INTEGER NOT NULL DEFAULT 0,
+             api_key_id TEXT,
              provenance TEXT NOT NULL DEFAULT 'unknown'
          );
          CREATE INDEX IF NOT EXISTS idx_requests_ts_end ON requests(ts_end);
@@ -1314,6 +1332,12 @@ fn migrate_requests_schema(conn: &mut Connection) -> Result<(), String> {
             "migrate requests.provenance error",
         ));
     }
+    if !has_col("api_key_id") {
+        steps.push((
+            "ALTER TABLE requests ADD COLUMN api_key_id TEXT",
+            "migrate requests.api_key_id error",
+        ));
+    }
     if has_col("from_backfill") && prov_migrated.as_deref() != Some("1") {
         steps.push((
             "UPDATE requests SET provenance = 'backfill' WHERE from_backfill != 0 AND provenance = 'unknown'",
@@ -1324,20 +1348,24 @@ fn migrate_requests_schema(conn: &mut Connection) -> Result<(), String> {
             "migrate schema_provenance_migrated marker error",
         ));
     }
-    if steps.is_empty() {
-        return Ok(());
+    if !steps.is_empty() {
+        // Wrap DDL + backfill migration + completion marker in ONE atomic SQLite transaction
+        // so an interrupted migration always resumes cleanly on next startup.
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("schema migration begin tx error: {e}"))?;
+        for (sql, label) in steps {
+            tx.execute(sql, []).map_err(|e| format!("{label}: {e}"))?;
+        }
+        tx.commit()
+            .map_err(|e| format!("schema migration commit error: {e}"))?;
     }
-
-    // Wrap DDL + backfill migration + completion marker in ONE atomic SQLite transaction
-    // so an interrupted migration always resumes cleanly on next startup.
-    let tx = conn
-        .transaction()
-        .map_err(|e| format!("schema migration begin tx error: {e}"))?;
-    for (sql, label) in steps {
-        tx.execute(sql, []).map_err(|e| format!("{label}: {e}"))?;
-    }
-    tx.commit()
-        .map_err(|e| format!("schema migration commit error: {e}"))
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_requests_api_key_ts ON requests(api_key_id, ts_end)",
+        [],
+    )
+    .map_err(|e| format!("create idx_requests_api_key_ts error: {e}"))?;
+    Ok(())
 }
 
 fn merge_power_10s_delta(pending: &mut HashMap<i64, Power10sDelta>, b: Power10sDelta) {
@@ -1747,10 +1775,10 @@ const REQUEST_INSERT_HEAD: &str = "(
     id, ts_start, ts_end, method, path, model, swarm, member, session_id, sticky_key,
     ua, group_name, mode, status, is_error, prompt_tokens, cached_tokens,
     completion_tokens, ttfb_ms, ttft_ms, dur_ms, total_ms, bytes_in, bytes_out,
-    active_wh, prompt_tokens_incomplete, provenance
+    active_wh, prompt_tokens_incomplete, api_key_id, provenance
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-    ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ";
+    ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ";
 
 /// Rows whose provenance is still `unknown` are upgraded to a backfilled row only when the
 /// incoming prompt count is strictly more informative than the stored one.
@@ -1775,7 +1803,7 @@ fn backfill_merge_case(complete: &str, adopt: &str, keep: &str) -> String {
 }
 
 impl RequestStatsRow {
-    /// Execute an insert prepared from `REQUEST_INSERT_HEAD`; `bind_provenance` binds `?27`.
+    /// Execute an insert prepared from `REQUEST_INSERT_HEAD`; `bind_provenance` binds `?28`.
     fn execute_insert(
         &self,
         stmt: &mut rusqlite::Statement<'_>,
@@ -1817,6 +1845,7 @@ impl RequestStatsRow {
             &bytes_out,
             &self.active_wh,
             &incomplete,
+            &self.api_key_id,
         ];
         if bind_provenance {
             p.push(&provenance);
@@ -1856,7 +1885,7 @@ fn write_batch_in_tx(
 ) -> rusqlite::Result<()> {
     if !reqs.is_empty() {
         let mut stmt = tx.prepare_cached(&format!(
-            "INSERT OR REPLACE INTO requests {REQUEST_INSERT_HEAD}?27)"
+            "INSERT OR REPLACE INTO requests {REQUEST_INSERT_HEAD}?28)"
         ))?;
         for r in reqs {
             r.execute_insert(&mut stmt, true)?;
@@ -2102,6 +2131,7 @@ fn import_jsonl_backfill(
                     swarm = COALESCE(requests.swarm, excluded.swarm),
                     member = COALESCE(requests.member, excluded.member),
                     session_id = COALESCE(requests.session_id, excluded.session_id),
+                    api_key_id = COALESCE(requests.api_key_id, excluded.api_key_id),
                     prompt_tokens = {},
                     cached_tokens = {},
                     prompt_tokens_incomplete = {},
@@ -2303,6 +2333,7 @@ fn parse_jsonl_row(
         member: text("member"),
         session_id,
         sticky_key,
+        api_key_id: text("api_key_id"),
         ua: text("ua"),
         group_name: text("group"),
         mode: text("mode"),
@@ -2374,6 +2405,10 @@ impl SqlFilter {
         f.push_field(
             "COALESCE(session_id, sticky_key)",
             FieldFilter::new(q.session.as_deref(), false),
+        );
+        f.push_field(
+            "api_key_id",
+            FieldFilter::new(q.api_key_id.as_deref(), false),
         );
         f
     }
@@ -2547,11 +2582,27 @@ fn execute_history_query(
     telemetry: &GapTelemetry,
 ) -> Result<Value, String> {
     let now = q.now;
-    let first_request_ts: Option<f64> = query_scalar(conn, "SELECT MIN(ts_end) FROM requests")?;
-    let total_requests_in_db: i64 = query_scalar(conn, "SELECT COUNT(*) FROM requests")?;
-    let first_power_ts =
+    let (first_request_ts, total_requests_in_db): (Option<f64>, i64) =
+        if let (true, Some(key_id)) = (q.scoped_to_key, q.api_key_id.as_deref()) {
+            query_one(
+                conn,
+                "SELECT MIN(ts_end), COUNT(*) FROM requests WHERE api_key_id = ?1",
+                params![key_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(|e| format!("scoped coverage query error: {e}"))?
+        } else {
+            (
+                query_scalar(conn, "SELECT MIN(ts_end) FROM requests")?,
+                query_scalar(conn, "SELECT COUNT(*) FROM requests")?,
+            )
+        };
+    let first_power_ts = if q.scoped_to_key {
+        None
+    } else {
         query_scalar::<Option<i64>>(conn, "SELECT MIN(minute_ts) FROM power_minutes")?
-            .map(|v| v as f64);
+            .map(|v| v as f64)
+    };
 
     let pending = telemetry.snapshot_unpersisted();
     let gap_requests = read_meta_u64(conn, "gap_requests")?.saturating_add(pending.requests);
@@ -2634,10 +2685,12 @@ fn execute_history_query(
     )
     .map_err(|e| format!("power summary query error: {e}"))?;
 
-    let has_cluster_power = power_measured_s > 0.0;
+    let has_cluster_power = !q.scoped_to_key && power_measured_s > 0.0;
     let attributed_active_wh = agg.attributed_wh();
     let total_tokens = agg.prompt + agg.completion;
-    let is_filtered = q.model.is_some()
+    let is_filtered = q.scoped_to_key
+        || q.api_key_id.is_some()
+        || q.model.is_some()
         || q.model_missing
         || q.swarm.is_some()
         || q.member.is_some()
@@ -2665,12 +2718,19 @@ fn execute_history_query(
         span_s,
         bucket_s,
         (pmin, frac),
+        !q.scoped_to_key,
     )?;
     let by_model = query_by_model(conn, &where_sql, &params_vec, electricity_usd_per_kwh)?;
     let by_swarm = query_by_swarm(conn, &where_sql, &params_vec, electricity_usd_per_kwh)?;
     let by_session = query_by_session(conn, &where_sql, &params_vec, electricity_usd_per_kwh)?;
-    // Filter options are scoped only by the time window so the user can switch filters freely.
-    let filter_options = query_filter_options(conn, since)?;
+    let by_key = if q.scoped_to_key {
+        Vec::new()
+    } else {
+        query_by_key(conn, &where_sql, &params_vec, electricity_usd_per_kwh)?
+    };
+    // Filter options are scoped by the time window (and forced key when non-su).
+    let filter_options =
+        query_filter_options(conn, since, q.scoped_to_key.then_some(q.api_key_id.as_deref()).flatten())?;
 
     let prefill_tps = (pre_s_sum > 0.0 && pre_tok_sum > 0).then_some(pre_tok_sum as f64 / pre_s_sum);
     let error_rate = if agg.requests > 0 {
@@ -2692,6 +2752,7 @@ fn execute_history_query(
             "member": q.member,
             "member_missing": q.member_missing,
             "session": q.session,
+            "api_key_id": q.api_key_id,
         },
         "electricity_usd_per_kwh": electricity_usd_per_kwh,
         "coverage": {
@@ -2740,6 +2801,7 @@ fn execute_history_query(
         "by_model": by_model,
         "by_swarm": by_swarm,
         "by_session": by_session,
+        "by_key": by_key,
         "filter_options": filter_options,
     }))
 }
@@ -2804,6 +2866,7 @@ fn query_time_series(
     span_s: f64,
     bucket_s: i64,
     (pmin, frac): (i64, f64),
+    include_cluster_power: bool,
 ) -> Result<Vec<Value>, String> {
     let start_ts = since.unwrap_or(now - span_s);
     let start_bucket = (start_ts.floor() as i64).div_euclid(bucket_s) * bucket_s;
@@ -2846,13 +2909,10 @@ fn query_time_series(
         Ok(())
     })?;
 
-    // Power series overlay:
-    // - For bucket_s < 60 (5m = 10s, 15m = 30s), read real 10-second buckets from `power_10s`
-    //   so unmeasured 10s intervals never invent watts by expanding a 1-minute aggregate.
-    // - For bucket_s >= 60 (1h..lifetime), aggregate `power_minutes` + `power_minute_coverage`,
-    //   prorating any partial boundary minute and returning NULL avg_watts for ambiguous legacy
-    //   partial multi-node minutes lacking a coverage row.
-    if bucket_s < 60 {
+    // Power series overlay (skipped for key-scoped client queries):
+    if !include_cluster_power {
+        // Leave cluster_power as None for all buckets.
+    } else if bucket_s < 60 {
         let p10_sql = format!(
             "SELECT
                 CAST(bucket_ts / {bucket_s} AS INTEGER) * {bucket_s} AS bkt,
@@ -3099,8 +3159,40 @@ fn query_by_session(
     })
 }
 
-fn query_filter_options(conn: &Connection, since: Option<f64>) -> Result<Value, String> {
-    let base = SqlFilter::since(since);
+fn query_by_key(
+    conn: &Connection,
+    where_sql: &str,
+    params_vec: &[&dyn ToSql],
+    rate: f64,
+) -> Result<Vec<Value>, String> {
+    let sql = format!(
+        "SELECT COALESCE(api_key_id, 'su'), {CORE_AGG_SQL}, MAX(ts_end)
+         FROM requests
+         WHERE {where_sql}
+         GROUP BY COALESCE(api_key_id, 'su')
+         ORDER BY {TOP_TOKENS_ORDER_SQL}, COUNT(*) DESC
+         LIMIT 256"
+    );
+    query_vec(conn, &sql, params_vec, "by_key", |row| {
+        let key_id: String = row.get(0)?;
+        Ok(agg_row(
+            json!({ "api_key_id": key_id }),
+            &read_core_agg(row, 1)?,
+            rate,
+            json!({ "last_ts": col_f64(row, 13)? }),
+        ))
+    })
+}
+
+fn query_filter_options(
+    conn: &Connection,
+    since: Option<f64>,
+    scoped_api_key_id: Option<&str>,
+) -> Result<Value, String> {
+    let mut base = SqlFilter::since(since);
+    if let Some(kid) = scoped_api_key_id {
+        base.push_field("api_key_id", FieldFilter::Eq(kid));
+    }
     let where_sql = base.where_sql();
     let params_vec = base.as_params();
 
@@ -3179,6 +3271,7 @@ mod tests {
             member: member.map(String::from),
             session_id: session.map(String::from),
             sticky_key: session.map(String::from),
+            api_key_id: None,
             ua: Some("omp/19.4.9".to_string()),
             group_name: Some("S1".to_string()),
             mode: Some("tp1".to_string()),
@@ -3272,7 +3365,7 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
-                now,
+                api_key_id: None, scoped_to_key: false, now,
             })
             .unwrap();
         assert_eq!(rep_5m["summary"]["requests"], 1);
@@ -3295,7 +3388,7 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
-                now,
+                api_key_id: None, scoped_to_key: false, now,
             })
             .unwrap();
         assert_eq!(rep_7d["summary"]["requests"], 3);
@@ -3316,7 +3409,7 @@ mod tests {
                 member: Some("sushi-2".to_string()),
                 member_missing: false,
                 session: None,
-                now,
+                api_key_id: None, scoped_to_key: false, now,
             })
             .unwrap();
         assert_eq!(rep_member["summary"]["requests"], 1);
@@ -3345,7 +3438,7 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
-                now,
+                api_key_id: None, scoped_to_key: false, now,
             })
             .unwrap();
         assert_eq!(rep_unrec["summary"]["requests"], 1);
@@ -3361,7 +3454,7 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
-                now,
+                api_key_id: None, scoped_to_key: false, now,
             })
             .unwrap();
         assert_eq!(rep_lit["summary"]["requests"], 1);
@@ -3400,6 +3493,8 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
+                api_key_id: None,
+                scoped_to_key: false,
                 now: 1_795_000_000.0,
             })
             .unwrap();
@@ -3422,6 +3517,8 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
+                api_key_id: None,
+                scoped_to_key: false,
                 now: 1_795_000_000.0,
             })
             .unwrap();
@@ -3454,6 +3551,8 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
+                api_key_id: None,
+                scoped_to_key: false,
                 now: 1_795_000_000.0,
             })
             .unwrap();
@@ -3608,6 +3707,8 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
+                api_key_id: None,
+                scoped_to_key: false,
                 now: t0 + 5.0,
             })
             .unwrap();
@@ -3661,6 +3762,8 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
+                api_key_id: None,
+                scoped_to_key: false,
                 now: m0 + 65.0,
             })
             .unwrap();
@@ -3695,6 +3798,8 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
+                api_key_id: None,
+                scoped_to_key: false,
                 now: 1_800_000_400.0,
             })
             .unwrap();
@@ -3735,6 +3840,8 @@ mod tests {
                 member: None,
                 member_missing: true,
                 session: None,
+                api_key_id: None,
+                scoped_to_key: false,
                 now: 1_800_000_359.0,
             })
             .unwrap();
@@ -3783,6 +3890,8 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
+                api_key_id: None,
+                scoped_to_key: false,
                 now: t0 + 5.0,
             })
             .unwrap();
@@ -3830,6 +3939,8 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
+                api_key_id: None,
+                scoped_to_key: false,
                 now: m0 + 65.0,
             })
             .unwrap();
@@ -3899,6 +4010,8 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
+                api_key_id: None,
+                scoped_to_key: false,
                 now: 1_794_595_000.0,
             })
             .unwrap();
@@ -3999,6 +4112,8 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
+                api_key_id: None,
+                scoped_to_key: false,
                 now: m0 as f64 + 65.0,
             })
             .unwrap();
@@ -4070,7 +4185,7 @@ mod tests {
                     member: None,
                     member_missing: false,
                     session: None,
-                    now,
+                    api_key_id: None, scoped_to_key: false, now,
                 })
                 .unwrap();
             assert_eq!(rep2["coverage"]["persistence_complete"], false);
@@ -4092,7 +4207,7 @@ mod tests {
                     member: None,
                     member_missing: false,
                     session: None,
-                    now,
+                    api_key_id: None, scoped_to_key: false, now,
                 })
                 .unwrap();
             assert_eq!(rep3["coverage"]["persistence_complete"], false);
@@ -4165,6 +4280,8 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
+                api_key_id: None,
+                scoped_to_key: false,
                 now: m0 + 65.0,
             })
             .unwrap();
@@ -4215,6 +4332,8 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
+                api_key_id: None,
+                scoped_to_key: false,
                 now: m0 + 125.0,
             })
             .unwrap();
@@ -4263,6 +4382,8 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
+                api_key_id: None,
+                scoped_to_key: false,
                 now: m0 + 65.0,
             })
             .unwrap();
@@ -4313,6 +4434,8 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
+                api_key_id: None,
+                scoped_to_key: false,
                 now: 1_795_000_000.0,
             })
             .unwrap();
@@ -4411,6 +4534,8 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
+                api_key_id: None,
+                scoped_to_key: false,
                 now: m0 + 65.0,
             })
             .unwrap();
@@ -4467,6 +4592,8 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
+                api_key_id: None,
+                scoped_to_key: false,
                 now: 1_795_000_000.0,
             })
             .unwrap();
@@ -4517,6 +4644,8 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
+                api_key_id: None,
+                scoped_to_key: false,
                 now: 1_795_000_000.0,
             })
             .unwrap();
@@ -4785,7 +4914,7 @@ mod tests {
                 member: None,
                 member_missing: false,
                 session: None,
-                now,
+                api_key_id: None, scoped_to_key: false, now,
             };
             HISTORY_STATEMENTS.with(|n| n.set(0));
             let report = execute_history_query(&conn, &query, 0.2, &GapTelemetry::default()).unwrap();
@@ -4814,7 +4943,7 @@ mod tests {
                     member: None,
                     member_missing: false,
                     session: None,
-                    now,
+                    api_key_id: None, scoped_to_key: false, now,
                 })
                 .unwrap()
         };
@@ -4843,7 +4972,7 @@ mod tests {
             member: None,
             member_missing: false,
             session: None,
-            now,
+            api_key_id: None, scoped_to_key: false, now,
         }
     }
 

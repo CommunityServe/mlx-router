@@ -23,6 +23,8 @@ pub struct AppConfig {
     pub title: String,
     pub api_key_env: Option<String>,
     pub api_key_file: Option<String>,
+    #[serde(default)]
+    pub client_keys_file: Option<String>,
     pub read_timeout_s: f64,
     pub probe_ttl_s: f64,
     pub backends: Vec<BackendConfig>,

@@ -6,6 +6,7 @@ pub mod config;
 pub mod display;
 pub mod feed;
 pub mod hw;
+pub mod keys;
 pub mod proxy;
 pub mod router;
 pub mod sampler;

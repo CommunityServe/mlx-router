@@ -42,6 +42,7 @@ use relay::{
 use crate::feed::tail::REQUEST_ID_HEADER;
 
 use crate::feed::auth::{check_api_key, metrics_for_caller};
+use crate::keys::{authenticate_request, AuthPrincipal, ClientKeyStore, KeyRights};
 use crate::util::is_loopback_ip;
 
 const MAX_CONTROL_JSON_BYTES: usize = 1048576;
@@ -95,6 +96,18 @@ async fn requests_report(feed: &dyn FeedApi, limit: usize) -> Value {
     })
 }
 
+fn requests_report_for_key(feed: &dyn FeedApi, limit: usize, api_key_id: &str) -> Value {
+    let now = round_dp(unix_now_s(), 3);
+    let snap = feed.rows().snapshot_for_key(limit, api_key_id);
+    json!({
+        "now": now,
+        "inflight": snap.inflight,
+        "recent": snap.recent,
+        "seeded": 0,
+        "direct": {},
+    })
+}
+
 /// Filtered, non-blocking completion report forwarded to the solver `t_p0` estimator.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SolverCompletionReport {
@@ -120,6 +133,8 @@ pub struct ProxyState {
     pub feed: Arc<dyn FeedApi>,
     pub stats_store: Option<Arc<StatsStore>>,
     pub sidecar: Option<Arc<SidecarPool>>,
+    pub client_keys: Option<Arc<ClientKeyStore>>,
+    pub backend_api_key: Option<String>,
     pub solver_completion: Option<SolverCompletionHook>,
     pub read_timeout: Duration,
     pub prompt_tail_chars: usize,
@@ -135,10 +150,40 @@ impl ProxyState {
             feed: Arc::new(RequestFeed::default()),
             stats_store: None,
             sidecar: None,
+            client_keys: None,
+            backend_api_key: None,
             solver_completion: None,
             read_timeout: Duration::from_secs(3600),
             prompt_tail_chars: PROMPT_TAIL_CHARS,
         }
+    }
+
+    pub fn with_client_keys(mut self, client_keys: Arc<ClientKeyStore>) -> Self {
+        self.client_keys = Some(client_keys);
+        self
+    }
+
+    pub fn with_backend_api_key(mut self, key: String) -> Self {
+        self.backend_api_key = Some(key);
+        self
+    }
+
+    /// Upstream backend credential: `cluster.backend_api_key_file` if set, else the router key.
+    pub fn upstream_api_key(&self) -> Option<&str> {
+        self.backend_api_key
+            .as_deref()
+            .filter(|k| !k.is_empty())
+            .or_else(|| self.router.api_key())
+    }
+
+    /// Resolve the caller's principal (Open, Superuser, scoped Client, or Denied).
+    pub fn authenticate(&self, client_ip: IpAddr, headers: &HeaderMap) -> AuthPrincipal {
+        authenticate_request(
+            client_ip,
+            headers,
+            self.router.api_key(),
+            self.client_keys.as_deref(),
+        )
     }
 
     pub fn with_solver_completion(mut self, hook: SolverCompletionHook) -> Self {
@@ -325,6 +370,78 @@ fn unauthorized() -> Response<ProxyBody> {
     error_reply(StatusCode::UNAUTHORIZED, "unauthorized")
 }
 
+fn forbidden(msg: impl serde::Serialize) -> Response<ProxyBody> {
+    error_reply(StatusCode::FORBIDDEN, msg)
+}
+
+fn deny_dashboard(principal: &AuthPrincipal) -> Response<ProxyBody> {
+    if principal.is_denied() {
+        unauthorized()
+    } else {
+        forbidden("dashboard privilege required")
+    }
+}
+
+fn deny_superuser(principal: &AuthPrincipal) -> Response<ProxyBody> {
+    if principal.is_denied() {
+        unauthorized()
+    } else {
+        forbidden("superuser API key required")
+    }
+}
+
+/// Strip active per-user sessions from `/backends.json` for non-su dashboard callers.
+fn backends_for_client(mut snap: Value) -> Value {
+    if let Some(backends) = snap.get_mut("backends").and_then(Value::as_object_mut) {
+        for b in backends.values_mut() {
+            if let Some(obj) = b.as_object_mut() {
+                obj.insert("sessions".to_string(), json!([]));
+            }
+        }
+    }
+    snap
+}
+
+/// Filter `/v1/models` `data` entries to the client key's model allowlist when non-empty.
+fn filter_models_json(mut val: Value, rights: &KeyRights) -> Value {
+    if rights.models.is_empty() {
+        return val;
+    }
+    if let Some(arr) = val.get_mut("data").and_then(Value::as_array_mut) {
+        arr.retain(|item| {
+            let id = item.get("id").and_then(Value::as_str);
+            rights.allows_model(id)
+        });
+    }
+    val
+}
+
+/// Attach human-readable key names onto `/stats/history.json` `by_key` rows.
+fn enrich_by_key_names(report: &mut Value, client_keys: Option<&ClientKeyStore>) {
+    let Some(rows) = report.get_mut("by_key").and_then(Value::as_array_mut) else {
+        return;
+    };
+    let names = client_keys.map(ClientKeyStore::name_map);
+    for row in rows {
+        let Some(obj) = row.as_object_mut() else {
+            continue;
+        };
+        let kid = obj
+            .get("api_key_id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let display_name = if kid == "su" {
+            "Superuser / Local".to_string()
+        } else if let Some(rec) = names.as_ref().and_then(|m| m.get(&kid)) {
+            rec.name.clone()
+        } else {
+            kid.clone()
+        };
+        obj.insert("name".to_string(), Value::String(display_name));
+    }
+}
+
 fn with_header(
     mut resp: Response<ProxyBody>,
     name: HeaderName,
@@ -361,6 +478,7 @@ fn route_allowed_methods(path: &str) -> Option<&'static [&'static str]> {
     match path {
         "/"
         | "/health"
+        | "/auth/me"
         | "/router.json"
         | "/stats.json"
         | "/stats/history.json"
@@ -371,6 +489,7 @@ fn route_allowed_methods(path: &str) -> Option<&'static [&'static str]> {
         | "/display/state.json"
         | "/display/frame.png"
         | "/display/frame.rgb" => Some(&["GET"]),
+        "/admin/keys" => Some(&["GET", "POST"]),
         "/display/select"
         | "/display/mirror"
         | "/layout"
@@ -379,6 +498,8 @@ fn route_allowed_methods(path: &str) -> Option<&'static [&'static str]> {
         | "/cluster/lease"
         | "/cluster/sleep"
         | "/requests/cancel" => Some(&["POST"]),
+        _ if path.starts_with("/admin/keys/") && path.ends_with("/revoke") => Some(&["POST"]),
+        _ if path.starts_with("/admin/keys/") => Some(&["PATCH", "DELETE"]),
         _ if path.starts_with("/dashboard/") => Some(&["GET"]),
         _ => None,
     }
@@ -499,14 +620,18 @@ async fn handle_display_route(
     let Some(display) = state.display.as_ref() else {
         return not_found_reply();
     };
+    let principal = state.authenticate(client_ip, req.headers());
     let is_feed_caller = feed_allowed(client_ip, req.headers(), state.router.api_key());
 
     if req.method() == Method::GET {
+        if !principal.can_dashboard() {
+            return deny_dashboard(&principal);
+        }
         let layout = query_param(req.uri().query().unwrap_or(""), "layout");
         let layout = layout.as_deref();
         let frame = match path {
             "/display/state.json" => {
-                return polled_json_reply(req.headers(), &display.state(is_feed_caller));
+                return polled_json_reply(req.headers(), &display.state(principal.is_superuser()));
             }
             "/display/frame.png" => display
                 .frame_png(layout)
@@ -582,7 +707,11 @@ async fn handle_node_metrics(node: &str, allowed: bool, state: &ProxyState) -> R
     )
 }
 
-async fn history_report(query: &str, state: &ProxyState) -> Response<ProxyBody> {
+async fn history_report(
+    query: &str,
+    principal: &AuthPrincipal,
+    state: &ProxyState,
+) -> Response<ProxyBody> {
     let Some(store) = state.stats_store.as_ref() else {
         return error_reply(StatusCode::SERVICE_UNAVAILABLE, "stats store disabled");
     };
@@ -602,6 +731,10 @@ async fn history_report(query: &str, state: &ProxyState) -> Response<ProxyBody> 
         query_param(query, k)
             .is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
     };
+    let (api_key_id, scoped_to_key) = match principal.client_identity() {
+        Some(client) => (Some(client.id.clone()), true),
+        None => (opt("api_key_id"), false),
+    };
     let query = HistoryQuery {
         window,
         model: opt("model"),
@@ -610,11 +743,52 @@ async fn history_report(query: &str, state: &ProxyState) -> Response<ProxyBody> 
         member: opt("member"),
         member_missing: flag("member_missing"),
         session: opt("session"),
+        api_key_id,
+        scoped_to_key,
         now: unix_now_s(),
     };
     match store.query_history(query).await {
-        Ok(report) => json_reply(StatusCode::OK, &report),
+        Ok(mut report) => {
+            if !scoped_to_key {
+                enrich_by_key_names(&mut report, state.client_keys.as_deref());
+            }
+            json_reply(StatusCode::OK, &report)
+        }
         Err(err) => error_reply(StatusCode::INTERNAL_SERVER_ERROR, err),
+    }
+}
+
+fn handle_auth_me(principal: &AuthPrincipal, state: &ProxyState) -> Response<ProxyBody> {
+    let keys_enabled = state.client_keys.is_some();
+    match principal {
+        AuthPrincipal::Denied => unauthorized(),
+        AuthPrincipal::Open => json_reply(
+            StatusCode::OK,
+            &json!({
+                "role": "open",
+                "rights": { "inference": true, "dashboard": true, "admin": true },
+                "keys_enabled": keys_enabled,
+            }),
+        ),
+        AuthPrincipal::Superuser => json_reply(
+            StatusCode::OK,
+            &json!({
+                "role": "su",
+                "rights": { "inference": true, "dashboard": true, "admin": true },
+                "keys_enabled": keys_enabled,
+            }),
+        ),
+        AuthPrincipal::Client(id) => json_reply(
+            StatusCode::OK,
+            &json!({
+                "role": "client",
+                "id": id.id,
+                "name": id.name,
+                "prefix": id.prefix,
+                "rights": id.rights,
+                "keys_enabled": false,
+            }),
+        ),
     }
 }
 
@@ -626,11 +800,7 @@ async fn handle_local_get(
     client_ip: IpAddr,
     state: &ProxyState,
 ) -> Option<Response<ProxyBody>> {
-    let allowed = || feed_allowed(client_ip, headers, state.router.api_key());
-    let need_key = || {
-        let msg = format!("{path} needs the router API key (Authorization: Bearer or x-api-key)");
-        error_reply(StatusCode::UNAUTHORIZED, msg)
-    };
+    let principal = state.authenticate(client_ip, headers);
     Some(match path {
         "/" => {
             let resp = with_header(
@@ -648,6 +818,11 @@ async fn handle_local_get(
                 json_reply(StatusCode::SERVICE_UNAVAILABLE, &body)
             }
         }
+        "/auth/me" => handle_auth_me(&principal, state),
+        "/dashboard" => serve_dashboard(path),
+        _ if path.starts_with("/dashboard/") => serve_dashboard(path),
+        _ if is_browser_asset(path) => empty_reply(StatusCode::NO_CONTENT),
+        "/router.json" if !principal.is_superuser() => deny_superuser(&principal),
         "/router.json" => {
             state.cluster.scan_drains();
             let mut report = state.router.report(state.cluster.as_ref());
@@ -656,9 +831,10 @@ async fn handle_local_get(
             }
             json_reply(StatusCode::OK, &report)
         }
+        "/stats.json" if !principal.can_dashboard() => deny_dashboard(&principal),
         "/stats.json" => {
             let mut report = state.router.stats(state.cluster.as_ref()).await;
-            if allowed() {
+            if principal.is_superuser() {
                 if let Some(detail) = state.cluster.cluster_solver_detail() {
                     if let Some(cluster_obj) =
                         report.get_mut("cluster").and_then(Value::as_object_mut)
@@ -669,47 +845,44 @@ async fn handle_local_get(
             }
             polled_json_reply(headers, &report)
         }
-        "/stats/history.json" | "/requests.json" if !allowed() => need_key(),
-        "/stats/history.json" => history_report(query, state).await,
+        "/stats/history.json" if !principal.can_dashboard() => deny_dashboard(&principal),
+        "/stats/history.json" => history_report(query, &principal, state).await,
+        "/requests.json" if !principal.can_dashboard() => deny_dashboard(&principal),
         "/requests.json" => {
             let limit = query_param(query, "limit")
                 .and_then(|s| s.parse::<isize>().ok())
                 .map_or(FEED_DEFAULT_LIMIT, |v| {
                     v.clamp(0, FEED_MAX as isize) as usize
                 });
-            let report = requests_report(state.feed.as_ref(), limit).await;
+            let report = match principal.client_identity() {
+                Some(client) => requests_report_for_key(state.feed.as_ref(), limit, &client.id),
+                None => requests_report(state.feed.as_ref(), limit).await,
+            };
             polled_json_reply(headers, &report)
         }
+        "/backends.json" if !principal.can_dashboard() => deny_dashboard(&principal),
         "/backends.json" => match &state.sampler {
-            Some(sampler) => polled_json_reply(headers, &sampler.snapshot()),
+            Some(sampler) => {
+                let snap = if principal.client_identity().is_some() {
+                    backends_for_client(sampler.snapshot())
+                } else {
+                    sampler.snapshot()
+                };
+                polled_json_reply(headers, &snap)
+            }
             None => error_reply(StatusCode::SERVICE_UNAVAILABLE, "sampler unavailable"),
         },
-        "/dashboard" => serve_dashboard(path),
-        _ if path.starts_with("/dashboard/") => serve_dashboard(path),
-        _ if is_browser_asset(path) => empty_reply(StatusCode::NO_CONTENT),
+        "/metrics.json" if !principal.is_superuser() => deny_superuser(&principal),
         "/metrics.json" => {
             let node = query_param(query, "node")?;
-            handle_node_metrics(&node, allowed(), state).await
+            handle_node_metrics(&node, true, state).await
         }
         _ => return None,
     })
 }
 
-fn verify_control_post_origin(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+fn verify_same_origin(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
     let text = |name: HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
-    let media_type = text(header::CONTENT_TYPE).map(|ct| {
-        ct.split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase()
-    });
-    if media_type.as_deref() != Some("application/json") {
-        return Err((
-            StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "expected application/json content-type",
-        ));
-    }
     let blocked = Err((StatusCode::FORBIDDEN, "cross-origin request blocked"));
     if let Some(sfs) = headers.get("sec-fetch-site") {
         let same = sfs.to_str().is_ok_and(|s| {
@@ -736,20 +909,267 @@ fn verify_control_post_origin(headers: &HeaderMap) -> Result<(), (StatusCode, &'
     Ok(())
 }
 
-/// Authorize a `/cluster/*` or `/requests/*` control POST (API key or loopback, same origin)
+fn verify_control_post_origin(headers: &HeaderMap) -> Result<(), (StatusCode, &'static str)> {
+    let text = |name: HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
+    let media_type = text(header::CONTENT_TYPE).map(|ct| {
+        ct.split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    });
+    if media_type.as_deref() != Some("application/json") {
+        return Err((
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "expected application/json content-type",
+        ));
+    }
+    verify_same_origin(headers)
+}
+
+/// Authorize a `/cluster/*` or `/admin/*` control mutation (superuser only, same origin)
 /// and read its JSON object. The error is the reply to send.
 async fn authorized_control_body(
     req: Request<Incoming>,
     client_ip: IpAddr,
     state: &ProxyState,
 ) -> Result<Map<String, Value>, Box<Response<ProxyBody>>> {
-    if !feed_allowed(client_ip, req.headers(), state.router.api_key()) {
-        return Err(Box::new(unauthorized()));
+    let principal = state.authenticate(client_ip, req.headers());
+    if !principal.is_superuser() {
+        return Err(Box::new(deny_superuser(&principal)));
     }
     if let Err((status, msg)) = verify_control_post_origin(req.headers()) {
         return Err(Box::new(error_reply(status, msg)));
     }
     read_json_control_body(req).await
+}
+
+fn parse_key_rights_patch(raw: &Value, base: KeyRights) -> Result<KeyRights, String> {
+    let Some(obj) = raw.as_object() else {
+        return Err("expected rights object".to_string());
+    };
+    let mut rights = base;
+    if let Some(v) = obj.get("inference") {
+        rights.inference = v
+            .as_bool()
+            .ok_or_else(|| "rights.inference must be a boolean".to_string())?;
+    }
+    if let Some(v) = obj.get("dashboard") {
+        rights.dashboard = v
+            .as_bool()
+            .ok_or_else(|| "rights.dashboard must be a boolean".to_string())?;
+    }
+    if let Some(v) = obj.get("models") {
+        let Some(arr) = v.as_array() else {
+            return Err("rights.models must be an array of strings".to_string());
+        };
+        let mut models = Vec::with_capacity(arr.len());
+        for item in arr {
+            let s = item
+                .as_str()
+                .ok_or_else(|| "rights.models entries must be strings".to_string())?;
+            models.push(s.to_string());
+        }
+        rights.models = models;
+    }
+    Ok(rights.normalized())
+}
+
+async fn handle_admin_keys(
+    req: Request<Incoming>,
+    path: &str,
+    client_ip: IpAddr,
+    state: &ProxyState,
+) -> Response<ProxyBody> {
+    let principal = state.authenticate(client_ip, req.headers());
+    if !principal.is_superuser() {
+        return deny_superuser(&principal);
+    }
+    let method = req.method().clone();
+    if path == "/admin/keys" && method == Method::GET {
+        let Some(store) = state.client_keys.as_ref() else {
+            return json_reply(StatusCode::OK, &json!({ "enabled": false, "keys": [] }));
+        };
+        let mut usage_map: std::collections::HashMap<String, Value> =
+            std::collections::HashMap::new();
+        if let Some(stats) = state.stats_store.as_ref() {
+            let q = HistoryQuery {
+                window: StatsWindow::Lifetime,
+                model: None,
+                model_missing: false,
+                swarm: None,
+                member: None,
+                member_missing: false,
+                session: None,
+                api_key_id: None,
+                scoped_to_key: false,
+                now: unix_now_s(),
+            };
+            if let Ok(rep) = stats.query_history(q).await {
+                if let Some(arr) = rep.get("by_key").and_then(Value::as_array) {
+                    for row in arr {
+                        if let Some(kid) = row.get("api_key_id").and_then(Value::as_str) {
+                            usage_map.insert(kid.to_string(), row.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let rows: Vec<Value> = store
+            .list()
+            .into_iter()
+            .map(|rec| {
+                let mut item = rec.to_public_json();
+                let usage = usage_map.remove(&rec.id).unwrap_or(Value::Null);
+                item["usage"] = usage;
+                item
+            })
+            .collect();
+        return json_reply(StatusCode::OK, &json!({ "enabled": true, "keys": rows }));
+    }
+
+    let Some(store) = state.client_keys.as_ref() else {
+        return error_reply(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "client_keys_file is not configured",
+        );
+    };
+
+    if path == "/admin/keys" && method == Method::POST {
+        let payload = match authorized_control_body(req, client_ip, state).await {
+            Ok(p) => p,
+            Err(resp) => return *resp,
+        };
+        let Some(name) = payload.get("name").and_then(Value::as_str) else {
+            return error_reply(StatusCode::BAD_REQUEST, "expected string name");
+        };
+        let rights = match payload.get("rights") {
+            None | Some(Value::Null) => KeyRights::default(),
+            Some(v) => match parse_key_rights_patch(v, KeyRights::default()) {
+                Ok(r) => r,
+                Err(e) => return error_reply(StatusCode::BAD_REQUEST, e),
+            },
+        };
+        return match store.allocate(name, rights) {
+            Ok((rec, secret)) => {
+                crate::util::emit_structured_log(&json!({
+                    "ts": unix_now_s(),
+                    "event": "client_key_allocated",
+                    "caller": client_ip.to_string(),
+                    "id": rec.id,
+                    "name": rec.name,
+                    "inference": rec.rights.inference,
+                    "dashboard": rec.rights.dashboard,
+                }));
+                json_reply(
+                    StatusCode::CREATED,
+                    &json!({ "key": rec.to_public_json(), "secret": secret }),
+                )
+            }
+            Err(err) => error_reply(StatusCode::BAD_REQUEST, err),
+        };
+    }
+
+    let Some(rest) = path.strip_prefix("/admin/keys/") else {
+        return unmatched(path);
+    };
+
+    if let Some(raw_id) = rest.strip_suffix("/revoke") {
+        if method != Method::POST {
+            return unmatched(path);
+        }
+        let id = percent_decode(raw_id);
+        if id.is_empty() || id.contains('/') {
+            return not_found_reply();
+        }
+        if let Err((status, msg)) = verify_control_post_origin(req.headers()) {
+            return error_reply(status, msg);
+        }
+        return match store.revoke(&id) {
+            Ok(rec) => {
+                crate::util::emit_structured_log(&json!({
+                    "ts": unix_now_s(),
+                    "event": "client_key_revoked",
+                    "caller": client_ip.to_string(),
+                    "id": rec.id,
+                    "name": rec.name,
+                }));
+                json_reply(StatusCode::OK, &json!({ "key": rec.to_public_json() }))
+            }
+            Err((code, err)) => {
+                error_reply(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST), err)
+            }
+        };
+    }
+
+    let id = percent_decode(rest);
+    if id.is_empty() || id.contains('/') {
+        return not_found_reply();
+    }
+
+    if method == Method::PATCH {
+        let payload = match authorized_control_body(req, client_ip, state).await {
+            Ok(p) => p,
+            Err(resp) => return *resp,
+        };
+        let new_name = match payload.get("name") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => return error_reply(StatusCode::BAD_REQUEST, "expected string name"),
+        };
+        let existing_rights = store
+            .name_map()
+            .get(&id)
+            .map(|r| r.rights.clone())
+            .unwrap_or_default();
+        let new_rights = match payload.get("rights") {
+            None | Some(Value::Null) => None,
+            Some(v) => match parse_key_rights_patch(v, existing_rights) {
+                Ok(r) => Some(r),
+                Err(e) => return error_reply(StatusCode::BAD_REQUEST, e),
+            },
+        };
+        return match store.update(&id, new_name, new_rights) {
+            Ok(rec) => {
+                crate::util::emit_structured_log(&json!({
+                    "ts": unix_now_s(),
+                    "event": "client_key_updated",
+                    "caller": client_ip.to_string(),
+                    "id": rec.id,
+                    "name": rec.name,
+                    "inference": rec.rights.inference,
+                    "dashboard": rec.rights.dashboard,
+                }));
+                json_reply(StatusCode::OK, &json!({ "key": rec.to_public_json() }))
+            }
+            Err((code, err)) => {
+                error_reply(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST), err)
+            }
+        };
+    }
+
+    if method == Method::DELETE {
+        if let Err((status, msg)) = verify_same_origin(req.headers()) {
+            return error_reply(status, msg);
+        }
+        return match store.delete(&id) {
+            Ok(rec) => {
+                crate::util::emit_structured_log(&json!({
+                    "ts": unix_now_s(),
+                    "event": "client_key_deleted",
+                    "caller": client_ip.to_string(),
+                    "id": rec.id,
+                    "name": rec.name,
+                }));
+                json_reply(StatusCode::OK, &json!({ "ok": true, "id": rec.id }))
+            }
+            Err((code, err)) => {
+                error_reply(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST), err)
+            }
+        };
+    }
+
+    unmatched(path)
 }
 
 async fn handle_cluster_mode(
@@ -803,7 +1223,14 @@ async fn handle_request_cancel(
     client_ip: IpAddr,
     state: &ProxyState,
 ) -> Response<ProxyBody> {
-    let payload = match authorized_control_body(req, client_ip, state).await {
+    let principal = state.authenticate(client_ip, req.headers());
+    if !principal.can_dashboard() {
+        return deny_dashboard(&principal);
+    }
+    if let Err((status, msg)) = verify_control_post_origin(req.headers()) {
+        return error_reply(status, msg);
+    }
+    let payload = match read_json_control_body(req).await {
         Ok(p) => p,
         Err(resp) => return *resp,
     };
@@ -821,6 +1248,9 @@ async fn handle_request_cancel(
         Some(_) => return error_reply(StatusCode::BAD_REQUEST, "expected boolean all"),
     };
     if cancel_all {
+        if !principal.is_superuser() {
+            return forbidden("only superuser keys may cancel all requests");
+        }
         let cancelled = state.feed.rows().cancel_all();
         crate::util::emit_structured_log(&json!({
             "ts": unix_now_s(),
@@ -842,7 +1272,17 @@ async fn handle_request_cancel(
             "expected non-empty string id or all: true",
         );
     };
-    if state.feed.rows().cancel_request(id) {
+    let cancelled = match principal.client_identity() {
+        Some(client) => match state.feed.rows().cancel_request_for_key(id, &client.id) {
+            crate::feed::ScopedCancel::Cancelled => true,
+            crate::feed::ScopedCancel::NotLive => false,
+            crate::feed::ScopedCancel::Forbidden => {
+                return forbidden("cannot cancel another caller's request");
+            }
+        },
+        None => state.feed.rows().cancel_request(id),
+    };
+    if cancelled {
         crate::util::emit_structured_log(&json!({
             "ts": unix_now_s(),
             "event": "requests_force_closed",
@@ -968,30 +1408,41 @@ async fn handle_cluster_lease(
     }
 }
 
+fn bearer_header(api_key: Option<&str>) -> Option<HeaderValue> {
+    let key = api_key.map(str::trim).filter(|k| !k.is_empty())?;
+    HeaderValue::from_str(&format!("Bearer {key}")).ok()
+}
+
 /// `Bearer <router key>` for a loopback caller that sent no credential of its own.
 fn loopback_bearer(client_ip: IpAddr, api_key: Option<&str>) -> Option<HeaderValue> {
-    let key = api_key.map(str::trim).filter(|k| !k.is_empty())?;
     if !is_loopback_ip(client_ip) {
         return None;
     }
-    HeaderValue::from_str(&format!("Bearer {key}")).ok()
+    bearer_header(api_key)
 }
 
 fn build_fetch_auth_headers(
     req_headers: &HeaderMap,
     rid: &str,
     client_ip: IpAddr,
-    router_api_key: Option<&str>,
+    upstream_api_key: Option<&str>,
+    swap_upstream_key: bool,
 ) -> HeaderMap {
     let mut out = HeaderMap::new();
-    for name in ["authorization", "x-api-key"] {
-        if let Some(value) = req_headers.get(name) {
-            out.insert(name, value.clone());
-        }
-    }
-    if out.is_empty() {
-        if let Some(hv) = loopback_bearer(client_ip, router_api_key) {
+    if swap_upstream_key {
+        if let Some(hv) = bearer_header(upstream_api_key) {
             out.insert(header::AUTHORIZATION, hv);
+        }
+    } else {
+        for name in ["authorization", "x-api-key"] {
+            if let Some(value) = req_headers.get(name) {
+                out.insert(name, value.clone());
+            }
+        }
+        if out.is_empty() {
+            if let Some(hv) = loopback_bearer(client_ip, upstream_api_key) {
+                out.insert(header::AUTHORIZATION, hv);
+            }
         }
     }
     if let Ok(hv) = HeaderValue::from_str(rid) {
@@ -1001,11 +1452,16 @@ fn build_fetch_auth_headers(
 }
 
 /// The forwarded request: client headers minus static and `Connection:`-nominated hop headers.
+/// When `swap_upstream_key` is true (non-su client key or distinct backend key), client auth
+/// headers are stripped and replaced with `Authorization: Bearer <upstream_api_key>`.
+#[allow(clippy::too_many_arguments)]
 fn upstream_request(
     parts: &http::request::Parts,
     ctx: &RequestLogCtx,
     addr: &str,
     client_ip: IpAddr,
+    upstream_api_key: Option<&str>,
+    swap_upstream_key: bool,
     session: Option<&str>,
     body: Bytes,
 ) -> http::Result<Request<Full<Bytes>>> {
@@ -1020,6 +1476,9 @@ fn upstream_request(
         .header(header::HOST, addr);
     for (name, value) in &parts.headers {
         let lower = name.as_str();
+        if swap_upstream_key && (lower == "authorization" || lower == "x-api-key") {
+            continue;
+        }
         if !is_hop_header(lower)
             && !conn_hops.contains(lower)
             && lower != "x-ds41-request-id"
@@ -1028,12 +1487,18 @@ fn upstream_request(
             req = req.header(name, value);
         }
     }
-    let has_auth = req
-        .headers_ref()
-        .is_some_and(|h| h.contains_key(header::AUTHORIZATION) || h.contains_key("x-api-key"));
-    if !has_auth {
-        if let Some(hv) = loopback_bearer(client_ip, ctx.router.api_key()) {
+    if swap_upstream_key {
+        if let Some(hv) = bearer_header(upstream_api_key) {
             req = req.header(header::AUTHORIZATION, hv);
+        }
+    } else {
+        let has_auth = req
+            .headers_ref()
+            .is_some_and(|h| h.contains_key(header::AUTHORIZATION) || h.contains_key("x-api-key"));
+        if !has_auth {
+            if let Some(hv) = loopback_bearer(client_ip, upstream_api_key) {
+                req = req.header(header::AUTHORIZATION, hv);
+            }
         }
     }
     if let Some(Ok(hv)) = session.map(HeaderValue::from_str) {
@@ -1164,6 +1629,8 @@ struct RequestLogCtx {
     ua: String,
     ts_start: f64,
     t_req_start: f64,
+    api_key_id: Option<String>,
+    api_key_name: Option<String>,
     key_hash: Option<String>,
     prompt_tail: Option<String>,
     meta: RequestMeta,
@@ -1416,6 +1883,8 @@ impl RequestLogCtx {
             "bytes_out": end.bytes_out,
             "path": self.path,
             "key": self.key_hash,
+            "api_key_id": self.api_key_id,
+            "api_key_name": self.api_key_name,
             "group": end.group,
             "moved_from": trail.moved_from,
             "inflight": self.inflight,
@@ -1842,18 +2311,6 @@ pub async fn handle_request(
     handle_request_with_stream(req, client_ip, state, None).await
 }
 
-fn models_sidecar_allowed(
-    router_key: Option<&str>,
-    auth_hdr: Option<&str>,
-    x_api_key: Option<&str>,
-    client_ip: std::net::IpAddr,
-) -> bool {
-    router_key.is_none()
-        || auth_hdr.is_some()
-        || check_api_key(x_api_key, router_key)
-        || is_loopback_ip(client_ip)
-}
-
 async fn handle_request_with_stream(
     req: Request<Incoming>,
     client_ip: IpAddr,
@@ -1879,6 +2336,9 @@ async fn handle_request_with_stream(
         .any(|root| is_under(&path, root))
     {
         return Ok(handle_display_route(req, &path, client_ip, &state).await);
+    }
+    if path == "/admin/keys" || path.starts_with("/admin/keys/") {
+        return Ok(handle_admin_keys(req, &path, client_ip, &state).await);
     }
     if method == Method::GET {
         let query = req.uri().query().unwrap_or("").to_string();
@@ -1914,6 +2374,19 @@ async fn proxy_request(
     state: Arc<ProxyState>,
     peek_stream: Option<Arc<TcpStream>>,
 ) -> std::io::Result<Response<ProxyBody>> {
+    // Enforce proxy inference auth BEFORE reading request bodies, waking idle nodes, or picking
+    // a backend (closes the loopback S1 bypass for unauthenticated remote callers).
+    let principal = state.authenticate(client_ip, req.headers());
+    if principal.is_denied() {
+        return Ok(unauthorized());
+    }
+    if !principal.can_inference() {
+        return Ok(forbidden("inference privilege required"));
+    }
+    let client_id = principal.client_identity().cloned();
+    let swap_upstream_key = client_id.is_some() || state.backend_api_key.is_some();
+    let upstream_key = state.upstream_api_key();
+
     let method = req.method().clone();
     let peek = peek_stream.as_ref();
     // Capture entry timestamps before reading the body so total_ms includes upload time.
@@ -1949,6 +2422,17 @@ async fn proxy_request(
             }
         }
     }
+    if let Some(ref client) = client_id {
+        if is_post && !client.rights.models.is_empty() {
+            let req_model = decoded_req
+                .as_ref()
+                .and_then(|v| v.get("model"))
+                .and_then(Value::as_str);
+            if !client.rights.allows_model(req_model) {
+                return Ok(forbidden("model not permitted for this API key"));
+            }
+        }
+    }
     let pin_group = parts
         .headers
         .get(PIN_GROUP_HEADER)
@@ -1960,24 +2444,21 @@ async fn proxy_request(
     // Answered locally, so it never opens a feed row.
     if method == Method::GET && path == "/v1/models" && pin_group.is_none() {
         if let Some(sc) = state.sidecar.as_ref().filter(|sc| sc.enabled()) {
-            let auth_hdr = parts
-                .headers
-                .get(header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok());
-            let x_api_key = parts
-                .headers
-                .get("x-api-key")
-                .and_then(|v| v.to_str().ok());
-            let allowed = models_sidecar_allowed(
-                state.router.api_key(),
-                auth_hdr,
-                x_api_key,
-                client_ip,
-            );
-            if allowed {
-                if let Some(merged) = sc.merged_models_json(auth_hdr).await {
-                    return Ok(json_reply(StatusCode::OK, &merged));
-                }
+            let upstream_auth_owned = if swap_upstream_key {
+                upstream_key.map(|k| format!("Bearer {k}"))
+            } else {
+                parts
+                    .headers
+                    .get(header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(String::from)
+            };
+            if let Some(merged) = sc.merged_models_json(upstream_auth_owned.as_deref()).await {
+                let out = match client_id.as_ref() {
+                    Some(c) => filter_models_json(merged, &c.rights),
+                    None => merged,
+                };
+                return Ok(json_reply(StatusCode::OK, &out));
             }
         }
     }
@@ -2005,6 +2486,8 @@ async fn proxy_request(
             .collect(),
         ts_start,
         t_req_start,
+        api_key_id: client_id.as_ref().map(|c| c.id.clone()),
+        api_key_name: client_id.as_ref().map(|c| c.name.clone()),
         meta: extract_request_meta(&parts.headers, decoded_req.as_ref(), key_hash.as_deref()),
         key_hash,
         prompt_tail: decoded_req
@@ -2028,6 +2511,8 @@ async fn proxy_request(
             "bytes_in": received_len,
             "group": null,
             "key": ctx.key_hash,
+            "api_key_id": ctx.api_key_id,
+            "api_key_name": ctx.api_key_name,
             "client": ctx.client,
             "ua": ctx.ua,
         }),
@@ -2059,10 +2544,8 @@ async fn proxy_request(
     });
     let kind = RequestKind::classify(is_post, &ctx.path, sidecar_model);
     if kind.is_primary_generation() || matches!(kind, RequestKind::Sidecar { .. }) {
-        let hdr = |k: &str| parts.headers.get(k).and_then(|v| v.to_str().ok());
-        if models_sidecar_allowed(state.router.api_key(), hdr(header::AUTHORIZATION.as_str()), hdr("x-api-key"), client_ip) {
-            state.cluster.wake_for_request(pin_group.as_deref());
-        }
+        // Principal is already authenticated & inference-authorized above.
+        state.cluster.wake_for_request(pin_group.as_deref());
     }
     let prompt_tokens = if kind.is_primary_generation() {
         body_bytes.len().div_ceil(4)
@@ -2409,7 +2892,8 @@ async fn proxy_request(
                     &parts.headers,
                     &ctx.rid,
                     client_ip,
-                    state.router.api_key(),
+                    upstream_key,
+                    swap_upstream_key,
                 );
                 let fetch = state.cluster.peer_fetch(k, &sid, src, &backend, &auth_hdrs);
                 let Some(fetched) = unless_client_gone_or_cancel(peek, &mut force_cancel_rx, fetch).await else {
@@ -2485,6 +2969,8 @@ async fn proxy_request(
             &ctx,
             &backend.addr(),
             client_ip,
+            upstream_key,
+            swap_upstream_key,
             session_id.as_deref(),
             body_bytes.clone(),
         );
@@ -5479,11 +5965,33 @@ mod tests {
     fn remote_models_request_with_bogus_x_api_key_does_not_use_router_key() {
         let remote_ip: std::net::IpAddr = "10.0.0.9".parse().unwrap();
         let loopback: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-        assert!(!models_sidecar_allowed(Some("router-secret"), None, Some("bogus"), remote_ip));
-        assert!(models_sidecar_allowed(Some("router-secret"), None, Some("router-secret"), remote_ip));
-        assert!(models_sidecar_allowed(Some("router-secret"), Some("Bearer caller"), None, remote_ip));
-        assert!(models_sidecar_allowed(Some("router-secret"), None, None, loopback));
-        assert!(models_sidecar_allowed(None, None, None, remote_ip));
+        let mut bogus_x = HeaderMap::new();
+        bogus_x.insert("x-api-key", HeaderValue::from_static("bogus"));
+        let mut bogus_bearer = HeaderMap::new();
+        bogus_bearer.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer caller"));
+        let mut valid_x = HeaderMap::new();
+        valid_x.insert("x-api-key", HeaderValue::from_static("router-secret"));
+
+        assert_eq!(
+            authenticate_request(remote_ip, &bogus_x, Some("router-secret"), None),
+            AuthPrincipal::Denied
+        );
+        assert_eq!(
+            authenticate_request(remote_ip, &bogus_bearer, Some("router-secret"), None),
+            AuthPrincipal::Denied
+        );
+        assert_eq!(
+            authenticate_request(remote_ip, &valid_x, Some("router-secret"), None),
+            AuthPrincipal::Superuser
+        );
+        assert_eq!(
+            authenticate_request(loopback, &HeaderMap::new(), Some("router-secret"), None),
+            AuthPrincipal::Superuser
+        );
+        assert_eq!(
+            authenticate_request(remote_ip, &HeaderMap::new(), None, None),
+            AuthPrincipal::Open
+        );
     }
 
     #[tokio::test]
@@ -5550,7 +6058,31 @@ mod tests {
             .api_key(Some("secret-key".to_string()))
             .prober(StaticProber::new(&[("S1", true)]))
             .build();
-        let state = ProxyState::new(router).with_cluster(Arc::new(SolverCluster { engine }));
+        let store = Arc::new(ClientKeyStore::from_static(vec![
+            (
+                "k_dash",
+                "dash-user",
+                "mlxr_dash_key",
+                KeyRights {
+                    inference: true,
+                    dashboard: true,
+                    models: vec![],
+                },
+            ),
+            (
+                "k_inf",
+                "inf-only",
+                "mlxr_inf_only",
+                KeyRights {
+                    inference: true,
+                    dashboard: false,
+                    models: vec![],
+                },
+            ),
+        ]));
+        let state = ProxyState::new(router)
+            .with_cluster(Arc::new(SolverCluster { engine }))
+            .with_client_keys(store);
 
         let remote_ip: IpAddr = "10.0.0.5".parse().unwrap();
         let loopback_ip: IpAddr = "127.0.0.1".parse().unwrap();
@@ -5559,6 +6091,16 @@ mod tests {
         auth_hdrs.insert(
             header::AUTHORIZATION,
             HeaderValue::from_static("Bearer secret-key"),
+        );
+        let mut dash_hdrs = HeaderMap::new();
+        dash_hdrs.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer mlxr_dash_key"),
+        );
+        let mut inf_hdrs = HeaderMap::new();
+        inf_hdrs.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer mlxr_inf_only"),
         );
 
         let assert_public_only = |v: &Value, label: &str| {
@@ -5591,11 +6133,37 @@ mod tests {
             val["cluster"]["solver"].clone()
         }
 
-        // 1-3: /router.json always exposes ONLY {policy, mode, healthy}
-        assert_public_only(
-            &get_solver(&state, "/router.json", remote_ip, &unauth_hdrs).await,
-            "router.json unauth remote",
+        // Unauthenticated remote gets 401 on both /router.json and /stats.json; inference-only gets 403.
+        assert_eq!(
+            handle_local_get(&unauth_hdrs, "/router.json", "", remote_ip, &state)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
         );
+        assert_eq!(
+            handle_local_get(&unauth_hdrs, "/stats.json", "", remote_ip, &state)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            handle_local_get(&inf_hdrs, "/stats.json", "", remote_ip, &state)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            handle_local_get(&dash_hdrs, "/router.json", "", remote_ip, &state)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // /router.json exposes ONLY {policy, mode, healthy} to superusers.
         assert_public_only(
             &get_solver(&state, "/router.json", remote_ip, &auth_hdrs).await,
             "router.json valid remote key",
@@ -5605,10 +6173,10 @@ mod tests {
             "router.json loopback",
         );
 
-        // 4-6: /stats.json exposes public summary to unauth remote, full detail when allowed
+        // /stats.json exposes public summary to dashboard-enabled client, full detail to superuser.
         assert_public_only(
-            &get_solver(&state, "/stats.json", remote_ip, &unauth_hdrs).await,
-            "stats.json unauth remote",
+            &get_solver(&state, "/stats.json", remote_ip, &dash_hdrs).await,
+            "stats.json dashboard client",
         );
         assert_full_detail(
             &get_solver(&state, "/stats.json", remote_ip, &auth_hdrs).await,
@@ -5618,6 +6186,203 @@ mod tests {
             &get_solver(&state, "/stats.json", loopback_ip, &unauth_hdrs).await,
             "stats.json loopback",
         );
+    }
+
+    #[tokio::test]
+    async fn client_keys_auth_scoping_and_remote_bypass_closed() {
+        use http_body_util::BodyExt;
+
+        let seen_auth: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen_c = Arc::clone(&seen_auth);
+        let (port, _stub) = raw_stub(move |req_str| {
+            let auth_line = req_str
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                .unwrap_or("")
+                .to_string();
+            seen_c.lock().unwrap().push(auth_line);
+            let body = r#"{"id":"cmpl-1","model":"qwen","choices":[{"message":{"content":"hi"}}],"usage":{"prompt_tokens":10,"completion_tokens":4}}"#;
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            )
+        })
+        .await;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Arc::new(ClientKeyStore::from_file(dir.path().join("keys.json")).unwrap());
+        let (k_inf, s_inf) = store
+            .allocate(
+                "friend-inf",
+                KeyRights {
+                    inference: true,
+                    dashboard: false,
+                    models: vec!["Qwen4".into()],
+                },
+            )
+            .unwrap();
+        let (k_dash, s_dash) = store
+            .allocate(
+                "friend-dash",
+                KeyRights {
+                    inference: true,
+                    dashboard: true,
+                    models: vec![],
+                },
+            )
+            .unwrap();
+
+        let stats = StatsStore::open(None, 0.15).unwrap();
+        let router = Router::builder(vec![make_spec("S1", port, "studio1")])
+            .api_key(Some("su-master-secret".to_string()))
+            .prober(StaticProber::new(&[("S1", true)]))
+            .build();
+        let state = Arc::new(
+            ProxyState::new(router)
+                .with_client_keys(Arc::clone(&store))
+                .with_stats_store(Arc::clone(&stats)),
+        );
+
+        let remote: IpAddr = "192.168.86.83".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+
+        let send_remote = |method: &str, path: &str, auth: Option<&str>, body: &str| {
+            let st = Arc::clone(&state);
+            let method = method.to_string();
+            let path = path.to_string();
+            let auth = auth.map(String::from);
+            let body = body.to_string();
+            async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let srv = tokio::spawn(async move {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let io = TokioIo::new(stream);
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(move |req| {
+                                let st = Arc::clone(&st);
+                                async move {
+                                    Ok::<_, std::convert::Infallible>(
+                                        handle_request(req, remote, st).await.unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+                let mut client = TcpStream::connect(addr).await.unwrap();
+                let auth_hdr = auth
+                    .map(|a| format!("Authorization: Bearer {a}\r\n"))
+                    .unwrap_or_default();
+                let ct = if body.is_empty() {
+                    ""
+                } else {
+                    "Content-Type: application/json\r\n"
+                };
+                let raw = format!(
+                    "{method} {path} HTTP/1.1\r\nHost: studio1:11234\r\n{auth_hdr}{ct}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                client.write_all(raw.as_bytes()).await.unwrap();
+                let mut resp = Vec::new();
+                client.read_to_end(&mut resp).await.unwrap();
+                let _ = srv.await;
+                let text = String::from_utf8_lossy(&resp).to_string();
+                let code: u16 = text
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("0")
+                    .parse()
+                    .unwrap_or(0);
+                let body_str = text.split_once("\r\n\r\n").map(|(_, b)| b.to_string()).unwrap_or_default();
+                (code, body_str)
+            }
+        };
+
+        let qwen = std::str::from_utf8(QWEN_CHAT).unwrap();
+        // 1) Unauthenticated remote /v1/chat/completions -> 401 (closes S1 loopback bypass!).
+        let (code, _) = send_remote("POST", "/v1/chat/completions", None, qwen).await;
+        assert_eq!(code, 401);
+        assert!(seen_auth.lock().unwrap().is_empty(), "401 must never reach S1");
+
+        // 2) Inference-only key succeeds on allowed model, swaps upstream key, blocked on disallowed model & dashboard.
+        let (code, _) = send_remote("POST", "/v1/chat/completions", Some(&s_inf), qwen).await;
+        assert_eq!(code, 200);
+        assert_eq!(
+            seen_auth.lock().unwrap().last().unwrap().to_ascii_lowercase(),
+            "authorization: bearer su-master-secret"
+        );
+        let disallowed = r#"{"model":"deepseek-v4","messages":[{"role":"user","content":"hi"}]}"#;
+        let (code, _) = send_remote("POST", "/v1/chat/completions", Some(&s_inf), disallowed).await;
+        assert_eq!(code, 403);
+        let (code, _) = send_remote("GET", "/requests.json", Some(&s_inf), "").await;
+        assert_eq!(code, 403);
+        let (code, _) = send_remote("GET", "/stats/history.json?window=7d", Some(&s_inf), "").await;
+        assert_eq!(code, 403);
+
+        // 3) Dashboard-enabled client key makes a request; sees ONLY its own request in /requests.json and /stats/history.json.
+        let (code, _) = send_remote("POST", "/v1/chat/completions", Some(&s_dash), qwen).await;
+        assert_eq!(code, 200);
+        let (code, _) = send_remote("POST", "/v1/chat/completions", Some("su-master-secret"), qwen).await;
+        assert_eq!(code, 200);
+
+        let (code, body) = send_remote("GET", "/requests.json", Some(&s_dash), "").await;
+        assert_eq!(code, 200);
+        let feed_val: Value = serde_json::from_str(&body).unwrap();
+        let recent = feed_val["recent"].as_array().unwrap();
+        assert_eq!(recent.len(), 1, "client must see strictly its own 1 request");
+        assert_eq!(recent[0]["api_key_id"], k_dash.id);
+        assert_eq!(feed_val["direct"], json!({}));
+
+        let (code, body) = send_remote(
+            "GET",
+            &format!("/stats/history.json?window=7d&api_key_id={}", k_inf.id),
+            Some(&s_dash),
+            "",
+        )
+        .await;
+        assert_eq!(code, 200);
+        let hist: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(hist["summary"]["requests"], 1, "client cannot override api_key_id filter");
+        assert_eq!(hist["by_key"].as_array().unwrap().len(), 0);
+
+        // Superuser sees all 3 requests + per-key breakdown.
+        let (code, body) = send_remote("GET", "/stats/history.json?window=7d", Some("su-master-secret"), "").await;
+        assert_eq!(code, 200);
+        let su_hist: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(su_hist["summary"]["requests"], 3);
+        assert_eq!(su_hist["by_key"].as_array().unwrap().len(), 3);
+
+        // 4) Non-su key blocked from /admin/keys and /requests/cancel all:true; superuser can revoke and key immediately fails with 401.
+        let (code, _) = send_remote("GET", "/admin/keys", Some(&s_dash), "").await;
+        assert_eq!(code, 403);
+        let (code, _) = send_remote("POST", "/requests/cancel", Some(&s_dash), r#"{"all":true}"#).await;
+        assert_eq!(code, 403);
+        let (code, _) = send_remote(
+            "POST",
+            &format!("/admin/keys/{}/revoke", k_inf.id),
+            Some("su-master-secret"),
+            "{}",
+        )
+        .await;
+        assert_eq!(code, 200);
+        let (code, _) = send_remote("POST", "/v1/chat/completions", Some(&s_inf), qwen).await;
+        assert_eq!(code, 401);
+
+        // Loopback /auth/me resolves as su with keys_enabled=true.
+        let resp = handle_local_get(&HeaderMap::new(), "/auth/me", "", loopback, &state)
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let me: Value = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(me["role"], "su");
+        assert_eq!(me["keys_enabled"], true);
     }
 
     #[test]

@@ -14,6 +14,8 @@ STYLE_PATH = os.path.join(DASH_DIR, "style.css")
 CANONICAL_ROUTES = {
     "/",
     "/health",
+    "/auth/me",
+    "/admin/keys",
     "/stats.json",
     "/stats/history.json",
     "/requests.json",
@@ -120,7 +122,7 @@ class TestDashboardStatic(unittest.TestCase):
 
     def test_four_tabs_present(self):
         index_html = self._read_text(INDEX_PATH)
-        for tab in ("Overview", "Backends", "Requests", "Stats", "Display"):
+        for tab in ("Overview", "Backends", "Requests", "Stats", "Display", "Keys"):
             self.assertIn(tab, index_html, f"missing tab {tab!r} in index.html")
 
     def test_stats_tab_windows_and_filters(self):
@@ -508,7 +510,7 @@ const bodyEl = new FakeElement("body");
 rootEl.appendChild(bodyEl);
 const byId = new Map();
 function buildStubTree() {
-  const tagRe = /<(section|div|nav|header|main|button|form|input|label|span|h1|h2|p|table|canvas|img)\b([^>]*)>/gi;
+  const tagRe = /<(section|div|nav|header|main|button|form|input|label|span|h1|h2|p|table|canvas|img|code)\b([^>]*)>/gi;
   let m;
   while ((m = tagRe.exec(html)) !== null) {
     const el = new FakeElement(m[1]);
@@ -558,11 +560,84 @@ let groupsOverride = null;
 let seriesOverride = null;
 let clusterModeStatus = 200;
 let clusterModeDelayMs = 0;
+let authMeOverride = null;
+let adminKeysState = [];
+let byKeyStatsOverride = [];
 let posted = [];
 const fetchCalls = [];
 
 async function fakeFetch(url, opts) {
   fetchCalls.push({ url, opts: opts || {} });
+  if (url === "/auth/me") {
+    if (authMeOverride) {
+      return {
+        ok: authMeOverride.status >= 200 && authMeOverride.status < 300,
+        status: authMeOverride.status,
+        async json() { return authMeOverride.body; },
+      };
+    }
+    return {
+      ok: true, status: 200,
+      async json() {
+        return {
+          role: "su",
+          rights: { inference: true, dashboard: true, admin: true },
+          keys_enabled: true,
+        };
+      },
+    };
+  }
+  if (url === "/admin/keys" && (!opts || !opts.method || opts.method === "GET")) {
+    return {
+      ok: true, status: 200,
+      async json() { return { enabled: true, keys: adminKeysState.map(k => Object.assign({}, k)) }; },
+    };
+  }
+  if (url === "/admin/keys" && opts && opts.method === "POST") {
+    const body = JSON.parse(opts.body);
+    const created = {
+      id: "k_new_" + (adminKeysState.length + 1),
+      name: body.name,
+      prefix: "mlxr_test123",
+      rights: body.rights || { inference: true, dashboard: false, models: [] },
+      created_at: 1000,
+      revoked_at: null,
+      last_used_at: null,
+      active: true,
+      usage: null,
+    };
+    adminKeysState.push(created);
+    posted.push({ url, method: "POST", body, headers: opts.headers || {} });
+    return {
+      ok: true, status: 201,
+      async json() { return { key: created, secret: "mlxr_secret_123456" }; },
+    };
+  }
+  if (url.startsWith("/admin/keys/") && opts && opts.method === "PATCH") {
+    const id = decodeURIComponent(url.slice("/admin/keys/".length));
+    const body = JSON.parse(opts.body);
+    const target = adminKeysState.find(k => k.id === id);
+    if (!target) return { ok: false, status: 404, async json() { return { error: "not found" }; } };
+    if (body.name !== undefined) target.name = body.name;
+    if (body.rights !== undefined) target.rights = body.rights;
+    posted.push({ url, method: "PATCH", body, headers: opts.headers || {} });
+    return { ok: true, status: 200, async json() { return { key: Object.assign({}, target) }; } };
+  }
+  if (url.startsWith("/admin/keys/") && url.endsWith("/revoke") && opts && opts.method === "POST") {
+    const id = decodeURIComponent(url.slice("/admin/keys/".length, -"/revoke".length));
+    const target = adminKeysState.find(k => k.id === id);
+    if (!target) return { ok: false, status: 404, async json() { return { error: "not found" }; } };
+    target.active = false;
+    target.revoked_at = 1000;
+    posted.push({ url, method: "POST", body: JSON.parse(opts.body || "{}"), headers: opts.headers || {} });
+    return { ok: true, status: 200, async json() { return { key: Object.assign({}, target) }; } };
+  }
+  if (url.startsWith("/admin/keys/") && opts && opts.method === "DELETE") {
+    const id = decodeURIComponent(url.slice("/admin/keys/".length));
+    adminKeysState = adminKeysState.filter(k => k.id !== id);
+    posted.push({ url, method: "DELETE", headers: opts.headers || {} });
+    return { ok: true, status: 200, async json() { return { ok: true, id }; } };
+  }
   if (url === "/stats.json") {
     if (statsDelayMs > 0) {
       await new Promise(r => setTimeout(r, statsDelayMs));
@@ -694,6 +769,7 @@ async function fakeFetch(url, opts) {
             }],
           }],
           by_session: [],
+          by_key: byKeyStatsOverride,
         };
       },
     };
@@ -2715,6 +2791,176 @@ async function showTab(name) {
   assert.strictEqual(mobGrid.classList.contains("is-mobile-stack"), false, "desktop width must exit mobile stack");
   assert(mobGrid.getAttribute("style") && mobGrid.getAttribute("style").includes("height:"), "desktop width must restore RGL grid height");
   assert(mobGen.getAttribute("style") && mobGen.getAttribute("style").includes("translate3d"), "desktop width must restore RGL item positioning");
+
+  // Restore baseFetch (with /auth/me & /admin/keys) for auth gate, client view, and Keys tab tests.
+  sandbox.fetch = baseFetch;
+  sandbox.document.hidden = false;
+
+  // (a) Auth gate on 401: hides <main>, shows #auth-gate, pauses telemetry polling.
+  authMeOverride = { status: 401, body: { error: "unauthorized" } };
+  await byId.get("key-clear").trigger("click");
+  await sleep(25);
+  const mainEl = bodyEl.querySelector("main");
+  assert.strictEqual(byId.get("auth-gate").hidden, false, "401 must show #auth-gate");
+  assert.strictEqual(mainEl.hidden, true, "401 must hide <main>");
+  assert.strictEqual(byId.get("auth-gate-title").textContent, "API key required");
+  assert.strictEqual(byId.get("auth-gate-clear").hidden, true, "clear button hidden when no key saved");
+  fetchCalls.length = 0;
+  await intervalCb();
+  await sleep(20);
+  assert.strictEqual(fetchCalls.filter(c => c.url === "/stats.json").length, 0, "polling must pause while auth gate is shown");
+
+  // (b) Auth gate for client key without dashboard privilege + 403.
+  authMeOverride = {
+    status: 200,
+    body: {
+      role: "client", id: "k_bot", name: "bot", prefix: "mlxr_bot",
+      rights: { inference: true, dashboard: false, models: [] }, keys_enabled: false,
+    },
+  };
+  byId.get("auth-gate-input").value = "mlxr_bot_secret";
+  await byId.get("auth-gate-form").trigger("submit");
+  await sleep(25);
+  assert.strictEqual(byId.get("auth-gate").hidden, false, "client without dashboard right must remain gated");
+  assert.strictEqual(mainEl.hidden, true, "client without dashboard right must hide <main>");
+  assert.strictEqual(byId.get("auth-gate-title").textContent, "Dashboard access not enabled");
+  assert(byId.get("auth-gate-desc").textContent.includes("bot"), "gate desc must name the client key");
+  assert.strictEqual(byId.get("auth-gate-clear").hidden, false, "clear button visible when a key is saved");
+
+  authMeOverride = { status: 403, body: { error: "forbidden" } };
+  await byId.get("key-clear").trigger("click");
+  await sleep(25);
+  assert.strictEqual(byId.get("auth-gate").hidden, false, "403 must show #auth-gate");
+  assert.strictEqual(byId.get("auth-gate-title").textContent, "Dashboard access not enabled");
+
+  // (c) Scoped client view (dashboard: true): adds is-client-view, shows client pill, hides Keys tab & direct panel.
+  authMeOverride = {
+    status: 200,
+    body: {
+      role: "client", id: "k_alex", name: "alex", prefix: "mlxr_alex",
+      rights: { inference: true, dashboard: true, models: ["ds4.1"] }, keys_enabled: false,
+    },
+  };
+  byId.get("auth-gate-input").value = "mlxr_alex_secret";
+  await byId.get("auth-gate-form").trigger("submit");
+  await sleep(30);
+  assert.strictEqual(byId.get("auth-gate").hidden, true, "dashboard-enabled client must clear auth gate");
+  assert.strictEqual(mainEl.hidden, false, "dashboard-enabled client must show <main>");
+  assert.strictEqual(bodyEl.classList.contains("is-client-view"), true, "body must have is-client-view class");
+  assert.strictEqual(byId.get("client-key-pill").hidden, false, "client key pill must be visible");
+  assert.strictEqual(byId.get("client-key-pill").textContent, "key: alex");
+  assert.strictEqual(byId.get("tab-keys").hidden, true, "Keys tab must be hidden in client view");
+  assert.strictEqual(byId.get("req-direct-panel").hidden, true, "direct panel must be hidden in client view");
+
+  // (d) Superuser Keys tab: allocate -> one-time secret -> PATCH toggle -> revoke -> delete.
+  authMeOverride = null;
+  adminKeysState = [];
+  posted.length = 0;
+  byId.get("key-input").value = "mlxr_su_secret";
+  await byId.get("key-form").trigger("submit");
+  await sleep(30);
+  assert.strictEqual(bodyEl.classList.contains("is-client-view"), false, "su view must clear is-client-view");
+  assert.strictEqual(byId.get("client-key-pill").hidden, true, "client pill hidden for su");
+  assert.strictEqual(byId.get("tab-keys").hidden, false, "Keys tab visible for su when keys_enabled");
+
+  await showTab("keys");
+  await sleep(25);
+  assert.strictEqual(byId.get("keys-count").textContent, "0 active · 0 total");
+
+  byId.get("keys-name-input").value = "alex";
+  byId.get("keys-right-inference").checked = true;
+  byId.get("keys-right-dashboard").checked = false;
+  byId.get("keys-models-input").value = "ds4.1, qwen4";
+  await byId.get("keys-create-form").trigger("submit");
+  await sleep(30);
+  const createPost = posted.find(p => p.url === "/admin/keys" && p.method === "POST");
+  assert(createPost, "expected POST /admin/keys");
+  assert.deepStrictEqual(createPost.body, {
+    name: "alex",
+    rights: { inference: true, dashboard: false, models: ["ds4.1", "qwen4"] },
+  });
+  assert.strictEqual(byId.get("keys-created-banner").hidden, false, "one-time secret banner must appear");
+  assert.strictEqual(byId.get("keys-created-secret").textContent, "mlxr_secret_123456");
+  assert.strictEqual(byId.get("keys-count").textContent, "1 active · 1 total");
+  assert(byId.get("keys-table").textContent.includes("alex"), "keys table must render created key");
+  assert(byId.get("keys-table").textContent.includes("ds4.1, qwen4"), "keys table must render allowed models");
+
+  // Dismiss secret banner
+  await byId.get("keys-dismiss-btn").trigger("click");
+  assert.strictEqual(byId.get("keys-created-banner").hidden, true, "dismiss must hide secret banner");
+
+  // Toggle Dashboard right via PATCH
+  const dashToggle = byId.get("keys-table").querySelectorAll(".keys-right-btn").find(b => b.textContent === "Dashboard");
+  assert(dashToggle, "expected Dashboard toggle button on active key");
+  await dashToggle.trigger("click");
+  await sleep(30);
+  const patchPost = posted.find(p => p.method === "PATCH" && p.url.startsWith("/admin/keys/"));
+  assert(patchPost, "expected PATCH /admin/keys/{id}");
+  assert.strictEqual(patchPost.body.rights.dashboard, true, "PATCH must enable dashboard right");
+  assert.strictEqual(
+    byId.get("keys-table").querySelectorAll(".keys-right-btn").find(b => b.textContent === "Dashboard").classList.contains("is-on"),
+    true,
+    "Dashboard toggle must reflect active state"
+  );
+
+  // Revoke key
+  const revokeBtn = byId.get("keys-table").querySelector(".keys-revoke-btn");
+  assert(revokeBtn, "expected Revoke button on active key");
+  await revokeBtn.trigger("click");
+  await sleep(30);
+  const revokePost = posted.find(p => p.method === "POST" && p.url.endsWith("/revoke"));
+  assert(revokePost, "expected POST /admin/keys/{id}/revoke");
+  assert.strictEqual(byId.get("keys-table").querySelector(".badge").textContent, "Revoked");
+  assert.strictEqual(byId.get("keys-count").textContent, "0 active · 1 total");
+
+  // Delete revoked key
+  const delBtn = byId.get("keys-table").querySelector(".keys-delete-btn");
+  assert(delBtn, "expected Delete button on revoked key");
+  await delBtn.trigger("click");
+  await sleep(30);
+  assert(posted.some(p => p.method === "DELETE" && p.url.startsWith("/admin/keys/")), "expected DELETE /admin/keys/{id}");
+  assert.strictEqual(byId.get("keys-count").textContent, "0 active · 0 total");
+
+  // (e) Stats by_key breakdown panel hides when empty and renders when populated.
+  byKeyStatsOverride = [];
+  await showTab("stats");
+  await sleep(30);
+  assert.strictEqual(byId.get("stats-keys-panel").hidden, true, "stats-keys-panel must hide when by_key is empty");
+  byKeyStatsOverride = [{
+    api_key_id: "k_alex", name: "alex", requests: 12, errors: 0,
+    prompt_tokens: 1200, cached_tokens: 900, uncached_tokens: 300, completion_tokens: 600,
+    total_tokens: 1800, cache_hit_rate: 0.75, decode_tps: 82.0,
+    attributed_active_wh: 30.0, est_usd: 0.0045, last_ts: 990,
+  }];
+  await byId.get("refresh-btn").trigger("click");
+  await sleep(30);
+  assert.strictEqual(byId.get("stats-keys-panel").hidden, false, "stats-keys-panel must show when by_key is populated");
+  assert(byId.get("stats-keys-table").textContent.includes("alex"), "stats-keys-table must render key name");
+
+  // (f) Authenticated blob frame fetch when URL.createObjectURL is available.
+  const revokedUrls = [];
+  let blobSeq = 0;
+  sandbox.URL = {
+    createObjectURL() { blobSeq += 1; return "blob:frame-" + blobSeq; },
+    revokeObjectURL(u) { revokedUrls.push(u); },
+  };
+  let lastFrameHeaders = null;
+  sandbox.fetch = async (url, opts) => {
+    if (url.startsWith("/display/frame.png")) {
+      lastFrameHeaders = opts && opts.headers;
+      return { ok: true, status: 200, async blob() { return { size: 12 }; } };
+    }
+    return baseFetch(url, opts);
+  };
+  displayEnabled = true;
+  await showTab("display");
+  await sleep(30);
+  assert(lastFrameHeaders && lastFrameHeaders.Authorization === "Bearer mlxr_su_secret", "frame fetch must include auth header");
+  const firstBlobSrc = byId.get("display-gallery").querySelector("img.pixel-frame").src;
+  assert(firstBlobSrc.startsWith("blob:frame-"), "frame img must use object URL when URL.createObjectURL exists");
+  await intervalCb();
+  await sleep(30);
+  assert(revokedUrls.includes(firstBlobSrc), "previous blob URL must be revoked on frame refresh");
 })();
 """
         proc = subprocess.run(

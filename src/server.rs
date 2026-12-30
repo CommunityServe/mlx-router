@@ -34,7 +34,9 @@ use crate::cluster::switcher::{
     SolverReleaseOutcome, SwitchController, SwitchHost, SwitchSolverSnapshot,
 };
 use crate::cluster::watchdog::{ProgressWatchdog, WatchdogHost};
-use crate::config::{resolve_api_key, resolve_backend_api_key, resolve_cache_transfer_key};
+use crate::config::{
+    resolve_api_key, resolve_backend_api_key, resolve_cache_transfer_key, resolve_client_keys_store,
+};
 use crate::display::service::DisplayService;
 use crate::feed::direct::{DirectCache, DIRECT_DEADLINE_S, DIRECT_TIMEOUT_S};
 use crate::feed::{RequestFeed, RequestLog};
@@ -2450,6 +2452,8 @@ fn format_bind_addr(host: &str, port: u16) -> String {
 /// Run the full `mlx-router` v2 server until SIGTERM or SIGINT, flushing state on shutdown.
 pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let api_key = resolve_api_key(&cfg)?;
+    let backend_api_key = resolve_backend_api_key(&cfg)?;
+    let client_keys = resolve_client_keys_store(&cfg)?.map(Arc::new);
     let _cache_transfer_key = resolve_cache_transfer_key(&cfg)?;
 
     let mut specs = Vec::with_capacity(cfg.backends.len());
@@ -2618,6 +2622,12 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
     if let Some(ref sc) = sidecar_pool {
         state = state.with_sidecar(Arc::clone(sc));
     }
+    if let Some(ref ck) = client_keys {
+        state = state.with_client_keys(Arc::clone(ck));
+    }
+    if let Some(ref bk) = backend_api_key {
+        state = state.with_backend_api_key(bk.clone());
+    }
     if let Some(ref wired) = wired_cluster {
         if cfg.cluster.switcher.solver.policy != SolverPolicy::Legacy {
             state = state.with_solver_completion(wired.completion_hook());
@@ -2715,6 +2725,7 @@ mod tests {
             title: "test".to_string(),
             api_key_env: None,
             api_key_file: None,
+            client_keys_file: None,
             read_timeout_s: 30.0,
             probe_ttl_s: 3.0,
             backends: vec![

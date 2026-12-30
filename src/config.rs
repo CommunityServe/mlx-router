@@ -153,6 +153,7 @@ pub fn default_config() -> AppConfig {
         title: "mlx-router".to_string(),
         api_key_env: Some("MLX_ROUTER_API_KEY".to_string()),
         api_key_file: None,
+        client_keys_file: None,
         read_timeout_s: 3600.0,
         probe_ttl_s: 3.0,
         backends: default_backends,
@@ -442,6 +443,7 @@ pub fn validate_config_value(raw: &Value) -> Result<AppConfig, ConfigError> {
         title: string,
         api_key_env: opt_nonempty,
         api_key_file: opt_nonempty,
+        client_keys_file: opt_nonempty,
         read_timeout_s: positive,
         probe_ttl_s: positive,
         backends: |v, _| validate_backends(v),
@@ -1175,6 +1177,19 @@ where
         return Ok(val.filter(|s| !s.is_empty()));
     }
     Ok(None)
+}
+
+/// Resolve and validate `client_keys_file` when configured (must be readable & valid JSON if present).
+pub fn resolve_client_keys_store(
+    cfg: &AppConfig,
+) -> Result<Option<crate::keys::ClientKeyStore>, ConfigError> {
+    let Some(ref raw_path) = cfg.client_keys_file else {
+        return Ok(None);
+    };
+    let expanded = expand_tilde(raw_path);
+    crate::keys::ClientKeyStore::from_file(expanded)
+        .map(Some)
+        .map_err(err)
 }
 
 /// Resolve and validate `cluster.cache_transfer_key_file` (trimmed UTF-8 secret, failing if unreadable or empty).

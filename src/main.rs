@@ -2,7 +2,8 @@ use std::process::ExitCode;
 
 use mlx_router::agent::{run_agent, AgentArgs};
 use mlx_router::config::{
-    load_config, resolve_api_key, resolve_backend_api_key, resolve_cache_transfer_key, CliArgs,
+    load_config, resolve_api_key, resolve_backend_api_key, resolve_cache_transfer_key,
+    resolve_client_keys_store, CliArgs,
 };
 use mlx_router::server::run_server;
 
@@ -72,6 +73,11 @@ fn main() -> ExitCode {
     }
 
     if let Err(err) = resolve_backend_api_key(&cfg) {
+        eprintln!("config error: {err}");
+        return ExitCode::from(2);
+    }
+
+    if let Err(err) = resolve_client_keys_store(&cfg) {
         eprintln!("config error: {err}");
         return ExitCode::from(2);
     }

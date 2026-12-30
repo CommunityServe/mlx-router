@@ -2,6 +2,8 @@
   "use strict";
 
   const ROUTES = {
+    authMe: "/auth/me",
+    adminKeys: "/admin/keys",
     stats: "/stats.json",
     statsHistory: "/stats/history.json",
     backends: "/backends.json",
@@ -14,6 +16,8 @@
     clusterLease: "/cluster/lease",
     requestsCancel: "/requests/cancel",
   };
+
+  const VALID_TABS = ["overview", "backends", "requests", "stats", "display", "keys"];
 
   const POLL_MS = 3000;
   const FETCH_TIMEOUT_MS = 8000;
@@ -42,6 +46,11 @@
   let memKey = null;
   let memTheme = "auto";
   let activeTab = "overview";
+  let authState = { role: null, id: null, name: null, prefix: null, rights: null, keysEnabled: false, status: "pending" };
+  let authSeq = 0;
+  let lastKeysData = null;
+  let keysSeq = 0;
+  let keysActionError = null;
   let lastStats = null;
   let lastBackends = null;
   let lastRequests = null;
@@ -96,7 +105,9 @@
   const dirty = new Set();
   const followUpTimers = new Set();
   const clusterHist = { gpu: [], cpu: [], mem: [], watts: [], dec: [], pre: [] };
-  const busy = { stats: false, statsHistory: false, backends: false, requests: false, display: false };
+  const busy = { stats: false, statsHistory: false, backends: false, requests: false, display: false, keys: false };
+  const keysPendingIds = new Set();
+  const imgBlobState = typeof WeakMap === "function" ? new WeakMap() : new Map();
 
   function scheduleDraw(key, fn) {
     if (typeof document !== "undefined" && document.hidden) return;
@@ -270,6 +281,136 @@
   // ---- auth, theme, banners ----
 
   const authHeaders = () => (memKey ? { Authorization: "Bearer " + memKey } : {});
+
+  const isDashboardAllowed = () => {
+    if (authState.status !== "ok") return false;
+    if (authState.role === "open" || authState.role === "su") return true;
+    return authState.role === "client" && Boolean(authState.rights && authState.rights.dashboard);
+  };
+  const isSuKeysAllowed = () => authState.status === "ok" && authState.role === "su" && Boolean(authState.keysEnabled);
+  const isClientView = () =>
+    authState.status === "ok" && authState.role === "client" && Boolean(authState.rights && authState.rights.dashboard);
+
+  function clearTelemetryBanners() {
+    for (const src of ["stats", "backends", "requests", "display", "statsHistory", "keys"]) {
+      sourceErrors.delete(src);
+    }
+    renderBanners();
+  }
+
+  function applyAuthUI() {
+    const client = isClientView();
+    if (document.body && document.body.classList) {
+      document.body.classList.toggle("is-client-view", client);
+    }
+    const pill = $("client-key-pill");
+    if (pill) {
+      pill.hidden = !client;
+      if (client) {
+        pill.textContent = "key: " + (authState.name || authState.prefix || authState.id || "client");
+        pill.title = authState.prefix ? "API key " + authState.prefix : "Scoped client API key";
+      }
+    }
+    setHidden("tab-keys", !isSuKeysAllowed());
+    setHidden("req-direct-panel", client);
+
+    const gated = authState.status === 401 || authState.status === 403 || (authState.status === "ok" && !isDashboardAllowed());
+    setHidden("auth-gate", !gated);
+    const mainEl = typeof document.querySelector === "function" ? document.querySelector("main") : null;
+    if (mainEl) mainEl.hidden = gated;
+
+    if (gated) {
+      clearTelemetryBanners();
+      const isUnauth = authState.status === 401;
+      setText("auth-gate-title", isUnauth ? "API key required" : "Dashboard access not enabled");
+      setText("auth-gate-desc", isUnauth
+        ? (memKey
+          ? "The saved API key was rejected (401). Enter a valid key to continue."
+          : "Enter your mlx-router API key to view cluster telemetry.")
+        : (authState.role === "client" && authState.name
+          ? "Key \"" + authState.name + "\" can call inference endpoints, but dashboard access is disabled."
+          : "This API key does not have dashboard access enabled."));
+      setHidden("auth-gate-clear", !memKey);
+      return;
+    }
+
+    if (activeTab === "keys" && !isSuKeysAllowed()) switchTab("overview");
+  }
+
+  function revokeImgBlob(img) {
+    const st = imgBlobState.get(img);
+    if (st && st.blobUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      URL.revokeObjectURL(st.blobUrl);
+      st.blobUrl = null;
+    }
+  }
+
+  function setAuthImageSrc(img, url) {
+    if (!img || !url) return;
+    if (typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+      img.src = url;
+      return;
+    }
+    const prev = imgBlobState.get(img) || { seq: 0, blobUrl: null };
+    const seq = prev.seq + 1;
+    prev.seq = seq;
+    imgBlobState.set(img, prev);
+    fetch(url, { headers: authHeaders(), cache: "no-store" })
+      .then((res) => (res && res.ok ? res.blob() : null))
+      .then((blob) => {
+        if (!blob) return;
+        const cur = imgBlobState.get(img);
+        if (!cur || cur.seq !== seq) return;
+        const nextUrl = URL.createObjectURL(blob);
+        const oldUrl = cur.blobUrl;
+        cur.blobUrl = nextUrl;
+        img.src = nextUrl;
+        if (oldUrl && typeof URL.revokeObjectURL === "function") URL.revokeObjectURL(oldUrl);
+      })
+      .catch(() => {});
+  }
+
+  async function fetchAuthMe() {
+    const seq = ++authSeq;
+    try {
+      const res = await fetchJson(ROUTES.authMe, { headers: authHeaders() });
+      if (seq !== authSeq) return isDashboardAllowed();
+      if (res.status === 401 || res.status === 403) {
+        authState = {
+          role: null, id: null, name: null, prefix: null, rights: null, keysEnabled: false, status: res.status,
+        };
+        lastStats = null;
+        lastBackends = null;
+        lastRequests = null;
+        lastDisplay = null;
+        lastStatsHistory = null;
+        lastKeysData = null;
+        revokeImgBlob($("overview-pixo-img"));
+        setBanner("auth", null);
+        applyAuthUI();
+        return false;
+      }
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const data = await res.json();
+      if (seq !== authSeq) return isDashboardAllowed();
+      authState = {
+        role: data.role || "open",
+        id: data.id || null,
+        name: data.name || null,
+        prefix: data.prefix || null,
+        rights: data.rights || {},
+        keysEnabled: Boolean(data.keys_enabled),
+        status: "ok",
+      };
+      setBanner("auth", null);
+      applyAuthUI();
+      return isDashboardAllowed();
+    } catch (err) {
+      if (seq !== authSeq) return isDashboardAllowed();
+      setBanner("auth", "Failed to check /auth/me (" + err.message + ")");
+      return false;
+    }
+  }
 
   function saveKey(value) {
     memKey = value || null;
@@ -4053,14 +4194,14 @@
     if (!gallery || activeTab !== "display" || document.hidden) return;
     for (const tile of gallery.querySelectorAll(".gallery-tile")) {
       const img = tile.querySelector("img.pixel-frame");
-      if (img && tile.dataset.layout) img.src = frameUrl(tile.dataset.layout);
+      if (img && tile.dataset.layout) setAuthImageSrc(img, frameUrl(tile.dataset.layout));
     }
   }
 
   function refreshOverviewFrame() {
     const img = $("overview-pixo-img");
     if (!img || !lastDisplay || activeTab !== "overview" || document.hidden) return;
-    img.src = frameUrl(lastDisplay.current || displayLayouts(lastDisplay)[0]);
+    setAuthImageSrc(img, frameUrl(lastDisplay.current || displayLayouts(lastDisplay)[0]));
   }
 
   // Frame pixels change while the state JSON does not, so every good poll advances the cache-buster.
@@ -4077,11 +4218,15 @@
     const current = state.current || layouts[0];
     const tiles = () => gallery.querySelectorAll(".gallery-tile");
     if ((gallery.dataset.layouts || "") !== layouts.join(",")) {
+      for (const oldImg of gallery.querySelectorAll("img.pixel-frame")) revokeImgBlob(oldImg);
       gallery.dataset.layouts = layouts.join(",");
-      gallery.replaceChildren(...layouts.map((name) => el(
-        "button", { type: "button", className: "gallery-tile", dataset: { layout: name } },
-        div("gallery-head", span("gallery-name", name), div("gallery-badges")),
-        el("img", { className: "pixel-frame", alt: "Display layout " + name, src: frameUrl(name) }))));
+      gallery.replaceChildren(...layouts.map((name) => {
+        const img = el("img", { className: "pixel-frame", alt: "Display layout " + name });
+        setAuthImageSrc(img, frameUrl(name));
+        return el("button", { type: "button", className: "gallery-tile", dataset: { layout: name } },
+          div("gallery-head", span("gallery-name", name), div("gallery-badges")),
+          img);
+      }));
     } else {
       refreshGalleryFrames();
     }
@@ -4210,8 +4355,9 @@
     dirty.add("stats");
   }
 
-  const pollStats = () => pollRoute("stats", ROUTES.stats, {}, {
+  const pollStats = () => pollRoute("stats", ROUTES.stats, authHeaders(), {
     401: () => statsFailed("Router API key required for /stats.json (401)", "warn", "key"),
+    403: () => statsFailed("Dashboard access not enabled for /stats.json (403)", "warn"),
     error: (err) => statsFailed("Failed to poll /stats.json (" + err.message + ")"),
     unchanged: () => {
       setBanner("stats", null);
@@ -4240,8 +4386,9 @@
     setBanner("backends", null);
   }
 
-  const pollBackends = () => pollRoute("backends", ROUTES.backends, {}, {
+  const pollBackends = () => pollRoute("backends", ROUTES.backends, authHeaders(), {
     401: () => backendsFailed("Router API key required for /backends.json (401)", "warn", "key"),
+    403: () => backendsFailed("Dashboard access not enabled for /backends.json (403)", "warn"),
     error: (err) => backendsFailed("Failed to poll /backends.json (" + err.message + ")"),
     unchanged: () => backendsFresh(false),
     data: (data) => {
@@ -4280,6 +4427,14 @@
         showRequestAuth(msg, hasKey);
         setBanner("requests", msg, "warn", "key");
       },
+      403: () => {
+        requestsPollOk = false;
+        lastRequests = null;
+        dirty.add("requests");
+        const msg = "Dashboard access not enabled for request feed (403)";
+        showRequestAuth(msg, hasKey);
+        setBanner("requests", msg, "warn");
+      },
       error: (err) => {
         requestsPollOk = false;
         setText("req-router-meta", "Request feed failed: " + err.message);
@@ -4311,6 +4466,10 @@
     401: () => {
       setLoaded("display-gallery");
       setBanner("display", "API key required to view display status (401)", "warn", "key");
+    },
+    403: () => {
+      setLoaded("display-gallery");
+      setBanner("display", "Dashboard access not enabled for display status (403)", "warn");
     },
     error: (err) => {
       setLoaded("display-gallery");
@@ -4382,6 +4541,11 @@
       },
     },
     stats: {},
+    keys: {
+      keys() {
+        if (lastKeysData) renderKeys(lastKeysData);
+      },
+    },
   };
 
   function renderActiveTab() {
@@ -4628,6 +4792,12 @@
           : "Router API key required to view Stats history (401)";
         setBanner("statsHistory", msg, "warn", "key");
         renderStatsNotice("Authentication required", msg, makeAddKeyButton(keyButtonLabel(hasKey)));
+        return;
+      }
+      if (res.status === 403) {
+        const msg = "Dashboard access not enabled for Stats history (403)";
+        setBanner("statsHistory", msg, "warn");
+        renderStatsNotice("Access denied", msg);
         return;
       }
       if (res.status === 503) {
@@ -4934,6 +5104,7 @@
       bucketLabel(numOr(data.bucket_s, 60)) + " buckets · " + fmtInt(sum.requests || 0) + " requests");
     drawStatsSeriesChart(data);
     renderStatsModelsTable(data, rate);
+    renderStatsKeysTable(data, rate);
 
     const swarms = Array.isArray(data.by_swarm) ? data.by_swarm : [];
     const sessions = Array.isArray(data.by_session) ? data.by_session : [];
@@ -5103,6 +5274,263 @@
       : [emptyRow(10, "No requests in this window / filter.", "meta")]));
   }
 
+  function renderStatsKeysTable(data, rate) {
+    const panel = $("stats-keys-panel");
+    const table = $("stats-keys-table");
+    const rows = Array.isArray(data && data.by_key) ? data.by_key : [];
+    if (panel) panel.hidden = rows.length === 0;
+    if (!table || !rows.length) return;
+    const now = (data && data.now) || (Date.now() / 1000);
+    const head = statsHead(["Key", "Reqs", "Input", "Uncached", "Cached", "Hit %", "Output", "Decode", "~Energy",
+      "Est $", "Last"], 1);
+    const trs = rows.map((r) => {
+      const label = r.name || r.api_key_id || "(unattributed)";
+      const wh = finOr(r.attributed_active_wh, null);
+      const usd = finOr(r.est_usd, wh != null ? (wh / 1000) * rate : null);
+      return el("tr", null, [
+        el("td", { className: "mono", title: r.api_key_id || "" }, label),
+        numCell(fmtInt(r.requests)),
+        numCell(fmtTokCompact(r.prompt_tokens)),
+        numCell(fmtTokCompact(r.uncached_tokens)),
+        numCell(fmtTokCompact(r.cached_tokens)),
+        numCell(fmtRatioPct(r.cache_hit_rate)),
+        numCell(fmtTokCompact(r.completion_tokens)),
+        numCell(r.decode_tps != null ? fmtRate(r.decode_tps, "t/s") : "—"),
+        numCell(wh != null ? "~" + fmtEnergy(wh) : "—"),
+        numCell(usd != null ? fmtUsd(usd) : "—"),
+        numCell(fmtRelTs(r.last_ts, now)),
+      ]);
+    });
+    table.replaceChildren(head, el("tbody", null, trs));
+  }
+
+  // ---- keys admin tab ----
+
+  const keyAdminUrl = (id, suffix) => [ROUTES.adminKeys, encodeURIComponent(id), suffix].filter(Boolean).join("/");
+
+  const jsonAdminReq = (url, method, body) => fetchJson(url, {
+    method,
+    headers: body !== undefined ? Object.assign({ "Content-Type": "application/json" }, authHeaders()) : authHeaders(),
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+
+  function setKeysError(message) {
+    keysActionError = message || null;
+    const node = $("keys-error");
+    if (!node) return;
+    node.textContent = keysActionError || "";
+    node.hidden = !keysActionError;
+  }
+
+  function showCreatedSecret(secret) {
+    setText("keys-created-secret", secret || "");
+    setText("keys-copy-btn", "Copy");
+    setHidden("keys-created-banner", !secret);
+  }
+
+  function renderKeyRightsCell(k, active, pending) {
+    const rights = k.rights || {};
+    const inf = Boolean(rights.inference);
+    const dash = Boolean(rights.dashboard);
+    const models = Array.isArray(rights.models) ? rights.models : [];
+    if (!active) {
+      const labels = [inf && "inference", dash && "dashboard"].filter(Boolean);
+      return el("td", "keys-right-static mono", labels.length ? labels.join(", ") : "none");
+    }
+    const toggleBtn = (label, onState, patch) => {
+      const btn = button({
+        className: "keys-right-btn" + (onState ? " is-on" : ""),
+        "aria-pressed": onState ? "true" : "false",
+        disabled: pending ? true : null,
+      }, () => updateKey(k.id, { name: k.name, rights: patch }), label);
+      return btn;
+    };
+    return el("td", null, div("keys-rights-cell",
+      toggleBtn("Inference", inf, { inference: !inf, dashboard: dash, models }),
+      toggleBtn("Dashboard", dash, { inference: inf, dashboard: !dash, models })));
+  }
+
+  function renderKeyRow(k, now) {
+    const active = k.active !== false && !k.revoked_at;
+    const pending = keysPendingIds.has(k.id);
+    const models = Array.isArray(k.rights && k.rights.models) ? k.rights.models : [];
+    const modelsText = models.length ? models.join(", ") : "All";
+    const usage = k.usage || null;
+    const usageParts = usage ? [
+      fmtInt(usage.requests || 0) + " req",
+      fmtTokCompact(usage.total_tokens || 0) + " tok",
+      fin(usage.est_usd) ? fmtUsd(usage.est_usd) : null,
+    ].filter(Boolean) : [];
+    const actionBtn = active
+      ? button({
+        className: "btn btn-ghost keys-revoke-btn",
+        disabled: pending ? true : null,
+      }, () => revokeKey(k.id), pending ? "…" : "Revoke")
+      : button({
+        className: "btn btn-ghost keys-delete-btn",
+        disabled: pending ? true : null,
+      }, () => deleteKey(k.id), pending ? "…" : "Delete");
+    return el("tr", null,
+      el("td", null, div("keys-name-cell",
+        span("keys-name", k.name || k.id || "unnamed"),
+        span("keys-prefix mono", k.prefix || k.id || ""))),
+      el("td", null, badge(active ? "st-ok" : "st-absent", active ? "Active" : "Revoked")),
+      renderKeyRightsCell(k, active, pending),
+      el("td", { className: "keys-models mono", title: modelsText }, modelsText),
+      el("td", "keys-usage mono", usageParts.length ? usageParts.join(" · ") : "—"),
+      el("td", { className: "mono", title: k.last_used_at ? fmtTime(k.last_used_at) : "" },
+        k.last_used_at ? fmtRelTs(k.last_used_at, now) : "Never"),
+      el("td", null, actionBtn));
+  }
+
+  function renderKeys(data) {
+    const table = $("keys-table");
+    const keys = Array.isArray(data && data.keys) ? data.keys : [];
+    const activeCount = keys.filter((k) => k.active !== false && !k.revoked_at).length;
+    setText("keys-meta", data && data.enabled === false
+      ? "API key management disabled"
+      : "Scoped keys for inference and dashboard access");
+    setText("keys-count", activeCount + " active · " + keys.length + " total");
+    if (!table) return;
+    const now = Date.now() / 1000;
+    buildTable(table, ["Key", "Status", "Rights", "Models", "Usage", "Last used", "Actions"],
+      keys.map((k) => renderKeyRow(k, now)), "No API keys created yet");
+  }
+
+  async function pollKeys(force) {
+    if (!isSuKeysAllowed() || (busy.keys && !force)) return;
+    busy.keys = true;
+    const seq = ++keysSeq;
+    try {
+      const res = await fetchJson(ROUTES.adminKeys, { headers: authHeaders() });
+      if (seq !== keysSeq) return;
+      if (res.status === 401 || res.status === 403) {
+        const msg = "Superuser API key required to manage keys (" + res.status + ")";
+        setKeysError(msg);
+        setBanner("keys", msg, "warn", res.status === 401 ? "key" : null);
+        return;
+      }
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const data = await res.json();
+      if (seq !== keysSeq) return;
+      lastKeysData = data;
+      setBanner("keys", null);
+      renderKeys(data);
+    } catch (err) {
+      if (seq !== keysSeq) return;
+      const msg = "Failed to load /admin/keys (" + err.message + ")";
+      setKeysError(msg);
+      setBanner("keys", msg);
+    } finally {
+      if (seq === keysSeq) busy.keys = false;
+    }
+  }
+
+  async function createKey(ev) {
+    ev.preventDefault();
+    const nameInp = $("keys-name-input");
+    const infInp = $("keys-right-inference");
+    const dashInp = $("keys-right-dashboard");
+    const modelsInp = $("keys-models-input");
+    const submitBtn = $("keys-create-btn");
+    const name = nameInp ? nameInp.value.trim() : "";
+    if (!name) {
+      setKeysError("Key name is required");
+      return;
+    }
+    const models = modelsInp && modelsInp.value.trim()
+      ? modelsInp.value.split(",").map((s) => s.trim()).filter(Boolean)
+      : [];
+    const payload = {
+      name,
+      rights: {
+        inference: infInp ? Boolean(infInp.checked) : true,
+        dashboard: dashInp ? Boolean(dashInp.checked) : false,
+        models,
+      },
+    };
+    setKeysError(null);
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const res = await jsonAdminReq(ROUTES.adminKeys, "POST", payload);
+      if (!res.ok) {
+        setKeysError("Create key failed (" + (await errorDetail(res)) + ")");
+        return;
+      }
+      const data = await res.json();
+      if (nameInp) nameInp.value = "";
+      if (infInp) infInp.checked = true;
+      if (dashInp) dashInp.checked = false;
+      if (modelsInp) modelsInp.value = "";
+      if (data && data.secret) showCreatedSecret(data.secret);
+      if (data && data.key && lastKeysData && Array.isArray(lastKeysData.keys)) {
+        lastKeysData = Object.assign({}, lastKeysData, { keys: [data.key, ...lastKeysData.keys] });
+        renderKeys(lastKeysData);
+      }
+      await pollKeys(true);
+    } catch (err) {
+      setKeysError("Create key failed (" + err.message + ")");
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  }
+
+  function replaceCachedKey(updated) {
+    if (!updated || !lastKeysData || !Array.isArray(lastKeysData.keys)) return;
+    lastKeysData = Object.assign({}, lastKeysData, {
+      keys: lastKeysData.keys.map((k) => (k.id === updated.id ? updated : k)),
+    });
+    renderKeys(lastKeysData);
+  }
+
+  async function mutateKey(id, url, method, body, label, onSuccess) {
+    if (!id || keysPendingIds.has(id)) return;
+    keysPendingIds.add(id);
+    setKeysError(null);
+    if (lastKeysData) renderKeys(lastKeysData);
+    try {
+      const res = await jsonAdminReq(url, method, body);
+      if (!res.ok) {
+        setKeysError(label + " failed (" + (await errorDetail(res)) + ")");
+        return;
+      }
+      const data = await parseBody(res);
+      if (onSuccess) onSuccess(data);
+      await pollKeys(true);
+    } catch (err) {
+      setKeysError(label + " failed (" + err.message + ")");
+    } finally {
+      keysPendingIds.delete(id);
+      if (lastKeysData) renderKeys(lastKeysData);
+    }
+  }
+
+  const updateKey = (id, payload) => mutateKey(id, keyAdminUrl(id), "PATCH", payload, "Update key",
+    (data) => replaceCachedKey(data && data.key));
+
+  const revokeKey = (id) => mutateKey(id, keyAdminUrl(id, "revoke"), "POST", {}, "Revoke key",
+    (data) => replaceCachedKey(data && data.key));
+
+  const deleteKey = (id) => mutateKey(id, keyAdminUrl(id), "DELETE", undefined, "Delete key", () => {
+    if (!lastKeysData || !Array.isArray(lastKeysData.keys)) return;
+    lastKeysData = Object.assign({}, lastKeysData, { keys: lastKeysData.keys.filter((k) => k.id !== id) });
+    renderKeys(lastKeysData);
+  });
+
+  function copyCreatedSecret() {
+    const code = $("keys-created-secret");
+    const secret = code ? code.textContent : "";
+    if (!secret) return;
+    const markCopied = () => setText("keys-copy-btn", "Copied");
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard.writeText(secret).then(markCopied).catch(() => {});
+      }
+    } catch (e) {
+      /* ignore clipboard denial */
+    }
+  }
+
   const memberName = (m) => (m.member == null ? "(unnamed)" : String(m.member));
   const redrawEntities = () => {
     if (lastStatsHistory) renderStatsEntitiesTable(lastStatsHistory, effectiveKwhRate(lastStatsHistory));
@@ -5241,9 +5669,12 @@
     scheduleDraw("tab", () => {
       if (tab === "overview") layoutOverviewGrid(false);
       renderActiveTab();
-      if (tab !== "stats") return;
-      if (lastStatsHistory) drawStatsSeriesChart(lastStatsHistory);
-      pollStatsHistory(true);
+      if (tab === "stats") {
+        if (lastStatsHistory) drawStatsSeriesChart(lastStatsHistory);
+        if (isDashboardAllowed()) pollStatsHistory(true);
+      } else if (tab === "keys" && isSuKeysAllowed()) {
+        pollKeys(true);
+      }
     });
   }
 
@@ -5638,16 +6069,29 @@
     renderStatsHistory(lastStatsHistory);
   }
 
-  function reloadAfterKeyChange(value) {
+  async function reloadAfterKeyChange(value) {
     saveKey(value);
     showKeyDrawer(false);
-    refresh(pollRequests, pollDisplay);
+    showCreatedSecret("");
+    setKeysError(null);
+    const ok = await fetchAuthMe();
+    if (!ok) return;
+    refresh(pollStats, pollBackends, pollRequests, pollDisplay);
     if (activeTab === "stats") pollStatsHistory(true);
+    if (activeTab === "keys" && isSuKeysAllowed()) pollKeys(true);
   }
 
   function onKeySubmit(ev) {
     ev.preventDefault();
     const inp = $("key-input");
+    const val = inp ? inp.value.trim() : "";
+    if (inp) inp.value = "";
+    reloadAfterKeyChange(val || null);
+  }
+
+  function onAuthGateSubmit(ev) {
+    ev.preventDefault();
+    const inp = $("auth-gate-input");
     const val = inp ? inp.value.trim() : "";
     if (inp) inp.value = "";
     reloadAfterKeyChange(val || null);
@@ -5677,6 +6121,9 @@
       "req-key-prompt-btn": () => showKeyDrawer(true),
       "key-cancel": () => showKeyDrawer(false),
       "key-clear": () => reloadAfterKeyChange(null),
+      "auth-gate-clear": () => reloadAfterKeyChange(null),
+      "keys-copy-btn": copyCreatedSecret,
+      "keys-dismiss-btn": () => showCreatedSecret(""),
       "display-auto-btn": () => selectLayout("auto"),
       "display-mirror-btn": toggleMirror,
       "overview-mirror-btn": toggleMirror,
@@ -5686,6 +6133,8 @@
     };
     for (const [id, fn] of Object.entries(clicks)) onId(id, "click", fn);
     onId("key-form", "submit", onKeySubmit);
+    onId("auth-gate-form", "submit", onAuthGateSubmit);
+    onId("keys-create-form", "submit", createKey);
     onPick("overview-pixo-modes", ".pixo-glyph-btn[data-layout]", "layout", selectLayout);
     onPick("display-gallery", ".gallery-tile[data-layout]", "layout", selectLayout);
     onPick("stats-window-group", ".stats-win-btn[data-window]", "window", setStatsWindow);
@@ -5722,7 +6171,9 @@
   // ---- lifecycle ----
 
   function pollAll() {
+    if (!isDashboardAllowed()) return Promise.resolve();
     if (activeTab === "stats") pollStatsHistory(false);
+    if (activeTab === "keys" && isSuKeysAllowed()) pollKeys(false);
     return refresh(pollStats, pollBackends, pollRequests, pollDisplay);
   }
 
@@ -5738,7 +6189,7 @@
   }
 
   function onPollTick() {
-    if (document.hidden) return undefined;
+    if (document.hidden || !isDashboardAllowed()) return undefined;
     if (telemetryDirty) {
       telemetryDirty = false;
       guarded("telemetry history", recordTelemetry);
@@ -5754,7 +6205,7 @@
       if (document.hidden) {
         cancelFollowUpPolls();
         cancelScheduledDraws();
-      } else {
+      } else if (isDashboardAllowed()) {
         pollAll();
         scheduleDraw("tab", redrawVisibleCanvases);
       }
@@ -5767,7 +6218,7 @@
       cancelScheduledDraws();
     });
     window.addEventListener("pageshow", () => {
-      if (!document.hidden) {
+      if (!document.hidden && isDashboardAllowed()) {
         startPollTimer();
         pollAll();
       }
@@ -5779,7 +6230,9 @@
   updateKeyButton();
   initEvents();
   const initialHash = (window.location.hash || "").replace(/^#/, "");
-  switchTab(["overview", "backends", "requests", "stats", "display"].includes(initialHash) ? initialHash : "overview");
-  pollAll();
+  switchTab(VALID_TABS.includes(initialHash) ? initialHash : "overview");
+  fetchAuthMe().then((ok) => {
+    if (ok) pollAll();
+  });
   startPollTimer();
 })();

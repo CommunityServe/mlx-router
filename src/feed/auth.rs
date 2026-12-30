@@ -18,6 +18,19 @@ pub fn check_api_key(offered: Option<&str>, expected: Option<&str>) -> bool {
     }
 }
 
+/// Extract `(bearer_token, x_api_key)` from request headers, trimmed and non-empty.
+pub fn extract_offered_keys(headers: &HeaderMap) -> (Option<&str>, Option<&str>) {
+    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    let bearer = header("authorization").and_then(|s| {
+        s.get(..7)?
+            .eq_ignore_ascii_case("bearer ")
+            .then(|| s[7..].trim())
+            .filter(|t| !t.is_empty())
+    });
+    let x_api_key = header("x-api-key").map(str::trim).filter(|t| !t.is_empty());
+    (bearer, x_api_key)
+}
+
 /// Admit loopback callers, or remote callers presenting `api_key` via `Authorization: Bearer` or `x-api-key`.
 /// When no `api_key` is configured, only loopback callers are admitted.
 pub fn feed_allowed(client_addr: &str, headers: &HeaderMap, api_key: Option<&str>) -> bool {
@@ -27,13 +40,7 @@ pub fn feed_allowed(client_addr: &str, headers: &HeaderMap, api_key: Option<&str
     let Some(expected) = api_key.filter(|k| !k.is_empty()) else {
         return false;
     };
-    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    let bearer = header("authorization").and_then(|s| {
-        s.get(..7)?
-            .eq_ignore_ascii_case("bearer ")
-            .then(|| s[7..].trim())
-    });
-    let x_api_key = header("x-api-key").map(str::trim);
+    let (bearer, x_api_key) = extract_offered_keys(headers);
     check_api_key(bearer, Some(expected)) || check_api_key(x_api_key, Some(expected))
 }
 
