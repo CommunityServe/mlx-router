@@ -2946,6 +2946,7 @@ async fn proxy_request(
         _normal_priority: normal_priority_guard,
     };
     let mut last_refusal: Option<(BackendSpec, HeaderMap, Bytes)> = None;
+    let mut allow_spill = true;
     let mut fetch_phase = if kind.is_primary_chat() {
         FetchPhase::Pending
     } else {
@@ -2955,7 +2956,7 @@ async fn proxy_request(
     let mut recovery_attempts: usize = 0;
 
     loop {
-        let (backend, sidecar_guard, prev) = if let RequestKind::Sidecar { model } = &kind {
+        let (backend, sidecar_guard, prev, is_spill) = if let RequestKind::Sidecar { model } = &kind {
             let sc = state.sidecar.as_ref().expect("sidecar present");
             ctx.set_phase(FeedPhase::Switching);
             let acquired = sc
@@ -2968,7 +2969,7 @@ async fn proxy_request(
                 )
                 .await;
             match acquired {
-                Ok((spec, guard)) => (spec, Some(guard), None),
+                Ok((spec, guard)) => (spec, Some(guard), None, false),
                 Err(reason) => {
                     return Ok(ctx.unavailable(
                         &trail,
@@ -3077,16 +3078,18 @@ async fn proxy_request(
                 } else {
                     PrefillHint::ShortOrDecode
                 };
-            let (chosen, prev, next_claim) = state.router.pick_route_for_request_with_hint(
-                key.as_deref(),
-                &skip,
-                strict_live,
-                pin_group.as_deref(),
-                state.cluster.as_ref(),
-                &barred,
-                kind.is_primary_chat(),
-                prefill_hint,
-            );
+            let (chosen, prev, next_claim, is_spill) =
+                state.router.pick_route_for_request_with_spill(
+                    key.as_deref(),
+                    &skip,
+                    strict_live,
+                    pin_group.as_deref(),
+                    state.cluster.as_ref(),
+                    &barred,
+                    kind.is_primary_chat(),
+                    prefill_hint,
+                    allow_spill,
+                );
             holds.route_claim.chain(next_claim);
             if matches!(origin, RetryOrigin::Unpicked) {
                 origin = prev.clone().map_or(RetryOrigin::NoPrev, RetryOrigin::Prev);
@@ -3155,7 +3158,7 @@ async fn proxy_request(
                 &backend.name,
                 prefill_hint == PrefillHint::LongPrefill,
             ));
-            (backend, None, prev)
+            (backend, None, prev, is_spill)
         };
 
         // After admission and route pick, resolve/allocate the branch ID and hold an RAII
@@ -3197,6 +3200,8 @@ async fn proxy_request(
         }
 
         // Peer KV-cache fetch when moving sticky key off a previous backend.
+        let mut cache_landed = false;
+        let mut fetch_outcome: Option<String> = None;
         if let (FetchPhase::Pending, Some(k), Some(src)) = (fetch_phase, key.as_deref(), &prev) {
             if src.name != backend.name && state.cluster.fetch_enabled() {
                 let sid = state.router.fetch_sid_for_chain(
@@ -3221,7 +3226,10 @@ async fn proxy_request(
                 };
                 if let Some(res) = fetched {
                     let ms = res.total_ms;
-                    trail.fetch = if res.ok {
+                    let imported = res.ok || (!res.memory_refused && res.duplicate);
+                    cache_landed = imported;
+                    fetch_outcome = Some(res.outcome.clone());
+                    trail.fetch = if imported {
                         if let Some(cr) = credit {
                             state.router.remember_imported_prompt(
                                 k,
@@ -3243,6 +3251,31 @@ async fn proxy_request(
                     };
                 }
             }
+        }
+        // Never send a voluntary spill cold when peer KV transfer did not land on `backend`:
+        // revert the provisional home back to `prev` and re-pick with spilling disabled.
+        if is_spill && !cache_landed {
+            if let (Some(k), Some(src)) = (key.as_deref(), prev.as_ref()) {
+                state.router.note_spill_failed(k, &src.name);
+                crate::util::emit_structured_log(&json!({
+                    "ts": unix_now_s(),
+                    "event": "route_spill_abort",
+                    "rid": ctx.rid,
+                    "key": ctx.key_hash,
+                    "src": src.name,
+                    "dst": backend.name,
+                    "fetch": trail.fetch.label(),
+                    "fetch_ms": trail.fetch.ms(),
+                    "outcome": fetch_outcome,
+                }));
+            }
+            holds.abandon_pick();
+            trail.moved_from = None;
+            trail.fetch = FetchNote::None;
+            origin = RetryOrigin::Unpicked;
+            allow_spill = false;
+            fetch_phase = FetchPhase::Done;
+            continue;
         }
         let route_moved = prev.as_ref().is_some_and(|src| src.name != backend.name);
         if let Some(src) = prev.as_ref().filter(|src| src.name != backend.name) {
@@ -7789,5 +7822,213 @@ mod tests {
 
         let _ = (tx.send(true), b_tx.send(true), handle.await, srv.await);
     }
+
+    #[tokio::test]
+    async fn voluntary_spill_aborts_to_warm_home_when_peer_fetch_fails_and_commits_on_import() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        async fn spawn_counting_backend(
+            hits: Arc<AtomicUsize>,
+        ) -> (std::net::SocketAddr, watch::Sender<bool>, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, mut rx) = watch::channel(false);
+            let h = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => break,
+                        acc = listener.accept() => {
+                            let Ok((mut sock, _)) = acc else { break; };
+                            let hits = Arc::clone(&hits);
+                            tokio::spawn(async move {
+                                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                                let mut buf = vec![0u8; 16384];
+                                let _ = sock.read(&mut buf).await;
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                let payload = json!({
+                                    "id": "chatcmpl-spill",
+                                    "object": "chat.completion",
+                                    "model": "ds41",
+                                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                                    "usage": {"prompt_tokens": 4096, "completion_tokens": 4, "prompt_tokens_details": {"cached_tokens": 4000}}
+                                })
+                                .to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    payload.len(),
+                                    payload
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            });
+                        }
+                    }
+                }
+            });
+            (addr, tx, h)
+        }
+
+        struct SpillTestCluster {
+            fetch_ok: AtomicBool,
+            s1_admits: AtomicBool,
+            fetch_calls: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl ClusterApi for SpillTestCluster {
+            fn fetch_enabled(&self) -> bool {
+                true
+            }
+            fn admits(&self, name: &str) -> bool {
+                if name == "S1" {
+                    self.s1_admits.load(Ordering::SeqCst)
+                } else {
+                    true
+                }
+            }
+            async fn peer_fetch(
+                &self,
+                _key: &str,
+                _sid: &str,
+                _src: &BackendSpec,
+                _dst: &BackendSpec,
+                _auth_headers: &HeaderMap,
+            ) -> Option<crate::types::PeerFetchResult> {
+                self.fetch_calls.fetch_add(1, Ordering::SeqCst);
+                let ok = self.fetch_ok.load(Ordering::SeqCst);
+                Some(crate::types::PeerFetchResult {
+                    ok,
+                    transport: "rdma".to_string(),
+                    stage: (!ok).then(|| "offer".to_string()),
+                    outcome: if ok { "ok".to_string() } else { "cache_miss".to_string() },
+                    message: String::new(),
+                    bytes: if ok { 1024 } else { 0 },
+                    offer_ms: Some(1.0),
+                    transfer_ms: ok.then_some(2.0),
+                    attach_ms: ok.then_some(0.5),
+                    total_ms: 3.5,
+                    terminal: !ok,
+                    memory_refused: false,
+                    duplicate: false,
+                })
+            }
+        }
+
+        let s1_hits = Arc::new(AtomicUsize::new(0));
+        let s2_hits = Arc::new(AtomicUsize::new(0));
+        let (s1_addr, s1_tx, s1_h) = spawn_counting_backend(Arc::clone(&s1_hits)).await;
+        let (s2_addr, s2_tx, s2_h) = spawn_counting_backend(Arc::clone(&s2_hits)).await;
+
+        let router = Router::builder(vec![
+            make_spec("S1", s1_addr.port(), "studio1"),
+            make_spec("S2", s2_addr.port(), "studio2"),
+        ])
+        .prober(StaticProber::new(&[("S1", true), ("S2", true)]))
+        .build();
+        let cluster = Arc::new(SpillTestCluster {
+            fetch_ok: AtomicBool::new(false),
+            s1_admits: AtomicBool::new(true),
+            fetch_calls: AtomicUsize::new(0),
+        });
+        let mut state = ProxyState::new(Arc::clone(&router));
+        state.cluster = Arc::clone(&cluster) as Arc<dyn ClusterApi>;
+        let state = Arc::new(state);
+        let (addr, tx, handle) = spawn_test_server(Arc::clone(&state)).await;
+
+        let hdrs = [
+            ("Content-Type", "application/json"),
+            (SESSION_KEY_HEADER, "sess-spill-guard"),
+        ];
+        let seed_hdrs = [
+            ("Content-Type", "application/json"),
+            (SESSION_KEY_HEADER, "sess-spill-guard"),
+            (PIN_GROUP_HEADER, "S1"),
+        ];
+        let chat = br#"{"model":"ds41","messages":[{"role":"user","content":"hello"}]}"#;
+
+        // Seed sticky home on S1 via a real initial turn.
+        let (st0, _, _) = http_send(addr, "POST", "/v1/chat/completions", &seed_hdrs, Some(chat))
+            .await
+            .unwrap();
+        assert_eq!(st0, 200);
+        assert_eq!(s1_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(s2_hits.load(Ordering::SeqCst), 0);
+
+        assert!(router.acquire_inflight("S1"));
+        let busy_s1 = router.wrap_acquired_inflight_with_phase("S1", false);
+
+        // 1. Failed voluntary spill must abort and fall back to warm S1, never touching cold S2.
+        let (st1, _, _) = http_send(addr, "POST", "/v1/chat/completions", &hdrs, Some(chat))
+            .await
+            .unwrap();
+        assert_eq!(st1, 200);
+        assert_eq!(cluster.fetch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(s1_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(s2_hits.load(Ordering::SeqCst), 0);
+
+        let (_, _, rec_raw) = http_send(addr, "GET", "/requests.json?limit=2", &[], None)
+            .await
+            .unwrap();
+        let rec_json: Value = serde_json::from_slice(&rec_raw).unwrap();
+        assert!(
+            rec_json["recent"][0]["moved_from"].is_null(),
+            "aborted spill served on warm home must not record moved_from"
+        );
+
+        // 2. Cooldown prevents repeated failed peer_fetch offers on subsequent turns while S1 is busy.
+        let (st2, _, _) = http_send(addr, "POST", "/v1/chat/completions", &hdrs, Some(chat))
+            .await
+            .unwrap();
+        assert_eq!(st2, 200);
+        assert_eq!(cluster.fetch_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(s1_hits.load(Ordering::SeqCst), 3);
+        assert_eq!(s2_hits.load(Ordering::SeqCst), 0);
+        drop(busy_s1);
+
+        // 2b. With S1 idle again, another turn proves sticky home stayed S1 (never overwritten to S2).
+        let (st2b, _, _) = http_send(addr, "POST", "/v1/chat/completions", &hdrs, Some(chat))
+            .await
+            .unwrap();
+        assert_eq!(st2b, 200);
+        assert_eq!(s1_hits.load(Ordering::SeqCst), 4);
+        assert_eq!(s2_hits.load(Ordering::SeqCst), 0);
+
+        // 3. Compulsory reroute (S1 drained/non-admitting) MUST still proceed to S2 even when fetch fails.
+        cluster.s1_admits.store(false, Ordering::SeqCst);
+        let (st3, _, _) = http_send(addr, "POST", "/v1/chat/completions", &hdrs, Some(chat))
+            .await
+            .unwrap();
+        assert_eq!(st3, 200);
+        assert_eq!(s2_hits.load(Ordering::SeqCst), 1);
+
+        // 4. Successful RDMA spill off busy S2 onto idle S1 commits new home S1.
+        cluster.s1_admits.store(true, Ordering::SeqCst);
+        cluster.fetch_ok.store(true, Ordering::SeqCst);
+        assert!(router.acquire_inflight("S2"));
+        let busy_s2 = router.wrap_acquired_inflight_with_phase("S2", false);
+        let calls_before = cluster.fetch_calls.load(Ordering::SeqCst);
+        let (st4, _, _) = http_send(addr, "POST", "/v1/chat/completions", &hdrs, Some(chat))
+            .await
+            .unwrap();
+        assert_eq!(st4, 200);
+        assert_eq!(cluster.fetch_calls.load(Ordering::SeqCst), calls_before + 1);
+        assert_eq!(s1_hits.load(Ordering::SeqCst), 5);
+        drop(busy_s2);
+
+        // 4b. With S2 idle again, next turn stays on newly committed home S1.
+        let (st4b, _, _) = http_send(addr, "POST", "/v1/chat/completions", &hdrs, Some(chat))
+            .await
+            .unwrap();
+        assert_eq!(st4b, 200);
+        assert_eq!(s1_hits.load(Ordering::SeqCst), 6);
+        assert_eq!(s2_hits.load(Ordering::SeqCst), 1);
+
+        let _ = (
+            tx.send(true),
+            s1_tx.send(true),
+            s2_tx.send(true),
+            handle.await,
+            s1_h.await,
+            s2_h.await,
+        );
     }
 }
