@@ -2143,17 +2143,16 @@ impl RequestLogCtx {
                 .and_then(Value::as_u64)
                 .is_none();
         let clean_2xx_post = self.method == Method::POST
+            && GENERATION_PATHS.contains(&self.path.as_str())
             && !end.kind.is_error(end.status)
             && !end.kind.refused()
             && !end.kind.client_gone()
             && !prompt_incomplete
             && end.status.is_some_and(|s| (200..300).contains(&s));
         if clean_2xx_post {
-            if let (Some(group), Some((Some(prompt_toks), cached_toks, _)), Some(sess)) = (
-                end.group,
-                normalized,
-                meta.session_id.as_deref().or(self.key_hash.as_deref()),
-            ) {
+            if let (Some(group), Some((Some(prompt_toks), Some(cached_toks), _)), Some(sess)) =
+                (end.group, normalized, self.key_hash.as_deref())
+            {
                 if let Ok(mut tracker) = self.cache_anomaly.lock() {
                     tracker.record_completion(
                         ts_end,
@@ -2161,7 +2160,7 @@ impl RequestLogCtx {
                         sess,
                         meta.model.as_deref(),
                         prompt_toks,
-                        cached_toks.unwrap_or(0),
+                        cached_toks,
                     );
                 }
             }
@@ -7656,6 +7655,107 @@ mod tests {
         let (_, _, hraw) = http_send(addr, "GET", "/health", &[], None).await.unwrap();
         let health: Value = serde_json::from_slice(&hraw).unwrap();
         assert!(health.get("cache_anomaly").is_none());
+
+        // Non-generation POST (/v1/embeddings) and unrelated conversations sharing `user`
+        // must never trigger an anomaly.
+        cached_reply.store(0, Ordering::Relaxed);
+        let embed = br#"{"model":"embed","input":"hello"}"#;
+        for _ in 0..5 {
+            assert_eq!(
+                http_send(addr, "POST", "/v1/embeddings", &hdrs, Some(embed))
+                    .await
+                    .unwrap()
+                    .0,
+                200
+            );
+        }
+        let user_hdrs = [("Content-Type", "application/json")];
+        for i in 0..5 {
+            let body = json!({
+                "model": "ds41",
+                "user": "shared-account",
+                "messages": [{"role": "user", "content": format!("distinct conversation {i}")}]
+            })
+            .to_string();
+            assert_eq!(
+                http_send(
+                    addr,
+                    "POST",
+                    "/v1/chat/completions",
+                    &user_hdrs,
+                    Some(body.as_bytes()),
+                )
+                .await
+                .unwrap()
+                .0,
+                200
+            );
+        }
+        let (_, _, raw) = http_send(addr, "GET", "/stats.json", &[], None).await.unwrap();
+        let stats: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(stats["cache_anomaly"]["active"], json!(false));
+
+        let _ = (tx.send(true), b_tx.send(true), handle.await, srv.await);
+    }
+
+    #[tokio::test]
+    async fn cache_anomaly_ignores_omitted_cached_tokens_usage() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = listener.local_addr().unwrap();
+        let (b_tx, mut b_rx) = watch::channel(false);
+        let srv = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = b_rx.changed() => break,
+                    acc = listener.accept() => {
+                        let Ok((mut sock, _)) = acc else { break; };
+                        tokio::spawn(async move {
+                            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                            let mut buf = vec![0u8; 16384];
+                            let _ = sock.read(&mut buf).await;
+                            let payload = json!({
+                                "id": "chatcmpl-no-details",
+                                "object": "chat.completion",
+                                "model": "sidecar",
+                                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 8192, "completion_tokens": 4}
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        let router = Router::builder(vec![make_spec("S1", backend_addr.port(), "studio1")])
+            .prober(StaticProber::new(&[("S1", true)]))
+            .build();
+        let state = Arc::new(ProxyState::new(Arc::clone(&router)));
+        let (addr, tx, handle) = spawn_test_server(Arc::clone(&state)).await;
+
+        let hdrs = [
+            ("Content-Type", "application/json"),
+            (SESSION_KEY_HEADER, "sess-no-details"),
+        ];
+        let chat = br#"{"model":"sidecar","messages":[{"role":"user","content":"hello"}]}"#;
+        for _ in 0..5 {
+            assert_eq!(
+                http_send(addr, "POST", "/v1/chat/completions", &hdrs, Some(chat))
+                    .await
+                    .unwrap()
+                    .0,
+                200
+            );
+        }
+        let (_, _, raw) = http_send(addr, "GET", "/stats.json", &[], None).await.unwrap();
+        let stats: Value = serde_json::from_slice(&raw).unwrap();
+        assert_eq!(stats["cache_anomaly"]["active"], json!(false));
 
         let _ = (tx.send(true), b_tx.send(true), handle.await, srv.await);
     }

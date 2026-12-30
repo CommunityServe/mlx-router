@@ -257,8 +257,38 @@ mod tests {
         t.record_completion(1000.0, "S4", "sess-ttl", Some("ds41"), 10_000, 0);
         t.record_completion(1010.0, "S4", "sess-ttl", Some("ds41"), 11_000, 0);
         t.record_completion(1020.0, "S4", "sess-ttl", Some("ds41"), 12_000, 0);
+        assert_eq!(t.active_group_names(1025.0), vec!["S4".to_string()]);
         assert_eq!(t.snapshot(1025.0)["active"], json!(true));
-        // Past alert_ttl_s (300s after 1020.0 = 1320.0)
+        // /health calls active_group_names without snapshot; verify it prunes past alert_ttl_s.
+        assert!(t.active_group_names(1325.0).is_empty());
         assert_eq!(t.snapshot(1325.0)["active"], json!(false));
+    }
+
+    #[test]
+    fn single_cached_token_and_cold_hit_clear_and_session_map_stays_bounded() {
+        let mut t = CacheAnomalyTracker::new(4096, 1, 600.0, 300.0);
+        t.record_completion(1000.0, "S1", "s1", Some("ds41"), 10_000, 0);
+        t.record_completion(1010.0, "S1", "s1", Some("ds41"), 10_000, 0);
+        assert_eq!(t.active_group_names(1011.0), vec!["S1".to_string()]);
+        t.record_completion(1015.0, "S1", "s1", Some("ds41"), 10_000, 1);
+        assert!(t.active_group_names(1016.0).is_empty());
+
+        t.record_completion(1020.0, "S1", "s1", Some("ds41"), 10_000, 0);
+        assert_eq!(t.active_group_names(1021.0), vec!["S1".to_string()]);
+        // First turn of another session with cached_tokens > 0 proves cache health and clears S1.
+        t.record_completion(1025.0, "S1", "s2-warm", Some("ds41"), 10_000, 5000);
+        assert!(t.active_group_names(1026.0).is_empty());
+
+        for i in 0..(MAX_TRACKED_SESSIONS + 64) {
+            t.record_completion(
+                2000.0 + (i as f64) * 0.01,
+                "S2",
+                &format!("churn-{i}"),
+                Some("ds41"),
+                10_000,
+                0,
+            );
+        }
+        assert!(t.sessions.len() <= MAX_TRACKED_SESSIONS);
     }
 }
