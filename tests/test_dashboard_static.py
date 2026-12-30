@@ -131,9 +131,11 @@ class TestDashboardStatic(unittest.TestCase):
         self.assertIn("/stats/history.json", app_js)
         for win in ("5m", "15m", "1h", "8h", "1d", "7d", "30d", "90d", "365d", "lifetime"):
             self.assertIn(f'data-window="{win}"', index_html)
-        for control in ("stats-filter-model", "stats-filter-swarm", "stats-filter-session", "stats-series-canvas"):
+        for control in ("stats-filter-model", "stats-filter-swarm", "stats-filter-key", "stats-filter-session", "stats-series-canvas"):
             self.assertIn(control, index_html)
             self.assertIn(control, app_js)
+        self.assertIn("req-filter-key", index_html)
+        self.assertIn("req-filter-key", app_js)
 
     def test_backends_charts_tiles_and_sessions(self):
         app_js = self._read_text(APP_PATH)
@@ -372,6 +374,7 @@ class FakeElement {
   setAttribute(k, v) {
     this.attrs[k] = String(v);
     if (k === "class") this.className = v;
+    if (k === "value") this.value = String(v);
     if (k.startsWith("data-")) {
       const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
       this.dataset[camel] = String(v);
@@ -432,7 +435,7 @@ class FakeElement {
   }
   async trigger(ev, extra) {
     for (const fn of this.listeners[ev] || []) {
-      await fn(Object.assign({ target: this, preventDefault() {} }, extra || {}));
+      await fn(Object.assign({ target: this, preventDefault() {}, stopPropagation() {} }, extra || {}));
     }
   }
   closest(sel) {
@@ -510,7 +513,7 @@ const bodyEl = new FakeElement("body");
 rootEl.appendChild(bodyEl);
 const byId = new Map();
 function buildStubTree() {
-  const tagRe = /<(section|div|nav|header|main|button|form|input|label|span|h1|h2|p|table|canvas|img|code)\b([^>]*)>/gi;
+  const tagRe = /<(section|div|nav|header|main|button|form|input|select|label|span|h1|h2|p|table|canvas|img|code)\b([^>]*)>/gi;
   let m;
   while ((m = tagRe.exec(html)) !== null) {
     const el = new FakeElement(m[1]);
@@ -563,6 +566,9 @@ let clusterModeDelayMs = 0;
 let authMeOverride = null;
 let adminKeysState = [];
 let byKeyStatsOverride = [];
+let filterKeyOptionsOverride = [];
+let reqApiKeysOverride = null;
+let recentRequestsOverride = null;
 let posted = [];
 const fetchCalls = [];
 
@@ -701,25 +707,37 @@ async function fakeFetch(url, opts) {
       },
     };
   }
-  if (url === "/requests.json?limit=200") {
+  if (url.startsWith("/requests.json")) {
     reqCall += 1;
     if (reqCall === 1) {
       return { ok: false, status: 401, async json() { return { error: "auth" }; } };
     }
+    const qsIdx = url.indexOf("?");
+    const reqQs = new URLSearchParams(qsIdx >= 0 ? url.slice(qsIdx + 1) : "");
+    const reqApiKey = reqQs.get("api_key_id") || null;
+    const matchKey = (r) => {
+      if (!reqApiKey) return true;
+      const rid = r && r.api_key_id != null ? String(r.api_key_id) : "";
+      return reqApiKey === "su" ? (!rid || rid === "su") : rid === reqApiKey;
+    };
+    const allInflight = inflightOverride !== null ? inflightOverride : [{ id: "live-1", ts_start: 999, age_s: 1.0, method: "POST", path: "/v1/chat/completions", model: "claude-opus-4-6", bytes_in: 8192, group: "S1", client: "127.0.0.1", ua: "<img src=x onerror=alert(1)>", key: "abc", prompt_tail: "<script>alert(1)</script> hello" }];
+    const allRecent = recentRequestsOverride !== null ? recentRequestsOverride : [
+      { id: "done-1", ts_start: 990, ts_end: 990.12, status: 200, error: false, method: "POST", path: "/v1/chat/completions", model: "ds4.1", group: "S1", ttfb_ms: 15, ttft_ms: 20, dur_ms: 120, total_ms: 120, prompt_tokens: 10, cached_tokens: 4, completion_tokens: 8, bytes_in: 4096, bytes_out: 1024, mode: "tp4", N: 4, client: "127.0.0.1", ua: "curl", key: "abc", prompt_tail: "tail text 1" },
+      { id: "err-503", ts_start: 985, ts_end: 985.003, status: 503, error: true, method: "POST", path: "/v1/chat/completions", group: null, ttfb_ms: null, ttft_ms: null, dur_ms: 3.0, total_ms: 3.0, bytes_in: 65536, bytes_out: 32, reason: "no backend reachable", client: "127.0.0.1", ua: "omp/19.4.9", key: "def" },
+      { id: "buf-json", ts_start: 970, ts_end: 980, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 10000, ttft_ms: null, dur_ms: 10000, total_ms: 10000, prompt_tokens: 100, cached_tokens: null, completion_tokens: 50, bytes_in: 2048, bytes_out: 512, client: "127.0.0.1", ua: "curl" },
+      { id: "held-1", ts_start: 900, ts_end: 961, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 100, ttft_ms: 120, dur_ms: 1000, total_ms: 61000, held_ms: 60000, prompt_tokens: 100, cached_tokens: null, completion_tokens: 11, bytes_in: 1024, bytes_out: 256, client: "127.0.0.1", ua: "curl" },
+      { id: "rec-old", ts_start: 800, ts_end: 861, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 100, ttft_ms: null, dur_ms: 61000, held_ms: 60000, prompt_tokens: 50, cached_tokens: 25, completion_tokens: 10, bytes_in: 512, bytes_out: 128, client: "127.0.0.1", ua: "curl" },
+      { id: "partial-tok", ts_start: 700, ts_end: 701, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 50, ttft_ms: null, dur_ms: 1000, total_ms: 1000, prompt_tokens: 100, cached_tokens: null, completion_tokens: null, bytes_in: 512, bytes_out: 64, client: "127.0.0.1", ua: "curl" },
+    ];
     return {
       ok: true, status: 200,
       async json() {
         return {
           now: 1000.0, seeded: 1,
-          inflight: inflightOverride !== null ? inflightOverride : [{ id: "live-1", ts_start: 999, age_s: 1.0, method: "POST", path: "/v1/chat/completions", model: "claude-opus-4-6", bytes_in: 8192, group: "S1", client: "127.0.0.1", ua: "<img src=x onerror=alert(1)>", key: "abc", prompt_tail: "<script>alert(1)</script> hello" }],
-          recent: [
-            { id: "done-1", ts_start: 990, ts_end: 990.12, status: 200, error: false, method: "POST", path: "/v1/chat/completions", model: "ds4.1", group: "S1", ttfb_ms: 15, ttft_ms: 20, dur_ms: 120, total_ms: 120, prompt_tokens: 10, cached_tokens: 4, completion_tokens: 8, bytes_in: 4096, bytes_out: 1024, mode: "tp4", N: 4, client: "127.0.0.1", ua: "curl", key: "abc", prompt_tail: "tail text 1" },
-            { id: "err-503", ts_start: 985, ts_end: 985.003, status: 503, error: true, method: "POST", path: "/v1/chat/completions", group: null, ttfb_ms: null, ttft_ms: null, dur_ms: 3.0, total_ms: 3.0, bytes_in: 65536, bytes_out: 32, reason: "no backend reachable", client: "127.0.0.1", ua: "omp/19.4.9", key: "def" },
-            { id: "buf-json", ts_start: 970, ts_end: 980, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 10000, ttft_ms: null, dur_ms: 10000, total_ms: 10000, prompt_tokens: 100, cached_tokens: null, completion_tokens: 50, bytes_in: 2048, bytes_out: 512, client: "127.0.0.1", ua: "curl" },
-            { id: "held-1", ts_start: 900, ts_end: 961, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 100, ttft_ms: 120, dur_ms: 1000, total_ms: 61000, held_ms: 60000, prompt_tokens: 100, cached_tokens: null, completion_tokens: 11, bytes_in: 1024, bytes_out: 256, client: "127.0.0.1", ua: "curl" },
-            { id: "rec-old", ts_start: 800, ts_end: 861, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 100, ttft_ms: null, dur_ms: 61000, held_ms: 60000, prompt_tokens: 50, cached_tokens: 25, completion_tokens: 10, bytes_in: 512, bytes_out: 128, client: "127.0.0.1", ua: "curl" },
-            { id: "partial-tok", ts_start: 700, ts_end: 701, status: 200, error: false, method: "POST", path: "/v1/chat/completions", group: "S1", ttfb_ms: 50, ttft_ms: null, dur_ms: 1000, total_ms: 1000, prompt_tokens: 100, cached_tokens: null, completion_tokens: null, bytes_in: 512, bytes_out: 64, client: "127.0.0.1", ua: "curl" },
-          ],
+          api_key_id: reqApiKey,
+          api_keys: reqApiKeysOverride || [],
+          inflight: allInflight.filter(matchKey),
+          recent: allRecent.filter(matchKey),
           direct: {
             S1: {
               at: "127.0.0.1:11311", available: true, note: "", via_router: 1, total: 2,
@@ -750,13 +768,18 @@ async function fakeFetch(url, opts) {
     };
   }
   if (url.startsWith("/stats/history.json")) {
+    const qsIdx = url.indexOf("?");
+    const statsQs = new URLSearchParams(qsIdx >= 0 ? url.slice(qsIdx + 1) : "");
+    const statsApiKey = statsQs.get("api_key_id") || null;
     return {
       ok: true, status: 200,
       async json() {
         return {
-          now: 1000.0, window: "7d", bucket_s: 3600, electricity_usd_per_kwh: 0.15, filtered: url.includes("model="),
+          now: 1000.0, window: "7d", bucket_s: 3600, electricity_usd_per_kwh: 0.15,
+          filtered: url.includes("model=") || Boolean(statsApiKey),
+          filters: { api_key_id: statsApiKey },
           coverage: { total_requests_in_db: 12, first_request_ts: 900, first_power_ts: 900, persistence_complete: true },
-          filter_options: { models: ["ds4.1"], swarms: [], sessions: [] },
+          filter_options: { models: ["ds4.1"], swarms: [], sessions: [], api_keys: filterKeyOptionsOverride },
           summary: { total_tokens: 1800, prompt_tokens: 1200, cached_tokens: 900, uncached_tokens: 300, completion_tokens: 600, requests: 12, errors: 0, cache_hit_rate: 0.75, decode_tps: 82.0, cluster_total_wh: 45.0, cluster_active_wh: 30.0, cluster_idle_wh: 15.0 },
           series: [{ ts: 900, requests: 12, cached_tokens: 900, uncached_tokens: 300, completion_tokens: 600, avg_watts: 120 }],
           by_model: [{ model: "ds4.1", requests: 12, prompt_tokens: 1200, uncached_tokens: 300, cached_tokens: 900, cache_hit_rate: 0.75, completion_tokens: 600, decode_tps: 82.0, attributed_active_wh: 30.0 }],
@@ -2851,6 +2874,8 @@ async function showTab(name) {
   assert.strictEqual(byId.get("client-key-pill").textContent, "key: alex");
   assert.strictEqual(byId.get("tab-keys").hidden, true, "Keys tab must be hidden in client view");
   assert.strictEqual(byId.get("req-direct-panel").hidden, true, "direct panel must be hidden in client view");
+  assert.strictEqual(byId.get("req-key-filter-wrap").hidden, true, "requests key filter must be hidden in client view");
+  assert.strictEqual(byId.get("stats-key-filter-wrap").hidden, true, "stats key filter must be hidden in client view");
 
   // (d) Superuser Keys tab: allocate -> one-time secret -> PATCH toggle -> revoke -> delete.
   authMeOverride = null;
@@ -2921,21 +2946,129 @@ async function showTab(name) {
   assert(posted.some(p => p.method === "DELETE" && p.url.startsWith("/admin/keys/")), "expected DELETE /admin/keys/{id}");
   assert.strictEqual(byId.get("keys-count").textContent, "0 active · 0 total");
 
-  // (e) Stats by_key breakdown panel hides when empty and renders when populated.
+  // (e) Stats by_key breakdown panel hides when empty, renders when populated, and filters via dropdown + row click.
   byKeyStatsOverride = [];
+  filterKeyOptionsOverride = [];
   await showTab("stats");
   await sleep(30);
   assert.strictEqual(byId.get("stats-keys-panel").hidden, true, "stats-keys-panel must hide when by_key is empty");
-  byKeyStatsOverride = [{
-    api_key_id: "k_alex", name: "alex", requests: 12, errors: 0,
-    prompt_tokens: 1200, cached_tokens: 900, uncached_tokens: 300, completion_tokens: 600,
-    total_tokens: 1800, cache_hit_rate: 0.75, decode_tps: 82.0,
-    attributed_active_wh: 30.0, est_usd: 0.0045, last_ts: 990,
-  }];
+  filterKeyOptionsOverride = [
+    { id: "su", name: "Superuser / Local", requests: 4 },
+    { id: "k_alex", name: "alex", requests: 12 },
+  ];
+  byKeyStatsOverride = [
+    {
+      api_key_id: "su", name: "Superuser / Local", requests: 4, errors: 0,
+      prompt_tokens: 400, cached_tokens: 200, uncached_tokens: 200, completion_tokens: 100,
+      total_tokens: 500, cache_hit_rate: 0.5, decode_tps: 75.0,
+      attributed_active_wh: 10.0, est_usd: 0.0015, last_ts: 980,
+    },
+    {
+      api_key_id: "k_alex", name: "alex", requests: 12, errors: 0,
+      prompt_tokens: 1200, cached_tokens: 900, uncached_tokens: 300, completion_tokens: 600,
+      total_tokens: 1800, cache_hit_rate: 0.75, decode_tps: 82.0,
+      attributed_active_wh: 30.0, est_usd: 0.0045, last_ts: 990,
+    },
+  ];
   await byId.get("refresh-btn").trigger("click");
   await sleep(30);
   assert.strictEqual(byId.get("stats-keys-panel").hidden, false, "stats-keys-panel must show when by_key is populated");
   assert(byId.get("stats-keys-table").textContent.includes("alex"), "stats-keys-table must render key name");
+  const statsKeySel = byId.get("stats-filter-key");
+  assert(statsKeySel.children.some(o => o.value === "k_alex" && o.textContent === "alex"), "stats-filter-key must populate options");
+
+  fetchCalls.length = 0;
+  statsKeySel.value = "k_alex";
+  await statsKeySel.trigger("change");
+  await sleep(30);
+  assert(
+    fetchCalls.some(c => c.url.startsWith("/stats/history.json") && c.url.includes("api_key_id=k_alex")),
+    "selecting #stats-filter-key must request api_key_id=k_alex"
+  );
+  assert.strictEqual(byId.get("stats-filter-clear").hidden, false, "Clear filters button must show when key filter is active");
+
+  // Click selected row in #stats-keys-table to toggle off, then click again to filter by su
+  const keyRows = byId.get("stats-keys-table").querySelectorAll("tr.is-clickable");
+  assert.strictEqual(keyRows.length, 2, "by_key rows must be clickable");
+  const alexRow = keyRows.find(r => r.textContent.includes("alex"));
+  assert(alexRow.classList.contains("is-selected"), "matching key row must have is-selected");
+  fetchCalls.length = 0;
+  await alexRow.trigger("click");
+  await sleep(30);
+  const clearedStatsCall = fetchCalls.find(c => c.url.startsWith("/stats/history.json"));
+  assert(clearedStatsCall && !clearedStatsCall.url.includes("api_key_id="), "clicking selected key row must clear api_key_id");
+
+  const suRow = byId.get("stats-keys-table").querySelectorAll("tr.is-clickable").find(r => r.textContent.includes("Superuser"));
+  fetchCalls.length = 0;
+  await suRow.trigger("click");
+  await sleep(30);
+  assert(
+    fetchCalls.some(c => c.url.startsWith("/stats/history.json") && c.url.includes("api_key_id=su")),
+    "clicking key row must request api_key_id=su"
+  );
+
+  fetchCalls.length = 0;
+  await byId.get("stats-filter-clear").trigger("click");
+  await sleep(30);
+  const afterClearStats = fetchCalls.find(c => c.url.startsWith("/stats/history.json"));
+  assert(afterClearStats && !afterClearStats.url.includes("api_key_id="), "Clear filters must reset api_key_id");
+
+  // (e2) Requests tab key filter (#req-filter-key) + Active requests isolation + Overview key pill.
+  reqApiKeysOverride = [
+    { id: "su", name: "Superuser / Local" },
+    { id: "k_patryk", name: "Patryk" },
+  ];
+  inflightOverride = [
+    { id: "inf-su", ts_start: 999, age_s: 1.0, method: "POST", path: "/v1/chat/completions", model: "ds4.1", group: "S1", client: "127.0.0.1", api_key_id: null, api_key_name: null },
+    { id: "inf-patryk", ts_start: 999.5, age_s: 0.5, method: "POST", path: "/v1/chat/completions", model: "ds4.1", group: "S1", client: "10.0.0.5", api_key_id: "k_patryk", api_key_name: "Patryk" },
+  ];
+  recentRequestsOverride = [
+    { id: "rec-su", ts_start: 990, ts_end: 991, status: 200, error: false, method: "POST", path: "/v1/chat/completions", model: "ds4.1", group: "S1", client: "127.0.0.1", api_key_id: null, api_key_name: null },
+    { id: "rec-patryk", ts_start: 992, ts_end: 993, status: 200, error: false, method: "POST", path: "/v1/chat/completions", model: "ds4.1", group: "S1", client: "10.0.0.5", api_key_id: "k_patryk", api_key_name: "Patryk" },
+  ];
+  backendS1Sessions = [
+    { id: "backend-only-sess", model: "direct-only-model", phase: "decode", context_tokens: 1024, cached_tokens: 512, generated_tokens: 50, client: "direct-ip" },
+  ];
+  await showTab("requests");
+  await byId.get("refresh-btn").trigger("click");
+  await sleep(30);
+  const reqKeySel = byId.get("req-filter-key");
+  assert(reqKeySel.children.some(o => o.value === "k_patryk" && o.textContent === "Patryk"), "req-filter-key must populate options");
+  assert(byId.get("req-router-table").querySelectorAll("th").some(th => th.textContent === "Key"), "Router Requests table must show Key column when api_key_name present");
+  assert(byId.get("req-router-table").textContent.includes("Patryk"), "Router Requests table must render key tag");
+  assert(byId.get("req-active-table").textContent.includes("backend-only-sess"), "unfiltered Active requests includes backend-only session");
+
+  fetchCalls.length = 0;
+  reqKeySel.value = "k_patryk";
+  await reqKeySel.trigger("change");
+  await sleep(30);
+  assert(
+    fetchCalls.some(c => c.url === "/requests.json?limit=200&api_key_id=k_patryk"),
+    "selecting #req-filter-key must fetch /requests.json?limit=200&api_key_id=k_patryk"
+  );
+  assert.strictEqual(byId.get("overview-req-key-pill").hidden, false, "key filter pill must show when filtered");
+  assert(byId.get("overview-req-key-pill").textContent.includes("Patryk"), "key filter pill must name selected key");
+  assert(byId.get("req-router-meta").textContent.includes("key: Patryk"), "req-router-meta must indicate active key filter");
+  assert(byId.get("req-router-table").textContent.includes("Patryk"), "filtered Router Requests must include Patryk row");
+  assert(!byId.get("req-router-table").textContent.includes("127.0.0.1"), "filtered Router Requests must exclude su row");
+  assert(!byId.get("req-active-table").textContent.includes("backend-only-sess"), "filtered Active requests must not leak unrelated backend-only session");
+
+  // Overview trace meta grid shows Key: Patryk
+  await showTab("overview");
+  await sleep(30);
+  assert(byId.get("overview-req-stream").textContent.includes("Patryk"), "overview stream must show Key metadata for client key rows");
+
+  // Clear filter via pill close button
+  const pillClose = byId.get("overview-req-key-pill").querySelector(".follow-pill-x");
+  assert(pillClose, "key filter pill must have removable close button");
+  fetchCalls.length = 0;
+  await pillClose.trigger("click");
+  await sleep(30);
+  assert(fetchCalls.some(c => c.url === "/requests.json?limit=200"), "closing pill must fetch unfiltered /requests.json?limit=200");
+  assert.strictEqual(byId.get("overview-req-key-pill").hidden, true, "closing pill must hide it");
+  reqApiKeysOverride = null;
+  inflightOverride = null;
+  recentRequestsOverride = null;
 
   // (f) Authenticated blob frame fetch when URL.createObjectURL is available.
   const revokedUrls = [];

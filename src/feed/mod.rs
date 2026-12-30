@@ -330,14 +330,22 @@ impl RequestFeed {
         }
     }
 
-    /// Snapshot inflight and recent rows strictly owned by `api_key_id`.
+    /// Snapshot inflight and recent rows strictly matching `api_key_id`
+    /// (`"su"` matches rows with no `api_key_id`, i.e., loopback/master-key traffic).
     pub fn snapshot_for_key(&self, limit: usize, api_key_id: &str) -> FeedSnapshot {
         let now = (self.clock)();
         let st = lock(&self.state);
+        let matches_key = |row_key: Option<&str>| -> bool {
+            if api_key_id == "su" {
+                row_key.is_none()
+            } else {
+                row_key == Some(api_key_id)
+            }
+        };
         let mut live: Vec<(f64, Value)> = st
             .inflight
             .values()
-            .filter(|row| row.get("api_key_id").and_then(Value::as_str) == Some(api_key_id))
+            .filter(|row| matches_key(row.get("api_key_id").and_then(Value::as_str)))
             .map(|row| {
                 let ts_start = row.get("ts_start").and_then(Value::as_f64).unwrap_or(0.0);
                 let mut cloned = row.clone();
@@ -351,7 +359,7 @@ impl RequestFeed {
             .recent
             .iter()
             .rev()
-            .filter(|row| row.get("api_key_id").and_then(Value::as_str) == Some(api_key_id))
+            .filter(|row| matches_key(row.get("api_key_id").and_then(Value::as_str)))
             .take(limit)
             .cloned()
             .collect();

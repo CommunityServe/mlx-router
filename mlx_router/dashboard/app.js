@@ -63,6 +63,9 @@
   let statsCustomRate = null;
   let statsHistorySeq = 0;
   let statsPollCounter = 0;
+  let requestsKeyFilter = "";
+  let requestsSeq = 0;
+  let requestsRefetch = false;
   let statsChartState = null;
   let statsSessionOptions = [];
   let statsSessionComboOpen = false;
@@ -92,7 +95,7 @@
   let pollTimerId = null;
   let flushTimerId = null;
 
-  const statsFilter = { model: "", modelMissing: false, swarm: "", member: "", memberMissing: false, session: "" };
+  const statsFilter = { model: "", modelMissing: false, swarm: "", member: "", memberMissing: false, session: "", apiKeyId: "" };
   const statsExpandedSwarms = new Set();
   const pendingLeaseNodes = new Map();
   const returningLeaseNodes = new Map();
@@ -313,6 +316,15 @@
     }
     setHidden("tab-keys", !isSuKeysAllowed());
     setHidden("req-direct-panel", client);
+    setHidden("req-key-filter-wrap", client);
+    setHidden("stats-key-filter-wrap", client);
+    if (client) {
+      requestsKeyFilter = "";
+      statsFilter.apiKeyId = "";
+      if ($("req-filter-key")) $("req-filter-key").value = "";
+      if ($("stats-filter-key")) $("stats-filter-key").value = "";
+    }
+    renderRequestsKeyPill();
 
     const gated = authState.status === 401 || authState.status === 403 || (authState.status === "ok" && !isDashboardAllowed());
     setHidden("auth-gate", !gated);
@@ -706,6 +718,7 @@
         r.mode && String(r.mode).toUpperCase() + (r.N != null ? " N=" + r.N : ""),
       ])],
       ["Client", join([r.client && String(r.client), r.key && "key " + String(r.key).slice(0, 8)])],
+      ["Key", r.api_key_name ? String(r.api_key_name) : null],
       ["KV Fetch", r.fetch && r.fetch !== "none"
         ? r.fetch + (r.fetch_ms != null ? " (" + fmtMs(r.fetch_ms) + ")" : "") : null],
       ["Reason", r.reason || null, "is-err"],
@@ -2765,7 +2778,7 @@
     return pool;
   }
 
-  function matchSession(pool, r) {
+  function matchSession(pool, r, exactOnly) {
     const rid = r && r.id != null ? String(r.id) : "";
     const grp = r && r.group ? String(r.group) : "";
     const take = (entry) => {
@@ -2774,7 +2787,7 @@
     };
     const exact = rid && (pool.byId.get(rid) || []).find((c) => !c.used && (!grp || c.backendName === grp));
     if (exact) return take(exact);
-    if (!grp) return null;
+    if (exactOnly || !grp) return null;
     // Same backend, scored by matching phase, model, then client.
     const model = r.model ? String(r.model) : "";
     const clients = [r.ua, r.client].filter(Boolean).map(String);
@@ -2825,8 +2838,8 @@
     return { contextTokens, contextApprox, reusedTokens, newTokens };
   }
 
-  function routedRow(r, pool, inflightByNode) {
-    const matched = matchSession(pool, r);
+  function routedRow(r, pool, inflightByNode, exactOnly) {
+    const matched = matchSession(pool, r, exactOnly);
     const sess = matched ? matched.sess : null;
     const b = matched ? matched.backend : (r.group ? pool.backends[r.group] : null);
     const requestedModel = r.model ? String(r.model) : "";
@@ -2892,7 +2905,8 @@
       maxTokens: positive(sess && sess.max_tokens) || positive(r.max_tokens),
       memoryBytes: positive(sess && sess.memory_bytes),
       client: r.ua || r.client || (sess && sess.client) || "client",
-      key: r.key || null, swarm: r.swarm || null, member: r.member || null, repo: r.repo || null,
+      key: r.key || null, apiKeyId: r.api_key_id || null, apiKeyName: r.api_key_name || null,
+      swarm: r.swarm || null, member: r.member || null, repo: r.repo || null,
       convTitle: r.conv_title || null, turns: positive(r.turns),
       bytesIn: finOr(r.bytes_in, 0), method: r.method || "POST", path: r.path || "",
       tsStart: r.ts_start, promptTail: r.prompt_tail || null, isDirect: false,
@@ -2933,20 +2947,123 @@
     }, counts);
   }
 
+  function rowMatchesKeyFilter(r, filterId) {
+    if (!filterId) return true;
+    const id = r && r.api_key_id != null ? String(r.api_key_id) : "";
+    return filterId === "su" ? (!id || id === "su") : id === filterId;
+  }
+
+  function normalizeKeyOptions(list) {
+    const out = [];
+    const seen = new Set();
+    for (const item of Array.isArray(list) ? list : []) {
+      const rawId = item && (item.id != null ? item.id : item.api_key_id);
+      const id = rawId != null ? String(rawId) : "";
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push({ value: id, label: item.name ? String(item.name) : id });
+    }
+    return out;
+  }
+
+  function knownKeyOptions(primaryList) {
+    const primary = normalizeKeyOptions(primaryList);
+    if (primary.length) return primary;
+    const fallback = [
+      lastRequests && lastRequests.api_keys,
+      lastStatsHistory && lastStatsHistory.filter_options && lastStatsHistory.filter_options.api_keys,
+      lastStatsHistory && lastStatsHistory.by_key,
+      lastKeysData && lastKeysData.keys,
+    ].flatMap((arr) => (Array.isArray(arr) ? arr : []));
+    return normalizeKeyOptions(fallback);
+  }
+
+  function lookupKeyName(id) {
+    if (!id) return "";
+    const match = knownKeyOptions(lastRequests && lastRequests.api_keys).find((o) => o.value === id)
+      || normalizeKeyOptions(lastStatsHistory && lastStatsHistory.filter_options && lastStatsHistory.filter_options.api_keys)
+        .find((o) => o.value === id)
+      || normalizeKeyOptions(lastStatsHistory && lastStatsHistory.by_key).find((o) => o.value === id)
+      || normalizeKeyOptions(lastKeysData && lastKeysData.keys).find((o) => o.value === id);
+    return match ? match.label : id;
+  }
+
+  function buildRequestsUrl() {
+    return requestsKeyFilter
+      ? ROUTES.requests + "&api_key_id=" + encodeURIComponent(requestsKeyFilter)
+      : ROUTES.requests;
+  }
+
+  function clearRequestEtags() {
+    for (const k of Array.from(routeEtags.keys())) {
+      if (k.startsWith(ROUTES.requests)) routeEtags.delete(k);
+    }
+  }
+
+  function renderRequestsKeyFilter(primaryList) {
+    populateStatsSelect($("req-filter-key"), "All keys", knownKeyOptions(primaryList),
+      requestsKeyFilter, lookupKeyName(requestsKeyFilter));
+  }
+
+  function renderRequestsKeyPill() {
+    const pill = $("overview-req-key-pill");
+    if (!pill) return;
+    pill.hidden = !requestsKeyFilter || isClientView();
+    if (pill.hidden) {
+      pill.replaceChildren();
+      return;
+    }
+    const close = button({
+      className: "follow-pill-x",
+      title: "Clear API key filter",
+      "aria-label": "Clear API key filter",
+    }, (ev) => {
+      ev.stopPropagation();
+      setRequestsKeyFilter("");
+    }, "×");
+    pill.replaceChildren(span(null, "key: " + lookupKeyName(requestsKeyFilter)), close);
+  }
+
+  function setRequestsKeyFilter(nextId) {
+    requestsKeyFilter = String(nextId || "");
+    const sel = $("req-filter-key");
+    if (sel) sel.value = requestsKeyFilter;
+    activeCache = null;
+    clearRequestEtags();
+    renderRequestsKeyPill();
+    if (lastRequests) {
+      if (activeTab === "overview") renderOverviewRequests(lastRequests);
+      if (activeTab === "requests") {
+        renderActiveRequests();
+        renderRequests(lastRequests);
+      }
+    }
+    requestsSeq += 1;
+    if (busy.requests) {
+      requestsRefetch = true;
+      return;
+    }
+    pollRequests();
+  }
+
   function collectActiveRequests(reqData, backendsData) {
-    const inflight = reqData && Array.isArray(reqData.inflight) ? reqData.inflight : [];
-    const pool = sessionPool(backendsData);
+    const inflightRaw = reqData && Array.isArray(reqData.inflight) ? reqData.inflight : [];
     const inflightByNode = new Map();
-    for (const r of inflight) {
+    for (const r of inflightRaw) {
       if (r.group) inflightByNode.set(r.group, (inflightByNode.get(r.group) || 0) + 1);
     }
-    const routed = inflight.map((r) => routedRow(r, pool, inflightByNode));
+    const inflight = requestsKeyFilter && (!reqData || reqData.api_key_id !== requestsKeyFilter)
+      ? inflightRaw.filter((r) => rowMatchesKeyFilter(r, requestsKeyFilter))
+      : inflightRaw;
+    const pool = sessionPool(backendsData);
+    const routed = inflight.map((r) => routedRow(r, pool, inflightByNode, Boolean(requestsKeyFilter)));
+    if (requestsKeyFilter) return routed;
     return routed.concat(pool.all.filter((c) => !c.used).map(directSessionRow));
   }
 
   // Computed once per (requests, backends) snapshot and shared by every panel.
   function activeRequests() {
-    const key = [lastRequests, lastBackends, backendsPollOk];
+    const key = [lastRequests, lastBackends, backendsPollOk, requestsKeyFilter];
     if (!activeCache || activeCache.key.some((v, i) => v !== key[i])) {
       activeCache = { key, rows: collectActiveRequests(lastRequests, lastBackends) };
     }
@@ -3070,7 +3187,12 @@
     return el("tr", "ar-row",
       td(null, span({ className: "ar-id-pill", title: item.fullId }, item.id)),
       td(null, span("ar-node-wrap",
-        span("trace-node", item.node), item.isDirect ? span("ar-direct-tag", "direct") : null)),
+        span("trace-node", item.node),
+        item.isDirect ? span("ar-direct-tag", "direct") : null,
+        item.apiKeyName ? span({
+          className: "req-key-tag",
+          title: item.apiKeyId ? "API key " + item.apiKeyId : "API key",
+        }, item.apiKeyName) : null)),
       td({ className: "ar-model-cell" + (item.displayModel ? "" : " is-empty"), title: modelTitle },
         fmtModelShort(item.displayModel) || "—"),
       td(null, buildStepPillNode(item, "ar-step-pill")),
@@ -3653,6 +3775,7 @@
       ["Task", conv.convTitle],
       ["Turns", conv.turns],
       ["Client", item.client],
+      ["Key", item.apiKeyName],
       ["Route", item.method + " " + String(item.path || "")],
       ["Prefill", done != null ? fmtInt(done) + " / " + fmtInt(item.prefillTotal) : null],
       ["Tokens", tokens],
@@ -3710,7 +3833,7 @@
     };
     const sig = [
       item.node, modelFull, item.loadedModel, fmtStepBoxLabel(item), tokens, reusedPct(item), view.speed, view.latency,
-      item.reusedTokens, item.generatedTokens || 0, item.promptTail,
+      item.reusedTokens, item.generatedTokens || 0, item.promptTail, item.apiKeyName,
       view.conv.swarm, view.conv.member, view.conv.repo, view.conv.convTitle, view.conv.turns,
       followedConv && item.key && followedConv.key === item.key ? 1 : 0,
       openTails.has(tailKey) ? "o" : "c",
@@ -3750,7 +3873,7 @@
   const ROW_SIG_KEYS = [
     "ts_start", "ts_end", "group", "model", "status", "error", "prompt_tokens", "cached_tokens", "completion_tokens",
     "bytes_in", "bytes_out", "ttfb_ms", "ttft_ms", "dur_ms", "total_ms", "held_ms", "mode", "N", "fetch", "reason",
-    "moved_from", "prompt_tail",
+    "moved_from", "prompt_tail", "api_key_name",
   ];
 
   // [className, title, text] for the speed column: decode, else prefill, else total time on failures.
@@ -3901,7 +4024,11 @@
     const wrap = $("overview-req-stream");
     if (!wrap) return;
     const inflight = d.inflight || [];
-    const recent = d.recent || [];
+    const recentRaw = d.recent || [];
+    const recent = requestsKeyFilter && d.api_key_id !== requestsKeyFilter
+      ? recentRaw.filter((r) => rowMatchesKeyFilter(r, requestsKeyFilter))
+      : recentRaw;
+    renderRequestsKeyPill();
     renderRequestPills(inflight.length);
     const existing = indexStreamRows(wrap);
     const active = activeRequests().filter((item) => !item.isDirect);
@@ -3930,10 +4057,12 @@
       if (k.startsWith("ov:") && !knownTails.has(k)) openTails.delete(k);
     }
     let directCount = 0;
-    for (const [backend, g] of Object.entries(d.direct || {})) {
-      const list = g && g.available && Array.isArray(g.rows) ? g.rows : [];
-      directCount += list.length;
-      if (list.length && rows.length < 11) rows.push(directRow(backend, list[0]));
+    if (!requestsKeyFilter) {
+      for (const [backend, g] of Object.entries(d.direct || {})) {
+        const list = g && g.available && Array.isArray(g.rows) ? g.rows : [];
+        directCount += list.length;
+        if (list.length && rows.length < 11) rows.push(directRow(backend, list[0]));
+      }
     }
     if (!rows.length) rows.push(div("empty-state", "No requests yet"));
     reconcileListChildren(wrap, rows);
@@ -4121,7 +4250,7 @@
     return el("td", { className: "req-model" + (m ? "" : " is-empty"), title: m }, m || "—");
   }
 
-  function routerRow(r, live) {
+  function routerRow(r, live, showKey) {
     const sp = live ? null : computeRequestSpeeds(r);
     const outcome = live
       ? ["◐ " + fmtDur(r.age_s), "—", "—", "—"]
@@ -4136,6 +4265,10 @@
       cell(outcome[0], "st"),
       outcome.slice(1).map((text) => cell(text)),
       cell([r.client, r.ua].filter(Boolean).join(" ") || "—", "sans"),
+      showKey ? el("td", null, r.api_key_name ? span({
+        className: "req-key-tag",
+        title: r.api_key_id ? "API key " + r.api_key_id : "API key",
+      }, r.api_key_name) : "—") : null,
       cell(r.key || "—"),
       cell(live ? "" : routerNotes(r), "sans"),
       buildTailCell(r.prompt_tail, rowId(r)));
@@ -4169,15 +4302,26 @@
 
   function renderRequests(d) {
     captureOpenTails();
-    const inflight = d.inflight || [];
-    const recent = d.recent || [];
+    const inflightRaw = d.inflight || [];
+    const recentRaw = d.recent || [];
+    const stale = Boolean(requestsKeyFilter && d.api_key_id !== requestsKeyFilter);
+    const inflight = stale ? inflightRaw.filter((r) => rowMatchesKeyFilter(r, requestsKeyFilter)) : inflightRaw;
+    const recent = stale ? recentRaw.filter((r) => rowMatchesKeyFilter(r, requestsKeyFilter)) : recentRaw;
+    renderRequestsKeyFilter(d.api_keys);
+    renderRequestsKeyPill();
+    const keyMeta = requestsKeyFilter ? " · key: " + lookupKeyName(requestsKeyFilter) : "";
     setText("req-router-meta", inflight.length + " in flight · newest " + recent.length + " finished" +
-      (d.seeded ? " · " + d.seeded + " seeded from log" : ""));
+      keyMeta + (d.seeded ? " · " + d.seeded + " seeded from log" : ""));
     const table = $("req-router-table");
     if (table) {
-      const rows = inflight.map((r) => routerRow(r, true)).concat(recent.map((r) => routerRow(r, false)));
-      buildTable(table, ["Started", "Group", "Model", "Request", "Status", "Tokens in → out", "TTFB", "Duration",
-        "Client", "Session", "Notes", "Prompt tail"], rows, "No requests yet");
+      const showKey = !isClientView() && (inflight.some((r) => r.api_key_name) || recent.some((r) => r.api_key_name));
+      const headers = ["Started", "Group", "Model", "Request", "Status", "Tokens in → out", "TTFB", "Duration",
+        "Client"];
+      if (showKey) headers.push("Key");
+      headers.push("Session", "Notes", "Prompt tail");
+      const rows = inflight.map((r) => routerRow(r, true, showKey))
+        .concat(recent.map((r) => routerRow(r, false, showKey)));
+      buildTable(table, headers, rows, "No requests yet");
     }
     const direct = $("req-direct-container");
     if (direct) {
@@ -4417,9 +4561,13 @@
   }
 
   function pollRequests() {
+    if (busy.requests) return Promise.resolve();
     const hasKey = Boolean(memKey);
-    return pollRoute("requests", ROUTES.requests, authHeaders(), {
+    const seq = ++requestsSeq;
+    const url = buildRequestsUrl();
+    return pollRoute("requests", url, authHeaders(), {
       401: () => {
+        if (seq !== requestsSeq) return;
         requestsPollOk = false;
         lastRequests = null;
         dirty.add("requests");
@@ -4428,6 +4576,7 @@
         setBanner("requests", msg, "warn", "key");
       },
       403: () => {
+        if (seq !== requestsSeq) return;
         requestsPollOk = false;
         lastRequests = null;
         dirty.add("requests");
@@ -4436,16 +4585,19 @@
         setBanner("requests", msg, "warn");
       },
       error: (err) => {
+        if (seq !== requestsSeq) return;
         requestsPollOk = false;
         setText("req-router-meta", "Request feed failed: " + err.message);
         setBanner("requests", "Failed to poll /requests.json (" + err.message + ")");
       },
       unchanged: () => {
+        if (seq !== requestsSeq) return;
         setBanner("requests", null);
         if (!requestsPollOk) dirty.add("requests");
         requestsPollOk = true;
       },
       data: (data) => {
+        if (seq !== requestsSeq) return;
         setHidden("req-auth-notice", true);
         setHidden("req-key-prompt-btn", true);
         setBanner("requests", null);
@@ -4453,6 +4605,11 @@
         lastRequests = data;
         dirty.add("requests");
       },
+    }).finally(() => {
+      if (requestsRefetch) {
+        requestsRefetch = false;
+        pollRequests();
+      }
     });
   }
 
@@ -4756,7 +4913,7 @@
   const NO_MEMBER = { member: "", memberMissing: false };
 
   const clearStatsFilters = () =>
-    setFilter(Object.assign({ model: "", modelMissing: false, swarm: "", session: "" }, NO_MEMBER));
+    setFilter(Object.assign({ model: "", modelMissing: false, swarm: "", session: "", apiKeyId: "" }, NO_MEMBER));
 
   function buildStatsHistoryUrl() {
     const qs = new URLSearchParams();
@@ -4767,6 +4924,7 @@
     if (statsFilter.memberMissing) qs.set("member_missing", "1");
     else if (statsFilter.member) qs.set("member", statsFilter.member);
     if (statsFilter.session) qs.set("session", statsFilter.session);
+    if (statsFilter.apiKeyId) qs.set("api_key_id", statsFilter.apiKeyId);
     return ROUTES.statsHistory + "?" + qs.toString();
   }
 
@@ -4957,6 +5115,11 @@
       statsFilter.modelMissing ? "(unrecorded)" : statsFilter.model);
     populateStatsSelect($("stats-filter-swarm"), "All swarms", Array.isArray(opts.swarms) ? opts.swarms : [],
       statsFilter.swarm);
+    populateStatsSelect($("stats-filter-key"), "All keys", normalizeKeyOptions(opts.api_keys),
+      statsFilter.apiKeyId, lookupKeyName(statsFilter.apiKeyId));
+    if (!lastRequests || !Array.isArray(lastRequests.api_keys) || !lastRequests.api_keys.length) {
+      renderRequestsKeyFilter(null);
+    }
     statsSessionOptions = (Array.isArray(opts.sessions) ? opts.sessions : []).map((s) => {
       const [value, swarm, member, ua] = [s.session_id, s.swarm, s.member, s.ua].map((v) => String(v || ""));
       const search = [value, swarm, member, ua].join(" ").toLowerCase();
@@ -5284,11 +5447,13 @@
     const head = statsHead(["Key", "Reqs", "Input", "Uncached", "Cached", "Hit %", "Output", "Decode", "~Energy",
       "Est $", "Last"], 1);
     const trs = rows.map((r) => {
-      const label = r.name || r.api_key_id || "(unattributed)";
+      const keyId = r.api_key_id != null ? String(r.api_key_id) : "";
+      const label = r.name || keyId || "(unattributed)";
+      const selected = Boolean(keyId && statsFilter.apiKeyId === keyId);
       const wh = finOr(r.attributed_active_wh, null);
       const usd = finOr(r.est_usd, wh != null ? (wh / 1000) * rate : null);
-      return el("tr", null, [
-        el("td", { className: "mono", title: r.api_key_id || "" }, label),
+      const cells = [
+        el("td", { className: "mono", title: keyId }, label),
         numCell(fmtInt(r.requests)),
         numCell(fmtTokCompact(r.prompt_tokens)),
         numCell(fmtTokCompact(r.uncached_tokens)),
@@ -5299,7 +5464,10 @@
         numCell(wh != null ? "~" + fmtEnergy(wh) : "—"),
         numCell(usd != null ? fmtUsd(usd) : "—"),
         numCell(fmtRelTs(r.last_ts, now)),
-      ]);
+      ];
+      if (!keyId) return el("tr", null, cells);
+      return clickRow(selected, selected ? "Click to clear key filter" : "Click to filter by " + label,
+        cells, () => setFilter({ apiKeyId: selected ? "" : keyId }));
     });
     table.replaceChildren(head, el("tbody", null, trs));
   }
@@ -6148,6 +6316,10 @@
     on(model, "change", () => setFilter(decodeModelOption(model.value)));
     const swarm = $("stats-filter-swarm");
     on(swarm, "change", () => setFilter(Object.assign({ swarm: swarm.value }, NO_MEMBER)));
+    const statsKey = $("stats-filter-key");
+    on(statsKey, "change", () => setFilter({ apiKeyId: statsKey.value }));
+    const reqKey = $("req-filter-key");
+    on(reqKey, "change", () => setRequestsKeyFilter(reqKey.value));
     const session = $("stats-filter-session");
     on(session, "focus", () => onSessionFocus(session));
     on(session, "input", () => onSessionInput(session));

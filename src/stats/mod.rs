@@ -2406,10 +2406,11 @@ impl SqlFilter {
             "COALESCE(session_id, sticky_key)",
             FieldFilter::new(q.session.as_deref(), false),
         );
-        f.push_field(
-            "api_key_id",
-            FieldFilter::new(q.api_key_id.as_deref(), false),
-        );
+        let key_filter = match q.api_key_id.as_deref() {
+            Some("su") => FieldFilter::Missing,
+            other => FieldFilter::new(other, false),
+        };
+        f.push_field("api_key_id", key_filter);
         f
     }
 
@@ -3246,10 +3247,35 @@ fn query_filter_options(
         },
     )?;
 
+    let api_keys = if scoped_api_key_id.is_some() {
+        Vec::new()
+    } else {
+        query_vec(
+            conn,
+            &format!(
+                "SELECT COALESCE(api_key_id, 'su') AS kid, COUNT(*)
+                 FROM requests
+                 WHERE {where_sql}
+                 GROUP BY kid
+                 ORDER BY COUNT(*) DESC
+                 LIMIT 256"
+            ),
+            &params_vec,
+            "filter api_keys",
+            |r| {
+                Ok(json!({
+                    "id": r.get::<_, String>(0)?,
+                    "requests": r.get::<_, i64>(1)?,
+                }))
+            },
+        )?
+    };
+
     Ok(json!({
         "models": models,
         "swarms": swarms,
         "sessions": sessions,
+        "api_keys": api_keys,
     }))
 }
 

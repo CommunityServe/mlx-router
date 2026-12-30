@@ -233,6 +233,7 @@
                 <span class="rgl-grip" aria-hidden="true">⋮⋮</span>
                 <h2 class="panel-title">Live &amp; Recent Requests</h2>
                 <span class="follow-pill mono" id="overview-follow-pill" hidden></span>
+                <span class="follow-pill mono" id="overview-req-key-pill" hidden></span>
               </div>
               <div class="req-head-right">
                 <div class="panel-pills" id="overview-req-pills"></div>
@@ -300,6 +301,12 @@
               <div class="panel-sub mono" id="req-router-meta"></div>
             </div>
             <div class="card-actions">
+              <label class="stats-select-wrap req-key-filter" id="req-key-filter-wrap">
+                <span class="stats-select-lbl">Key</span>
+                <select id="req-filter-key" class="stats-select mono">
+                  <option value="">All keys</option>
+                </select>
+              </label>
               <button type="button" class="btn btn-primary" id="req-key-prompt-btn" hidden>Add API key</button>
             </div>
           </div>
@@ -348,6 +355,12 @@
                 <span class="stats-select-lbl">Swarm</span>
                 <select id="stats-filter-swarm" class="stats-select mono">
                   <option value="">All swarms</option>
+                </select>
+              </label>
+              <label class="stats-select-wrap stats-key-filter" id="stats-key-filter-wrap">
+                <span class="stats-select-lbl">Key</span>
+                <select id="stats-filter-key" class="stats-select mono">
+                  <option value="">All keys</option>
                 </select>
               </label>
               <div class="stats-select-wrap stats-session-combo" id="stats-session-combo">

@@ -84,15 +84,47 @@ impl FeedApi for RequestFeed {
     }
 }
 
-async fn requests_report(feed: &dyn FeedApi, limit: usize) -> Value {
+fn superuser_key_options(client_keys: Option<&ClientKeyStore>) -> Vec<Value> {
+    let mut out = vec![json!({ "id": "su", "name": "Superuser / Local" })];
+    if let Some(store) = client_keys {
+        for rec in store.list() {
+            let label = if rec.is_active() {
+                rec.name
+            } else {
+                format!("{} (revoked)", rec.name)
+            };
+            out.push(json!({ "id": rec.id, "name": label }));
+        }
+    }
+    out
+}
+
+async fn requests_report(
+    feed: &dyn FeedApi,
+    limit: usize,
+    filter_key_id: Option<&str>,
+    client_keys: Option<&ClientKeyStore>,
+) -> Value {
     let now = round_dp(unix_now_s(), 3);
-    let snap = feed.rows().snapshot(limit);
+    let (snap, direct) = match filter_key_id {
+        Some(kid) => {
+            let direct = if kid == "su" {
+                feed.direct_report().await
+            } else {
+                json!({})
+            };
+            (feed.rows().snapshot_for_key(limit, kid), direct)
+        }
+        None => (feed.rows().snapshot(limit), feed.direct_report().await),
+    };
     json!({
         "now": now,
         "inflight": snap.inflight,
         "recent": snap.recent,
         "seeded": snap.seeded,
-        "direct": feed.direct_report().await,
+        "direct": direct,
+        "api_key_id": filter_key_id,
+        "api_keys": superuser_key_options(client_keys),
     })
 }
 
@@ -105,6 +137,8 @@ fn requests_report_for_key(feed: &dyn FeedApi, limit: usize, api_key_id: &str) -
         "recent": snap.recent,
         "seeded": 0,
         "direct": {},
+        "api_key_id": api_key_id,
+        "api_keys": [],
     })
 }
 
@@ -416,29 +450,67 @@ fn filter_models_json(mut val: Value, rights: &KeyRights) -> Value {
     val
 }
 
-/// Attach human-readable key names onto `/stats/history.json` `by_key` rows.
+/// Attach human-readable key names onto `/stats/history.json` `by_key` and `filter_options.api_keys`.
 fn enrich_by_key_names(report: &mut Value, client_keys: Option<&ClientKeyStore>) {
-    let Some(rows) = report.get_mut("by_key").and_then(Value::as_array_mut) else {
-        return;
-    };
     let names = client_keys.map(ClientKeyStore::name_map);
-    for row in rows {
-        let Some(obj) = row.as_object_mut() else {
-            continue;
-        };
-        let kid = obj
-            .get("api_key_id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
-        let display_name = if kid == "su" {
+    let label_for = |kid: &str| -> String {
+        if kid == "su" {
             "Superuser / Local".to_string()
-        } else if let Some(rec) = names.as_ref().and_then(|m| m.get(&kid)) {
-            rec.name.clone()
+        } else if let Some(rec) = names.as_ref().and_then(|m| m.get(kid)) {
+            if rec.is_active() {
+                rec.name.clone()
+            } else {
+                format!("{} (revoked)", rec.name)
+            }
         } else {
-            kid.clone()
-        };
-        obj.insert("name".to_string(), Value::String(display_name));
+            kid.to_string()
+        }
+    };
+    if let Some(rows) = report.get_mut("by_key").and_then(Value::as_array_mut) {
+        for row in rows {
+            if let Some(obj) = row.as_object_mut() {
+                let kid = obj
+                    .get("api_key_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                obj.insert("name".to_string(), Value::String(label_for(&kid)));
+            }
+        }
+    }
+    if let Some(opts) = report
+        .get_mut("filter_options")
+        .and_then(Value::as_object_mut)
+    {
+        let mut seen = std::collections::HashSet::new();
+        let mut enriched: Vec<Value> = Vec::new();
+        if let Some(arr) = opts.get("api_keys").and_then(Value::as_array) {
+            for item in arr {
+                let Some(kid) = item.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if seen.insert(kid.to_string()) {
+                    let reqs = item.get("requests").and_then(Value::as_i64).unwrap_or(0);
+                    enriched.push(json!({
+                        "id": kid,
+                        "name": label_for(kid),
+                        "requests": reqs,
+                    }));
+                }
+            }
+        }
+        if let Some(store) = client_keys {
+            for rec in store.list() {
+                if seen.insert(rec.id.clone()) {
+                    enriched.push(json!({
+                        "id": rec.id,
+                        "name": label_for(&rec.id),
+                        "requests": 0,
+                    }));
+                }
+            }
+        }
+        opts.insert("api_keys".to_string(), Value::Array(enriched));
     }
 }
 
@@ -856,7 +928,18 @@ async fn handle_local_get(
                 });
             let report = match principal.client_identity() {
                 Some(client) => requests_report_for_key(state.feed.as_ref(), limit, &client.id),
-                None => requests_report(state.feed.as_ref(), limit).await,
+                None => {
+                    let key_filter = query_param(query, "api_key_id")
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    requests_report(
+                        state.feed.as_ref(),
+                        limit,
+                        key_filter.as_deref(),
+                        state.client_keys.as_deref(),
+                    )
+                    .await
+                }
             };
             polled_json_reply(headers, &report)
         }
@@ -6352,12 +6435,30 @@ mod tests {
         assert_eq!(hist["summary"]["requests"], 1, "client cannot override api_key_id filter");
         assert_eq!(hist["by_key"].as_array().unwrap().len(), 0);
 
-        // Superuser sees all 3 requests + per-key breakdown.
+        // Superuser sees all 3 requests + per-key breakdown, and can filter both /stats/history.json and /requests.json by key (including "su").
         let (code, body) = send_remote("GET", "/stats/history.json?window=7d", Some("su-master-secret"), "").await;
         assert_eq!(code, 200);
         let su_hist: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(su_hist["summary"]["requests"], 3);
         assert_eq!(su_hist["by_key"].as_array().unwrap().len(), 3);
+        assert!(su_hist["filter_options"]["api_keys"].as_array().unwrap().len() >= 3);
+
+        let (code, body) = send_remote("GET", "/stats/history.json?window=7d&api_key_id=su", Some("su-master-secret"), "").await;
+        assert_eq!(code, 200);
+        let su_only: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(su_only["summary"]["requests"], 1, "api_key_id=su must filter strictly to NULL/su rows");
+
+        let (code, body) = send_remote("GET", &format!("/requests.json?limit=50&api_key_id={}", k_inf.id), Some("su-master-secret"), "").await;
+        assert_eq!(code, 200);
+        let req_by_inf: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(req_by_inf["recent"].as_array().unwrap().len(), 1);
+        assert_eq!(req_by_inf["recent"][0]["api_key_id"], k_inf.id);
+
+        let (code, body) = send_remote("GET", "/requests.json?limit=50&api_key_id=su", Some("su-master-secret"), "").await;
+        assert_eq!(code, 200);
+        let req_by_su: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(req_by_su["recent"].as_array().unwrap().len(), 1);
+        assert!(req_by_su["recent"][0]["api_key_id"].is_null());
 
         // 4) Non-su key blocked from /admin/keys and /requests/cancel all:true; superuser can revoke and key immediately fails with 401.
         let (code, _) = send_remote("GET", "/admin/keys", Some(&s_dash), "").await;
