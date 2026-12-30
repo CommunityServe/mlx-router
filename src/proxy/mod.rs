@@ -321,14 +321,6 @@ impl ProxyState {
         self
     }
 
-    pub fn with_cache_anomaly(
-        mut self,
-        tracker: Arc<std::sync::Mutex<CacheAnomalyTracker>>,
-    ) -> Self {
-        self.cache_anomaly = tracker;
-        self
-    }
-
     pub fn with_sidecar(mut self, sidecar: Arc<SidecarPool>) -> Self {
         self.sidecar = Some(sidecar);
         self
@@ -2157,24 +2149,20 @@ impl RequestLogCtx {
             && !prompt_incomplete
             && end.status.is_some_and(|s| (200..300).contains(&s));
         if clean_2xx_post {
-            if let (Some(group), Some((Some(prompt_toks), cached_toks, _))) = (end.group, normalized)
-            {
-                let sess = meta
-                    .session_id
-                    .as_deref()
-                    .or(self.key_hash.as_deref())
-                    .unwrap_or("");
-                if !sess.is_empty() {
-                    if let Ok(mut tracker) = self.cache_anomaly.lock() {
-                        tracker.record_completion(
-                            ts_end,
-                            group,
-                            sess,
-                            meta.model.as_deref(),
-                            prompt_toks,
-                            cached_toks.unwrap_or(0),
-                        );
-                    }
+            if let (Some(group), Some((Some(prompt_toks), cached_toks, _)), Some(sess)) = (
+                end.group,
+                normalized,
+                meta.session_id.as_deref().or(self.key_hash.as_deref()),
+            ) {
+                if let Ok(mut tracker) = self.cache_anomaly.lock() {
+                    tracker.record_completion(
+                        ts_end,
+                        group,
+                        sess,
+                        meta.model.as_deref(),
+                        prompt_toks,
+                        cached_toks.unwrap_or(0),
+                    );
                 }
             }
         }
@@ -7614,7 +7602,7 @@ mod tests {
         ];
         let chat = br#"{"model":"ds41","messages":[{"role":"user","content":"hello"}]}"#;
 
-        // Turn 1 (cold seed) + Turns 2 & 3 (2 repeat misses, below threshold 3): still inactive.
+        // Cold seed + 2 repeat misses stay below threshold (3).
         for _ in 0..3 {
             assert_eq!(
                 http_send(addr, "POST", "/v1/chat/completions", &hdrs, Some(chat))
@@ -7634,7 +7622,6 @@ mod tests {
         let health: Value = serde_json::from_slice(&hraw).unwrap();
         assert!(health.get("cache_anomaly").is_none());
 
-        // Turn 4 (3rd consecutive repeat miss): triggers anomaly on /stats.json and /health!
         assert_eq!(
             http_send(addr, "POST", "/v1/chat/completions", &hdrs, Some(chat))
                 .await
@@ -7655,7 +7642,6 @@ mod tests {
         assert_eq!(health["cache_anomaly"], json!(true));
         assert_eq!(health["cache_anomaly_groups"], json!(["S1"]));
 
-        // Turn 5 (cached_tokens > 0): immediately clears anomaly!
         cached_reply.store(8000, Ordering::Relaxed);
         assert_eq!(
             http_send(addr, "POST", "/v1/chat/completions", &hdrs, Some(chat))
