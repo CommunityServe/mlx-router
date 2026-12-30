@@ -377,6 +377,7 @@ fn route_allowed_methods(path: &str) -> Option<&'static [&'static str]> {
         | "/ingest"
         | "/cluster/mode"
         | "/cluster/lease"
+        | "/cluster/sleep"
         | "/requests/cancel" => Some(&["POST"]),
         _ if path.starts_with("/dashboard/") => Some(&["GET"]),
         _ => None,
@@ -772,6 +773,31 @@ async fn handle_cluster_mode(
     }
 }
 
+async fn handle_cluster_sleep(req: Request<Incoming>, client_ip: IpAddr, state: &ProxyState) -> Response<ProxyBody> {
+    let payload = match authorized_control_body(req, client_ip, state).await {
+        Ok(p) => p,
+        Err(resp) => return *resp,
+    };
+    let Some(action) = payload.get("action").and_then(Value::as_str) else {
+        return error_reply(StatusCode::BAD_REQUEST, "expected string action");
+    };
+    let node = match payload.get("node") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(Value::String(_)) => return error_reply(StatusCode::BAD_REQUEST, "expected non-empty string node"),
+        Some(_) => return error_reply(StatusCode::BAD_REQUEST, "expected string node"),
+    };
+    let wait = match payload.get("wait") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return error_reply(StatusCode::BAD_REQUEST, "expected boolean wait"),
+    };
+    match state.cluster.control_sleep(action, node.as_deref(), wait).await {
+        Ok(res) => json_reply(StatusCode::OK, &res),
+        Err((code, err)) => error_reply(StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST), err),
+    }
+}
+
 async fn handle_request_cancel(
     req: Request<Incoming>,
     client_ip: IpAddr,
@@ -893,6 +919,14 @@ async fn handle_cluster_lease(
         else {
             return error_reply(StatusCode::BAD_REQUEST, format!("unknown node {node}"));
         };
+        if state.cluster.sleeping_backends().contains(&spec.name) {
+            if let Err((_, err)) = state.cluster.control_sleep("wake", Some(&spec.name), true).await {
+                return error_reply(StatusCode::CONFLICT, format!("cannot lease {}: wake failed: {err}", spec.name));
+            }
+            if state.cluster.sleeping_backends().contains(&spec.name) {
+                return error_reply(StatusCode::CONFLICT, format!("cannot lease {}: node did not wake in time", spec.name));
+            }
+        }
         if state.cluster.is_drained(&spec.name) {
             return error_reply(
                 StatusCode::CONFLICT,
@@ -1859,6 +1893,9 @@ async fn handle_request_with_stream(
     if method == Method::POST && path == "/cluster/lease" {
         return Ok(handle_cluster_lease(req, client_ip, &state).await);
     }
+    if method == Method::POST && path == "/cluster/sleep" {
+        return Ok(handle_cluster_sleep(req, client_ip, &state).await);
+    }
     if method == Method::POST && path == "/requests/cancel" {
         return Ok(handle_request_cancel(req, client_ip, &state).await);
     }
@@ -2021,6 +2058,12 @@ async fn proxy_request(
                 .is_some_and(|sc| sc.is_sidecar_model(m))
     });
     let kind = RequestKind::classify(is_post, &ctx.path, sidecar_model);
+    if kind.is_primary_generation() || matches!(kind, RequestKind::Sidecar { .. }) {
+        let hdr = |k: &str| parts.headers.get(k).and_then(|v| v.to_str().ok());
+        if models_sidecar_allowed(state.router.api_key(), hdr(header::AUTHORIZATION.as_str()), hdr("x-api-key"), client_ip) {
+            state.cluster.wake_for_request(pin_group.as_deref());
+        }
+    }
     let prompt_tokens = if kind.is_primary_generation() {
         body_bytes.len().div_ceil(4)
     } else {
@@ -2230,6 +2273,9 @@ async fn proxy_request(
                             out.push(name);
                         }
                     }
+                }
+                for name in state.cluster.sleeping_backends() {
+                    if !out.contains(&name) { out.push(name); }
                 }
                 out
             };
@@ -5901,6 +5947,74 @@ mod tests {
             assert_eq!(resp.headers()[header::CACHE_CONTROL], "private, no-cache");
             assert!(resp.into_body().collect().await.unwrap().to_bytes().is_empty());
         }
+    }
+
+    struct FakeSleepCluster {
+        sleeping: Mutex<Vec<String>>,
+        wake_calls: Mutex<Vec<Option<String>>>,
+    }
+
+    #[async_trait]
+    impl ClusterApi for FakeSleepCluster {
+        fn sleeping_backends(&self) -> Vec<String> { self.sleeping.lock().unwrap().clone() }
+        fn wake_for_request(&self, target: Option<&str>) {
+            self.wake_calls.lock().unwrap().push(target.map(str::to_string));
+        }
+        async fn control_sleep(&self, action: &str, target: Option<&str>, _: bool) -> Result<Value, (u16, String)> {
+            let mut s = self.sleeping.lock().unwrap();
+            match action {
+                "status" => Ok(json!({"enabled": true, "sleeping": *s})),
+                "sleep" => {
+                    let t = target.unwrap_or("S2").to_string();
+                    if !s.contains(&t) { s.push(t); }
+                    Ok(json!({"enabled": true, "sleeping": *s}))
+                }
+                "wake" => {
+                    if let Some(t) = target { s.retain(|x| x != t); } else { s.clear(); }
+                    Ok(json!({"enabled": true, "sleeping": *s}))
+                }
+                other => Err((400, format!("unsupported action {other}"))),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cluster_sleep_endpoint_and_routing_bar_and_wake() {
+        let (b1, b2) = (StubBackend::start("S1", None).await, StubBackend::start("S2", None).await);
+        let specs = vec![make_spec("S1", b1.addr.port(), "studio1"), make_spec("S2", b2.addr.port(), "studio2")];
+        let cluster = Arc::new(FakeSleepCluster {
+            sleeping: Mutex::new(vec!["S2".into()]), wake_calls: Mutex::new(Vec::new()),
+        });
+        let state = Arc::new(ProxyState::new(Router::builder(specs).build()).with_cluster(Arc::clone(&cluster) as Arc<dyn ClusterApi>));
+        let (addr, tx, handle) = spawn_test_server(state).await;
+        let json_hdr = [("Content-Type", "application/json")];
+
+        let (st, hdrs, _) = http_send(addr, "GET", "/cluster/sleep", &[], None).await.unwrap();
+        assert_eq!((st, hdrs.get("allow").and_then(|v| v.to_str().ok())), (405, Some("POST")));
+
+        let (st, _, body) = http_send(addr, "POST", "/cluster/sleep", &json_hdr, Some(br#"{"action":"status"}"#)).await.unwrap();
+        assert_eq!((st, serde_json::from_slice::<Value>(&body).unwrap()["sleeping"].clone()), (200, json!(["S2"])));
+
+        let (st, _, _) = http_send(addr, "POST", "/cluster/sleep", &json_hdr, Some(br#"{"action":"wake","node":""}"#)).await.unwrap();
+        assert_eq!(st, 400);
+
+        let chat = br#"{"model":"test","messages":[{"role":"user","content":"hi"}]}"#;
+        for _ in 0..4 {
+            assert_eq!(http_send(addr, "POST", "/v1/chat/completions", &json_hdr, Some(chat)).await.unwrap().0, 200);
+        }
+        assert_eq!((b1.seen_paths.lock().unwrap().len(), b2.seen_paths.lock().unwrap().len(), cluster.wake_calls.lock().unwrap().len()), (4, 0, 4));
+
+        let pin_s2 = [("Content-Type", "application/json"), (PIN_GROUP_HEADER, "S2")];
+        assert_eq!(http_send(addr, "POST", "/v1/chat/completions", &pin_s2, Some(chat)).await.unwrap().0, 503);
+        assert_eq!(cluster.wake_calls.lock().unwrap().last().cloned(), Some(Some("S2".into())));
+
+        assert_eq!(http_send(addr, "POST", "/cluster/sleep", &json_hdr, Some(br#"{"action":"wake","node":"S2","wait":true}"#)).await.unwrap().0, 200);
+        assert!(cluster.sleeping_backends().is_empty());
+
+        assert_eq!(http_send(addr, "POST", "/v1/chat/completions", &pin_s2, Some(chat)).await.unwrap().0, 200);
+        assert_eq!(b2.seen_paths.lock().unwrap().len(), 1);
+
+        let _ = (tx.send(true), handle.await, b1.shutdown_tx.send(true), b2.shutdown_tx.send(true));
     }
 
     #[tokio::test]

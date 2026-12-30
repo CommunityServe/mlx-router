@@ -221,6 +221,8 @@ impl AgentRole {
 struct AgentReport {
     reading: Reading,
     role: AgentRole,
+    /// True iff raw `latch` JSON explicitly reports free/idle with exact types and empty `jobs`.
+    latch_idle_verified: bool,
 }
 
 /// Layout shown on the display: rotating, or fixed to one of [`LAYOUTS`].
@@ -320,6 +322,15 @@ fn parse_latch_job(item: &Value) -> Option<LatchJob> {
         mode: text_field(j, &["mode"], 32),
         blocked_by: text_field(j, &["blocked_by", "blockedBy"], 120),
     })
+}
+
+fn is_latch_idle_strict(val: Option<&Value>) -> bool {
+    let Some(obj) = val.and_then(Value::as_object) else { return false };
+    let get = |a, b| obj.get(a).or_else(|| obj.get(b));
+    get("process_latch", "processLatch").and_then(Value::as_str).is_some_and(|s| s.trim() == "free")
+        && get("isolated", "isolatedTaskRunning").and_then(Value::as_bool) == Some(false)
+        && get("gpu_reserved", "gpuReserved").and_then(Value::as_bool) == Some(false)
+        && obj.get("jobs").and_then(Value::as_array).is_some_and(Vec::is_empty)
 }
 
 fn parse_latch_status(val: Option<&Value>) -> Option<LatchStatus> {
@@ -450,6 +461,7 @@ impl Board {
         node.latch = parse_latch_status(body.get("latch"));
         node.rdma_ports = parse_rdma_ports(body.get("rdma_ports"));
 
+        let latch_idle_verified = is_latch_idle_strict(body.get("latch"));
         let report = AgentReport {
             reading: Reading {
                 node,
@@ -470,9 +482,18 @@ impl Board {
             } else {
                 AgentRole::Standalone
             },
+            latch_idle_verified,
         };
         self.reports.insert(name.to_string(), report);
         Ok(())
+    }
+
+    /// Fail-closed: true if Latch is busy, missing, stale, or malformed.
+    pub fn is_node_latch_busy(&self, name: &str) -> bool {
+        let now = (self.clock)();
+        self.reports.get(name).is_none_or(|r| {
+            !r.latch_idle_verified || now - r.reading.seen > self.ttl_s.max(30.0)
+        })
     }
 
     pub fn apply_sampler_updates(&mut self, updates: Vec<(String, f64, NodeMetrics)>) {
@@ -1109,5 +1130,39 @@ mod tests {
         let stale = &board.nodes()[0];
         assert_eq!(stale.state, NodeState::Stale);
         assert!(stale.rdma_ports.is_none());
+    }
+
+    #[test]
+    fn latch_busy_fails_closed_on_missing_stale_null_and_active() {
+        let now = Arc::new(std::sync::Mutex::new(1000.0_f64));
+        let clk_now = Arc::clone(&now);
+        let clk: Clock = Arc::new(move || *clk_now.lock().unwrap());
+        let mut board = Board::new(vec!["studio2".into()], "rows", None, clk, None, 10.0, 15.0).unwrap();
+        let free = json!({"isolated": false, "gpu_reserved": false, "process_latch": "free", "jobs": []});
+
+        assert!(board.is_node_latch_busy("studio2"));
+        board.ingest(&json!({"node": "studio2", "gpu": 1.0})).unwrap();
+        assert!(board.is_node_latch_busy("studio2"));
+        board.ingest(&json!({"node": "studio2", "latch": free})).unwrap();
+        assert!(!board.is_node_latch_busy("studio2"));
+
+        for busy in [
+            json!({"isolated": true, "gpu_reserved": false, "process_latch": "free", "jobs": []}),
+            json!({"isolated": false, "gpu_reserved": true, "process_latch": "free", "jobs": []}),
+            json!({"isolated": false, "gpu_reserved": false, "process_latch": "held", "jobs": []}),
+            json!({"isolated": false, "gpu_reserved": false, "process_latch": null, "jobs": []}),
+            json!({"process_latch": "free"}),
+            json!({"isolated": "yes", "gpu_reserved": 1, "process_latch": "free", "jobs": []}),
+            json!({"isolated": false, "gpu_reserved": false, "process_latch": "free", "jobs": [{"pid": 123}]}),
+            json!({"isolated": false, "gpu_reserved": false, "process_latch": "free", "jobs": [{"name": "j1", "owner": "x", "state": "running"}]}),
+        ] {
+            board.ingest(&json!({"node": "studio2", "latch": busy})).unwrap();
+            assert!(board.is_node_latch_busy("studio2"), "expected busy for {busy}");
+        }
+
+        board.ingest(&json!({"node": "studio2", "latch": free})).unwrap();
+        assert!(!board.is_node_latch_busy("studio2"));
+        *now.lock().unwrap() = 1031.0;
+        assert!(board.is_node_latch_busy("studio2"));
     }
 }

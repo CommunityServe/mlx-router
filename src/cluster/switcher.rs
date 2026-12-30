@@ -870,6 +870,10 @@ impl SwitchController {
         vec![backend_name.to_string()]
     }
 
+    pub fn manual_pinned_width(&self) -> Option<u32> { self.lock().control.pinned() }
+    pub fn is_transitioning(&self) -> bool { self.lock().phase.is_some() }
+    pub fn wake_loop(&self) { self.policy_wake.notify_one(); }
+
     /// Supported operator widths for this cluster configuration (`[1, 2, 4]`, `[1, 4]`, etc.).
     fn supported_widths(&self) -> Vec<u32> {
         let mut sizes = vec![1];

@@ -1553,6 +1553,14 @@ impl Router {
         core.mark_down_locked(name, now)
     }
 
+    pub fn clear_down(&self, name: &str) {
+        if let Some(b) = self.core.lock().expect("router core poisoned").backend_mut(name) {
+            b.reach = Reachability::Unprobed;
+            b.unready_count = 0;
+            b.clear_error();
+        }
+    }
+
     fn last_error(&self, name: &str) -> Option<String> {
         let core = self.core.lock().expect("router core poisoned");
         core.backend(name).and_then(|b| b.last_error.clone())

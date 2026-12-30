@@ -154,6 +154,46 @@ pub struct MirrorConfig {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct IdleSleepNodeConfig {
+    pub lan_ip: String,
+    pub mac: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alt_macs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_host: Option<String>,
+    #[serde(default = "default_wake_port")]
+    pub wake_port: u16,
+}
+
+fn default_wake_port() -> u16 { 22 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct IdleSleepConfig {
+    pub enabled: bool,
+    pub idle_timeout_s: f64,
+    pub drain_timeout_s: f64,
+    pub wake_timeout_s: f64,
+    pub poll_interval_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broadcast_addr: Option<String>,
+    pub wake_on_request: bool,
+    #[serde(default)]
+    pub allow_without_latch_guard: bool,
+    #[serde(default)]
+    pub nodes: BTreeMap<String, IdleSleepNodeConfig>,
+}
+
+impl Default for IdleSleepConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false, idle_timeout_s: 900.0, drain_timeout_s: 15.0, wake_timeout_s: 60.0,
+            poll_interval_s: 5.0, broadcast_addr: None, wake_on_request: true,
+            allow_without_latch_guard: false, nodes: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ClusterConfig {
     pub enabled: bool,
     pub layout_dir: String,
@@ -170,6 +210,8 @@ pub struct ClusterConfig {
     pub mover: MoverConfig,
     pub switcher: SwitcherConfig,
     pub watchdog: WatchdogConfig,
+    #[serde(default)]
+    pub idle_sleep: IdleSleepConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -710,6 +752,12 @@ pub trait ClusterApi: Send + Sync {
     /// Returns the number of sessions moved off `backend_name`.
     async fn evacuate_backend(&self, _backend_name: &str, _budget: Duration) -> usize {
         0
+    }
+
+    fn sleeping_backends(&self) -> Vec<String> { Vec::new() }
+    fn wake_for_request(&self, _target: Option<&str>) {}
+    async fn control_sleep(&self, _action: &str, _target: Option<&str>, _wait: bool) -> Result<Value, (u16, String)> {
+        Err((404, "cluster idle_sleep not enabled".into()))
     }
 }
 

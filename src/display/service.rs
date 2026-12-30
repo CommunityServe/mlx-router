@@ -205,6 +205,8 @@ impl DisplayService {
         let _ = self.rdma_topology.set(store);
     }
 
+    pub fn is_node_latch_busy(&self, box_name: &str) -> bool { self.lock().board.is_node_latch_busy(box_name) }
+
     fn lock(&self) -> MutexGuard<'_, DisplayInner> {
         self.inner.lock().expect("display mutex poisoned")
     }

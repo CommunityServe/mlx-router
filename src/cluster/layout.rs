@@ -274,6 +274,25 @@ pub fn has_drain_file(layout_dir: &Path, group: &str) -> bool {
     fs::metadata(layout_dir.join(format!("drain.{group}"))).is_ok()
 }
 
+pub fn write_sleep_marker_ts(layout_dir: &Path, group: &str, ts_s: f64) -> std::io::Result<()> {
+    crate::util::atomic_write_bytes(&layout_dir.join(format!("sleep.{group}")), format!("{ts_s:.3}\n").as_bytes(), None)
+}
+
+/// Returns `Some(ts)` when `sleep.<group>` exists (falling back to file mtime or `None` ts), or `None` if absent.
+pub fn read_sleep_marker(layout_dir: &Path, group: &str) -> Option<Option<f64>> {
+    let path = layout_dir.join(format!("sleep.{group}"));
+    let meta = fs::metadata(&path).ok()?;
+    let ts = fs::read_to_string(&path).ok()
+        .and_then(|t| t.trim().parse::<f64>().ok())
+        .filter(|ts| ts.is_finite() && *ts > 0.0)
+        .or_else(|| meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs_f64()));
+    Some(ts)
+}
+
+pub fn remove_sleep_marker(layout_dir: &Path, group: &str) {
+    let _ = fs::remove_file(layout_dir.join(format!("sleep.{group}")));
+}
+
 /// True if `group` is drained via `drain.<group>` or borrowed via `borrow.*`.
 pub fn is_drained(layout_dir: &Path, group: &str) -> bool {
     has_drain_file(layout_dir, group) || read_borrow(layout_dir, group).is_some()
