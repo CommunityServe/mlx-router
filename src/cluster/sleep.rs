@@ -555,6 +555,7 @@ impl IdleSleepController {
                 }) {
                     state.wake_failures += 1;
                     drop(state);
+                    self.write_marker_checked(&name, ts);
                     let detail = last_promote_detail.or(last_send_detail);
                     emit_structured_log(&json!({"ts": ts, "event": "idle_sleep_wake_failed", "backend": name, "box": bx, "error": public_err, "detail": detail}));
                 }
@@ -583,7 +584,7 @@ impl IdleSleepController {
         }
         if wait {
             for h in awake_probes { if let Ok(Some(w)) = h.await { waiters.push(w); } }
-            let max_wait = safe_duration_secs(self.cfg.wake_timeout_s + 5.0, 2.0, 610.0);
+            let max_wait = safe_duration_secs(self.cfg.wake_timeout_s + SSH_WAKE_PROMOTE_TIMEOUT.as_secs_f64() + 5.0, 2.0, 620.0);
             for (name, notify) in waiters {
                 let notified = notify.notified();
                 if self.lock().nodes.get(&name).is_some_and(|st| st.phase == NodePhase::Waking) {
@@ -992,5 +993,11 @@ mod tests {
         write_sleep_marker_ts(h2.dir.path(), "S2", 1000.0).unwrap();
         h2.ctl.reconcile_on_startup().await;
         assert!(h2.ctl.is_barred("S2") && h2.has_marker("S2"));
+
+        // Explicit wake from Awake with failing promote also fails closed and persists the sleep marker.
+        let h3 = Harness::new(&["S2"], false, 0.05, 0.25);
+        *lock_unpoisoned(&h3.transport.promote_err) = Some("ssh promote failed".into());
+        let s3 = h3.ctl.wake_targets(Some("S2"), true).await.unwrap();
+        assert!(h3.ctl.is_barred("S2") && h3.has_marker("S2") && s3["nodes"]["S2"]["state"] == json!("wake_failed"));
     }
 }
