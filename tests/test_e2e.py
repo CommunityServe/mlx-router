@@ -591,10 +591,9 @@ class TestE2E(unittest.TestCase):
                         )
                         self.assertEqual(st, 200)
 
-                        # /display/state.json strips mirror url/last_error without feed auth
-                        st, _, raw_pub = _http_call(non_lo, port, "GET", "/display/state.json", timeout=1.0)
-                        self.assertEqual(st, 200)
-                        self.assertNotIn("url", json.loads(raw_pub)["mirror"])
+                        # /display/state.json requires dashboard auth on non-loopback
+                        st, _, _ = _http_call(non_lo, port, "GET", "/display/state.json", timeout=1.0)
+                        self.assertEqual(st, 401)
                         st, _, raw_priv = _http_call(
                             non_lo,
                             port,
