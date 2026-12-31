@@ -1286,8 +1286,16 @@ async fn send_http(
     }
 }
 
+fn same_origin(a: &str, b: &str) -> bool {
+    let (Ok(pa), Ok(pb)) = (parse_http_url(a), parse_http_url(b)) else {
+        return false;
+    };
+    pa.scheme == pb.scheme && pa.host.eq_ignore_ascii_case(&pb.host) && pa.port == pb.port
+}
+
 async fn fetch_metrics(
     url: &str,
+    api_key: Option<&str>,
     now: f64,
     refusals: &mut RefusalLog,
     tls_cfg: &Option<Arc<rustls::ClientConfig>>,
@@ -1296,7 +1304,7 @@ async fn fetch_metrics(
         url,
         Method::GET,
         None,
-        None,
+        api_key,
         Duration::from_secs(2),
         tls_cfg,
     )
@@ -1380,7 +1388,10 @@ pub async fn run_agent(args: AgentArgs) -> Result<(), String> {
 
         let (used_gb, total_gb_mem) = platform::read_memory();
         let fetched = match args.metrics.as_deref() {
-            Some(url) => fetch_metrics(url, now, &mut refusals, &tls_cfg).await,
+            Some(url) => {
+                let metrics_key = api_key.as_deref().filter(|_| same_origin(url, &args.router));
+                fetch_metrics(url, metrics_key, now, &mut refusals, &tls_cfg).await
+            }
             None => None,
         };
         let measured = rates.update(fetched.as_ref(), now);
@@ -1745,6 +1756,93 @@ hca_id:\trdma_en4
         assert_eq!(topo[1].remote_uuid, None);
         assert_eq!(topo[1].state.as_deref(), Some("down"));
         assert_eq!(topo[1].ipv4, None);
+    }
+
+    #[test]
+    fn same_origin_matches_scheme_host_case_and_effective_port() {
+        assert!(same_origin(
+            "http://10.254.12.1:11234/metrics.json?node=studio2",
+            "http://10.254.12.1:11234"
+        ));
+        assert!(same_origin(
+            "HTTP://Studio1.Local:11234/metrics.json",
+            "http://studio1.local:11234/"
+        ));
+        assert!(same_origin(
+            "http://studio1.local:80/metrics.json",
+            "http://studio1.local"
+        ));
+        assert!(same_origin(
+            "https://studio1.local:443/metrics.json",
+            "https://studio1.local"
+        ));
+        assert!(!same_origin(
+            "http://10.254.12.2:11234/metrics.json",
+            "http://10.254.12.1:11234"
+        ));
+        assert!(!same_origin(
+            "http://10.254.12.1:11311/metrics.json",
+            "http://10.254.12.1:11234"
+        ));
+        assert!(!same_origin(
+            "https://10.254.12.1:11234/metrics.json",
+            "http://10.254.12.1:11234"
+        ));
+        assert!(!same_origin("not-a-url", "http://10.254.12.1:11234"));
+    }
+
+    #[tokio::test]
+    async fn fetch_metrics_sends_api_key_only_when_provided() {
+        async fn serve_once() -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let body = r#"{"gauges":{"requests_running":1}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                let _ = sock.shutdown().await;
+                req
+            });
+            (addr, handle)
+        }
+
+        let mut refusals = RefusalLog::new();
+        let (addr, srv) = serve_once().await;
+        let val = fetch_metrics(
+            &format!("http://{addr}/metrics.json?node=studio2"),
+            Some("secret-ingest-key-123456"),
+            100.0,
+            &mut refusals,
+            &None,
+        )
+        .await
+        .expect("metrics json");
+        assert_eq!(val["gauges"]["requests_running"], 1);
+        let captured = srv.await.unwrap();
+        assert!(captured.starts_with("GET /metrics.json?node=studio2 HTTP/1.1\r\n"));
+        assert!(captured
+            .to_ascii_lowercase()
+            .contains("x-api-key: secret-ingest-key-123456"));
+
+        let (addr2, srv2) = serve_once().await;
+        let _ = fetch_metrics(
+            &format!("http://{addr2}/metrics.json?node=studio2"),
+            None,
+            101.0,
+            &mut refusals,
+            &None,
+        )
+        .await
+        .expect("metrics json");
+        let captured2 = srv2.await.unwrap();
+        assert!(!captured2.to_ascii_lowercase().contains("x-api-key:"));
     }
 
     #[test]

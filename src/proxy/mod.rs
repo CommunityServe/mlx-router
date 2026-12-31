@@ -1077,10 +1077,24 @@ async fn handle_local_get(
             }
             None => error_reply(StatusCode::SERVICE_UNAVAILABLE, "sampler unavailable"),
         },
-        "/metrics.json" if !principal.is_superuser() => deny_superuser(&principal),
         "/metrics.json" => {
-            let node = query_param(query, "node")?;
-            handle_node_metrics(&node, true, state).await
+            let has_ingest_key = || {
+                let offered = headers.get("x-api-key").and_then(|v| v.to_str().ok());
+                check_api_key(
+                    offered,
+                    state
+                        .display
+                        .as_ref()
+                        .and_then(|d| d.ingest_key())
+                        .as_deref(),
+                )
+            };
+            if !principal.is_superuser() && !has_ingest_key() {
+                deny_superuser(&principal)
+            } else {
+                let node = query_param(query, "node")?;
+                handle_node_metrics(&node, principal.is_superuser(), state).await
+            }
         }
         _ => return None,
     })
@@ -4225,6 +4239,64 @@ mod tests {
 
         let _ = tx.send(true);
         let _ = handle.await;
+        sa.stop();
+    }
+
+    #[tokio::test]
+    async fn test_node_metrics_ingest_key_auth_strips_recent_requests() {
+        let sa = StubBackend::start("A", Some("router-secret")).await;
+        let router = Router::builder(vec![make_spec("A", sa.addr.port(), "studio1")])
+            .api_key(Some("router-secret".into()))
+            .build();
+        let display = Arc::new(FakeDisplay::new(Some("ingest-secret")));
+        let state = ProxyState::new(Arc::clone(&router)).with_display(display.clone());
+        let remote_ip: IpAddr = "10.254.12.2".parse().unwrap();
+        let loopback_ip: IpAddr = "127.0.0.1".parse().unwrap();
+
+        let call = |ip: IpAddr, headers: HeaderMap| {
+            let st = &state;
+            async move {
+                let resp = handle_local_get(&headers, "/metrics.json", "node=studio1", ip, st)
+                    .await
+                    .expect("metrics route matched");
+                let status = resp.status().as_u16();
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                (status, body)
+            }
+        };
+
+        // Missing or wrong X-Api-Key from non-loopback -> 401
+        let (st, _) = call(remote_ip, HeaderMap::new()).await;
+        assert_eq!(st, 401);
+        let mut wrong = HeaderMap::new();
+        wrong.insert("x-api-key", HeaderValue::from_static("wrong-key"));
+        let (st, _) = call(remote_ip, wrong).await;
+        assert_eq!(st, 401);
+
+        // Valid ingest key from non-loopback -> 200 with gauges, recent_requests stripped
+        let mut ingest_hdrs = HeaderMap::new();
+        ingest_hdrs.insert("x-api-key", HeaderValue::from_static("ingest-secret"));
+        let (st, raw) = call(remote_ip, ingest_hdrs.clone()).await;
+        assert_eq!(st, 200);
+        let val: Value = serde_json::from_slice(&raw).unwrap();
+        assert!(val.get("gauges").is_some(), "expected gauges in {val}");
+        assert!(
+            val.get("recent_requests").is_none(),
+            "recent_requests must be stripped for ingest key: {val}"
+        );
+
+        // Loopback superuser keeps recent_requests
+        let (st, raw) = call(loopback_ip, HeaderMap::new()).await;
+        assert_eq!(st, 200);
+        let val: Value = serde_json::from_slice(&raw).unwrap();
+        assert!(val.get("gauges").is_some());
+        assert!(val.get("recent_requests").is_some());
+
+        // Remote caller with unset ingest key -> 401
+        *display.ingest_key.lock().unwrap() = None;
+        let (st, _) = call(remote_ip, ingest_hdrs).await;
+        assert_eq!(st, 401);
+
         sa.stop();
     }
 
