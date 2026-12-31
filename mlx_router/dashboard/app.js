@@ -1619,6 +1619,23 @@
     };
   }
 
+  function sleepState(name) {
+    const sl = lastStats && lastStats.cluster && lastStats.cluster.idle_sleep;
+    const node = sl && sl.enabled && sl.nodes ? sl.nodes[name] || null : null;
+    const sleepPhase = node && node.state ? String(node.state) : null;
+    const sleepSince = finOr(node && node.since, null);
+    const sleepError = node && node.last_error ? String(node.last_error) : null;
+    const isSleeping = sleepPhase === "sleeping" || sleepPhase === "dispatching" || sleepPhase === "draining";
+    const isWaking = sleepPhase === "waking";
+    const isWakeFailed = sleepPhase === "wake_failed";
+    const sleepDurText = sleepSince != null ? fmtDur(Math.max(0, Date.now() / 1000 - sleepSince)) : null;
+    return {
+      sleepPhase, sleepSince, sleepError, sleepDurText,
+      isSleeping, isWaking, isWakeFailed,
+      hasIdleSleep: isSleeping || isWaking || isWakeFailed,
+    };
+  }
+
   function hardwareFacts(b, dn) {
     const pick = (key) => b[key] || (dn && dn[key]) || null;
     return { chip: pick("chip"), cpuCores: pick("cpu_cores"), gpuCores: pick("gpu_cores"), memTotal: pick("mem_total_gb") };
@@ -1631,6 +1648,9 @@
     const boxName = boxOverride || b.box || g.box || name;
     const dn = findDisplayNode(name, boxName);
     const latch = latchState(g, layoutMap[name] || layoutMap[boxName] || null, dn);
+    const sl = sleepState(name);
+    const isSleepOffline = !latch.isLeased && (sl.isSleeping || sl.isWaking);
+    const isWakeFailOffline = !latch.isLeased && sl.isWakeFailed;
     const isDown = Boolean(g.down || g.state === "down");
     const liveSampler = Boolean(backendsPollOk && b.ok === true);
     const live = (key) => (liveSampler ? l[key] : null);
@@ -1645,7 +1665,7 @@
     const isBurst = !isDown && (prefilling > 0 || (pre != null && pre > 100));
     const isActive = !isDown && (running > 0 || (waiting != null && waiting > 0) || isBurst || (dec != null && dec > 0.5));
     let mood = isBurst ? "burst" : isActive ? "busy" : "sleep";
-    if (isDown) mood = latch.isLeased ? "sleep" : "down";
+    if (isDown) mood = latch.isLeased || isSleepOffline ? "sleep" : "down";
     const hw = hardwareFacts(b, dn);
     const memGb = liveSampler ? l.memory_gb : null;
     const hostMemPct = numOf(dn, "mem");
@@ -1655,13 +1675,14 @@
     const sessions = Array.isArray(b.sessions) ? b.sessions : [];
     return Object.assign({
       g, b, series: b.series || {}, boxName, isDown,
-      isHardDown: isDown && !latch.isLeased,
+      isSleepOffline, isWakeFailOffline,
+      isHardDown: isDown && !latch.isLeased && !isSleepOffline && !isWakeFailOffline,
       isLeasedOffline: isDown && latch.isLeased,
-      isDraining: !latch.isLeased && Boolean(
+      isDraining: !latch.isLeased && !sl.hasIdleSleep && Boolean(
         g.drained || g.draining || g.state === "drained" || g.state === "draining"
         || (latch.lay && (latch.lay.drained || latch.lay.draining))
       ),
-      samplerDown: Boolean(!isDown && lastBackends && Object.prototype.hasOwnProperty.call(backends, name) && b.ok === false),
+      samplerDown: Boolean(!isDown && !sl.hasIdleSleep && lastBackends && Object.prototype.hasOwnProperty.call(backends, name) && b.ok === false),
       dec, pre, preLast, preLastAge, running, waiting, prefilling, isActive, mood, hw,
       gpuPct: shared("gpu", live("gpu_pct")),
       cpuPct: shared("cpu", null),
@@ -1672,7 +1693,7 @@
       hitRate: obj(b.window_5m).cache_hit_rate != null ? b.window_5m.cache_hit_rate : null,
       sessions,
       stickyCount: g.sessions || sessions.length || 0,
-    }, latch, sidecarState(name));
+    }, latch, sl, sidecarState(name));
   }
 
   // Formed TP2/TP4 groups render as one chassis and followers inherit their leader's activity.
@@ -1734,6 +1755,12 @@
   function clientSummary(rm, tp, activity, sessions) {
     const who = (prefix, name) => prefix + name + (rm.leaseDurText ? " · " + rm.leaseDurText : "");
     if (rm.isLeasedOffline) return who("latch: ", rm.leaseWho || "latch");
+    if (rm.isSleepOffline) {
+      return rm.isWaking
+        ? "waking via WoL…"
+        : ("idle sleep" + (rm.sleepDurText ? " · " + rm.sleepDurText : ""));
+    }
+    if (rm.isWakeFailOffline) return rm.sleepError || "wake failed";
     if (rm.isDown) return rm.g.last_error || rm.b.note || "offline";
     if (tp.isFollower) return "TP" + tp.info.width + " linked → " + tp.info.leaderName;
     const counts = new Map();
@@ -1773,6 +1800,15 @@
         waiting + " queued · " + running + " running · " + prefilling + " prefilling"));
     }
     if (rm.isLeasedOffline) return list.concat(badge("st-lease", "LEASED", rm.leaseTooltip || "Node leased via Latch"));
+    if (rm.isSleepOffline) {
+      const tip = rm.isWaking
+        ? "Waking via Wake-on-LAN"
+        : ("Idle sleep" + (rm.sleepDurText ? " · " + rm.sleepDurText : ""));
+      return list.concat(badge(rm.isWaking ? "st-waking" : "st-sleep", rm.isWaking ? "WAKING" : "SLEEPING", tip));
+    }
+    if (rm.isWakeFailOffline) {
+      return list.concat(badge("st-err", "WAKE FAILED", rm.sleepError || "Wake-on-LAN did not complete"));
+    }
     if (rm.isHardDown) return list.concat(badge("st-err", "DOWN"));
     const who = shortWho(rm.leaseWho);
     const labelled = (prefix, fallback) => (who ? prefix + " · " + who : fallback);
@@ -1963,6 +1999,17 @@
     ];
   }
 
+  function sleepRates(rm) {
+    const label = rm.isWaking ? "Waking…" : rm.isWakeFailed ? "Wake Failed" : "Sleeping";
+    const subLabel = rm.isWaking ? "WoL" : rm.isWakeFailed ? "Retry" : "Asleep";
+    const cls = rm.isWakeFailed ? "" : " is-sleep";
+    const tip = rm.sleepError || (rm.isWaking ? "Waking node via WoL" : "Node is in coordinated idle sleep");
+    return [
+      rateBlock(tip, "", "Idle Sleep", cls, label),
+      rateBlock(tip, "", subLabel, cls, rm.sleepDurText || "—"),
+    ];
+  }
+
   function liveRates(isDown, live, isFollower) {
     const { dec, pre, preLast, preLastAge } = live;
     const useLast = !isDown && !(pre != null && pre > 0) && preLast != null;
@@ -2061,13 +2108,13 @@
     const clientLabel = clientSummary(rm, tp, activity, live.sessions);
     const badges = headBadges(rm, tp, live);
 
-    const { hw, temp, watts, isDown, isLeased, isLeasedOffline, isHardDown, gpuPct, cpuPct, memPct } = rm;
+    const { hw, temp, watts, isDown, isLeased, isLeasedOffline, isSleepOffline, isWakeFailOffline, isHardDown, gpuPct, cpuPct, memPct } = rm;
     const segs = (mine, max) => (max && mine ? Math.max(2, Math.round((mine / max) * 8)) : 8);
     const pctText = (v) => (v != null ? Math.round(v) + "%" : "—");
     const isDegraded = live.samplerDown || (!tp.isFollower && live.waiting >= 3) || (!info && rm.isDraining);
-    const accent = isHardDown || isLeased ? "" : isDegraded ? " is-degraded" : rm.hasSidecar ? " is-sidecar" : "";
+    const accent = isHardDown || isLeased || isSleepOffline || isWakeFailOffline ? "" : isDegraded ? " is-degraded" : rm.hasSidecar ? " is-sidecar" : "";
     const cardCls = "node-card"
-      + (isLeasedOffline ? " is-leased" : isHardDown ? " is-down" : !live.isActive ? " is-idle" : "")
+      + (isLeasedOffline ? " is-leased" : isSleepOffline ? " is-sleeping" : (isHardDown || isWakeFailOffline) ? " is-down" : !live.isActive ? " is-idle" : "")
       + (isLeased && !isLeasedOffline ? " is-leased" : "")
       + accent
       + (info ? " is-tp-member" : "")
@@ -2077,7 +2124,7 @@
       nodeHead(name, rm, model, badges),
       div("node-oled",
         div("oled-hero",
-          div("oled-rates", isLeasedOffline ? leasedRates(rm) : liveRates(isDown, live, tp.isFollower)),
+          div("oled-rates", isLeasedOffline ? leasedRates(rm) : (isSleepOffline || isWakeFailOffline) ? sleepRates(rm) : liveRates(isDown, live, tp.isFollower)),
           div({ className: "pixel-face-box " + live.mood, title: live.mood }, faceCanvas)),
         div("node-spark-wrap", sparkCanvas),
         div("hw-bars",

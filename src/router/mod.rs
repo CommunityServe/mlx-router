@@ -187,6 +187,8 @@ pub enum Reachability {
     Cached { ok: bool, until: f64 },
     /// Failure cooldown; expired cooldowns are probed again.
     Down { until: f64 },
+    /// Intentionally sleeping via `IdleSleepController`; stays down without probing until woken.
+    Sleeping,
 }
 
 /// Uncached prompt-token threshold above which a request is treated as a long prefill for
@@ -252,9 +254,10 @@ impl BackendState {
         }
     }
 
-    /// True while a failure cooldown is running.
+    /// True while a failure cooldown is running or the backend is intentionally sleeping.
     pub fn is_down(&self, now: f64) -> bool {
-        matches!(self.reach, Reachability::Down { until } if until > now)
+        matches!(self.reach, Reachability::Sleeping)
+            || matches!(self.reach, Reachability::Down { until } if until > now)
     }
 
     /// Store the latest failure, logging it only when the text changes.
@@ -985,6 +988,9 @@ impl RouterCore {
         let Some(b) = self.backend_mut(name) else {
             return false;
         };
+        if matches!(b.reach, Reachability::Sleeping) {
+            return false;
+        }
         let deadline = now + DOWN_S;
         let cooling_until = match b.reach {
             Reachability::Down { until } if until > now => Some(until),
@@ -1548,9 +1554,28 @@ impl Router {
         let now = self.now();
         let mut core = self.core.lock().expect("router core poisoned");
         if let Some(b) = core.backend_mut(name) {
+            if matches!(b.reach, Reachability::Sleeping) {
+                return false;
+            }
             b.note_error(reason.to_string());
         }
         core.mark_down_locked(name, now)
+    }
+
+    /// Mark backend `name` as intentionally sleeping (never probed or cooldown-expired) or clear it.
+    pub fn set_sleeping(&self, name: &str, sleeping: bool) {
+        let mut core = self.core.lock().expect("router core poisoned");
+        if let Some(b) = core.backend_mut(name) {
+            if sleeping {
+                b.reach = Reachability::Sleeping;
+                b.unready_count = 0;
+                b.note_error("idle_sleep: sleeping".to_string());
+            } else {
+                b.reach = Reachability::Unprobed;
+                b.unready_count = 0;
+                b.clear_error();
+            }
+        }
     }
 
     pub fn clear_down(&self, name: &str) {
@@ -2467,15 +2492,23 @@ impl Router {
         let core = self.core.lock().expect("router core poisoned");
         let b = core.backend(name)?;
         match b.reach {
+            Reachability::Sleeping => Some(false),
             Reachability::Down { until } if now < until => Some(false),
             Reachability::Cached { ok, until } if now < until => Some(ok),
             _ => None,
         }
     }
 
-    /// Probe `/health` across all backends concurrently (returns `true` as soon as any responds 200).
+    /// Probe `/health` across awake backends concurrently (returns `true` as soon as any responds 200).
     pub async fn any_healthy(&self) -> bool {
-        let specs = self.backend_specs();
+        let specs: Vec<BackendSpec> = {
+            let core = self.core.lock().expect("router core poisoned");
+            core.backends
+                .iter()
+                .filter(|b| !matches!(b.reach, Reachability::Sleeping))
+                .map(|b| b.spec.clone())
+                .collect()
+        };
         any_true(specs.into_iter().map(|spec| async move { self.prober.probe(&spec).await.is_ok() })).await
     }
 
@@ -4870,6 +4903,42 @@ mod tests {
         set_now(0.0);
         assert!(r.mark_down("S1", "again"));
         assert!(r.is_down("S1"));
+    }
+
+    #[tokio::test]
+    async fn sleeping_backend_never_expires_or_probes_until_cleared() {
+        let now_bits = Arc::new(std::sync::atomic::AtomicU64::new((1000.0_f64).to_bits()));
+        let now_c = Arc::clone(&now_bits);
+        let probe_calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let probe_calls_c = Arc::clone(&probe_calls);
+        struct CountingProber(Arc<Mutex<Vec<String>>>);
+        #[async_trait]
+        impl HealthProber for CountingProber {
+            async fn probe(&self, backend: &BackendSpec) -> Result<(), String> {
+                self.0.lock().unwrap().push(backend.name.clone());
+                Ok(())
+            }
+        }
+        let r = Router::builder(vec![make_spec("S1", 11311, "s1"), make_spec("S2", 11312, "s2")])
+            .clock(Arc::new(move || f64::from_bits(now_c.load(Ordering::SeqCst))))
+            .prober(Arc::new(CountingProber(probe_calls_c)))
+            .build();
+        r.set_sleeping("S2", true);
+        assert!(r.is_down("S2"));
+        assert_eq!(r.last_error("S2").as_deref(), Some("idle_sleep: sleeping"));
+        // Even far past DOWN_S, sleeping stays down and never sends /health probes.
+        now_bits.store((1000.0 + DOWN_S * 100.0).to_bits(), Ordering::SeqCst);
+        assert!(r.is_down("S2"));
+        assert!(!r.reachable("S2").await);
+        assert!(!r.mark_down("S2", "overwrite attempt"));
+        assert_eq!(r.last_error("S2").as_deref(), Some("idle_sleep: sleeping"));
+        assert!(r.any_healthy().await);
+        assert_eq!(*probe_calls.lock().unwrap(), vec!["S1".to_string()]);
+
+        r.set_sleeping("S2", false);
+        assert!(!r.is_down("S2"));
+        assert!(r.last_error("S2").is_none());
+        assert!(r.reachable("S2").await);
     }
 
     #[test]

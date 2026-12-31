@@ -1240,6 +1240,9 @@ fn healthy_or_first<T>(items: impl Iterator<Item = (bool, T)>) -> Option<T> {
     fallback
 }
 
+/// Predicate deciding whether a backend's network probe should be skipped (e.g. idle sleep).
+pub type SkipProbeHook = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// Polls backend `/metrics.json` endpoints and computes live rates, 5m windows, and watchdog progress.
 pub struct BackendSampler {
     api_key: Option<String>,
@@ -1253,6 +1256,7 @@ pub struct BackendSampler {
     clock: ClockFn,
     solver_poll_hook: OnceLock<SolverPollHook>,
     solver_poll_failure_hook: OnceLock<SolverPollFailureHook>,
+    skip_probe_hook: OnceLock<SkipProbeHook>,
 }
 
 impl BackendSampler {
@@ -1339,7 +1343,13 @@ impl BackendSampler {
             clock,
             solver_poll_hook: OnceLock::new(),
             solver_poll_failure_hook: OnceLock::new(),
+            skip_probe_hook: OnceLock::new(),
         })
+    }
+
+    /// Install an optional predicate to skip network probes for sleeping backends.
+    pub fn set_skip_probe_hook(&self, hook: SkipProbeHook) {
+        let _ = self.skip_probe_hook.set(hook);
     }
 
     /// Install an optional non-blocking hook called after dropping the slot mutex on every good poll.
@@ -1406,6 +1416,10 @@ impl BackendSampler {
     }
 
     async fn sample_slot(&self, slot: &BackendSlot, now: f64, timeout: Duration) {
+        if self.skip_probe_hook.get().is_some_and(|skip| skip(&slot.spec.name)) {
+            lock(&slot.state).apply_failure("idle_sleep: sleeping".to_string(), now);
+            return;
+        }
         if slot
             .in_flight
             .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
@@ -2997,5 +3011,35 @@ mod tests {
             ]
         });
         assert_eq!(uncached_prefill_live(&m_mixed, 4_000.0), 2_000.0);
+    }
+
+    #[tokio::test]
+    async fn skip_probe_hook_skips_network_fetch_for_sleeping_backend() {
+        let b1 = spec("S1", "127.0.0.1", 11311, "studio1", Some(256.0));
+        let b2 = spec("S2", "10.254.12.2", 11312, "studio2", Some(256.0));
+        let fetched = Arc::new(Mutex::new(Vec::<String>::new()));
+        let fetched_c = Arc::clone(&fetched);
+        let fetcher: FetcherFn = Arc::new(move |spec, _key| {
+            let f = Arc::clone(&fetched_c);
+            let name = spec.name.clone();
+            Box::pin(async move {
+                f.lock().unwrap().push(name);
+                (true, Some(json!({"gauges": {"requests_running": 0}})), String::new())
+            })
+        });
+        let sampler = BackendSampler::new_with_hooks(
+            vec![b1, b2],
+            None,
+            1.0,
+            5,
+            fetcher,
+            Arc::new(|| 100.0),
+        );
+        sampler.set_skip_probe_hook(Arc::new(|name: &str| name == "S2"));
+        sampler.sample_once().await;
+        assert_eq!(*fetched.lock().unwrap(), vec!["S1".to_string()]);
+        let snap = sampler.snapshot();
+        assert_eq!(snap["backends"]["S2"]["ok"], json!(false));
+        assert_eq!(snap["backends"]["S2"]["note"], json!("idle_sleep: sleeping"));
     }
 }
