@@ -438,6 +438,34 @@ pub trait SamplerApi: Send + Sync {
     }
 }
 
+/// Request scheduling priority parsed from the `X-Priority` header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RequestPriority {
+    Low = 0,
+    #[default]
+    Normal = 1,
+    High = 2,
+}
+
+impl RequestPriority {
+    pub fn parse_header(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" | "lowest" | "background" | "batch" => Self::Low,
+            "high" | "interactive" => Self::High,
+            _ => Self::Normal,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Normal => "normal",
+            Self::High => "high",
+        }
+    }
+}
+
 /// Display boundary implemented by V2-U5 (`src/display/service.rs`), consumed by V2-U2 (`proxy`).
 pub trait DisplayApi: Send + Sync {
     fn layouts(&self) -> Vec<&'static str>;
@@ -448,6 +476,9 @@ pub trait DisplayApi: Send + Sync {
     fn set_mirror(&self, enabled: bool) -> Value;
     fn ingest(&self, payload: &Value) -> Result<(), String>;
     fn ingest_key(&self) -> Option<String>;
+    fn load_5m_summary(&self) -> Option<Value> {
+        None
+    }
 }
 
 /// Direct TB5 RDMA offer / pull wire payloads (docs/plan-v2.md §3.3).

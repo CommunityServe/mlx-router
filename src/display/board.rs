@@ -364,6 +364,17 @@ fn parse_rdma_ports(val: Option<&Value>) -> Option<BTreeMap<String, String>> {
     (!out.is_empty()).then_some(out)
 }
 
+/// 5-minute rolling sample window for cluster load averages (300 ticks at 1 Hz).
+pub const LOAD_5M_SAMPLES: usize = 300;
+const LOAD_5M_WINDOW_S: f64 = LOAD_5M_SAMPLES as f64;
+
+#[derive(Debug, Clone, Copy)]
+struct LoadSample {
+    ts: f64,
+    gpu: Option<f64>,
+    cpu: Option<f64>,
+}
+
 /// Cluster display state machine supporting agent reports and backend sampler fallback.
 pub struct Board {
     pub names: Vec<String>,
@@ -373,6 +384,7 @@ pub struct Board {
     reports: HashMap<String, AgentReport>,
     sampler_reports: HashMap<String, Reading>,
     hist: HashMap<String, VecDeque<(f64, f64, f64)>>,
+    load_hist: HashMap<String, VecDeque<LoadSample>>,
     pinned: LayoutSelection,
     pub rotation: Vec<String>,
     pub started: f64,
@@ -407,6 +419,10 @@ impl Board {
             .iter()
             .map(|n| (n.clone(), VecDeque::with_capacity(HIST)))
             .collect();
+        let load_hist = names
+            .iter()
+            .map(|n| (n.clone(), VecDeque::with_capacity(LOAD_5M_SAMPLES)))
+            .collect();
         let rotation = rotation
             .filter(|r| !r.is_empty())
             .unwrap_or_else(|| LAYOUTS.iter().map(|s| (*s).to_string()).collect());
@@ -420,6 +436,7 @@ impl Board {
             reports: HashMap::new(),
             sampler_reports: HashMap::new(),
             hist,
+            load_hist,
             pinned,
             rotation,
             started,
@@ -452,6 +469,7 @@ impl Board {
         node.temp = float("temp").filter(|t| (10.0..=130.0).contains(t));
         node.watts = float("watts").filter(|w| *w > 0.0 && *w <= 1000.0);
         node.cpu = float("cpu").filter(|c| (0.0..=100.0).contains(c));
+        node.load_5m = number(body.get("load_5m"), 0.0, 10_000.0);
         node.chip = body
             .get("chip")
             .and_then(Value::as_str)
@@ -660,14 +678,30 @@ impl Board {
 
     pub fn tick(&mut self) -> Vec<Node> {
         self.ticks += 1;
+        let now = (self.clock)();
         let views = self.nodes();
         for n in &views {
+            if let Some(lq) = self.load_hist.get_mut(&n.name) {
+                while lq.front().is_some_and(|s| now - s.ts > LOAD_5M_WINDOW_S || s.ts > now) {
+                    lq.pop_front();
+                }
+            }
             if n.fresh() {
                 if let Some(q) = self.hist.get_mut(&n.name) {
                     if q.len() == HIST {
                         q.pop_front();
                     }
                     q.push_back((n.dec.unwrap_or(0.0), n.gpu.unwrap_or(0.0), n.pre.unwrap_or(0.0)));
+                }
+                if let Some(lq) = self.load_hist.get_mut(&n.name) {
+                    if lq.len() == LOAD_5M_SAMPLES {
+                        lq.pop_front();
+                    }
+                    lq.push_back(LoadSample {
+                        ts: now,
+                        gpu: n.gpu,
+                        cpu: n.cpu,
+                    });
                 }
             }
             if n.state == NodeState::Live && n.tp.is_none() {
@@ -677,6 +711,108 @@ impl Board {
             }
         }
         views
+    }
+
+    /// 5-minute rolling cluster load summary across fresh nodes for `/stats.json` and `/router.json`.
+    pub fn load_5m_summary(&self) -> Option<Value> {
+        let round = crate::util::round_dp;
+        let mean_of = |vals: &[f64]| -> Option<f64> {
+            (!vals.is_empty()).then(|| vals.iter().sum::<f64>() / vals.len() as f64)
+        };
+
+        let now = (self.clock)();
+        let snap = self.nodes_snapshot();
+        let mut nodes_map = Map::new();
+        let mut os_loads = Vec::new();
+        let mut os_per_cores = Vec::new();
+        let mut gpu_means = Vec::new();
+        let mut cpu_means = Vec::new();
+
+        for n in &snap.views {
+            if !n.fresh() {
+                continue;
+            }
+            let recent: Vec<LoadSample> = self
+                .load_hist
+                .get(&n.name)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|s| s.ts <= now && now - s.ts <= LOAD_5M_WINDOW_S)
+                .collect();
+            let seen_at = snap.seen_at.get(&n.name).copied().flatten();
+            let has_newer_ingest = seen_at.is_some_and(|seen| {
+                recent.last().is_none_or(|last| seen > last.ts)
+            });
+
+            let mut gpu_samples: Vec<f64> = recent.iter().filter_map(|s| s.gpu).collect();
+            let mut cpu_samples: Vec<f64> = recent.iter().filter_map(|s| s.cpu).collect();
+            let mut sample_count = recent.len();
+            if has_newer_ingest && (n.gpu.is_some() || n.cpu.is_some()) {
+                if let Some(g) = n.gpu {
+                    gpu_samples.push(g);
+                }
+                if let Some(c) = n.cpu {
+                    cpu_samples.push(c);
+                }
+                sample_count += 1;
+            }
+
+            let gpu_5m = mean_of(&gpu_samples);
+            let cpu_5m = mean_of(&cpu_samples);
+            let os_5m = n.load_5m;
+            let os_per_core = os_5m.zip(n.cpu_cores.filter(|&c| c > 0)).map(|(l, c)| l / c as f64);
+
+            if gpu_5m.is_none() && cpu_5m.is_none() && os_5m.is_none() {
+                continue;
+            }
+            if let Some(v) = os_5m {
+                os_loads.push(v);
+            }
+            if let Some(v) = os_per_core {
+                os_per_cores.push(v);
+            }
+            if let Some(v) = gpu_5m {
+                gpu_means.push(v);
+            }
+            if let Some(v) = cpu_5m {
+                cpu_means.push(v);
+            }
+            nodes_map.insert(
+                n.name.clone(),
+                json!({
+                    "os_load_5m": os_5m.map(|v| round(v, 2)),
+                    "os_load_5m_per_core": os_per_core.map(|v| round(v, 3)),
+                    "gpu_5m_pct": gpu_5m.map(|v| round(v, 1)),
+                    "cpu_5m_pct": cpu_5m.map(|v| round(v, 1)),
+                    "samples": sample_count.max(1),
+                }),
+            );
+        }
+
+        if nodes_map.is_empty() {
+            return None;
+        }
+        let os_load_5m = mean_of(&os_loads).map(|v| round(v, 2));
+        let os_load_5m_per_core = mean_of(&os_per_cores).map(|v| round(v, 3));
+        let gpu_5m_pct = mean_of(&gpu_means).map(|v| round(v, 1));
+        let cpu_5m_pct = mean_of(&cpu_means).map(|v| round(v, 1));
+        let load_ratio = match (os_load_5m_per_core, gpu_5m_pct.map(|g| g / 100.0)) {
+            (Some(a), Some(b)) => Some(round(a.max(b), 3)),
+            (Some(a), None) => Some(round(a, 3)),
+            (None, Some(b)) => Some(round(b, 3)),
+            (None, None) => cpu_5m_pct.map(|c| round(c / 100.0, 3)),
+        };
+
+        Some(json!({
+            "window_s": LOAD_5M_SAMPLES,
+            "os_load_5m": os_load_5m,
+            "os_load_5m_per_core": os_load_5m_per_core,
+            "gpu_5m_pct": gpu_5m_pct,
+            "cpu_5m_pct": cpu_5m_pct,
+            "load_ratio": load_ratio,
+            "nodes": nodes_map,
+        }))
     }
 
     pub fn layout(&self, now: Option<f64>) -> String {
@@ -1164,5 +1300,86 @@ mod tests {
         assert!(!board.is_node_latch_busy("studio2"));
         *now.lock().unwrap() = 1031.0;
         assert!(board.is_node_latch_busy("studio2"));
+    }
+
+    #[test]
+    fn load_5m_summary_aggregates_os_load_gpu_cpu_and_ignores_stale_nodes() {
+        let now = Arc::new(std::sync::Mutex::new(1000.0_f64));
+        let clk_now = Arc::clone(&now);
+        let clk: Clock = Arc::new(move || *clk_now.lock().unwrap());
+        let mut board = Board::new(
+            vec!["studio1".into(), "studio2".into()],
+            "rows",
+            None,
+            clk,
+            None,
+            10.0,
+            15.0,
+        )
+        .unwrap();
+
+        assert!(board.load_5m_summary().is_none());
+
+        board
+            .ingest(&json!({
+                "node": "studio1",
+                "gpu": 40.0,
+                "cpu": 20.0,
+                "cpu_cores": 32,
+                "load_5m": 8.0
+            }))
+            .unwrap();
+        board.tick();
+        board
+            .ingest(&json!({
+                "node": "studio1",
+                "gpu": 60.0,
+                "cpu": 30.0,
+                "cpu_cores": 32,
+                "load_5m": 8.0
+            }))
+            .unwrap();
+        board.tick();
+
+        let summary = board.load_5m_summary().expect("load_5m summary");
+        assert_eq!(summary["window_s"], 300);
+        assert_eq!(summary["os_load_5m"], 8.0);
+        assert_eq!(summary["os_load_5m_per_core"], 0.25);
+        assert_eq!(summary["gpu_5m_pct"], 50.0);
+        assert_eq!(summary["cpu_5m_pct"], 25.0);
+        assert_eq!(summary["load_ratio"], 0.5);
+        assert_eq!(summary["nodes"]["studio1"]["samples"], 2);
+        assert!(summary["nodes"].get("studio2").is_none());
+
+        // Stale node excluded from live summary
+        *now.lock().unwrap() = 1020.0;
+        assert!(board.load_5m_summary().is_none());
+
+        // Regression: samples older than 300s must not reappear after downtime
+        for t in 0..300 {
+            *now.lock().unwrap() = 2000.0 + t as f64;
+            board
+                .ingest(&json!({"node": "studio1", "gpu": 100.0, "cpu": 100.0}))
+                .unwrap();
+            board.tick();
+        }
+        // Go silent for 600s, then report 0%
+        *now.lock().unwrap() = 2900.0;
+        assert!(board.load_5m_summary().is_none());
+        board
+            .ingest(&json!({"node": "studio1", "gpu": 0.0, "cpu": 0.0}))
+            .unwrap();
+        let pre_tick = board.load_5m_summary().expect("fresh pre-tick summary");
+        assert_eq!(pre_tick["gpu_5m_pct"], 0.0);
+        assert_eq!(pre_tick["cpu_5m_pct"], 0.0);
+        assert_eq!(pre_tick["load_ratio"], 0.0);
+        assert_eq!(pre_tick["nodes"]["studio1"]["samples"], 1);
+
+        board.tick();
+        let post_tick = board.load_5m_summary().expect("fresh post-tick summary");
+        assert_eq!(post_tick["gpu_5m_pct"], 0.0);
+        assert_eq!(post_tick["cpu_5m_pct"], 0.0);
+        assert_eq!(post_tick["load_ratio"], 0.0);
+        assert_eq!(post_tick["nodes"]["studio1"]["samples"], 1);
     }
 }

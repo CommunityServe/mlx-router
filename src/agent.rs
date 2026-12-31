@@ -497,6 +497,17 @@ mod platform {
         Some([buf[0] as u64, buf[1] as u64, buf[2] as u64, buf[3] as u64])
     }
 
+    unsafe extern "C" {
+        fn getloadavg(loadavg: *mut f64, nelem: std::ffi::c_int) -> std::ffi::c_int;
+    }
+
+    pub(super) fn read_raw_load_5m() -> Option<f64> {
+        let mut avg = [0.0f64; 3];
+        // SAFETY: `avg` holds 3 `f64` slots matching `nelem = 3`.
+        let n = unsafe { getloadavg(avg.as_mut_ptr(), 3) };
+        (n >= 2).then_some(avg[1])
+    }
+
     pub(super) fn read_gpu_percent() -> Option<f64> {
         let args = ["-r", "-d", "1", "-c", "IOAccelerator"];
         parse_ioreg_gpu_util(&run_cmd_stdout("/usr/sbin/ioreg", &args)?)
@@ -608,6 +619,11 @@ mod platform {
 
     pub(super) fn read_gpu_percent() -> Option<f64> {
         read_nvidia_smi().and_then(|s| s.gpu_pct)
+    }
+
+    pub(super) fn read_raw_load_5m() -> Option<f64> {
+        let text = std::fs::read_to_string("/proc/loadavg").ok()?;
+        text.split_whitespace().nth(1)?.parse::<f64>().ok()
     }
 
     pub(super) fn read_memory() -> (Option<f64>, Option<f64>) {
@@ -1373,6 +1389,9 @@ pub async fn run_agent(args: AgentArgs) -> Result<(), String> {
         let watts = smc.read_watts();
         let temp = check_temp(&mut temp_cache, now, &mut smc);
         let cpu = cpu_load.sample();
+        let load_5m = platform::read_raw_load_5m()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| round_dp(v, 2));
         let latch = check_latch(&mut latch_cache, now);
         let (rdma_ports, rdma_topology) = check_rdma(&mut rdma_ports_cache, &mut rdma_topology_cache, now);
 
@@ -1402,6 +1421,7 @@ pub async fn run_agent(args: AgentArgs) -> Result<(), String> {
                 ("chip", hw.chip.as_ref().map(|chip| json!(chip))),
                 ("cpu_cores", hw.cpu_cores.map(Value::from)),
                 ("gpu_cores", hw.gpu_cores.map(Value::from)),
+                ("load_5m", load_5m.map(Value::from)),
                 ("latch", latch),
                 ("rdma_ports", rdma_ports.map(|ports| json!(ports))),
                 ("rdma_topology", rdma_topology.map(|ports| json!(ports))),

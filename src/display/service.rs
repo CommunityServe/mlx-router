@@ -22,7 +22,7 @@ use crate::stats::{NodePowerSample, StatsStore};
 use crate::types::{DisplayApi, DisplayConfig, NodeMetrics, SamplerApi};
 use crate::util::{atomic_write_bytes, expand_tilde, read_secret_file};
 
-const NUMERIC_INGEST_FIELDS: [&str; 15] = [
+const NUMERIC_INGEST_FIELDS: [&str; 16] = [
     "gpu",
     "mem_gb",
     "mem_total_gb",
@@ -30,6 +30,7 @@ const NUMERIC_INGEST_FIELDS: [&str; 15] = [
     "temp",
     "watts",
     "cpu",
+    "load_5m",
     "cpu_cores",
     "gpu_cores",
     RATE_FIELDS[0],
@@ -474,6 +475,7 @@ impl DisplayApi for DisplayService {
                     "temp": v.temp,
                     "watts": v.watts,
                     "cpu": v.cpu,
+                    "load_5m": v.load_5m,
                     "tp": v.tp,
                     "mem_total_gb": v.mem_total_gb,
                     "chip": v.chip,
@@ -592,6 +594,13 @@ impl DisplayApi for DisplayService {
             .ok()
             .flatten()
             .filter(|key| !key.is_empty())
+    }
+
+    fn load_5m_summary(&self) -> Option<Value> {
+        let updates = self.poll_sampler_updates();
+        let mut inner = self.lock();
+        apply_sampler_updates_locked(&mut inner, updates);
+        inner.board.load_5m_summary()
     }
 }
 
