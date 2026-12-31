@@ -324,9 +324,9 @@ const assert = require("assert");
 const fs = require("fs");
 const vm = require("vm");
 
-const appCode = fs.readFileSync(process.argv[1], "utf8");
-const html = fs.readFileSync(process.argv[2], "utf8");
-const rglCoreCode = fs.readFileSync(process.argv[3], "utf8");
+const appCode = fs.readFileSync(process.argv[2], "utf8");
+const html = fs.readFileSync(process.argv[3], "utf8");
+const rglCoreCode = fs.readFileSync(process.argv[4], "utf8");
 
 class FakeClassList {
   constructor(el) { this.el = el; this.set = new Set(); }
@@ -3097,7 +3097,8 @@ async function showTab(name) {
 })();
 """
         proc = subprocess.run(
-            [node, "-e", script, APP_PATH, INDEX_PATH, RGL_CORE_PATH],
+            [node, "-", APP_PATH, INDEX_PATH, RGL_CORE_PATH],
+            input=script,
             capture_output=True,
             text=True,
         )
