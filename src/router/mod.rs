@@ -1161,19 +1161,22 @@ impl InflightGuard {
 impl Drop for InflightGuard {
     fn drop(&mut self) {
         use std::sync::atomic::Ordering;
-        let mut core = self.router.core.lock().expect("router core poisoned");
-        let prev = self.phase.swap(PHASE_DROPPED, Ordering::AcqRel);
-        if let Some(b) = core.backend_mut(&self.backend_name) {
-            b.inflight = b.inflight.saturating_sub(1);
-            if self.is_transfer {
-                b.transfer_inflight = b.transfer_inflight.saturating_sub(1);
-            }
-            match prev {
-                PHASE_LONG_PREFILL => b.prefilling_long = b.prefilling_long.saturating_sub(1),
-                PHASE_DECODING => b.decoding = b.decoding.saturating_sub(1),
-                _ => {}
+        {
+            let mut core = self.router.core.lock().expect("router core poisoned");
+            let prev = self.phase.swap(PHASE_DROPPED, Ordering::AcqRel);
+            if let Some(b) = core.backend_mut(&self.backend_name) {
+                b.inflight = b.inflight.saturating_sub(1);
+                if self.is_transfer {
+                    b.transfer_inflight = b.transfer_inflight.saturating_sub(1);
+                }
+                match prev {
+                    PHASE_LONG_PREFILL => b.prefilling_long = b.prefilling_long.saturating_sub(1),
+                    PHASE_DECODING => b.decoding = b.decoding.saturating_sub(1),
+                    _ => {}
+                }
             }
         }
+        self.router.slot_freed.notify_waiters();
     }
 }
 
@@ -1205,6 +1208,7 @@ pub struct Router {
     start_mono: f64,
     sticky_store: OnceLock<Arc<StickyStore>>,
     request_log_stats_fn: OnceLock<RequestLogStatsFn>,
+    slot_freed: tokio::sync::Notify,
 }
 
 /// Builder for `Router`.
@@ -1279,6 +1283,7 @@ impl RouterBuilder {
             start_mono,
             sticky_store: OnceLock::new(),
             request_log_stats_fn: OnceLock::new(),
+            slot_freed: tokio::sync::Notify::new(),
         })
     }
 }
@@ -1312,6 +1317,35 @@ impl Router {
 
     pub fn now(&self) -> f64 {
         (self.clock)()
+    }
+
+    pub(crate) fn slot_freed(&self) -> &tokio::sync::Notify {
+        &self.slot_freed
+    }
+
+    /// Count `(serving_backends, idle_serving_backends)` among non-down, non-barred backends
+    /// matching optional `pin_group`. Used by `PriorityGate` so low-priority traffic only yields
+    /// when normal traffic actually contends for serving capacity.
+    pub fn serving_capacity(&self, barred: &[String], pin_group: Option<&str>) -> (usize, usize) {
+        let now = self.now();
+        let core = self.core.lock().expect("router core poisoned");
+        let mut serving = 0usize;
+        let mut idle = 0usize;
+        for b in &core.backends {
+            if let Some(pin) = pin_group {
+                if b.spec.name != pin {
+                    continue;
+                }
+            }
+            if b.is_down(now) || barred.iter().any(|x| x == &b.spec.name) {
+                continue;
+            }
+            serving += 1;
+            if b.inflight == 0 {
+                idle += 1;
+            }
+        }
+        (serving, idle)
     }
 
     /// Attach a `StickyStore` so `/stats.json` includes `"sticky"`.

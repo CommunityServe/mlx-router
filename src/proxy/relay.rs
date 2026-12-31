@@ -1408,6 +1408,8 @@ fn clean_title_snippet(raw: &str, max_chars: usize) -> Option<String> {
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("[request interrupted")
         || lower.starts_with("current tab title:")
+        || lower.starts_with("attached image(s) from tool result")
+        || lower.starts_with("attached image from tool result")
         || lower == "warmup"
     {
         return None;
@@ -1731,6 +1733,7 @@ mod tests {
                 {"role": "user", "content": [{"type": "tool_result", "content": "old tool output"}]},
                 {"role": "user", "content": "Now patch promote_wake and add a regression test"},
                 {"role": "assistant", "content": "Editing sleep.rs."},
+                {"role": "user", "content": "Attached image(s) from tool result:"},
                 {"role": "user", "content": [{"type": "tool_result", "content": "cargo test output"}]}
             ]
         });
@@ -1743,7 +1746,7 @@ mod tests {
             meta.last_prompt.as_deref(),
             Some("Now patch promote_wake and add a regression test")
         );
-        assert_eq!(meta.turns, Some(6));
+        assert_eq!(meta.turns, Some(7));
 
         let mut entry = serde_json::json!({});
         attach_request_meta(&mut entry, &meta, None);

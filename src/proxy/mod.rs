@@ -103,11 +103,17 @@ impl PriorityGate {
         }
     }
 
-    pub(crate) async fn yield_if_normal_active(
+    pub(crate) fn active_normal(&self) -> usize {
+        self.active_normal.load(Ordering::Acquire)
+    }
+
+    pub(crate) async fn yield_if_contended(
         self: &Arc<Self>,
         budget: Duration,
+        slot_freed: &tokio::sync::Notify,
+        should_yield: impl Fn() -> bool,
     ) -> u64 {
-        if self.active_normal.load(Ordering::Acquire) == 0 || budget.is_zero() {
+        if self.active_normal.load(Ordering::Acquire) == 0 || !should_yield() || budget.is_zero() {
             return 0;
         }
         let start = tokio::time::Instant::now();
@@ -116,16 +122,21 @@ impl PriorityGate {
         let _waiter = LowWaiterGuard { gate: self };
 
         loop {
-            let notified = self.normal_drained.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
+            let normal_notified = self.normal_drained.notified();
+            let slot_notified = slot_freed.notified();
+            tokio::pin!(normal_notified);
+            tokio::pin!(slot_notified);
+            normal_notified.as_mut().enable();
+            slot_notified.as_mut().enable();
             if self.active_normal.load(Ordering::Acquire) == 0
+                || !should_yield()
                 || tokio::time::Instant::now() >= deadline
             {
                 return start.elapsed().as_millis() as u64;
             }
             tokio::select! {
-                _ = &mut notified => {}
+                _ = &mut normal_notified => {}
+                _ = &mut slot_notified => {}
                 _ = tokio::time::sleep_until(deadline) => {
                     return start.elapsed().as_millis() as u64;
                 }
@@ -2485,6 +2496,7 @@ async fn yield_low_priority(
     state: &ProxyState,
     peek: Option<&Arc<TcpStream>>,
     force_cancel_rx: &mut watch::Receiver<bool>,
+    pin_group: Option<&str>,
     trail: &mut Trail,
     low_yielded_ms: &mut u64,
     cancel_msg: &'static str,
@@ -2493,10 +2505,24 @@ async fn yield_low_priority(
         .priority_gate
         .yield_timeout
         .saturating_sub(Duration::from_millis(*low_yielded_ms));
+    let should_yield = || {
+        let active_normal = state.priority_gate.active_normal();
+        if active_normal == 0 {
+            return false;
+        }
+        let mut barred = state.cluster.barred_backends(None, 0, 0, None);
+        if let Some(sc) = state.sidecar.as_ref().filter(|sc| sc.enabled()) {
+            barred.extend(sc.barred_for_primary());
+        }
+        let (serving, idle) = state.router.serving_capacity(&barred, pin_group);
+        idle == 0 || active_normal >= serving
+    };
     let Some(ms) = unless_client_gone_or_cancel(
         peek,
         force_cancel_rx,
-        state.priority_gate.yield_if_normal_active(remaining),
+        state
+            .priority_gate
+            .yield_if_contended(remaining, state.router.slot_freed(), should_yield),
     )
     .await
     else {
@@ -2881,6 +2907,7 @@ async fn proxy_request(
                 &state,
                 peek,
                 &mut force_cancel_rx,
+                pin_group.as_deref(),
                 &mut trail,
                 &mut low_yielded_ms,
                 "low-priority request cancelled while yielding to normal traffic",
@@ -2929,6 +2956,7 @@ async fn proxy_request(
                 &state,
                 peek,
                 &mut force_cancel_rx,
+                pin_group.as_deref(),
                 &mut trail,
                 &mut low_yielded_ms,
                 "low-priority request cancelled while yielding after admission",
@@ -3024,6 +3052,7 @@ async fn proxy_request(
                                 &state,
                                 peek,
                                 &mut force_cancel_rx,
+                                pin_group.as_deref(),
                                 &mut trail,
                                 &mut low_yielded_ms,
                                 "low-priority request cancelled while yielding after home rewait",
@@ -3146,6 +3175,7 @@ async fn proxy_request(
                                         &state,
                                         peek,
                                         &mut force_cancel_rx,
+                                        pin_group.as_deref(),
                                         &mut trail,
                                         &mut low_yielded_ms,
                                         "low-priority request cancelled while yielding after recovery",
@@ -8312,5 +8342,107 @@ mod tests {
             s1_h.await,
             s2_h.await,
         );
+    }
+
+    #[tokio::test]
+    async fn low_priority_does_not_queue_when_other_serving_backend_is_idle() {
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_a = listener_a.local_addr().unwrap().port();
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_b = listener_b.local_addr().unwrap().port();
+
+        let (entered_a_tx, mut entered_a_rx) = tokio::sync::mpsc::channel::<()>(2);
+        let (release_a_tx, release_a_rx) = watch::channel(false);
+        let b_hits = Arc::new(AtomicUsize::new(0));
+        let b_hits_srv = Arc::clone(&b_hits);
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener_a.accept().await {
+                let entered = entered_a_tx.clone();
+                let mut rel = release_a_rx.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = entered.send(()).await;
+                    let _ = rel.wait_for(|&v| v).await;
+                    let body = r#"{"choices":[{"message":{"content":"a"}}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener_b.accept().await {
+                let hits = Arc::clone(&b_hits_srv);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"choices":[{"message":{"content":"b"}}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let router = Router::builder(vec![
+            make_spec("A", port_a, "studio1"),
+            make_spec("B", port_b, "studio2"),
+        ])
+        .prober(StaticProber::new(&[("A", true), ("B", true)]))
+        .build();
+        let state = Arc::new(ProxyState::new(Arc::clone(&router)));
+        let (addr, tx, handle) = spawn_test_server(Arc::clone(&state)).await;
+
+        let norm_body = json!({"model": "m", "messages": [{"role": "user", "content": "interactive"}]})
+            .to_string()
+            .into_bytes();
+        let low_body = json!({"model": "m", "messages": [{"role": "user", "content": "swarm"}]})
+            .to_string()
+            .into_bytes();
+
+        let t_norm = tokio::spawn(async move {
+            http_send(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                &[("X-DS41-Pin-Group", "A")],
+                Some(&norm_body),
+            )
+            .await
+            .unwrap()
+        });
+        entered_a_rx.recv().await.expect("normal entered backend A");
+
+        // While normal is still held on A, a low-priority request must complete immediately on idle B
+        // instead of waiting on the 30s PriorityGate timeout.
+        let low_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            http_send(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                &[("X-Priority", "low")],
+                Some(&low_body),
+            ),
+        )
+        .await
+        .expect("low-priority request must not queue while backend B is idle")
+        .unwrap();
+        assert_eq!(low_res.0, 200);
+        assert_eq!(b_hits.load(Ordering::SeqCst), 1);
+
+        let _ = release_a_tx.send(true);
+        assert_eq!(t_norm.await.unwrap().0, 200);
+        let _ = tx.send(true);
+        let _ = handle.await;
     }
 }
