@@ -2977,7 +2977,7 @@
       client: r.ua || r.client || (sess && sess.client) || "client",
       key: r.key || null, apiKeyId: r.api_key_id || null, apiKeyName: r.api_key_name || null,
       swarm: r.swarm || null, member: r.member || null, repo: r.repo || null,
-      convTitle: r.conv_title || null, turns: positive(r.turns),
+      convTitle: r.conv_title || null, lastPrompt: r.last_prompt || null, turns: positive(r.turns),
       bytesIn: finOr(r.bytes_in, 0), method: r.method || "POST", path: r.path || "",
       tsStart: r.ts_start, promptTail: r.prompt_tail || null, isDirect: false,
     }, counts);
@@ -3210,33 +3210,50 @@
 
   function resolveConvLabel(key, src) {
     const cached = (key && convLabelCache.get(key)) || {};
+    const convTitle = src.convTitle || src.conv_title || cached.convTitle || null;
+    const rawLastPrompt = src.lastPrompt || src.last_prompt || cached.lastPrompt || null;
+    const lastPrompt = rawLastPrompt && rawLastPrompt !== convTitle ? rawLastPrompt : null;
     return {
       swarm: src.swarm || cached.swarm || null,
       member: src.member || cached.member || null,
       repo: src.repo || cached.repo || null,
-      convTitle: src.convTitle || src.conv_title || cached.convTitle || null,
+      convTitle,
+      lastPrompt,
       turns: positive(src.turns),
     };
   }
 
   function recordConvLabel(key, src) {
     if (!key || !src) return;
-    const { swarm, member, repo, convTitle } = resolveConvLabel(key, src);
-    if (!(swarm || member || repo || convTitle)) return;
-    convLabelCache.set(key, { swarm, member, repo, convTitle });
+    const { swarm, member, repo, convTitle, lastPrompt } = resolveConvLabel(key, src);
+    if (!(swarm || member || repo || convTitle || lastPrompt)) return;
+    convLabelCache.set(key, { swarm, member, repo, convTitle, lastPrompt });
     if (convLabelCache.size > 512) convLabelCache.delete(convLabelCache.keys().next().value);
   }
 
   function buildConvSummaryNode(info, clsName) {
     const swarmTag = info.swarm && info.member ? info.swarm + "/" + info.member : (info.swarm || info.member || null);
     const turns = info.turns != null ? info.turns : null;
+    const hasPrompt = Boolean(info.lastPrompt && info.lastPrompt !== info.convTitle);
     const parts = [
       swarmTag ? span({ className: "conv-tag is-swarm", title: "Swarm: " + swarmTag }, swarmTag) : null,
       info.repo ? span({ className: "conv-tag is-repo", title: "Repo: " + info.repo }, info.repo) : null,
-      info.convTitle ? span({ className: "conv-title", title: info.convTitle }, info.convTitle) : null,
+      hasPrompt
+        ? [
+          info.convTitle ? span({ className: "conv-title conv-session", title: "Session: " + info.convTitle }, info.convTitle) : null,
+          info.convTitle ? span({ className: "conv-sep", "aria-hidden": "true" }, "›") : null,
+          span({ className: "conv-last-prompt", title: "Prompt: " + info.lastPrompt }, info.lastPrompt),
+        ]
+        : (info.convTitle ? span({ className: "conv-title", title: info.convTitle }, info.convTitle) : null),
       turns != null ? span({ className: "conv-turns", title: turns + " messages in conversation" }, turns + "t") : null,
-    ];
-    const title = [swarmTag, info.repo, info.convTitle, turns != null ? turns + " turns" : null].filter(Boolean).join(" · ");
+    ].flat();
+    const title = [
+      swarmTag,
+      info.repo,
+      hasPrompt && info.convTitle ? "Session: " + info.convTitle : info.convTitle,
+      hasPrompt ? "Prompt: " + info.lastPrompt : null,
+      turns != null ? turns + " turns" : null,
+    ].filter(Boolean).join(" · ");
     return span({ className: clsName, title }, parts);
   }
 
@@ -3842,7 +3859,9 @@
       ["Model", modelFull],
       ["Loaded", item.loadedModel !== modelFull ? item.loadedModel : null],
       ["Repo", conv.repo],
-      ["Task", conv.convTitle],
+      ...(conv.lastPrompt
+        ? [["Session", conv.convTitle], ["Prompt", conv.lastPrompt]]
+        : [["Task", conv.convTitle]]),
       ["Turns", conv.turns],
       ["Client", item.client],
       ["Key", item.apiKeyName],
@@ -3904,7 +3923,7 @@
     const sig = [
       item.node, modelFull, item.loadedModel, fmtStepBoxLabel(item), tokens, reusedPct(item), view.speed, view.latency,
       item.reusedTokens, item.generatedTokens || 0, item.promptTail, item.apiKeyName,
-      view.conv.swarm, view.conv.member, view.conv.repo, view.conv.convTitle, view.conv.turns,
+      view.conv.swarm, view.conv.member, view.conv.repo, view.conv.convTitle, view.conv.lastPrompt, view.conv.turns,
       followedConv && item.key && followedConv.key === item.key ? 1 : 0,
       openTails.has(tailKey) ? "o" : "c",
     ].join("|");
@@ -4032,7 +4051,7 @@
     const tailKey = "ov:" + id;
     const conv = resolveConvLabel(r.key, r);
     const sig = ROW_SIG_KEYS.map((k) => r[k]).concat(
-      conv.swarm, conv.member, conv.repo, conv.convTitle, conv.turns,
+      conv.swarm, conv.member, conv.repo, conv.convTitle, conv.lastPrompt, conv.turns,
       followedConv && r.key && followedConv.key === r.key ? 1 : 0,
       openTails.has(tailKey) ? "o" : "c",
     ).join("|");

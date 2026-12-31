@@ -2144,6 +2144,90 @@ async function showTab(name) {
   const liveConvTxt = byId.get("overview-req-stream").querySelector(".is-live").querySelector(".live-conv").textContent;
   assert(liveConvTxt.includes("mlx-router") && liveConvTxt.includes("Add smart conversation labels") && liveConvTxt.includes("14t"), "live row must render repo, conv_title, and turns: " + liveConvTxt);
 
+  // 17b) Multi-turn last_prompt renders alongside conv_title with separator, updates on newer turn, and carries into recent rows.
+  inflightOverride = [
+    {
+      id: "gen-label-2",
+      ts_start: 1030,
+      age_s: 4.0,
+      method: "POST",
+      path: "/v1/chat/completions",
+      phase: "generating",
+      model: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+      bytes_in: 40960,
+      generated_tokens: 120,
+      decode_tps: 96.0,
+      group: "S3",
+      client: "10.0.0.9",
+      ua: "omp/19.6.1",
+      key: "smart-k",
+      repo: "mlx-router",
+      conv_title: "Add smart conversation labels in full-width mode",
+      last_prompt: "Now show the latest user prompt",
+      turns: 18,
+    },
+  ];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  const liveRow2 = byId.get("overview-req-stream").querySelector(".is-live");
+  const liveConv2 = liveRow2.querySelector(".live-conv");
+  assert(liveConv2.querySelector(".conv-session").textContent.includes("Add smart conversation labels"), "multi-turn live row must show .conv-session");
+  assert.strictEqual(liveConv2.querySelector(".conv-sep").textContent, "›", "multi-turn live row must show › separator");
+  assert.strictEqual(liveConv2.querySelector(".conv-last-prompt").textContent, "Now show the latest user prompt", "multi-turn live row must show .conv-last-prompt");
+  assert(liveConv2.getAttribute("title").includes("Session: Add smart conversation labels") && liveConv2.getAttribute("title").includes("Prompt: Now show the latest user prompt"), "tooltip must include both Session and Prompt");
+  const liveMeta2 = liveRow2.querySelector(".trace-meta-grid").textContent;
+  assert(liveMeta2.includes("Session") && liveMeta2.includes("Prompt"), "live meta grid must show Session and Prompt when last_prompt is present: " + liveMeta2);
+
+  inflightOverride = [
+    {
+      id: "gen-label-2",
+      ts_start: 1030,
+      age_s: 6.0,
+      method: "POST",
+      path: "/v1/chat/completions",
+      phase: "generating",
+      model: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+      bytes_in: 45056,
+      generated_tokens: 240,
+      decode_tps: 97.0,
+      group: "S3",
+      client: "10.0.0.9",
+      ua: "omp/19.6.1",
+      key: "smart-k",
+      repo: "mlx-router",
+      conv_title: "Add smart conversation labels in full-width mode",
+      last_prompt: "Verify narrow and wide CSS hiding rules",
+      turns: 20,
+    },
+  ];
+  recentRequestsOverride = [
+    {
+      id: "rec-label-2",
+      ts_start: 1020,
+      ts_end: 1028,
+      method: "POST",
+      path: "/v1/chat/completions",
+      status: 200,
+      group: "S3",
+      client: "10.0.0.9",
+      ua: "omp/19.6.1",
+      key: "smart-k",
+      repo: "mlx-router",
+      conv_title: "Add smart conversation labels in full-width mode",
+      last_prompt: "Verify narrow and wide CSS hiding rules",
+      turns: 20,
+      prompt_tokens: 4000,
+      completion_tokens: 120,
+    },
+  ];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 30));
+  const liveConv3 = byId.get("overview-req-stream").querySelector(".is-live").querySelector(".live-conv");
+  assert.strictEqual(liveConv3.querySelector(".conv-last-prompt").textContent, "Verify narrow and wide CSS hiding rules", "live row must update .conv-last-prompt on newer turn");
+  const traceConv3 = byId.get("overview-req-stream").querySelector(".is-compact").querySelector(".trace-conv");
+  assert(traceConv3 && traceConv3.querySelector(".conv-session").textContent.includes("Add smart conversation labels") && traceConv3.querySelector(".conv-last-prompt").textContent === "Verify narrow and wide CSS hiding rules", "recent row must render both conv_title and last_prompt");
+  recentRequestsOverride = null;
+
   // 18) Studio node card aligns host memory % & GB (with breakdown tooltip) and surfaces sidecar badge + loaded model chip.
   displayEnabled = true;
   displayS1MemPct = 93;

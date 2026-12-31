@@ -1075,6 +1075,7 @@ pub struct RequestMeta {
     pub session_id: Option<String>,
     pub repo: Option<String>,
     pub conv_title: Option<String>,
+    pub last_prompt: Option<String>,
     pub turns: Option<u32>,
     pub priority: crate::types::RequestPriority,
 }
@@ -1485,7 +1486,9 @@ fn find_repo_in_context(
     scan(early_user, extractor)
 }
 
-fn extract_conv_context(obj: &Map<String, Value>) -> (Option<String>, Option<String>, Option<u32>) {
+fn extract_conv_context(
+    obj: &Map<String, Value>,
+) -> (Option<String>, Option<String>, Option<String>, Option<u32>) {
     let msgs = obj
         .get("messages")
         .or_else(|| obj.get("input"))
@@ -1498,13 +1501,20 @@ fn extract_conv_context(obj: &Map<String, Value>) -> (Option<String>, Option<Str
     let repo = find_repo_in_context(obj, msgs, extract_explicit_repo_from_text)
         .or_else(|| find_repo_in_context(obj, msgs, extract_git_path_repo_from_text));
 
-    let conv_title = msgs
+    let clean_user = |m: &Value| {
+        (role_of(m) == "user")
+            .then(|| m.get("content"))
+            .flatten()
+            .and_then(|c| clean_title_snippet(&collect_content_text(c, 8192), 84))
+    };
+    let conv_title = msgs.iter().find_map(clean_user);
+    let last_prompt = msgs
         .iter()
-        .filter(|m| role_of(m) == "user")
-        .filter_map(|m| m.get("content"))
-        .find_map(|c| clean_title_snippet(&collect_content_text(c, 8192), 84));
+        .rev()
+        .find_map(clean_user)
+        .filter(|last| conv_title.as_deref() != Some(last.as_str()));
 
-    (repo, conv_title, turns)
+    (repo, conv_title, last_prompt, turns)
 }
 
 fn clean_meta_str(raw: Option<&str>, max_chars: usize) -> Option<String> {
@@ -1549,7 +1559,7 @@ pub fn extract_request_meta(
         .or_else(|| first_str(meta, &["session_id", "user_id"]))
         .or_else(|| first_str(obj, &["prompt_cache_key", "user"]))
         .or(key_hash);
-    let (repo, conv_title, turns) = obj.map(extract_conv_context).unwrap_or_default();
+    let (repo, conv_title, last_prompt, turns) = obj.map(extract_conv_context).unwrap_or_default();
     let priority = header_str(headers, &[PRIORITY_HEADER])
         .map(crate::types::RequestPriority::parse_header)
         .unwrap_or_default();
@@ -1561,6 +1571,7 @@ pub fn extract_request_meta(
         session_id: clean_meta_str(session_id, 128),
         repo,
         conv_title,
+        last_prompt,
         turns,
         priority,
     }
@@ -1578,6 +1589,7 @@ pub fn attach_request_meta(entry: &mut Value, meta: &RequestMeta, active_wh: Opt
         ("session_id", &meta.session_id),
         ("repo", &meta.repo),
         ("conv_title", &meta.conv_title),
+        ("last_prompt", &meta.last_prompt),
     ];
     for (name, value) in fields {
         if let Some(value) = value {
@@ -1706,6 +1718,53 @@ mod tests {
             Some("Build a voxel treehouse village scene")
         );
         assert_eq!(meta2.turns, Some(2));
+        assert_eq!(meta2.last_prompt, None);
+    }
+
+    #[test]
+    fn extract_request_meta_distinguishes_conv_title_and_last_prompt_across_tool_results() {
+        let headers = HeaderMap::new();
+        let req = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "Investigate why idle sleep keeps waking S2"},
+                {"role": "assistant", "content": "Checking logs."},
+                {"role": "user", "content": [{"type": "tool_result", "content": "old tool output"}]},
+                {"role": "user", "content": "Now patch promote_wake and add a regression test"},
+                {"role": "assistant", "content": "Editing sleep.rs."},
+                {"role": "user", "content": [{"type": "tool_result", "content": "cargo test output"}]}
+            ]
+        });
+        let meta = extract_request_meta(&headers, Some(&req), Some("sess-1"));
+        assert_eq!(
+            meta.conv_title.as_deref(),
+            Some("Investigate why idle sleep keeps waking S2")
+        );
+        assert_eq!(
+            meta.last_prompt.as_deref(),
+            Some("Now patch promote_wake and add a regression test")
+        );
+        assert_eq!(meta.turns, Some(6));
+
+        let mut entry = serde_json::json!({});
+        attach_request_meta(&mut entry, &meta, None);
+        assert_eq!(
+            entry.get("last_prompt").and_then(Value::as_str),
+            Some("Now patch promote_wake and add a regression test")
+        );
+
+        let single = serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "Single turn question"},
+                {"role": "assistant", "content": "Working"},
+                {"role": "user", "content": [{"type": "tool_result", "content": "ignored"}]}
+            ]
+        });
+        let single_meta = extract_request_meta(&headers, Some(&single), None);
+        assert_eq!(single_meta.conv_title.as_deref(), Some("Single turn question"));
+        assert_eq!(single_meta.last_prompt, None);
+        let mut single_entry = serde_json::json!({});
+        attach_request_meta(&mut single_entry, &single_meta, None);
+        assert!(single_entry.get("last_prompt").is_none());
     }
 
     #[test]
