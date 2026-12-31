@@ -103,13 +103,13 @@ impl PriorityGate {
 
     pub(crate) async fn yield_if_normal_active(
         self: &Arc<Self>,
-        mut cancel_rx: Option<oneshot::Receiver<()>>,
-    ) -> Result<u64, String> {
-        if self.active_normal.load(Ordering::Acquire) == 0 || self.yield_timeout.is_zero() {
-            return Ok(0);
+        budget: Duration,
+    ) -> u64 {
+        if self.active_normal.load(Ordering::Acquire) == 0 || budget.is_zero() {
+            return 0;
         }
         let start = tokio::time::Instant::now();
-        let deadline = start + self.yield_timeout;
+        let deadline = start + budget;
         self.low_waiters.fetch_add(1, Ordering::AcqRel);
         let _waiter = LowWaiterGuard { gate: self };
 
@@ -117,27 +117,15 @@ impl PriorityGate {
             let notified = self.normal_drained.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.active_normal.load(Ordering::Acquire) == 0 {
-                return Ok(start.elapsed().as_millis() as u64);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Ok(start.elapsed().as_millis() as u64);
+            if self.active_normal.load(Ordering::Acquire) == 0
+                || tokio::time::Instant::now() >= deadline
+            {
+                return start.elapsed().as_millis() as u64;
             }
             tokio::select! {
                 _ = &mut notified => {}
                 _ = tokio::time::sleep_until(deadline) => {
-                    return Ok(start.elapsed().as_millis() as u64);
-                }
-                _ = async {
-                    if let Some(rx) = cancel_rx.as_mut() {
-                        let _ = rx.await;
-                    }
-                }, if cancel_rx.is_some() => {
-                    cancel_rx.take();
-                    if self.active_normal.load(Ordering::Acquire) == 0 {
-                        return Ok(start.elapsed().as_millis() as u64);
-                    }
-                    return Err("client_gone".to_string());
+                    return start.elapsed().as_millis() as u64;
                 }
             }
         }
@@ -294,11 +282,6 @@ impl ProxyState {
             read_timeout: Duration::from_secs(3600),
             prompt_tail_chars: PROMPT_TAIL_CHARS,
         }
-    }
-
-    pub fn with_low_priority_yield(mut self, timeout: Duration) -> Self {
-        self.priority_gate = Arc::new(PriorityGate::new(timeout));
-        self
     }
 
     pub fn with_client_keys(mut self, client_keys: Arc<ClientKeyStore>) -> Self {
@@ -2435,6 +2418,30 @@ fn resolve_live_primary_model(state: &ProxyState) -> Option<String> {
         })
 }
 
+async fn yield_low_priority(
+    state: &ProxyState,
+    peek: Option<&Arc<TcpStream>>,
+    force_cancel_rx: &mut watch::Receiver<bool>,
+    trail: &mut Trail,
+    cancel_msg: &'static str,
+) -> std::io::Result<()> {
+    let remaining = state
+        .priority_gate
+        .yield_timeout
+        .saturating_sub(Duration::from_millis(trail.held_ms));
+    let Some(ms) = unless_client_gone_or_cancel(
+        peek,
+        force_cancel_rx,
+        state.priority_gate.yield_if_normal_active(remaining),
+    )
+    .await
+    else {
+        return Err(client_disconnected(cancel_msg));
+    };
+    trail.held_ms = trail.held_ms.saturating_add(ms);
+    Ok(())
+}
+
 async fn wait_admission(
     state: &ProxyState,
     peek: Option<&Arc<TcpStream>>,
@@ -2787,7 +2794,6 @@ async fn proxy_request(
         _ => prompt_tokens,
     };
 
-    // Wait for cluster admission if switching is active (Primary DS4.1 only).
     let priority = ctx.meta.priority;
     let normal_priority_guard = if kind.is_primary_generation() && priority > RequestPriority::Low {
         Some(state.priority_gate.enter_normal())
@@ -2795,28 +2801,19 @@ async fn proxy_request(
         None
     };
 
+    // Wait for cluster admission if switching is active (Primary DS4.1 only).
     let mut wait_state = WaitState::Fresh;
     if kind.is_primary_generation() {
         ctx.set_phase(FeedPhase::Queued);
         if priority == RequestPriority::Low {
-            let yield_res = unless_client_gone_or_cancel(
-                None,
+            yield_low_priority(
+                &state,
+                peek,
                 &mut force_cancel_rx,
-                state
-                    .priority_gate
-                    .yield_if_normal_active(spawn_client_gone_monitor(peek)),
+                &mut trail,
+                "low-priority request cancelled while yielding to normal traffic",
             )
-            .await;
-            match yield_res {
-                None | Some(Err(_)) => {
-                    return Err(client_disconnected(
-                        "low-priority request cancelled while yielding to normal traffic",
-                    ));
-                }
-                Some(Ok(ms)) => {
-                    trail.held_ms = trail.held_ms.saturating_add(ms);
-                }
-            }
+            .await?;
         }
         let t_wait = state.router.now();
         let uncached = uncached_now();
@@ -2855,25 +2852,15 @@ async fn proxy_request(
                 ));
             }
         }
-        if priority == RequestPriority::Low && trail.held_ms < state.priority_gate.yield_timeout.as_millis() as u64 {
-            let yield_res = unless_client_gone_or_cancel(
-                None,
+        if priority == RequestPriority::Low {
+            yield_low_priority(
+                &state,
+                peek,
                 &mut force_cancel_rx,
-                state
-                    .priority_gate
-                    .yield_if_normal_active(spawn_client_gone_monitor(peek)),
+                &mut trail,
+                "low-priority request cancelled while yielding after admission",
             )
-            .await;
-            match yield_res {
-                None | Some(Err(_)) => {
-                    return Err(client_disconnected(
-                        "low-priority request cancelled while yielding after admission",
-                    ));
-                }
-                Some(Ok(ms)) => {
-                    trail.held_ms = trail.held_ms.saturating_add(ms);
-                }
-            }
+            .await?;
         }
         if let Some(sc) = state.sidecar.as_ref().filter(|sc| sc.enabled()) {
             let _ = sc
@@ -7243,9 +7230,7 @@ mod tests {
             }
         }
         let state = Arc::new(
-            ProxyState::new(Arc::clone(&router))
-                .with_display(Arc::new(FakeLoadDisplay))
-                .with_low_priority_yield(Duration::from_secs(5)),
+            ProxyState::new(Arc::clone(&router)).with_display(Arc::new(FakeLoadDisplay)),
         );
         let (addr, tx, handle) = spawn_test_server(Arc::clone(&state)).await;
 

@@ -11,7 +11,7 @@ use tokio::time::Instant;
 
 use crate::util::{lock_unpoisoned, safe_duration_secs, MAX_SAFE_DURATION_SECS};
 
-use crate::types::{RequestPriority, SwitcherConfig};
+use crate::types::SwitcherConfig;
 
 /// Normal switch hold budget (seconds).
 pub const DEFAULT_HOLD_MAX_S: f64 = 4.5;
@@ -36,18 +36,12 @@ pub enum ReqKind {
 #[derive(Default)]
 struct WaiterSignal {
     released: AtomicBool,
-    preempted: AtomicBool,
     notify: Notify,
 }
 
 impl WaiterSignal {
     fn release(&self) {
         self.released.store(true, Ordering::Release);
-        self.notify.notify_one();
-    }
-
-    fn preempt(&self) {
-        self.preempted.store(true, Ordering::Release);
         self.notify.notify_one();
     }
 }
@@ -60,7 +54,6 @@ enum Waiter {
 
 struct WaiterEntry {
     waiter: Waiter,
-    priority: RequestPriority,
     deadline: Instant,
     signal: Arc<WaiterSignal>,
 }
@@ -221,40 +214,30 @@ impl AdmissionQueue {
         !was_draining
     }
 
-    /// Release all active holds and wake every waiting request (higher priority first).
+    /// Release all active holds and wake every waiting request.
     pub fn release_all(&self) {
         let mut inner = self.lock();
         inner.hold = HoldState::Open;
-        let mut entries: Vec<WaiterEntry> = std::mem::take(&mut inner.waiters).into_values().collect();
-        entries.sort_by_key(|entry| std::cmp::Reverse(entry.priority));
-        for entry in entries {
+        for entry in std::mem::take(&mut inner.waiters).into_values() {
             entry.signal.release();
         }
     }
 
-    /// Wake waiting requests to re-evaluate state without clearing the hold flag (higher priority first).
+    /// Wake waiting requests to re-evaluate state without clearing the hold flag.
     pub fn notify_all(&self) {
-        let inner = self.lock();
-        let mut entries: Vec<&WaiterEntry> = inner.waiters.values().collect();
-        entries.sort_by_key(|entry| std::cmp::Reverse(entry.priority));
-        for entry in entries {
+        for entry in self.lock().waiters.values() {
             entry.signal.notify.notify_one();
         }
     }
 
     fn release_matching(&self, matches: impl Fn(&WaiterEntry) -> bool) {
-        let mut to_release = Vec::new();
         self.lock().waiters.retain(|_, entry| {
             let release = matches(entry);
             if release {
-                to_release.push((entry.priority, Arc::clone(&entry.signal)));
+                entry.signal.release();
             }
             !release
         });
-        to_release.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
-        for (_, signal) in to_release {
-            signal.release();
-        }
     }
 
     /// Release all waiting prompt-gating requests without clearing an unrelated switch hold.
@@ -343,29 +326,6 @@ impl AdmissionQueue {
         req_kind: ReqKind,
         prompt_reason: Option<String>,
         cancel_rx: &mut Option<oneshot::Receiver<()>>,
-        should_wait: F,
-    ) -> Result<u64, String>
-    where
-        F: FnMut() -> bool,
-    {
-        self.wait_with_prompt_while_priority(
-            req_kind,
-            prompt_reason,
-            RequestPriority::Normal,
-            cancel_rx,
-            should_wait,
-        )
-        .await
-    }
-
-    /// Priority-aware admission wait. Higher-priority recovery waiters can evict a `Low` recovery
-    /// waiter when the queue reaches `recover_hold_max`, and release/notify wake higher priorities first.
-    pub async fn wait_with_prompt_while_priority<F>(
-        &self,
-        req_kind: ReqKind,
-        prompt_reason: Option<String>,
-        priority: RequestPriority,
-        cancel_rx: &mut Option<oneshot::Receiver<()>>,
         mut should_wait: F,
     ) -> Result<u64, String>
     where
@@ -388,21 +348,7 @@ impl AdmissionQueue {
                     return Err("hold_timeout".to_string());
                 }
                 if inner.recovery_waiters() >= self.recover_hold_max {
-                    let evict_id = (priority > RequestPriority::Low).then(|| {
-                        inner
-                            .waiters
-                            .iter()
-                            .rev()
-                            .find(|(_, w)| w.is_recovery() && w.priority == RequestPriority::Low)
-                            .map(|(&wid, _)| wid)
-                    }).flatten();
-                    if let Some(wid) = evict_id {
-                        if let Some(evicted) = inner.waiters.remove(&wid) {
-                            evicted.signal.preempt();
-                        }
-                    } else {
-                        return Err("recover_hold_full".to_string());
-                    }
+                    return Err("recover_hold_full".to_string());
                 }
             }
 
@@ -429,7 +375,6 @@ impl AdmissionQueue {
                 id,
                 WaiterEntry {
                     waiter,
-                    priority,
                     deadline: arrival + clamp_duration_s(budget_s),
                     signal: signal.clone(),
                 },
@@ -441,9 +386,6 @@ impl AdmissionQueue {
         let held = || Ok(arrival.elapsed().as_millis() as u64);
 
         loop {
-            if signal.preempted.load(Ordering::Acquire) {
-                return Err("preempted_by_higher_priority".to_string());
-            }
             // Re-check caller predicate outside the queue lock after waiter registration
             // so concurrent state transitions cannot cause a lost wakeup.
             if signal.released.load(Ordering::Acquire) || !should_wait() {
@@ -452,12 +394,7 @@ impl AdmissionQueue {
 
             let deadline = match self.lock().waiters.get(&id) {
                 Some(entry) => entry.deadline,
-                None => {
-                    if signal.preempted.load(Ordering::Acquire) {
-                        return Err("preempted_by_higher_priority".to_string());
-                    }
-                    return held();
-                }
+                None => return held(),
             };
             if Instant::now() >= deadline {
                 return Err("hold_timeout".to_string());
@@ -469,9 +406,6 @@ impl AdmissionQueue {
                 _ = cancelled(cancel_rx), if cancel_rx.is_some() => {
                     // Consume cancel_rx so callers that re-enter never observe a spent receiver.
                     cancel_rx.take();
-                    if signal.preempted.load(Ordering::Acquire) {
-                        return Err("preempted_by_higher_priority".to_string());
-                    }
                     if signal.released.load(Ordering::Acquire) {
                         return held();
                     }
@@ -672,67 +606,6 @@ mod tests {
 
         q.release_recovery();
         assert!(hr.await.unwrap().is_ok());
-        assert_eq!(q.waiter_count(), 0);
-    }
-
-    #[tokio::test]
-    async fn normal_recovery_waiter_preempts_low_priority_when_queue_full() {
-        let q = Arc::new(AdmissionQueue::new(1.0, 2.0, 2.0, 1).unwrap());
-
-        let q_low = q.clone();
-        let h_low = tokio::spawn(async move {
-            let mut rx = None;
-            q_low
-                .wait_with_prompt_while_priority(
-                    ReqKind::Recovery,
-                    None,
-                    RequestPriority::Low,
-                    &mut rx,
-                    || true,
-                )
-                .await
-        });
-
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert_eq!(q.recovery_waiter_count(), 1);
-
-        // Another Low waiter is rejected as full
-        let mut rx_low2 = None;
-        assert_eq!(
-            q.wait_with_prompt_while_priority(
-                ReqKind::Recovery,
-                None,
-                RequestPriority::Low,
-                &mut rx_low2,
-                || true,
-            )
-            .await,
-            Err("recover_hold_full".to_string())
-        );
-
-        // Normal waiter preempts the queued Low waiter
-        let q_norm = q.clone();
-        let h_norm = tokio::spawn(async move {
-            let mut rx = None;
-            q_norm
-                .wait_with_prompt_while_priority(
-                    ReqKind::Recovery,
-                    None,
-                    RequestPriority::Normal,
-                    &mut rx,
-                    || true,
-                )
-                .await
-        });
-
-        assert_eq!(
-            h_low.await.unwrap(),
-            Err("preempted_by_higher_priority".to_string())
-        );
-        assert_eq!(q.recovery_waiter_count(), 1);
-
-        q.release_recovery();
-        assert!(h_norm.await.unwrap().is_ok());
         assert_eq!(q.waiter_count(), 0);
     }
 }

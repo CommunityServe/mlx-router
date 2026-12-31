@@ -467,9 +467,7 @@ impl Board {
         node.temp = float("temp").filter(|t| (10.0..=130.0).contains(t));
         node.watts = float("watts").filter(|w| *w > 0.0 && *w <= 1000.0);
         node.cpu = float("cpu").filter(|c| (0.0..=100.0).contains(c));
-        node.load_1m = number(body.get("load_1m"), 0.0, 10_000.0);
         node.load_5m = number(body.get("load_5m"), 0.0, 10_000.0);
-        node.load_15m = number(body.get("load_15m"), 0.0, 10_000.0);
         node.chip = body
             .get("chip")
             .and_then(Value::as_str)
@@ -708,10 +706,7 @@ impl Board {
 
     /// 5-minute rolling cluster load summary across fresh nodes for `/stats.json` and `/router.json`.
     pub fn load_5m_summary(&self) -> Option<Value> {
-        let round = |v: f64, dp: i32| {
-            let f = 10f64.powi(dp);
-            (v * f).round() / f
-        };
+        let round = crate::util::round_dp;
         let mean_of = |vals: &[f64]| -> Option<f64> {
             (!vals.is_empty()).then(|| vals.iter().sum::<f64>() / vals.len() as f64)
         };
@@ -1308,9 +1303,7 @@ mod tests {
                 "gpu": 40.0,
                 "cpu": 20.0,
                 "cpu_cores": 32,
-                "load_1m": 12.0,
-                "load_5m": 8.0,
-                "load_15m": 6.0
+                "load_5m": 8.0
             }))
             .unwrap();
         board.tick();
