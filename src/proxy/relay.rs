@@ -31,6 +31,7 @@ pub const SESSION_KEY_HEADER: &str = "X-Session-Key";
 pub const SESSION_ID_HEADER: &str = "X-Session-Id";
 pub const SWARM_ROOM_HEADER: &str = "X-Swarm-Room";
 pub const SWARM_MEMBER_HEADER: &str = "X-Swarm-Member";
+pub const PRIORITY_HEADER: &str = "X-Priority";
 
 /// Hop-by-hop and internal router headers stripped before forwarding.
 pub const HOP_HEADERS: &[&str] = &[
@@ -51,6 +52,7 @@ pub const HOP_HEADERS: &[&str] = &[
     "x-swarm",
     "x-swarm-member",
     "x-swarm-agent",
+    "x-priority",
     "x-ds41-pin-group",
 ];
 
@@ -1074,6 +1076,7 @@ pub struct RequestMeta {
     pub repo: Option<String>,
     pub conv_title: Option<String>,
     pub turns: Option<u32>,
+    pub priority: crate::types::RequestPriority,
 }
 
 const REPO_CATEGORY_DIRS: &[&str] = &[
@@ -1547,6 +1550,9 @@ pub fn extract_request_meta(
         .or_else(|| first_str(obj, &["prompt_cache_key", "user"]))
         .or(key_hash);
     let (repo, conv_title, turns) = obj.map(extract_conv_context).unwrap_or_default();
+    let priority = header_str(headers, &[PRIORITY_HEADER])
+        .map(crate::types::RequestPriority::parse_header)
+        .unwrap_or_default();
 
     RequestMeta {
         model,
@@ -1556,6 +1562,7 @@ pub fn extract_request_meta(
         repo,
         conv_title,
         turns,
+        priority,
     }
 }
 
@@ -1579,6 +1586,9 @@ pub fn attach_request_meta(entry: &mut Value, meta: &RequestMeta, active_wh: Opt
     }
     if let Some(turns) = meta.turns {
         obj.insert("turns".into(), turns.into());
+    }
+    if meta.priority != crate::types::RequestPriority::Normal {
+        obj.insert("priority".into(), meta.priority.as_str().into());
     }
     if let Some(wh) = active_wh {
         obj.insert("active_wh".into(), wh.into());

@@ -4,7 +4,7 @@ pub mod relay;
 
 use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +18,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{oneshot, watch, Notify};
 use tokio::task::JoinHandle;
 
 use crate::feed::tail::{extract_usage, prompt_tail, PROMPT_TAIL_CHARS};
@@ -30,7 +30,9 @@ use crate::router::{
 };
 use crate::sidecar::{SidecarInflightGuard, SidecarPool};
 use crate::stats::{HistoryQuery, StatsStore, StatsWindow};
-use crate::types::{unix_now_s, BackendSpec, ClusterApi, DisplayApi, NoopCluster, SamplerApi};
+use crate::types::{
+    unix_now_s, BackendSpec, ClusterApi, DisplayApi, NoopCluster, RequestPriority, SamplerApi,
+};
 use crate::util::{error_chain, round_dp};
 use relay::{
     attach_request_meta, build_buffered_response, connection_hop_headers, content_length,
@@ -49,6 +51,106 @@ const MAX_CONTROL_JSON_BYTES: usize = 1048576;
 const CONTROL_BODY_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_REQUEST_BODY_BYTES: usize = 256 * 1024 * 1024;
 const ADMISSION_MAX_WAIT: Duration = Duration::from_secs(120);
+const DEFAULT_LOW_PRIORITY_YIELD: Duration = Duration::from_secs(30);
+
+/// Lock-free request priority gate ensuring `RequestPriority::Low` primary-generation requests
+/// yield while normal/interactive requests are active, without holding any mutex across `.await`.
+pub struct PriorityGate {
+    active_normal: AtomicUsize,
+    low_waiters: AtomicUsize,
+    normal_drained: Notify,
+    yield_timeout: Duration,
+}
+
+pub(crate) struct NormalPriorityGuard {
+    gate: Arc<PriorityGate>,
+}
+
+impl Drop for NormalPriorityGuard {
+    fn drop(&mut self) {
+        if self.gate.active_normal.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.gate.normal_drained.notify_waiters();
+        }
+    }
+}
+
+struct LowWaiterGuard<'a> {
+    gate: &'a PriorityGate,
+}
+
+impl Drop for LowWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.low_waiters.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl PriorityGate {
+    pub fn new(yield_timeout: Duration) -> Self {
+        Self {
+            active_normal: AtomicUsize::new(0),
+            low_waiters: AtomicUsize::new(0),
+            normal_drained: Notify::new(),
+            yield_timeout,
+        }
+    }
+
+    pub(crate) fn enter_normal(self: &Arc<Self>) -> NormalPriorityGuard {
+        self.active_normal.fetch_add(1, Ordering::AcqRel);
+        NormalPriorityGuard {
+            gate: Arc::clone(self),
+        }
+    }
+
+    pub(crate) async fn yield_if_normal_active(
+        self: &Arc<Self>,
+        mut cancel_rx: Option<oneshot::Receiver<()>>,
+    ) -> Result<u64, String> {
+        if self.active_normal.load(Ordering::Acquire) == 0 || self.yield_timeout.is_zero() {
+            return Ok(0);
+        }
+        let start = tokio::time::Instant::now();
+        let deadline = start + self.yield_timeout;
+        self.low_waiters.fetch_add(1, Ordering::AcqRel);
+        let _waiter = LowWaiterGuard { gate: self };
+
+        loop {
+            let notified = self.normal_drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.active_normal.load(Ordering::Acquire) == 0 {
+                return Ok(start.elapsed().as_millis() as u64);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Ok(start.elapsed().as_millis() as u64);
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(deadline) => {
+                    return Ok(start.elapsed().as_millis() as u64);
+                }
+                _ = async {
+                    if let Some(rx) = cancel_rx.as_mut() {
+                        let _ = rx.await;
+                    }
+                }, if cancel_rx.is_some() => {
+                    cancel_rx.take();
+                    if self.active_normal.load(Ordering::Acquire) == 0 {
+                        return Ok(start.elapsed().as_millis() as u64);
+                    }
+                    return Err("client_gone".to_string());
+                }
+            }
+        }
+    }
+
+    pub fn stats(&self) -> Value {
+        json!({
+            "normal_inflight": self.active_normal.load(Ordering::Relaxed),
+            "low_waiters": self.low_waiters.load(Ordering::Relaxed),
+            "low_yield_s": round_dp(self.yield_timeout.as_secs_f64(), 1),
+        })
+    }
+}
 
 const DASHBOARD_INDEX_HTML: &[u8] = include_bytes!("../../mlx_router/dashboard/index.html");
 const DASHBOARD_APP_JS: &[u8] = include_bytes!("../../mlx_router/dashboard/app.js");
@@ -170,6 +272,7 @@ pub struct ProxyState {
     pub client_keys: Option<Arc<ClientKeyStore>>,
     pub backend_api_key: Option<String>,
     pub solver_completion: Option<SolverCompletionHook>,
+    pub priority_gate: Arc<PriorityGate>,
     pub read_timeout: Duration,
     pub prompt_tail_chars: usize,
 }
@@ -187,9 +290,15 @@ impl ProxyState {
             client_keys: None,
             backend_api_key: None,
             solver_completion: None,
+            priority_gate: Arc::new(PriorityGate::new(DEFAULT_LOW_PRIORITY_YIELD)),
             read_timeout: Duration::from_secs(3600),
             prompt_tail_chars: PROMPT_TAIL_CHARS,
         }
+    }
+
+    pub fn with_low_priority_yield(mut self, timeout: Duration) -> Self {
+        self.priority_gate = Arc::new(PriorityGate::new(timeout));
+        self
     }
 
     pub fn with_client_keys(mut self, client_keys: Arc<ClientKeyStore>) -> Self {
@@ -901,6 +1010,9 @@ async fn handle_local_get(
             if let Some(sc) = &state.sidecar {
                 report["sidecar"] = sc.report();
             }
+            if let Some(load) = state.display.as_ref().and_then(|d| d.load_5m_summary()) {
+                report["load_5m"] = load;
+            }
             json_reply(StatusCode::OK, &report)
         }
         "/stats.json" if !principal.can_dashboard() => deny_dashboard(&principal),
@@ -915,6 +1027,10 @@ async fn handle_local_get(
                     }
                 }
             }
+            if let Some(load) = state.display.as_ref().and_then(|d| d.load_5m_summary()) {
+                report["load_5m"] = load;
+            }
+            report["priority"] = state.priority_gate.stats();
             polled_json_reply(headers, &report)
         }
         "/stats/history.json" if !principal.can_dashboard() => deny_dashboard(&principal),
@@ -2234,6 +2350,7 @@ struct PrimaryHolds {
     inflight: Option<InflightGuard>,
     generation: Option<GenerationGuard>,
     key_request: Option<KeyRequestGuard>,
+    _normal_priority: Option<NormalPriorityGuard>,
 }
 
 impl PrimaryHolds {
@@ -2671,9 +2788,36 @@ async fn proxy_request(
     };
 
     // Wait for cluster admission if switching is active (Primary DS4.1 only).
+    let priority = ctx.meta.priority;
+    let normal_priority_guard = if kind.is_primary_generation() && priority > RequestPriority::Low {
+        Some(state.priority_gate.enter_normal())
+    } else {
+        None
+    };
+
     let mut wait_state = WaitState::Fresh;
     if kind.is_primary_generation() {
         ctx.set_phase(FeedPhase::Queued);
+        if priority == RequestPriority::Low {
+            let yield_res = unless_client_gone_or_cancel(
+                None,
+                &mut force_cancel_rx,
+                state
+                    .priority_gate
+                    .yield_if_normal_active(spawn_client_gone_monitor(peek)),
+            )
+            .await;
+            match yield_res {
+                None | Some(Err(_)) => {
+                    return Err(client_disconnected(
+                        "low-priority request cancelled while yielding to normal traffic",
+                    ));
+                }
+                Some(Ok(ms)) => {
+                    trail.held_ms = trail.held_ms.saturating_add(ms);
+                }
+            }
+        }
         let t_wait = state.router.now();
         let uncached = uncached_now();
         // Pass None for stream because wait_admission already monitors client disconnects.
@@ -2688,7 +2832,7 @@ async fn proxy_request(
         };
         match wait_res {
             Ok(ms) => {
-                trail.held_ms = ms;
+                trail.held_ms = trail.held_ms.saturating_add(ms);
                 let still_reserved = ms > 0
                     && home
                         .as_deref()
@@ -2699,7 +2843,9 @@ async fn proxy_request(
             }
             Err(reason) => {
                 let dur_ms = (state.router.now() - t_wait) * 1000.0;
-                trail.held_ms = dur_ms.max(0.0).round() as u64;
+                trail.held_ms = trail
+                    .held_ms
+                    .saturating_add(dur_ms.max(0.0).round() as u64);
                 return Ok(ctx.unavailable(
                     &trail,
                     Some(dur_ms),
@@ -2707,6 +2853,26 @@ async fn proxy_request(
                     Some(&reason),
                     Some("1"),
                 ));
+            }
+        }
+        if priority == RequestPriority::Low && trail.held_ms < state.priority_gate.yield_timeout.as_millis() as u64 {
+            let yield_res = unless_client_gone_or_cancel(
+                None,
+                &mut force_cancel_rx,
+                state
+                    .priority_gate
+                    .yield_if_normal_active(spawn_client_gone_monitor(peek)),
+            )
+            .await;
+            match yield_res {
+                None | Some(Err(_)) => {
+                    return Err(client_disconnected(
+                        "low-priority request cancelled while yielding after admission",
+                    ));
+                }
+                Some(Ok(ms)) => {
+                    trail.held_ms = trail.held_ms.saturating_add(ms);
+                }
             }
         }
         if let Some(sc) = state.sidecar.as_ref().filter(|sc| sc.enabled()) {
@@ -2731,6 +2897,7 @@ async fn proxy_request(
             .is_primary_generation()
             .then(|| state.router.generation_guard()),
         key_request: None,
+        _normal_priority: normal_priority_guard,
     };
     let mut last_refusal: Option<(BackendSpec, HeaderMap, Bytes)> = None;
     let mut fetch_phase = if kind.is_primary_chat() {
@@ -6993,5 +7160,166 @@ mod tests {
         let _ = tx.send(true);
         let _ = handle.await;
         let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn low_priority_requests_yield_to_normal_and_strip_priority_header() {
+        let saw_priority_header = Arc::new(AtomicBool::new(false));
+        let dispatch_order = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (normal_entered_tx, mut normal_entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release_normal_tx, release_normal_rx) = watch::channel(false);
+
+        let saw_hdr = Arc::clone(&saw_priority_header);
+        let order = Arc::clone(&dispatch_order);
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = backend_listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = backend_listener.accept().await else {
+                    break;
+                };
+                let saw_hdr = Arc::clone(&saw_hdr);
+                let order = Arc::clone(&order);
+                let entered = normal_entered_tx.clone();
+                let rel = release_normal_rx.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let saw_hdr = Arc::clone(&saw_hdr);
+                        let order = Arc::clone(&order);
+                        let entered = entered.clone();
+                        let mut rel = rel.clone();
+                        async move {
+                            if req.headers().contains_key("x-priority") {
+                                saw_hdr.store(true, Ordering::SeqCst);
+                            }
+                            let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                            let v: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                            let tag = v["messages"][0]["content"]
+                                .as_str()
+                                .unwrap_or("unknown")
+                                .to_string();
+                            order.lock().unwrap().push(tag.clone());
+                            if tag == "normal" {
+                                let _ = entered.send(());
+                                while !*rel.borrow() {
+                                    if rel.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(
+                                        r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+                                    )))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let router = Router::builder(vec![make_spec("A", backend_port, "studio1")])
+            .prober(StaticProber::new(&[("A", true)]))
+            .build();
+        struct FakeLoadDisplay;
+        impl DisplayApi for FakeLoadDisplay {
+            fn layouts(&self) -> Vec<&'static str> { vec!["rows"] }
+            fn state(&self, _private: bool) -> Value { json!({}) }
+            fn frame_rgb(&self, _layout: Option<&str>) -> Result<Vec<u8>, String> { Ok(vec![]) }
+            fn frame_png(&self, _layout: Option<&str>) -> Result<Vec<u8>, String> { Ok(vec![]) }
+            fn select(&self, _layout: &str) -> Result<Value, String> { Ok(json!({})) }
+            fn set_mirror(&self, _enabled: bool) -> Value { json!({}) }
+            fn ingest(&self, _payload: &Value) -> Result<(), String> { Ok(()) }
+            fn ingest_key(&self) -> Option<String> { None }
+            fn load_5m_summary(&self) -> Option<Value> {
+                Some(json!({"window_s": 300, "load_ratio": 0.42, "gpu_5m_pct": 42.0}))
+            }
+        }
+        let state = Arc::new(
+            ProxyState::new(Arc::clone(&router))
+                .with_display(Arc::new(FakeLoadDisplay))
+                .with_low_priority_yield(Duration::from_secs(5)),
+        );
+        let (addr, tx, handle) = spawn_test_server(Arc::clone(&state)).await;
+
+        let normal_body = json!({"model": "m", "messages": [{"role": "user", "content": "normal"}]})
+            .to_string()
+            .into_bytes();
+        let low_body = json!({"model": "m", "messages": [{"role": "user", "content": "low"}]})
+            .to_string()
+            .into_bytes();
+
+        let t_norm = tokio::spawn(async move {
+            http_send(addr, "POST", "/v1/chat/completions", &[], Some(&normal_body))
+                .await
+                .unwrap()
+        });
+        normal_entered_rx.recv().await.expect("normal entered backend");
+
+        let t_low = tokio::spawn(async move {
+            http_send(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                &[("X-Priority", "low")],
+                Some(&low_body),
+            )
+            .await
+            .unwrap()
+        });
+
+        // Wait until the low-priority request is visibly waiting in PriorityGate
+        let mut saw_waiter = false;
+        for _ in 0..40 {
+            let (_, _, stats_raw) = http_send(addr, "GET", "/stats.json", &[], None)
+                .await
+                .unwrap();
+            let stats_json: Value = serde_json::from_slice(&stats_raw).unwrap();
+            assert_eq!(stats_json["load_5m"]["load_ratio"], 0.42);
+            if stats_json["priority"]["low_waiters"].as_u64() == Some(1)
+                && stats_json["priority"]["normal_inflight"].as_u64() == Some(1)
+            {
+                saw_waiter = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(saw_waiter, "low-priority request must yield while normal is active");
+        assert_eq!(
+            *dispatch_order.lock().unwrap(),
+            vec!["normal".to_string()],
+            "low-priority request must not dispatch to backend while normal is active"
+        );
+
+        let _ = release_normal_tx.send(true);
+        assert_eq!(t_norm.await.unwrap().0, 200);
+        assert_eq!(t_low.await.unwrap().0, 200);
+        assert_eq!(
+            *dispatch_order.lock().unwrap(),
+            vec!["normal".to_string(), "low".to_string()]
+        );
+        assert!(
+            !saw_priority_header.load(Ordering::SeqCst),
+            "X-Priority header must be stripped before forwarding upstream"
+        );
+
+        // /router.json also exposes load_5m
+        let (st, _, router_raw) = http_send(addr, "GET", "/router.json", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(st, 200);
+        let router_json: Value = serde_json::from_slice(&router_raw).unwrap();
+        assert_eq!(router_json["load_5m"]["load_ratio"], 0.42);
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+        srv.abort();
     }
 }
