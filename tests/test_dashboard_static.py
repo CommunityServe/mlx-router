@@ -2,6 +2,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -324,9 +325,9 @@ const assert = require("assert");
 const fs = require("fs");
 const vm = require("vm");
 
-const appCode = fs.readFileSync(process.argv[1], "utf8");
-const html = fs.readFileSync(process.argv[2], "utf8");
-const rglCoreCode = fs.readFileSync(process.argv[3], "utf8");
+const appCode = fs.readFileSync(process.argv[2], "utf8");
+const html = fs.readFileSync(process.argv[3], "utf8");
+const rglCoreCode = fs.readFileSync(process.argv[4], "utf8");
 
 class FakeClassList {
   constructor(el) { this.el = el; this.set = new Set(); }
@@ -3096,11 +3097,24 @@ async function showTab(name) {
   assert(revokedUrls.includes(firstBlobSrc), "previous blob URL must be revoked on frame refresh");
 })();
 """
-        proc = subprocess.run(
-            [node, "-e", script, APP_PATH, INDEX_PATH, RGL_CORE_PATH],
-            capture_output=True,
-            text=True,
-        )
+        script_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                "w", suffix=".js", encoding="utf-8", delete=False
+            ) as tmp:
+                tmp.write(script)
+                script_path = tmp.name
+            proc = subprocess.run(
+                [node, script_path, APP_PATH, INDEX_PATH, RGL_CORE_PATH],
+                capture_output=True,
+                text=True,
+            )
+        finally:
+            if script_path:
+                try:
+                    os.unlink(script_path)
+                except OSError:
+                    pass
         self.assertEqual(
             proc.returncode,
             0,
