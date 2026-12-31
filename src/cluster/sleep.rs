@@ -101,6 +101,12 @@ fn ssh_cmd(host: &str, remote_cmd: &str) -> Command {
     cmd
 }
 
+/// Never raw-connect+drop TCP port 22: OpenSSH 9.8+/10.5 enables `PerSourcePenalties`
+/// (`noauth` -> up to 600s IP ban), which resets subsequent `promote_wake` SSH handshakes.
+fn should_tcp_nudge(nudge_tcp: bool, wake_port: u16) -> bool {
+    nudge_tcp && wake_port != 22
+}
+
 #[async_trait]
 impl SleepTransport for SystemSleepTransport {
     async fn send_sleep(&self, node: &SleepNodeTarget) -> Result<(), SleepSendError> {
@@ -127,9 +133,7 @@ impl SleepTransport for SystemSleepTransport {
             let pkt = build_magic_packet(mac);
             for &dst in &dsts { match sock.send_to(&pkt, dst).await { Ok(_) => sent = true, Err(e) => last_err = Some(e.to_string()) } }
         }
-        // Never raw-connect+drop TCP port 22: OpenSSH 9.8+/10.5 enables PerSourcePenalties
-        // (noauth -> up to 600s IP ban), which resets subsequent promote_wake SSH handshakes.
-        if nudge_tcp && node.wake_port != 22 {
+        if should_tcp_nudge(nudge_tcp, node.wake_port) {
             let _ = tokio::time::timeout(TCP_NUDGE_TIMEOUT, TcpStream::connect(SocketAddr::new(node.lan_ip, node.wake_port))).await;
         }
         if sent { Ok(()) } else { Err(last_err.unwrap_or_else(|| "failed to send WoL magic packet".into())) }
@@ -156,7 +160,7 @@ pub trait SleepHost: Send + Sync {
     fn wake_switcher(&self);
     fn set_backend_sleeping(&self, backend_name: &str, sleeping: bool);
     /// True when an operator `borrow.*` or `drain.*` marker owns the backend (independent of sleep).
-    fn is_operator_drained(&self, _backend_name: &str) -> bool { false }
+    fn is_operator_drained(&self, backend_name: &str) -> bool;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -185,6 +189,7 @@ struct NodeState {
     sleep_dispatched_at: Option<f64>,
     retry_after: Option<f64>,
     wake_fail_streak: u32,
+    wake_force_wol: bool,
     last_error: Option<String>,
     wake_done: Arc<Notify>,
 }
@@ -201,6 +206,7 @@ impl NodeState {
         self.sleep_dispatched_at = None;
         self.retry_after = None;
         self.wake_fail_streak = 0;
+        self.wake_force_wol = false;
         self.last_error = err;
     }
 }
@@ -475,6 +481,28 @@ impl IdleSleepController {
         for name in self.resolve_targets(target) { let _ = self.trigger_wake_one(&name, false); }
     }
 
+    /// Non-forced request-triggered wake for one target (used by sidecar auto-wake):
+    /// honors `wake_on_request`, `is_operator_drained`, and `WakeFailed` backoff, and waits
+    /// for completion if a wake was started/joined. Returns `true` when the node is `Awake`.
+    pub async fn wake_target_for_request(self: &Arc<Self>, target: &str) -> bool {
+        if !self.enabled() || !self.cfg.wake_on_request {
+            return false;
+        }
+        let Some(notify) = self.trigger_wake_one(target, false) else {
+            return self.lock().nodes.get(target).is_some_and(|st| st.phase == NodePhase::Awake);
+        };
+        let max_wait = safe_duration_secs(
+            self.cfg.wake_timeout_s + SSH_WAKE_PROMOTE_TIMEOUT.as_secs_f64() + 5.0,
+            2.0,
+            620.0,
+        );
+        let notified = notify.notified();
+        if self.lock().nodes.get(target).is_some_and(|st| st.phase == NodePhase::Waking) {
+            let _ = tokio::time::timeout(max_wait, notified).await;
+        }
+        self.lock().nodes.get(target).is_some_and(|st| st.phase == NodePhase::Awake)
+    }
+
     fn resolve_targets(&self, target: Option<&str>) -> Vec<String> {
         let Some(raw) = target.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all")) else {
             return self.targets.keys().cloned().collect();
@@ -508,22 +536,26 @@ impl IdleSleepController {
                 self.restore_awake(name);
                 None
             }
-            NodePhase::Waking => Some(Arc::clone(&st.wake_done)),
+            NodePhase::Waking => {
+                if force_wol { st.wake_force_wol = true; }
+                Some(Arc::clone(&st.wake_done))
+            }
             _ => {
                 if st.phase == NodePhase::Awake { st.sleep_dispatched_at = None; }
                 st.generation = st.generation.saturating_add(1);
+                st.wake_force_wol = force_wol;
                 st.enter(NodePhase::Waking, now, None);
                 st.wake_done = Arc::new(Notify::new());
                 let (gen, n) = (st.generation, Arc::clone(&st.wake_done));
                 drop(state);
                 let (ctl, bname, notify) = (Arc::clone(self), name.to_string(), Arc::clone(&n));
-                tokio::spawn(async move { ctl.drive_wake(bname, target, gen, notify, force_wol).await });
+                tokio::spawn(async move { ctl.drive_wake(bname, target, gen, notify).await });
                 Some(n)
             }
         }
     }
 
-    async fn drive_wake(&self, name: String, target: SleepNodeTarget, gen: u64, notify: Arc<Notify>, force_wol: bool) {
+    async fn drive_wake(&self, name: String, target: SleepNodeTarget, gen: u64, notify: Arc<Notify>) {
         let budget = safe_duration_secs(self.cfg.wake_timeout_s, 1.0, 600.0);
         let deadline = (self.clock)() + budget.as_secs_f64();
         let (mut saw_down, mut health_ok, mut attempt) = (false, false, 0u32);
@@ -531,14 +563,30 @@ impl IdleSleepController {
         emit_structured_log(&json!({"ts": (self.clock)(), "event": "idle_sleep_wake_started", "backend": name, "box": bx}));
 
         loop {
-            if !self.in_phase(&name, gen, NodePhase::Waking) { break; }
-            if !force_wol && self.host.is_operator_drained(&name) {
-                let ts = (self.clock)();
-                let mut state = self.lock();
-                if let Some(st) = state.nodes.get_mut(&name).filter(|st| st.generation == gen && st.phase == NodePhase::Waking) {
-                    st.enter(NodePhase::Sleeping, ts, Some("wake paused: backend borrowed or drained".into()));
+            let is_forced = {
+                let state = self.lock();
+                match state.nodes.get(&name) {
+                    Some(st) if st.generation == gen && st.phase == NodePhase::Waking => st.wake_force_wol,
+                    _ => break,
                 }
-                break;
+            };
+            if !is_forced && self.host.is_operator_drained(&name) {
+                let ts = (self.clock)();
+                let paused = {
+                    let mut state = self.lock();
+                    state.nodes.get_mut(&name).is_some_and(|st| {
+                        let ok = st.generation == gen && st.phase == NodePhase::Waking && !st.wake_force_wol;
+                        if ok {
+                            st.enter(NodePhase::Sleeping, ts, Some("wake paused: backend borrowed or drained".into()));
+                        }
+                        ok
+                    })
+                };
+                if paused {
+                    self.host.set_backend_sleeping(&name, true);
+                    self.write_marker_checked(&name, ts);
+                    break;
+                }
             }
             if !health_ok {
                 let nudge_tcp = attempt % TCP_NUDGE_EVERY_ATTEMPTS == 0;
@@ -597,6 +645,7 @@ impl IdleSleepController {
                 }) {
                     state.wake_failures += 1;
                     drop(state);
+                    self.host.set_backend_sleeping(&name, true);
                     self.write_marker_checked(&name, ts);
                     let detail = last_promote_detail.or(last_send_detail);
                     emit_structured_log(&json!({"ts": ts, "event": "idle_sleep_wake_failed", "backend": name, "box": bx, "error": public_err, "detail": detail}));
@@ -1093,5 +1142,47 @@ mod tests {
         // Once wake_heals flips health to true on attempt 0, subsequent promote retries must not spam send_wake.
         assert_eq!(lock_unpoisoned(&h.transport.wake_calls).len(), 1);
         assert!(lock_unpoisoned(&h.transport.promote_calls).len() >= 2);
+    }
+
+    #[tokio::test]
+    async fn mid_wake_operator_drain_pauses_auto_wake_and_explicit_wake_upgrades_force_wol() {
+        // Case 1: operator drain arrives mid-auto-wake -> pauses cleanly back to Sleeping without incrementing wake_failures.
+        let h1 = Harness::new(&["S2"], false, 0.02, 0.5);
+        h1.transport.wake_heals.store(false, Ordering::SeqCst);
+        h1.ctl.sleep_one("S2", false).await.unwrap();
+        h1.ctl.wake_for_request(Some("S2"));
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(h1.ctl.stats()["nodes"]["S2"]["state"], json!("waking"));
+        lock_unpoisoned(&h1.host.drained).push("S2".into());
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        assert_eq!(h1.ctl.stats()["nodes"]["S2"]["state"], json!("sleeping"));
+        assert_eq!(h1.ctl.stats()["wake_failures"], json!(0));
+
+        // Case 2: explicit wake_targets joins an in-flight auto-wake -> upgrades force_wol so operator drain cannot abort it.
+        let h2 = Harness::new(&["S2"], false, 0.02, 0.5);
+        h2.transport.wake_heals.store(false, Ordering::SeqCst);
+        h2.ctl.sleep_one("S2", false).await.unwrap();
+        h2.ctl.wake_for_request(Some("S2"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let ctl_c = Arc::clone(&h2.ctl);
+        let explicit = tokio::spawn(async move { ctl_c.wake_targets(Some("S2"), true).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        lock_unpoisoned(&h2.host.drained).push("S2".into());
+        h2.transport.wake_heals.store(true, Ordering::SeqCst);
+        let res = explicit.await.unwrap().unwrap();
+        assert_eq!(res["nodes"]["S2"]["state"], json!("awake"));
+    }
+
+    #[tokio::test]
+    async fn wake_failed_from_awake_marks_backend_sleeping_and_port_22_nudge_is_suppressed() {
+        assert!(!should_tcp_nudge(true, 22));
+        assert!(!should_tcp_nudge(false, 11322));
+        assert!(should_tcp_nudge(true, 11322));
+
+        let h = Harness::new(&["S2"], false, 0.02, 0.12);
+        *lock_unpoisoned(&h.transport.promote_err) = Some("ssh promote failed".into());
+        let s = h.ctl.wake_targets(Some("S2"), true).await.unwrap();
+        assert_eq!(s["nodes"]["S2"]["state"], json!("wake_failed"));
+        assert_eq!(*lock_unpoisoned(&h.host.marked_sleeping), vec!["S2".to_string()]);
     }
 }

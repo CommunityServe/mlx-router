@@ -1566,23 +1566,14 @@ impl Router {
     pub fn set_sleeping(&self, name: &str, sleeping: bool) {
         let mut core = self.core.lock().expect("router core poisoned");
         if let Some(b) = core.backend_mut(name) {
+            b.unready_count = 0;
             if sleeping {
                 b.reach = Reachability::Sleeping;
-                b.unready_count = 0;
                 b.note_error("idle_sleep: sleeping".to_string());
             } else {
                 b.reach = Reachability::Unprobed;
-                b.unready_count = 0;
                 b.clear_error();
             }
-        }
-    }
-
-    pub fn clear_down(&self, name: &str) {
-        if let Some(b) = self.core.lock().expect("router core poisoned").backend_mut(name) {
-            b.reach = Reachability::Unprobed;
-            b.unready_count = 0;
-            b.clear_error();
         }
     }
 
@@ -1597,7 +1588,9 @@ impl Router {
         let mut core = self.core.lock().expect("router core poisoned");
         if let Some(b) = core.backend_mut(name) {
             b.failed += 1;
-            b.note_error(error.into());
+            if !matches!(b.reach, Reachability::Sleeping) {
+                b.note_error(error.into());
+            }
         }
         let established = core.mark_down_locked(name, now);
         let unready = core.backend(name).map(|b| b.unready_count).unwrap_or(0);
@@ -4931,6 +4924,7 @@ mod tests {
         assert!(r.is_down("S2"));
         assert!(!r.reachable("S2").await);
         assert!(!r.mark_down("S2", "overwrite attempt"));
+        assert_eq!(r.failed("S2", "connect timeout"), (0, false));
         assert_eq!(r.last_error("S2").as_deref(), Some("idle_sleep: sleeping"));
         assert!(r.any_healthy().await);
         assert_eq!(*probe_calls.lock().unwrap(), vec!["S1".to_string()]);

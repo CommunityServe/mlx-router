@@ -1093,7 +1093,8 @@ impl SwitchController {
                 .is_some_and(|r| r.mode != "tp1" && r.group.as_deref() == Some(g.name.as_str()))
         };
         let gone = |m: &String| {
-            inner.misses_of(m) >= self.tuning.miss_limit
+            self.host.is_sleeping(m)
+                || inner.misses_of(m) >= self.tuning.miss_limit
                 || (!any_formed && inner.support(m) == Support::Unsupported)
         };
         let still_possible = g.members.iter().all(|m| if polled(m) { claims(m) } else { !gone(m) });

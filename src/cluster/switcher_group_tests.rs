@@ -310,6 +310,7 @@ struct GroupHost {
     sessions: AtomicU64,
     inflight: Mutex<HashMap<String, u64>>,
     parked: Mutex<HashSet<String>>,
+    sleeping: Mutex<HashSet<String>>,
     down: Mutex<HashSet<String>>,
     credits_dropped: Mutex<Vec<String>>,
     preimports: Mutex<Vec<String>>,
@@ -338,6 +339,10 @@ impl SwitchHost for GroupHost {
     }
     fn is_borrowed_or_drained(&self, backend_name: &str) -> bool {
         self.parked.lock().unwrap().contains(backend_name)
+            || self.sleeping.lock().unwrap().contains(backend_name)
+    }
+    fn is_sleeping(&self, backend_name: &str) -> bool {
+        self.sleeping.lock().unwrap().contains(backend_name)
     }
     fn is_backend_down(&self, backend_name: &str) -> bool {
         self.down.lock().unwrap().contains(backend_name)
@@ -4832,4 +4837,39 @@ async fn min_group_size_blocks_below_min_collapse_and_solver_targets() {
     let p12 = snap.groups.iter().find(|g| g.name == "P12").unwrap();
     assert!(p12.formed);
     assert!(!p12.transfer_open, "formed group transfer_open must match SwitchController::transfer_open");
+}
+
+#[tokio::test]
+async fn sleeping_pair_resolves_grouped_startup_adoption_and_invalidates_credits_on_sleep() {
+    let rig = Rig::build(group_cfg(), [1; 4], |_, boxes| {
+        for n in NAMES {
+            boxes.insert(n.into(), FakeBox::tp1());
+        }
+    });
+    for n in ["S2", "S3", "S4"] {
+        rig.host.sleeping.lock().unwrap().insert(n.into());
+    }
+    rig.tick().await;
+    assert!(
+        rig.ctl.is_adopted(),
+        "grouped startup adoption must complete with S2-S4 sleeping"
+    );
+    assert_eq!(
+        rig.ctl.member_wait_budget(Some("S3"), false),
+        None,
+        "resolved sleeping pair member must not stall requests for hold_max_s"
+    );
+
+    // Waking S2 -> polling awake -> re-entering sleep must drop admits and invalidate prompt credits.
+    rig.host.sleeping.lock().unwrap().remove("S2");
+    rig.tick().await;
+    assert!(rig.ctl.admits("S2"));
+    rig.host.credits_dropped.lock().unwrap().clear();
+    rig.host.sleeping.lock().unwrap().insert("S2".into());
+    assert!(!rig.ctl.admits("S2"));
+    rig.ctl.poll_all().await;
+    assert!(
+        rig.host.credits_dropped.lock().unwrap().iter().any(|b| b == "S2"),
+        "sleeping transition must invalidate pre-sleep prompt credits"
+    );
 }
