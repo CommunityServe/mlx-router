@@ -3122,8 +3122,20 @@ async fn proxy_request(
                 } else {
                     PrefillHint::ShortOrDecode
                 };
+            let cold_home = kind.is_primary_chat()
+                && pin_group.is_none()
+                && home.is_some()
+                && !home_skipped
+                && key.as_deref().is_some_and(|k| {
+                    state.router.is_cold_on_home(
+                        k,
+                        chain.as_deref(),
+                        prompt_tokens,
+                        pick_uncached,
+                    )
+                });
             let (chosen, prev, next_claim, is_spill) =
-                state.router.pick_route_for_request_with_spill(
+                state.router.pick_route_for_request_with_options(
                     key.as_deref(),
                     &skip,
                     strict_live,
@@ -3133,7 +3145,17 @@ async fn proxy_request(
                     kind.is_primary_chat(),
                     prefill_hint,
                     allow_spill,
+                    cold_home,
                 );
+            if cold_home
+                && !is_spill
+                && prev
+                    .as_ref()
+                    .zip(chosen.as_ref())
+                    .is_some_and(|(src, dst)| src.name != dst.name)
+            {
+                fetch_phase = FetchPhase::Done;
+            }
             holds.route_claim.chain(next_claim);
             if matches!(origin, RetryOrigin::Unpicked) {
                 origin = prev.clone().map_or(RetryOrigin::NoPrev, RetryOrigin::Prev);

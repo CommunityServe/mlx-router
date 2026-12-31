@@ -930,6 +930,7 @@ impl RouterCore {
         demand: SessionDemand,
         defer_spill_commit: bool,
         hint: PrefillHint,
+        cold_home: bool,
     ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, bool) {
         let prev_name = key.and_then(|k| self.table.get(k).cloned());
         let prev = prev_name
@@ -949,6 +950,25 @@ impl RouterCore {
         });
 
         let (chosen_idx, is_spill) = match (prev_live_idx, spill_open) {
+            // Compacted / cold-reset prompt hitting a busy sticky home has no warm KV cache left
+            // to preserve, so route straight to the lightest idle backend (including formed TP2
+            // groups where `transfer_open` is false) without a peer-fetch gate.
+            (Some(home_idx), _)
+                if cold_home
+                    && live_indices.len() > 1
+                    && self.backends[home_idx].inflight >= 1 =>
+            {
+                let counts = self.session_counts_locked(now);
+                let best_idle = live_indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| i != home_idx && self.backends[i].inflight == 0)
+                    .min_by_key(|&i| self.backend_load_key(i, &counts, serving_widths, hint));
+                match best_idle {
+                    Some(other_idx) => (Some(other_idx), false),
+                    None => (Some(home_idx), false),
+                }
+            }
             (Some(home_idx), Some(open))
                 if live_indices.len() > 1
                     && open.get(home_idx).copied().unwrap_or(false)
@@ -982,7 +1002,9 @@ impl RouterCore {
                         .copied()
                         .unwrap_or(0);
                     (home_inf >= 2 && home_inf > other_inf)
-                        || (home_inf >= 1 && other_inf == 0 && other_act == 0)
+                        || (home_inf >= 1
+                            && other_inf == 0
+                            && (other_act == 0 || home_act > other_act))
                         || (home_inf >= 1
                             && home_inf > other_inf
                             && home_act >= other_act + 2)
@@ -1730,6 +1752,7 @@ impl Router {
             SessionDemand::Single,
             false,
             PrefillHint::ShortOrDecode,
+            false,
         );
         if chosen.is_some() {
             if let Some(rec) = key.and_then(|k| core.sessions.get_mut(k)) {
@@ -1835,6 +1858,39 @@ impl Router {
         Option<RouteClaim>,
         bool,
     ) {
+        self.pick_route_for_request_with_options(
+            key,
+            skip,
+            strict_live,
+            pin_group,
+            cluster,
+            barred,
+            is_chat,
+            hint,
+            allow_spill,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pick_route_for_request_with_options(
+        &self,
+        key: Option<&str>,
+        skip: &HashSet<String>,
+        strict_live: bool,
+        pin_group: Option<&str>,
+        cluster: &dyn ClusterApi,
+        barred: &dyn Fn() -> Vec<String>,
+        is_chat: bool,
+        hint: PrefillHint,
+        allow_spill: bool,
+        cold_home: bool,
+    ) -> (
+        Option<BackendSpec>,
+        Option<BackendSpec>,
+        Option<RouteClaim>,
+        bool,
+    ) {
         let demand = if is_chat {
             SessionDemand::ChatBranches
         } else {
@@ -1855,6 +1911,7 @@ impl Router {
                 attempt_allow_spill,
                 true,
                 hint,
+                cold_home && pin_group.is_none(),
             );
             prev = before;
             let spill_home = is_spill
@@ -1943,6 +2000,7 @@ impl Router {
         allow_spill: bool,
         defer_spill_commit: bool,
         hint: PrefillHint,
+        cold_home: bool,
     ) -> (Option<BackendSpec>, Option<BackendSpec>, Option<RouteClaim>, bool) {
         let names = self.backend_names_vec();
         let drained: HashSet<String> = names.iter().filter(|n| cluster.is_drained(n)).cloned().collect();
@@ -1974,6 +2032,7 @@ impl Router {
             demand,
             defer_spill_commit,
             hint,
+            cold_home,
         )
     }
 
@@ -2042,6 +2101,32 @@ impl Router {
             .get(key)
             .and_then(|entry| continued_session(&entry.sids, chain))?;
         (!core.branch_diverges(key, &matched, tip)).then_some(matched)
+    }
+
+    /// Read-only check: `key` has committed conversation history in `convs`, yet `chain` does not
+    /// continue any committed branch (context compaction / reset) or `uncached` is >=75% of a
+    /// large prompt (>=16K tokens). Returns `false` when `convs` has no committed history (e.g.
+    /// right after router restart) so warm SSD prefixes are not bypassed.
+    pub(crate) fn is_cold_on_home(
+        &self,
+        key: &str,
+        chain: Option<&[String]>,
+        prompt_tokens: usize,
+        uncached: usize,
+    ) -> bool {
+        let core = self.core.lock().expect("router core poisoned");
+        let Some(entry) = core.convs.get(key) else {
+            return false;
+        };
+        if entry.sids.is_empty() {
+            return false;
+        }
+        if let Some(ch) = chain {
+            if continued_session(&entry.sids, ch).is_none() {
+                return true;
+            }
+        }
+        prompt_tokens >= 16_384 && uncached.saturating_mul(4) >= prompt_tokens.saturating_mul(3)
     }
 
     /// Resolve or allocate a candidate session ID after admission and route pick, and hold an
@@ -4998,6 +5083,7 @@ mod tests {
             true,
             false,
             PrefillHint::ShortOrDecode,
+            false,
         );
         assert_eq!(active_a.unwrap().name, "S3");
         let (spilled_c, _, claim_c, _) = r.pick_from_snapshot(
@@ -5010,6 +5096,7 @@ mod tests {
             true,
             false,
             PrefillHint::ShortOrDecode,
+            false,
         );
         assert_eq!(
             spilled_c.unwrap().name,
@@ -6037,6 +6124,171 @@ mod tests {
         assert!(is_spill2, "cooldown for S1 must not block spilling off new home S2");
         assert_eq!(chosen2.as_ref().map(|b| b.name.as_str()), Some("S1"));
         r.revert_route_claim(Some("k-cool"), claim2);
+        r.release_inflight("S1");
+    }
+
+    #[test]
+    fn voluntary_spill_moves_off_busy_home_to_idle_peer_with_one_idle_session() {
+        use serde_json::json;
+        struct FetchCluster;
+        impl ClusterApi for FetchCluster {
+            fn fetch_enabled(&self) -> bool {
+                true
+            }
+        }
+        let r = Router::builder(vec![
+            make_spec("S3", 11313, "studio3"),
+            make_spec("S4", 11314, "studio4"),
+        ])
+        .build();
+        let m1 = vec![json!({"role": "user", "content": "session on S3"})];
+        let m2 = vec![json!({"role": "user", "content": "session A on S4"})];
+        let m3 = vec![json!({"role": "user", "content": "session B on S4"})];
+        {
+            let mut core = r.core.lock().unwrap();
+            core.set_home("k-s3", "S3");
+            core.set_home("k-s4-a", "S4");
+            core.set_home("k-s4-b", "S4");
+        }
+        r.commit_session_branch("k-s3", "k-s3", &m1, None, "S3");
+        r.commit_session_branch("k-s4-a", "k-s4-a", &m2, None, "S4");
+        r.commit_session_branch("k-s4-b", "k-s4-b", &m3, None, "S4");
+        assert!(r.acquire_inflight("S4"));
+        let _busy_s4 = r.wrap_acquired_inflight_with_phase("S4", false);
+
+        // S4 has inflight=1, active=2; S3 has inflight=0, active=1 -> spill k-s4-b to idle S3.
+        let (chosen, prev, claim, is_spill) = r.pick_route_for_request_with_spill(
+            Some("k-s4-b"),
+            &HashSet::new(),
+            false,
+            None,
+            &FetchCluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::ShortOrDecode,
+            true,
+        );
+        assert!(is_spill, "busy S4 (act=2) must spill onto idle S3 (act=1)");
+        assert_eq!(prev.as_ref().map(|b| b.name.as_str()), Some("S4"));
+        assert_eq!(chosen.as_ref().map(|b| b.name.as_str()), Some("S3"));
+        r.revert_route_claim(Some("k-s4-b"), claim);
+        r.release_inflight("S3");
+
+        // Equal session counts (S4 act=1, S3 act=1) must not ping-pong.
+        let r2 = Router::builder(vec![
+            make_spec("S3", 11313, "studio3"),
+            make_spec("S4", 11314, "studio4"),
+        ])
+        .build();
+        {
+            let mut core = r2.core.lock().unwrap();
+            core.set_home("k-s3", "S3");
+            core.set_home("k-s4-a", "S4");
+        }
+        r2.commit_session_branch("k-s3", "k-s3", &m1, None, "S3");
+        r2.commit_session_branch("k-s4-a", "k-s4-a", &m2, None, "S4");
+        assert!(r2.acquire_inflight("S4"));
+        let _busy_s4_2 = r2.wrap_acquired_inflight_with_phase("S4", false);
+        let (chosen2, _, claim2, is_spill2) = r2.pick_route_for_request_with_spill(
+            Some("k-s4-a"),
+            &HashSet::new(),
+            false,
+            None,
+            &FetchCluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::ShortOrDecode,
+            true,
+        );
+        assert!(!is_spill2, "equal act=1 vs act=1 must stay warm on home");
+        assert_eq!(chosen2.as_ref().map(|b| b.name.as_str()), Some("S4"));
+        r2.revert_route_claim(Some("k-s4-a"), claim2);
+        r2.release_inflight("S4");
+    }
+
+    #[test]
+    fn cold_compacted_prompt_on_busy_home_spills_to_idle_tp2_bypassing_transfer_open() {
+        use serde_json::json;
+        struct Tp2Cluster;
+        impl ClusterApi for Tp2Cluster {
+            fn fetch_enabled(&self) -> bool {
+                true
+            }
+            fn serving_width(&self, name: &str) -> u32 {
+                if name == "S1" { 2 } else { 1 }
+            }
+            fn transfer_open(&self, name: &str) -> bool {
+                name != "S1"
+            }
+        }
+        let r = Router::builder(vec![
+            make_spec("S1", 11311, "studio1"),
+            make_spec("S3", 11313, "studio3"),
+            make_spec("S4", 11314, "studio4"),
+        ])
+        .build();
+        let old_msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "turn 1"}),
+            json!({"role": "assistant", "content": "reply 1"}),
+            json!({"role": "user", "content": "turn 2"}),
+        ];
+        let compacted_msgs = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "compacted summary"}),
+        ];
+        let compacted_chain = message_chain(&compacted_msgs, None);
+
+        // Before any committed history (e.g. post-restart), is_cold_on_home stays false.
+        assert!(!r.is_cold_on_home("k-gifts", Some(&compacted_chain), 105_000, 105_000));
+
+        {
+            let mut core = r.core.lock().unwrap();
+            core.set_home("k-gifts", "S4");
+        }
+        r.commit_session_branch("k-gifts", "k-gifts", &old_msgs, None, "S4");
+        assert!(r.is_cold_on_home("k-gifts", Some(&compacted_chain), 105_000, 105_000));
+
+        // When home S4 is idle, stay on S4 even if compacted.
+        let (idle_pick, _, idle_claim, idle_spill) = r.pick_route_for_request_with_options(
+            Some("k-gifts"),
+            &HashSet::new(),
+            false,
+            None,
+            &Tp2Cluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::LongPrefill,
+            true,
+            true,
+        );
+        assert!(!idle_spill);
+        assert_eq!(idle_pick.as_ref().map(|b| b.name.as_str()), Some("S4"));
+        r.revert_route_claim(Some("k-gifts"), idle_claim);
+        r.release_inflight("S4");
+
+        // When S4 and S3 are busy and TP2 S1 (transfer_open=false) is idle, route straight to S1.
+        assert!(r.acquire_inflight("S4"));
+        let _busy_s4 = r.wrap_acquired_inflight_with_phase("S4", false);
+        assert!(r.acquire_inflight("S3"));
+        let _busy_s3 = r.wrap_acquired_inflight_with_phase("S3", false);
+
+        let (chosen, prev, claim, is_spill) = r.pick_route_for_request_with_options(
+            Some("k-gifts"),
+            &HashSet::new(),
+            false,
+            None,
+            &Tp2Cluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::LongPrefill,
+            true,
+            true,
+        );
+        assert!(!is_spill, "cold compacted move must not require peer_fetch");
+        assert_eq!(prev.as_ref().map(|b| b.name.as_str()), Some("S4"));
+        assert_eq!(chosen.as_ref().map(|b| b.name.as_str()), Some("S1"));
+        r.revert_route_claim(Some("k-gifts"), claim);
         r.release_inflight("S1");
     }
 }
