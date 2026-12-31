@@ -606,10 +606,30 @@ class TestE2E(unittest.TestCase):
                         self.assertEqual(st, 200)
                         self.assertIn("url", json.loads(raw_priv)["mirror"])
 
-                        # /metrics.json?node=studio1 strips recent_requests without feed auth
-                        st, _, raw_m = _http_call(non_lo, port, "GET", "/metrics.json?node=studio1", timeout=1.0)
+                        # /metrics.json?node=studio1 requires superuser or ingest key;
+                        # ingest key succeeds with recent_requests stripped, superuser keeps it
+                        st, _, _ = _http_call(non_lo, port, "GET", "/metrics.json?node=studio1", timeout=1.0)
+                        self.assertEqual(st, 401)
+                        st, _, raw_m = _http_call(
+                            non_lo,
+                            port,
+                            "GET",
+                            "/metrics.json?node=studio1",
+                            headers={"X-Api-Key": ingest_secret},
+                            timeout=1.0,
+                        )
                         self.assertEqual(st, 200)
                         self.assertNotIn("recent_requests", json.loads(raw_m))
+                        st, _, raw_m_su = _http_call(
+                            non_lo,
+                            port,
+                            "GET",
+                            "/metrics.json?node=studio1",
+                            headers={"Authorization": f"Bearer {router_secret}"},
+                            timeout=1.0,
+                        )
+                        self.assertEqual(st, 200)
+                        self.assertIn("recent_requests", json.loads(raw_m_su))
 
                 # 15. Unreachable backend for /metrics.json?node=studio2 -> 503
                 s2.stop()
