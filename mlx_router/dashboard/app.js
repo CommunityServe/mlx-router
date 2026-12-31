@@ -1621,16 +1621,18 @@
 
   function sleepState(name) {
     const sl = lastStats && lastStats.cluster && lastStats.cluster.idle_sleep;
-    const node = sl && sl.enabled && sl.nodes ? sl.nodes[name] || null : null;
+    const node = sl && sl.enabled && sl.nodes && Object.prototype.hasOwnProperty.call(sl.nodes, name)
+      ? sl.nodes[name] || null
+      : null;
     const sleepPhase = node && node.state ? String(node.state) : null;
     const sleepSince = finOr(node && node.since, null);
     const sleepError = node && node.last_error ? String(node.last_error) : null;
-    const isSleeping = sleepPhase === "sleeping" || sleepPhase === "dispatching" || sleepPhase === "draining";
+    const isSleeping = sleepPhase === "sleeping" || sleepPhase === "dispatching";
     const isWaking = sleepPhase === "waking";
     const isWakeFailed = sleepPhase === "wake_failed";
     const sleepDurText = sleepSince != null ? fmtDur(Math.max(0, Date.now() / 1000 - sleepSince)) : null;
     return {
-      sleepPhase, sleepSince, sleepError, sleepDurText,
+      sleepError, sleepDurText,
       isSleeping, isWaking, isWakeFailed,
       hasIdleSleep: isSleeping || isWaking || isWakeFailed,
     };
@@ -1665,7 +1667,8 @@
     const isBurst = !isDown && (prefilling > 0 || (pre != null && pre > 100));
     const isActive = !isDown && (running > 0 || (waiting != null && waiting > 0) || isBurst || (dec != null && dec > 0.5));
     let mood = isBurst ? "burst" : isActive ? "busy" : "sleep";
-    if (isDown) mood = latch.isLeased || isSleepOffline ? "sleep" : "down";
+    if (isWakeFailOffline) mood = "down";
+    else if (isDown) mood = latch.isLeased || isSleepOffline ? "sleep" : "down";
     const hw = hardwareFacts(b, dn);
     const memGb = liveSampler ? l.memory_gb : null;
     const hostMemPct = numOf(dn, "mem");
@@ -1755,11 +1758,7 @@
   function clientSummary(rm, tp, activity, sessions) {
     const who = (prefix, name) => prefix + name + (rm.leaseDurText ? " · " + rm.leaseDurText : "");
     if (rm.isLeasedOffline) return who("latch: ", rm.leaseWho || "latch");
-    if (rm.isSleepOffline) {
-      return rm.isWaking
-        ? "waking via WoL…"
-        : ("idle sleep" + (rm.sleepDurText ? " · " + rm.sleepDurText : ""));
-    }
+    if (rm.isSleepOffline) return rm.isWaking ? "waking via WoL…" : "idle sleep";
     if (rm.isWakeFailOffline) return rm.sleepError || "wake failed";
     if (rm.isDown) return rm.g.last_error || rm.b.note || "offline";
     if (tp.isFollower) return "TP" + tp.info.width + " linked → " + tp.info.leaderName;
@@ -2001,12 +2000,11 @@
 
   function sleepRates(rm) {
     const label = rm.isWaking ? "Waking…" : rm.isWakeFailed ? "Wake Failed" : "Sleeping";
-    const subLabel = rm.isWaking ? "WoL" : rm.isWakeFailed ? "Retry" : "Asleep";
     const cls = rm.isWakeFailed ? "" : " is-sleep";
     const tip = rm.sleepError || (rm.isWaking ? "Waking node via WoL" : "Node is in coordinated idle sleep");
     return [
       rateBlock(tip, "", "Idle Sleep", cls, label),
-      rateBlock(tip, "", subLabel, cls, rm.sleepDurText || "—"),
+      rateBlock(tip, "", "Elapsed", cls, rm.sleepDurText || "—"),
     ];
   }
 

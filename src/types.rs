@@ -789,6 +789,8 @@ pub trait ClusterApi: Send + Sync {
 
     fn sleeping_backends(&self) -> Vec<String> { Vec::new() }
     fn wake_for_request(&self, _target: Option<&str>) {}
+    /// Non-forced request-triggered wake for one target (used by sidecar auto-wake).
+    async fn wake_sleeping_for_request(&self, _target: &str) -> bool { false }
     async fn control_sleep(&self, _action: &str, _target: Option<&str>, _wait: bool) -> Result<Value, (u16, String)> {
         Err((404, "cluster idle_sleep not enabled".into()))
     }

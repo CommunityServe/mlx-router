@@ -2369,6 +2369,13 @@ impl ClusterApi for WiredCluster {
         if let Some(ref sleep) = self.idle_sleep { sleep.wake_for_request(target); }
     }
 
+    async fn wake_sleeping_for_request(&self, target: &str) -> bool {
+        match self.idle_sleep {
+            Some(ref sleep) => sleep.wake_target_for_request(target).await,
+            None => false,
+        }
+    }
+
     async fn control_sleep(&self, action: &str, target: Option<&str>, wait: bool) -> Result<Value, (u16, String)> {
         match self.idle_sleep {
             Some(ref sleep) => sleep.control(action, target, wait).await,

@@ -603,16 +603,26 @@ impl SidecarPool {
         }
 
         // Scale-out guard: exclude sleeping/drained boxes so a sidecar request never evicts the
-        // sole awake Primary box while workers sleep; wake one sleeping worker instead.
+        // sole awake Primary box while workers sleep; wake one sleeping worker via non-forced
+        // request wake (honoring wake_on_request, operator borrow/drain, and WakeFailed backoff).
         let (mut allow_scale_out, mut has_non_primary, sleeping_workers) = self.scale_out_state(cluster);
         if !allow_scale_out && !has_non_primary {
-            if let Some(target) = self.order.iter().rev().find(|n| sleeping_workers.contains(*n)).cloned() {
-                let _ = cluster.control_sleep("wake", Some(&target), true).await;
-                for _ in 0..10 {
-                    if !cluster.is_drained(&target) { break; }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
+            let candidates: Vec<String> = self
+                .order
+                .iter()
+                .rev()
+                .filter(|n| sleeping_workers.contains(*n))
+                .cloned()
+                .collect();
+            for target in candidates {
+                if cluster.wake_sleeping_for_request(&target).await {
+                    for _ in 0..10 {
+                        if !cluster.is_drained(&target) { break; }
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                    (allow_scale_out, has_non_primary, _) = self.scale_out_state(cluster);
+                    if allow_scale_out || has_non_primary { break; }
                 }
-                (allow_scale_out, has_non_primary, _) = self.scale_out_state(cluster);
             }
         }
 
@@ -2076,6 +2086,7 @@ mod tests {
             sleeping: std::sync::Mutex<Vec<String>>,
             drained: Vec<&'static str>,
             wake_succeeds: bool,
+            forced_sleep_calls: std::sync::atomic::AtomicUsize,
             wide_leader: Option<&'static str>,
             reenter: Option<Arc<SidecarPool>>,
         }
@@ -2089,11 +2100,18 @@ mod tests {
                 if self.wide_leader == Some(name) { 2 } else { 1 }
             }
             fn sleeping_backends(&self) -> Vec<String> { self.sleeping.lock().unwrap().clone() }
-            async fn control_sleep(&self, action: &str, target: Option<&str>, _: bool) -> Result<Value, (u16, String)> {
-                if action != "wake" || !self.wake_succeeds { return Err((409, "wake failed".into())); }
+            async fn wake_sleeping_for_request(&self, target: &str) -> bool {
+                if !self.wake_succeeds || self.drained.contains(&target) {
+                    return false;
+                }
                 let mut s = self.sleeping.lock().unwrap();
-                if let Some(t) = target { s.retain(|x| x != t); } else { s.clear(); }
-                Ok(json!({"enabled": true}))
+                let before = s.len();
+                s.retain(|x| x != target);
+                s.len() < before
+            }
+            async fn control_sleep(&self, _action: &str, _target: Option<&str>, _: bool) -> Result<Value, (u16, String)> {
+                self.forced_sleep_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err((403, "control_sleep must not be called by sidecar inference traffic".into()))
             }
         }
 
@@ -2128,10 +2146,24 @@ mod tests {
         drop(g);
         pool.reclaim_box_to_primary("S2").await.unwrap();
 
-        // Successful wake flips S2 while keeping S1 Primary.
+        // Successful non-forced wake flips S2 while keeping S1 Primary and never invokes forced control_sleep.
         let wakes = TestCluster { sleeping: std::sync::Mutex::new(vec!["S2".into()]), wake_succeeds: true, ..Default::default() };
         let (chosen, _g) = pool.acquire_for_sidecar(&router, &wakes, "Qwen4", None, None).await.unwrap();
         assert_eq!(chosen.name, "S2");
+        assert_eq!(wakes.forced_sleep_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(!pool.is_sidecar_owned("S1") && pool.is_sidecar_owned("S2"));
+        drop(_g);
+        pool.reclaim_box_to_primary("S2").await.unwrap();
+
+        // Operator-borrowed sleeping worker must not be woken by sidecar inference traffic.
+        let borrowed_sleep = TestCluster {
+            sleeping: std::sync::Mutex::new(vec!["S2".into()]),
+            drained: vec!["S2"],
+            wake_succeeds: true,
+            ..Default::default()
+        };
+        assert!(pool.acquire_for_sidecar(&router, &borrowed_sleep, "Qwen4", None, None).await.is_err());
+        assert_eq!(borrowed_sleep.forced_sleep_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(*borrowed_sleep.sleeping.lock().unwrap(), vec!["S2".to_string()]);
     }
 }

@@ -1077,6 +1077,9 @@ impl SwitchController {
     }
 
     fn mode_open_locked(&self, inner: &SwitchInner, backend_name: &str) -> bool {
+        if self.host.is_sleeping(backend_name) {
+            return false;
+        }
         let Some(b) = self.backends.iter().find(|b| b.name == backend_name) else {
             return false;
         };
@@ -1332,10 +1335,17 @@ impl SwitchController {
     /// Poll a single backend's `/v1/internal/mode` without holding any lock across `.await`.
     pub async fn poll_one(&self, b: &BackendSpec) {
         if self.host.is_sleeping(&b.name) {
-            let mut inner = self.lock();
-            let poll = inner.polls.entry(b.name.clone()).or_default();
-            poll.poll_ok = false;
-            poll.seq = poll.seq.saturating_add(1);
+            let invalidate_credit = {
+                let mut inner = self.lock();
+                let poll = inner.polls.entry(b.name.clone()).or_default();
+                let prev = poll.poll_ok;
+                poll.poll_ok = false;
+                poll.seq = poll.seq.saturating_add(1);
+                prev
+            };
+            if invalidate_credit {
+                self.host.invalidate_prompt_credits(std::slice::from_ref(&b.name));
+            }
             return;
         }
         let sent = unix_now_s();
@@ -1603,7 +1613,8 @@ impl SwitchController {
                 .iter()
                 .any(|b| inner.report(&b.name).is_some_and(|r| r.mode == "tp4"));
             let ready = self.backends.iter().all(|b| {
-                inner.report(&b.name).is_some()
+                self.host.is_sleeping(&b.name)
+                    || inner.report(&b.name).is_some()
                     || inner.misses_of(&b.name) >= self.tuning.miss_limit
                     || (!has_tp4 && inner.support(&b.name) == Support::Unsupported)
             });
@@ -3923,6 +3934,16 @@ mod tests {
             !dir.path().join("restart.studio2").exists(),
             "chase must not write restart.<box> for a sleeping backend"
         );
+        // 2-state startup adoption must complete even when a node starts sleeping.
+        ctl.adopt();
+        assert!(ctl.is_adopted(), "sleeping backend must not wedge 2-state startup adoption");
+        assert!(!ctl.admits("S2"), "sleeping backend must not admit traffic");
+
+        // Previously polled awake backend entering sleep must immediately stop admitting.
+        host.sleeping.lock().unwrap().insert("S3".into());
+        assert!(!ctl.admits("S3"), "newly sleeping previously-polled backend must not admit");
+        ctl.poll_one(&make_backends()[2]).await;
+        assert!(!ctl.admits("S3"));
     }
 }
 
