@@ -2423,12 +2423,13 @@ async fn yield_low_priority(
     peek: Option<&Arc<TcpStream>>,
     force_cancel_rx: &mut watch::Receiver<bool>,
     trail: &mut Trail,
+    low_yielded_ms: &mut u64,
     cancel_msg: &'static str,
 ) -> std::io::Result<()> {
     let remaining = state
         .priority_gate
         .yield_timeout
-        .saturating_sub(Duration::from_millis(trail.held_ms));
+        .saturating_sub(Duration::from_millis(*low_yielded_ms));
     let Some(ms) = unless_client_gone_or_cancel(
         peek,
         force_cancel_rx,
@@ -2438,6 +2439,7 @@ async fn yield_low_priority(
     else {
         return Err(client_disconnected(cancel_msg));
     };
+    *low_yielded_ms = low_yielded_ms.saturating_add(ms);
     trail.held_ms = trail.held_ms.saturating_add(ms);
     Ok(())
 }
@@ -2801,6 +2803,8 @@ async fn proxy_request(
         None
     };
 
+    let mut low_yielded_ms: u64 = 0;
+
     // Wait for cluster admission if switching is active (Primary DS4.1 only).
     let mut wait_state = WaitState::Fresh;
     if kind.is_primary_generation() {
@@ -2811,6 +2815,7 @@ async fn proxy_request(
                 peek,
                 &mut force_cancel_rx,
                 &mut trail,
+                &mut low_yielded_ms,
                 "low-priority request cancelled while yielding to normal traffic",
             )
             .await?;
@@ -2858,6 +2863,7 @@ async fn proxy_request(
                 peek,
                 &mut force_cancel_rx,
                 &mut trail,
+                &mut low_yielded_ms,
                 "low-priority request cancelled while yielding after admission",
             )
             .await?;
@@ -2944,6 +2950,17 @@ async fn proxy_request(
                 match wait_res {
                     Ok(ms) => {
                         trail.held_ms = trail.held_ms.saturating_add(ms);
+                        if priority == RequestPriority::Low {
+                            yield_low_priority(
+                                &state,
+                                peek,
+                                &mut force_cancel_rx,
+                                &mut trail,
+                                &mut low_yielded_ms,
+                                "low-priority request cancelled while yielding after home rewait",
+                            )
+                            .await?;
+                        }
                         trail.t0 = state.router.now();
                         continue;
                     }
@@ -3053,6 +3070,17 @@ async fn proxy_request(
                                 0
                             };
                             if recovery_zero_retries <= 2 && recovery_attempts <= 3 {
+                                if priority == RequestPriority::Low {
+                                    yield_low_priority(
+                                        &state,
+                                        peek,
+                                        &mut force_cancel_rx,
+                                        &mut trail,
+                                        &mut low_yielded_ms,
+                                        "low-priority request cancelled while yielding after recovery",
+                                    )
+                                    .await?;
+                                }
                                 trail.t0 = state.router.now();
                                 continue;
                             }
@@ -7302,6 +7330,170 @@ mod tests {
         assert_eq!(st, 200);
         let router_json: Value = serde_json::from_slice(&router_raw).unwrap();
         assert_eq!(router_json["load_5m"]["load_ratio"], 0.42);
+
+        let _ = tx.send(true);
+        let _ = handle.await;
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn low_priority_yields_to_normal_after_recovery_release() {
+        use crate::cluster::admission::{AdmissionQueue, ReqKind};
+
+        let dispatch_order = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (normal_entered_tx, mut normal_entered_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release_normal_tx, release_normal_rx) = watch::channel(false);
+
+        let order = Arc::clone(&dispatch_order);
+        let backend_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_port = backend_listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = backend_listener.accept().await else {
+                    break;
+                };
+                let order = Arc::clone(&order);
+                let entered = normal_entered_tx.clone();
+                let rel = release_normal_rx.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let order = Arc::clone(&order);
+                        let entered = entered.clone();
+                        let mut rel = rel.clone();
+                        async move {
+                            let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                            let v: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                            let tag = v["messages"][0]["content"]
+                                .as_str()
+                                .unwrap_or("unknown")
+                                .to_string();
+                            order.lock().unwrap().push(tag.clone());
+                            if tag == "normal" {
+                                let _ = entered.send(());
+                                while !*rel.borrow() {
+                                    if rel.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Ok::<_, hyper::Error>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(
+                                        r#"{"choices":[{"message":{"content":"ok"}}]}"#,
+                                    )))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        struct RecoveryCluster {
+            queue: Arc<AdmissionQueue>,
+            down: Arc<AtomicBool>,
+        }
+        #[async_trait]
+        impl ClusterApi for RecoveryCluster {
+            fn should_hold_recovery(&self) -> bool { self.down.load(Ordering::Acquire) }
+            fn barred_backends(&self, _: Option<&str>, _: usize, _: usize, _: Option<&str>) -> Vec<String> {
+                if self.down.load(Ordering::Acquire) { vec!["A".to_string()] } else { Vec::new() }
+            }
+            async fn wait_recovery(&self, cancel_rx: Option<oneshot::Receiver<()>>) -> Result<u64, String> {
+                self.queue.wait_with_prompt(ReqKind::Recovery, None, cancel_rx).await
+            }
+        }
+
+        let queue = Arc::new(AdmissionQueue::new(1.0, 2.0, 10.0, 16).unwrap());
+        let down = Arc::new(AtomicBool::new(true));
+        let cluster = Arc::new(RecoveryCluster {
+            queue: Arc::clone(&queue),
+            down: Arc::clone(&down),
+        });
+        let router = Router::builder(vec![make_spec("A", backend_port, "studio1")])
+            .prober(StaticProber::new(&[("A", true)]))
+            .build();
+        let state = Arc::new(ProxyState::new(Arc::clone(&router)).with_cluster(cluster));
+        let (addr, tx, handle) = spawn_test_server(Arc::clone(&state)).await;
+
+        let low_body = json!({"model": "m", "messages": [{"role": "user", "content": "low"}]})
+            .to_string()
+            .into_bytes();
+        let normal_body = json!({"model": "m", "messages": [{"role": "user", "content": "normal"}]})
+            .to_string()
+            .into_bytes();
+
+        // Queue Low first while backend A is barred, then queue Normal second.
+        let t_low = tokio::spawn(async move {
+            http_send(
+                addr,
+                "POST",
+                "/v1/chat/completions",
+                &[("X-Priority", "low")],
+                Some(&low_body),
+            )
+            .await
+            .unwrap()
+        });
+        for _ in 0..40 {
+            if queue.recovery_waiter_count() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(queue.recovery_waiter_count(), 1);
+
+        let t_norm = tokio::spawn(async move {
+            http_send(addr, "POST", "/v1/chat/completions", &[], Some(&normal_body))
+                .await
+                .unwrap()
+        });
+        for _ in 0..40 {
+            if queue.recovery_waiter_count() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(queue.recovery_waiter_count(), 2);
+
+        // Open backend A and release recovery: Normal must dispatch while Low yields in PriorityGate.
+        down.store(false, Ordering::Release);
+        queue.release_recovery();
+        normal_entered_rx.recv().await.expect("normal dispatched after recovery");
+
+        let mut low_yielding = false;
+        for _ in 0..40 {
+            let (_, _, stats_raw) = http_send(addr, "GET", "/stats.json", &[], None)
+                .await
+                .unwrap();
+            let stats_json: Value = serde_json::from_slice(&stats_raw).unwrap();
+            if stats_json["priority"]["normal_inflight"].as_u64() == Some(1)
+                && stats_json["priority"]["low_waiters"].as_u64() == Some(1)
+            {
+                low_yielding = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(low_yielding, "low-priority request must re-yield after recovery release");
+        assert_eq!(
+            *dispatch_order.lock().unwrap(),
+            vec!["normal".to_string()],
+            "only normal may dispatch while normal holds the backend"
+        );
+
+        let _ = release_normal_tx.send(true);
+        assert_eq!(t_norm.await.unwrap().0, 200);
+        assert_eq!(t_low.await.unwrap().0, 200);
+        assert_eq!(
+            *dispatch_order.lock().unwrap(),
+            vec!["normal".to_string(), "low".to_string()]
+        );
 
         let _ = tx.send(true);
         let _ = handle.await;
