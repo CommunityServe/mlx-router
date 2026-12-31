@@ -178,6 +178,12 @@ pub trait SwitchHost: Send + Sync {
         false
     }
 
+    /// True once `IdleSleepController` has dispatched sleep (past `Draining`), so mode polling and
+    /// abort-chase restart orders must not probe or restart the sleeping box.
+    fn is_sleeping(&self, _backend_name: &str) -> bool {
+        false
+    }
+
     fn is_backend_down(&self, _backend_name: &str) -> bool {
         false
     }
@@ -1325,6 +1331,13 @@ impl SwitchController {
 
     /// Poll a single backend's `/v1/internal/mode` without holding any lock across `.await`.
     pub async fn poll_one(&self, b: &BackendSpec) {
+        if self.host.is_sleeping(&b.name) {
+            let mut inner = self.lock();
+            let poll = inner.polls.entry(b.name.clone()).or_default();
+            poll.poll_ok = false;
+            poll.seq = poll.seq.saturating_add(1);
+            return;
+        }
         let sent = unix_now_s();
         let (status, rep_val, _err) = self
             .internal
@@ -1833,6 +1846,12 @@ impl SwitchController {
         {
             let mut inner = self.lock();
             for b in &self.backends {
+                if self.host.is_sleeping(&b.name) {
+                    if let Some(state @ RecoveryState::Aborting { .. }) = inner.recovery.get_mut(&b.name) {
+                        *state = RecoveryState::Aborting { since: now };
+                    }
+                    continue;
+                }
                 if grouped && self.in_transition_or_group(&inner, &b.name) {
                     continue;
                 }
@@ -2991,6 +3010,7 @@ mod tests {
         inflight: AtomicU64,
         gen_peak: AtomicU64,
         down: Mutex<HashSet<String>>,
+        sleeping: Mutex<HashSet<String>>,
         events: Mutex<Vec<Value>>,
     }
 
@@ -3000,6 +3020,7 @@ mod tests {
                 inflight: AtomicU64::new(0),
                 gen_peak: AtomicU64::new(0),
                 down: Mutex::new(HashSet::new()),
+                sleeping: Mutex::new(HashSet::new()),
                 events: Mutex::new(Vec::new()),
             }
         }
@@ -3012,6 +3033,9 @@ mod tests {
         }
         fn take_generation_peak(&self) -> u64 {
             self.gen_peak.swap(0, Ordering::Relaxed)
+        }
+        fn is_sleeping(&self, backend_name: &str) -> bool {
+            self.sleeping.lock().unwrap().contains(backend_name)
         }
         fn is_backend_down(&self, backend_name: &str) -> bool {
             self.down.lock().unwrap().contains(backend_name)
@@ -3857,6 +3881,47 @@ mod tests {
         assert!(
             !missing.exists(),
             "control-file writes must not create a missing layout_dir"
+        );
+    }
+
+    #[tokio::test]
+    async fn sleeping_backend_is_not_polled_or_ordered_restarted_by_chase() {
+        let dir = TempDir::new().unwrap();
+        let backends = make_backends();
+        let internal = Arc::new(MockInternal::new(dir.path(), &["S1", "S2", "S3", "S4"]));
+        let admission = Arc::new(AdmissionQueue::default());
+        let host = Arc::new(TestHost::new());
+        let now_s = Arc::new(AtomicU64::new(1000));
+        let now_c = Arc::clone(&now_s);
+        let mut ctl = SwitchController::new(
+            backends,
+            dir.path(),
+            make_cfg(),
+            BTreeMap::new(),
+            Arc::clone(&internal) as Arc<dyn InternalApi>,
+            admission,
+            Arc::clone(&host) as Arc<dyn SwitchHost>,
+        );
+        ctl.clock = Arc::new(move || now_c.load(Ordering::Relaxed) as f64);
+
+        host.sleeping.lock().unwrap().insert("S2".into());
+        {
+            let mut inner = ctl.lock();
+            inner.recovery.insert("S2".into(), RecoveryState::Aborting { since: 100.0 });
+        }
+        ctl.poll_all().await;
+        assert!(
+            !internal
+                .calls()
+                .iter()
+                .any(|(b, m, p, _)| b == "S2" && m == "GET" && p == "/v1/internal/mode"),
+            "sleeping backend must not be polled over TB5"
+        );
+        now_s.store(5000, Ordering::Relaxed);
+        ctl.chase().await;
+        assert!(
+            !dir.path().join("restart.studio2").exists(),
+            "chase must not write restart.<box> for a sleeping backend"
         );
     }
 }

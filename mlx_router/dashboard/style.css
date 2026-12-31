@@ -432,15 +432,19 @@ h1 {
 }
 .node-card.is-down { border-top-color: var(--led-hot); }
 .node-card.is-leased { border-top-color: #d99b26; background: linear-gradient(180deg, rgba(217, 155, 38, 0.07) 0%, var(--surface) 44%); }
+.node-card.is-sleeping { border-top-color: #38bdf8; background: linear-gradient(180deg, rgba(56, 189, 248, 0.06) 0%, var(--surface) 44%); }
 .node-card.is-degraded { border-top-color: var(--warn); }
 .node-card.is-sidecar { border-top-color: #a78bfa; }
 .badge.st-lease { background: rgba(217, 155, 38, 0.16); color: #f6c453; border: 1px solid rgba(217, 155, 38, 0.42); }
+.badge.st-sleep { background: rgba(56, 189, 248, 0.12); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.34); }
+.badge.st-waking { background: rgba(56, 189, 248, 0.22); color: #bae6fd; border: 1px solid rgba(56, 189, 248, 0.55); }
 .badge.st-latch-cpu { background: rgba(56, 189, 248, 0.12); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.34); }
 .badge.st-latch-queued { background: rgba(148, 163, 184, 0.10); color: var(--fg-sec); border: 1px dashed rgba(148, 163, 184, 0.34); }
 .node-client.is-latch-cpu { color: #7dd3fc; }
 .badge.st-sidecar { background: rgba(167, 139, 250, 0.14); color: #c4b5fd; border: 1px solid rgba(167, 139, 250, 0.38); }
 .node-client.is-leased { color: #f6c453; }
 .rate-num.is-lease { font-size: 14px; color: #f6c453; letter-spacing: -0.01em; }
+.rate-num.is-sleep { font-size: 13px; color: #7dd3fc; letter-spacing: -0.01em; }
 .node-head { display: flex; flex-direction: column; gap: 4px; }
 .node-head-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .node-ident { display: flex; align-items: center; gap: 7px; min-width: 0; }

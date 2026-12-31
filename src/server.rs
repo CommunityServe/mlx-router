@@ -235,6 +235,13 @@ impl SwitchHost for ClusterSwitchHost {
         borrowed_or_drained(&self.layout_dir, self.sidecar.as_ref(), sleep.as_ref(), backend_name)
     }
 
+    fn is_sleeping(&self, backend_name: &str) -> bool {
+        self.idle_sleep
+            .get()
+            .and_then(Weak::upgrade)
+            .is_some_and(|s| s.is_sleeping_or_waking(backend_name))
+    }
+
     fn is_backend_down(&self, backend_name: &str) -> bool {
         self.router.is_down(backend_name)
     }
@@ -552,7 +559,10 @@ impl SleepHost for ClusterSleepHost {
     }
     fn wake_switcher(&self) { if let Some(ref s) = self.switcher { s.wake_loop(); } }
     fn set_backend_sleeping(&self, backend: &str, sleeping: bool) {
-        if sleeping { let _ = self.router.mark_down(backend, "idle_sleep: sleeping"); } else { self.router.clear_down(backend); }
+        self.router.set_sleeping(backend, sleeping);
+    }
+    fn is_operator_drained(&self, backend: &str) -> bool {
+        is_drained(&self.layout_dir, backend)
     }
 }
 
@@ -2555,6 +2565,10 @@ pub async fn run_server(cfg: AppConfig) -> Result<(), Box<dyn std::error::Error 
             stats_store.clone(),
             display.clone(),
         )?;
+        if let Some(ref sleep) = wired.idle_sleep {
+            let s = Arc::clone(sleep);
+            sampler.set_skip_probe_hook(Arc::new(move |name: &str| s.is_sleeping_or_waking(name)));
+        }
         if cfg.cluster.switcher.solver.policy != SolverPolicy::Legacy {
             let topo = wired.rdma_topology().snapshot();
             if topo.source == TopologyOrigin::Config && topo.links.is_empty() {
