@@ -841,6 +841,7 @@ async fn switcher_async_preimport_on_current_thread_and_tp1_only_never_lands_on_
                 leader: Some("S1".to_string()),
                 up_stable_s: 0.0,
                 calm_s: 0.0,
+                prompt_calm_s: 0.0,
                 backoff_s: 0.0,
                 hold_max_s: 0.5,
                 down_drain_s: 1.0,

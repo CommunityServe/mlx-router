@@ -415,6 +415,7 @@ fn group_cfg() -> SwitcherConfig {
         leader: Some("S1".to_string()),
         up_stable_s: 0.0,
         calm_s: 120.0,
+        prompt_calm_s: 15.0,
         backoff_s: 60.0,
         hold_max_s: 4.5,
         down_drain_s: 60.0,
@@ -2250,11 +2251,12 @@ async fn f13_prompt_cap_uses_the_candidate_leader_and_cannot_be_bypassed() {
     assert_eq!(rig.sent_to(&["S1", "S2"]), Vec::<String>::new());
     assert_eq!(rig.ctl.barred_leaders(Some("S3"), 6000, 6000, false), ["S1"], "a retry cannot reach the pair");
     assert_eq!(rig.ctl.barred_leaders(Some("S3"), 4096, 4096, false), Vec::<String>::new());
-    rig.advance(HOLD_S + 1.0);
+    rig.advance(10.0);
     rig.tick().await;
     assert_eq!(rig.formed(), only("P12", 1));
     assert_eq!(rig.blocker("P34"), json!("calm"));
-    rig.advance(121.0);
+    // Prompt step-down uses prompt_calm_s (15 s) instead of the full 120 s calm_s.
+    rig.advance(6.0);
     rig.tick().await;
     assert_eq!(rig.formed(), pairs(1, 3));
 

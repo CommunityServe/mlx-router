@@ -311,6 +311,9 @@ pub struct SwitcherConfig {
     pub leader: Option<String>,
     pub up_stable_s: f64,
     pub calm_s: f64,
+    /// Shorter TP1 cooldown after a `"prompt"` step-down (oversized uncached prompt or ablation).
+    #[serde(default = "default_prompt_calm_s")]
+    pub prompt_calm_s: f64,
     pub backoff_s: f64,
     pub hold_max_s: f64,
     pub down_drain_s: f64,
@@ -331,6 +334,10 @@ pub struct SwitcherConfig {
     pub groups: Option<BTreeMap<String, SwitchGroupConfig>>,
     #[serde(default)]
     pub solver: crate::solver::SolverConfig,
+}
+
+pub fn default_prompt_calm_s() -> f64 {
+    15.0
 }
 
 pub fn default_hold_s() -> f64 {

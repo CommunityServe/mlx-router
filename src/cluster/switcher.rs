@@ -1298,9 +1298,10 @@ impl SwitchController {
             .map(|lim| format!("prompt_limit:{uncached_tokens}>{lim}"))
     }
 
-    /// Hold TP1 step-up for `calm_s` (e.g. after an ablated TP1 request).
+    /// Hold TP1 step-up for `prompt_calm_s` (capped by `calm_s`) after a prompt/ablation TP1 step-down.
     pub fn stay_tp1(&self) {
-        let target = (self.clock)() + self.config.calm_s;
+        let dur = self.config.prompt_calm_s.min(self.config.calm_s);
+        let target = (self.clock)() + dur;
         let mut inner = self.lock();
         if inner.control.pinned().is_none() && target > inner.calm_until {
             inner.calm_until = target;
@@ -3084,6 +3085,7 @@ mod tests {
             leader: Some("S1".to_string()),
             up_stable_s: 0.0,
             calm_s: 120.0,
+            prompt_calm_s: 15.0,
             backoff_s: 120.0,
             hold_max_s: 4.5,
             down_drain_s: 60.0,

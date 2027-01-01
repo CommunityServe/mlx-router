@@ -2829,6 +2829,7 @@ mod tests {
                     leader: Some("S1".to_string()),
                     up_stable_s: 1.0,
                     calm_s: 10.0,
+                    prompt_calm_s: 5.0,
                     backoff_s: 10.0,
                     hold_max_s: 2.0,
                     down_drain_s: 5.0,

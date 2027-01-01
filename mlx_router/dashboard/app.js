@@ -2113,7 +2113,7 @@
     const isDegraded = live.samplerDown || (!tp.isFollower && live.waiting >= 3) || (!info && rm.isDraining);
     const accent = isHardDown || isLeased || isSleepOffline || isWakeFailOffline ? "" : isDegraded ? " is-degraded" : rm.hasSidecar ? " is-sidecar" : "";
     const cardCls = "node-card"
-      + (isLeasedOffline ? " is-leased" : isSleepOffline ? " is-sleeping" : (isHardDown || isWakeFailOffline) ? " is-down" : !live.isActive ? " is-idle" : "")
+      + (isLeasedOffline ? " is-leased" : isSleepOffline ? " is-sleeping" : (isHardDown || isWakeFailOffline) ? " is-down" : !live.isActive ? " is-idle" : (!info && !isLeased && !accent ? " is-active" : ""))
       + (isLeased && !isLeasedOffline ? " is-leased" : "")
       + accent
       + (info ? " is-tp-member" : "")
