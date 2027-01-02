@@ -3427,7 +3427,10 @@ mod tests {
                     if remaining == 0 {
                         listener = None;
                         // A child process forked by another test can hold the socket open until it execs.
-                        while TcpStream::connect(("127.0.0.1", port)).await.is_ok() {}
+                        let deadline = Instant::now() + Duration::from_secs(1);
+                        while Instant::now() < deadline
+                            && TcpStream::connect(("127.0.0.1", port)).await.is_ok()
+                        {}
                     }
                     let mut buf = [0u8; 1024];
                     let _ = s.read(&mut buf).await;

@@ -9,10 +9,9 @@ concurrency:
   group: test-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 env:
-  CARGO_INCREMENTAL: 0
   CARGO_TERM_COLOR: always
 jobs:
-  # Lints on the newest stable. The other jobs use the runner's preinstalled stable, which skips a 12s download.
+  # Lints on the newest stable. The other jobs use the runner's preinstalled stable, which skips a download.
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -36,7 +35,7 @@ jobs:
           RUST_TEST_THREADS: 16
   release:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2

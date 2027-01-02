@@ -43,7 +43,7 @@ opt-level = 3
 lto = "thin"
 strip = true
 
-# Backtraces keep file and line. Variable and type info cost over a fifth of test build CPU.
+# Backtraces keep file and line for this crate only.
 [profile.dev]
 debug = "line-tables-only"
 
