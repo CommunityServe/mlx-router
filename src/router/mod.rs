@@ -794,7 +794,7 @@ impl RouterCore {
             }
             PrefillHint::ShortOrDecode => {
                 if b.decoding > 0 && b.prefilling_long == 0 {
-                    if b.inflight < 4 { 1 } else { 2 }
+                    if b.inflight < 8 { 1 } else { 2 }
                 } else if b.prefilling_long == 0 {
                     2
                 } else {
@@ -997,6 +997,7 @@ impl RouterCore {
                 let spill = best_other.filter(|&other_idx| {
                     let other_inf = self.backends[other_idx].inflight;
                     let other_dec = self.backends[other_idx].decoding;
+                    let other_long = self.backends[other_idx].prefilling_long;
                     let other_act = substantial
                         .get(&self.backends[other_idx].spec.name)
                         .copied()
@@ -1012,6 +1013,10 @@ impl RouterCore {
                             && home_dec > 0
                             && home_long == 0
                             && other_dec == 0
+                            && other_inf <= home_inf)
+                        || (hint == PrefillHint::ShortOrDecode
+                            && home_long > 0
+                            && other_long == 0
                             && other_inf <= home_inf)
                 });
                 match spill {
@@ -5979,6 +5984,95 @@ mod tests {
             assert_eq!(b.decoding, 0);
             assert_eq!(b.prefilling_long, 0);
         }
+    }
+
+    #[test]
+    fn short_or_decode_spills_off_long_prefill_home_and_packs_up_to_eight() {
+        let r = Arc::new(
+            Router::builder(vec![
+                make_spec("S1", 11311, "studio1"),
+                make_spec("S2", 11312, "studio2"),
+            ])
+            .build(),
+        );
+        let noop_cluster = NoopCluster;
+        struct FetchCluster;
+        impl ClusterApi for FetchCluster {
+            fn fetch_enabled(&self) -> bool {
+                true
+            }
+        }
+        let fetch_cluster = FetchCluster;
+        let skip = HashSet::new();
+
+        // S1 is running a long prefill (inflight=1, prefilling_long=1); S2 has 1 active decode
+        // (inflight=1, decoding=1, prefilling_long=0).
+        assert!(r.acquire_inflight("S1"));
+        let g_long = r.wrap_acquired_inflight_with_phase("S1", true);
+        assert!(r.acquire_inflight("S2"));
+        let g_dec = r.wrap_acquired_inflight_with_phase("S2", false);
+        g_dec.phase_handle().mark_decoding();
+
+        {
+            let mut core = r.core.lock().unwrap();
+            core.set_home("short-on-prefiller", "S1");
+        }
+
+        // Without KV fetch enabled, homed ShortOrDecode stays on S1 to avoid discarding KV.
+        let (b_nofetch, _, _) = r.pick_route_for_request_with_hint(
+            Some("short-on-prefiller"),
+            &skip,
+            false,
+            None,
+            &noop_cluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::ShortOrDecode,
+        );
+        assert_eq!(b_nofetch.unwrap().name, "S1");
+        r.release_inflight("S1");
+
+        // With KV fetch enabled, ShortOrDecode spills off long-prefilling S1 onto decoding S2.
+        let (b_spill, _, _) = r.pick_route_for_request_with_hint(
+            Some("short-on-prefiller"),
+            &skip,
+            false,
+            None,
+            &fetch_cluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::ShortOrDecode,
+        );
+        assert_eq!(b_spill.unwrap().name, "S2");
+        r.release_inflight("S2");
+
+        // Verify ShortOrDecode packs onto decoding S2 up to 7 inflight (rank 1) before ranking 2.
+        let mut s2_extra = Vec::new();
+        for _ in 0..6 {
+            assert!(r.acquire_inflight("S2"));
+            let g = r.wrap_acquired_inflight_with_phase("S2", false);
+            g.phase_handle().mark_decoding();
+            s2_extra.push(g);
+        }
+        {
+            let core = r.core.lock().unwrap();
+            let s2 = core.backend("S2").unwrap();
+            assert_eq!(s2.inflight, 7);
+            assert_eq!(RouterCore::backend_phase_rank(s2, PrefillHint::ShortOrDecode), 1);
+        }
+        assert!(r.acquire_inflight("S2"));
+        let g8 = r.wrap_acquired_inflight_with_phase("S2", false);
+        g8.phase_handle().mark_decoding();
+        {
+            let core = r.core.lock().unwrap();
+            let s2 = core.backend("S2").unwrap();
+            assert_eq!(s2.inflight, 8);
+            assert_eq!(RouterCore::backend_phase_rank(s2, PrefillHint::ShortOrDecode), 2);
+        }
+        drop(g8);
+        drop(s2_extra);
+        drop(g_dec);
+        drop(g_long);
     }
 
     #[test]
