@@ -329,6 +329,10 @@ pub struct SwitcherConfig {
     /// sessions on `2xTP2` instead of stepping down to `4xTP1` (while preserving safety/manual `tp1`).
     #[serde(default = "default_min_group_size")]
     pub min_group_size: u32,
+    /// Width floor while a long prefill runs beside other generations (`1`, `2`, or `4`). `2` keeps
+    /// `2xTP2` instead of `4xTP1` so prefill and decode do not share a box.
+    #[serde(default = "default_min_group_size")]
+    pub mixed_min_group_size: u32,
     /// Fixed TP groups. `None` keeps the 2-state `4xTP1 <-> TP4` controller.
     #[serde(default)]
     pub groups: Option<BTreeMap<String, SwitchGroupConfig>>,

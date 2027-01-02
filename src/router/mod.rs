@@ -775,9 +775,21 @@ impl RouterCore {
             .min_by_key(|&idx| self.backend_load_key(idx, &counts, serving_widths, hint))
     }
 
+    const SHORT_DECODE_PACK_CAP: u64 = 8;
+    /// Low-priority traffic leaves the rest of the decode pack to interactive requests.
+    const LOW_PRIORITY_INFLIGHT_CEILING: u64 = Self::SHORT_DECODE_PACK_CAP / 2;
+    const SPILL_ABS_DELTA: u64 = 2;
+    const SPILL_REL_PERCENT: u64 = 150;
+
+    /// Dual hysteresis: the queue-cost gap must be large both absolutely and relatively.
+    fn is_imbalanced(home_cost: u64, other_cost: u64) -> bool {
+        home_cost >= other_cost.saturating_add(Self::SPILL_ABS_DELTA)
+            && home_cost.saturating_mul(100) >= other_cost.saturating_mul(Self::SPILL_REL_PERCENT)
+    }
+
     /// Phase compatibility rank for a candidate backend (lower is preferred):
-    /// idle always wins (`0`), then same-phase peers (`1`: prefill with prefill, decode with
-    /// decode), then non-conflicting (`2`), then opposite-phase (`3`).
+    /// idle always wins (`0`), then same-phase peers (`1`: up to `4` for long prefills or
+    /// `SHORT_DECODE_PACK_CAP` for decode), then non-conflicting (`2`), then opposite-phase (`3`).
     fn backend_phase_rank(b: &BackendState, hint: PrefillHint) -> u8 {
         if b.inflight == 0 {
             return 0;
@@ -794,7 +806,11 @@ impl RouterCore {
             }
             PrefillHint::ShortOrDecode => {
                 if b.decoding > 0 && b.prefilling_long == 0 {
-                    if b.inflight < 8 { 1 } else { 2 }
+                    if b.inflight < Self::SHORT_DECODE_PACK_CAP {
+                        1
+                    } else {
+                        2
+                    }
                 } else if b.prefilling_long == 0 {
                     2
                 } else {
@@ -804,9 +820,19 @@ impl RouterCore {
         }
     }
 
+    /// Phase-aware queue cost (lower is preferred): penalizes long prefills heavily for
+    /// incoming decodes (`8x`) and moderately for other long prefills (`4x`), so mixed-phase
+    /// tie-breaks never dump decodes onto a backend running multiple long prefills.
+    fn backend_phase_cost(b: &BackendState, hint: PrefillHint) -> u64 {
+        match hint {
+            PrefillHint::LongPrefill => b.prefilling_long.saturating_mul(4).saturating_add(b.inflight),
+            PrefillHint::ShortOrDecode => b.prefilling_long.saturating_mul(8).saturating_add(b.inflight),
+        }
+    }
+
     /// Ordering key for load balancing: phase compatibility (idle -> same phase -> non-conflicting
-    /// -> opposite phase), then fewest inflight, fewest substantial/active sessions, widest serving
-    /// group, then fewest routed.
+    /// -> opposite phase), then phase-aware queue cost, fewest substantial/active sessions,
+    /// widest serving group, then fewest routed.
     fn backend_load_key(
         &self,
         idx: usize,
@@ -818,7 +844,7 @@ impl RouterCore {
         let width = serving_widths.get(idx).copied().unwrap_or(1).max(1);
         (
             Self::backend_phase_rank(b, hint),
-            b.inflight,
+            Self::backend_phase_cost(b, hint),
             substantial.get(&b.spec.name).copied().unwrap_or(0),
             active.get(&b.spec.name).copied().unwrap_or(0),
             std::cmp::Reverse(width),
@@ -994,6 +1020,11 @@ impl RouterCore {
                     .copied()
                     .filter(|&i| i != home_idx && open.get(i).copied().unwrap_or(false))
                     .min_by_key(|&i| self.backend_load_key(i, &counts, serving_widths, hint));
+                // A warm, decode-only, unsaturated home absorbs queue noise against a busy peer.
+                let warm_pack = hint == PrefillHint::ShortOrDecode
+                    && home_long == 0
+                    && home_dec > 0
+                    && home_inf < Self::SHORT_DECODE_PACK_CAP;
                 let spill = best_other.filter(|&other_idx| {
                     let other_inf = self.backends[other_idx].inflight;
                     let other_dec = self.backends[other_idx].decoding;
@@ -1002,6 +1033,15 @@ impl RouterCore {
                         .get(&self.backends[other_idx].spec.name)
                         .copied()
                         .unwrap_or(0);
+                    if warm_pack
+                        && other_inf > 0
+                        && !Self::is_imbalanced(
+                            Self::backend_phase_cost(&self.backends[home_idx], hint),
+                            Self::backend_phase_cost(&self.backends[other_idx], hint),
+                        )
+                    {
+                        return false;
+                    }
                     (home_inf >= 2 && home_inf > other_inf)
                         || (home_inf >= 1
                             && other_inf == 0
@@ -1017,7 +1057,7 @@ impl RouterCore {
                         || (hint == PrefillHint::ShortOrDecode
                             && home_long > 0
                             && other_long == 0
-                            && other_inf <= home_inf)
+                            && other_inf < Self::SHORT_DECODE_PACK_CAP)
                 });
                 match spill {
                     Some(other_idx) => (Some(other_idx), true),
@@ -1034,7 +1074,7 @@ impl RouterCore {
                         let width = serving_widths.get(i).copied().unwrap_or(1).max(1);
                         (
                             Self::backend_phase_rank(b, hint),
-                            b.inflight,
+                            Self::backend_phase_cost(b, hint),
                             std::cmp::Reverse(width),
                             b.routed,
                         )
@@ -1146,6 +1186,10 @@ impl BackendPhaseHandle {
                 b.prefilling_long = b.prefilling_long.saturating_sub(1);
             }
             b.decoding = b.decoding.saturating_add(1);
+        }
+        drop(core);
+        if cur == PHASE_LONG_PREFILL {
+            self.router.slot_freed.notify_waiters();
         }
     }
 }
@@ -1350,29 +1394,22 @@ impl Router {
         &self.slot_freed
     }
 
-    /// Count `(serving_backends, idle_serving_backends)` among non-down, non-barred backends
-    /// matching optional `pin_group`. Used by `PriorityGate` so low-priority traffic only yields
-    /// when normal traffic actually contends for serving capacity.
-    pub fn serving_capacity(&self, barred: &[String], pin_group: Option<&str>) -> (usize, usize) {
+    /// True while some serving backend (non-down, non-barred, matching `pin_group`) has no long
+    /// prefill running and is below the low-priority inflight ceiling.
+    pub fn has_low_priority_headroom(&self, barred: &[String], pin_group: Option<&str>) -> bool {
         let now = self.now();
         let core = self.core.lock().expect("router core poisoned");
-        let mut serving = 0usize;
-        let mut idle = 0usize;
-        for b in &core.backends {
-            if let Some(pin) = pin_group {
-                if b.spec.name != pin {
-                    continue;
-                }
-            }
-            if b.is_down(now) || barred.iter().any(|x| x == &b.spec.name) {
-                continue;
-            }
-            serving += 1;
-            if b.inflight == 0 {
-                idle += 1;
-            }
-        }
-        (serving, idle)
+        core.backends
+            .iter()
+            .filter(|b| pin_group.is_none_or(|pin| b.spec.name == pin))
+            .filter(|b| !b.is_down(now) && !barred.contains(&b.spec.name))
+            .any(|b| b.prefilling_long == 0 && b.inflight < RouterCore::LOW_PRIORITY_INFLIGHT_CEILING)
+    }
+
+    /// Long prefills currently running across all backends.
+    pub fn long_prefills(&self) -> u64 {
+        let core = self.core.lock().expect("router core poisoned");
+        core.backends.iter().map(|b| b.prefilling_long).sum()
     }
 
     /// Attach a `StickyStore` so `/stats.json` includes `"sticky"`.
@@ -5987,6 +6024,80 @@ mod tests {
     }
 
     #[test]
+    fn warm_decode_home_ignores_one_request_noise_and_long_prefill_leaves_decodes_alone() {
+        struct FetchCluster;
+        impl ClusterApi for FetchCluster {
+            fn fetch_enabled(&self) -> bool {
+                true
+            }
+        }
+        let r = Arc::new(
+            Router::builder(vec![make_spec("S1", 11311, "studio1"), make_spec("S2", 11312, "studio2")])
+                .build(),
+        );
+        let skip = HashSet::new();
+        let occupy = |name: &str, long: bool| {
+            assert!(r.acquire_inflight(name));
+            let guard = r.wrap_acquired_inflight_with_phase(name, long);
+            if !long {
+                guard.phase_handle().mark_decoding();
+            }
+            guard
+        };
+        let route = |hint: PrefillHint| {
+            r.core.lock().unwrap().set_home("warm", "S1");
+            let (chosen, _, _) = r.pick_route_for_request_with_hint(
+                Some("warm"),
+                &skip,
+                false,
+                None,
+                &FetchCluster,
+                &|| Vec::new(),
+                true,
+                hint,
+            );
+            let name = chosen.unwrap().name;
+            r.release_inflight(&name);
+            name
+        };
+
+        let mut s1 = vec![occupy("S1", false), occupy("S1", false)];
+        let s2 = occupy("S2", false);
+        assert_eq!(route(PrefillHint::ShortOrDecode), "S1", "2 vs 1 is noise");
+        s1.push(occupy("S1", false));
+        assert_eq!(route(PrefillHint::ShortOrDecode), "S2", "3 vs 1 is a real imbalance");
+
+        drop(s2);
+        assert_eq!(route(PrefillHint::LongPrefill), "S2", "idle peer takes the prefill");
+        let _prefilling_peer = occupy("S2", true);
+        assert_eq!(route(PrefillHint::LongPrefill), "S2", "prefill joins the prefilling peer");
+    }
+
+    #[test]
+    fn low_priority_headroom_needs_a_serving_backend_below_ceiling_without_long_prefill() {
+        let r = Arc::new(
+            Router::builder(vec![make_spec("S1", 11311, "studio1"), make_spec("S2", 11312, "studio2")])
+                .build(),
+        );
+        let prefill = {
+            assert!(r.acquire_inflight("S2"));
+            r.wrap_acquired_inflight_with_phase("S2", true)
+        };
+        assert_eq!(r.long_prefills(), 1);
+        assert!(r.has_low_priority_headroom(&[], None));
+        assert!(!r.has_low_priority_headroom(&[], Some("S2")), "long prefill closes S2");
+        assert!(!r.has_low_priority_headroom(&["S1".to_string()], None), "barred S1 is no headroom");
+
+        for taken in 1..=4 {
+            assert!(r.has_low_priority_headroom(&[], None), "headroom at {}", taken - 1);
+            assert!(r.acquire_inflight("S1"));
+        }
+        assert!(!r.has_low_priority_headroom(&[], None));
+        drop(prefill);
+        assert!(r.has_low_priority_headroom(&[], None));
+    }
+
+    #[test]
     fn short_or_decode_spills_off_long_prefill_home_and_packs_up_to_eight() {
         let r = Arc::new(
             Router::builder(vec![
@@ -6032,7 +6143,8 @@ mod tests {
         assert_eq!(b_nofetch.unwrap().name, "S1");
         r.release_inflight("S1");
 
-        // With KV fetch enabled, ShortOrDecode spills off long-prefilling S1 onto decoding S2.
+        // With KV fetch enabled, ShortOrDecode spills off long-prefilling S1 onto decoding S2,
+        // even when S2 already has more inflight decodes than S1's single long prefill (up to cap 8).
         let (b_spill, _, _) = r.pick_route_for_request_with_hint(
             Some("short-on-prefiller"),
             &skip,
@@ -6046,7 +6158,8 @@ mod tests {
         assert_eq!(b_spill.unwrap().name, "S2");
         r.release_inflight("S2");
 
-        // Verify ShortOrDecode packs onto decoding S2 up to 7 inflight (rank 1) before ranking 2.
+        // Verify ShortOrDecode still spills off S1 (home_inf=1, home_long=1) onto S2 when S2 has
+        // 2..=7 active decodes (`other_inf > home_inf` yet `< SHORT_DECODE_PACK_CAP`), and ranks 1.
         let mut s2_extra = Vec::new();
         for _ in 0..6 {
             assert!(r.acquire_inflight("S2"));
@@ -6060,6 +6173,24 @@ mod tests {
             assert_eq!(s2.inflight, 7);
             assert_eq!(RouterCore::backend_phase_rank(s2, PrefillHint::ShortOrDecode), 1);
         }
+        let (b_spill_busy, _, _) = r.pick_route_for_request_with_hint(
+            Some("short-on-prefiller"),
+            &skip,
+            false,
+            None,
+            &fetch_cluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::ShortOrDecode,
+        );
+        assert_eq!(
+            b_spill_busy.unwrap().name,
+            "S2",
+            "ShortOrDecode must still spill off LongPrefill S1 onto decoding S2 at inflight=7"
+        );
+        r.release_inflight("S2");
+
+        // Once S2 reaches SHORT_DECODE_PACK_CAP (8), rank becomes 2 and spill stops overloading S2.
         assert!(r.acquire_inflight("S2"));
         let g8 = r.wrap_acquired_inflight_with_phase("S2", false);
         g8.phase_handle().mark_decoding();
@@ -6069,10 +6200,55 @@ mod tests {
             assert_eq!(s2.inflight, 8);
             assert_eq!(RouterCore::backend_phase_rank(s2, PrefillHint::ShortOrDecode), 2);
         }
+        let (b_at_cap, _, _) = r.pick_route_for_request_with_hint(
+            Some("short-on-prefiller"),
+            &skip,
+            false,
+            None,
+            &fetch_cluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::ShortOrDecode,
+        );
+        assert_eq!(b_at_cap.unwrap().name, "S1");
+        r.release_inflight("S1");
         drop(g8);
         drop(s2_extra);
         drop(g_dec);
         drop(g_long);
+
+        // Phase-aware cost tie-break: when both backends are opposite-phase (rank 3)
+        // with equal or higher total inflight on S2, ShortOrDecode prefers S2 (1 long prefill +
+        // 2 decodes -> cost 11) over S1 (2 long prefills -> cost 18).
+        assert!(r.acquire_inflight("S1"));
+        let s1_l1 = r.wrap_acquired_inflight_with_phase("S1", true);
+        assert!(r.acquire_inflight("S1"));
+        let s1_l2 = r.wrap_acquired_inflight_with_phase("S1", true);
+        assert!(r.acquire_inflight("S2"));
+        let s2_l1 = r.wrap_acquired_inflight_with_phase("S2", true);
+        assert!(r.acquire_inflight("S2"));
+        let s2_d1 = r.wrap_acquired_inflight_with_phase("S2", false);
+        s2_d1.phase_handle().mark_decoding();
+        assert!(r.acquire_inflight("S2"));
+        let s2_d2 = r.wrap_acquired_inflight_with_phase("S2", false);
+        s2_d2.phase_handle().mark_decoding();
+        let (b_phase, _, _) = r.pick_route_for_request_with_hint(
+            Some("fresh-decode-mixed"),
+            &skip,
+            false,
+            None,
+            &fetch_cluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::ShortOrDecode,
+        );
+        assert_eq!(
+            b_phase.unwrap().name,
+            "S2",
+            "ShortOrDecode must prefer fewer long prefills (phase-aware cost) over lower raw inflight"
+        );
+        r.release_inflight("S2");
+        drop((s1_l1, s1_l2, s2_l1, s2_d1, s2_d2));
     }
 
     #[test]

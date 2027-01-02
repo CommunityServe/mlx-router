@@ -3421,15 +3421,25 @@ mod tests {
                     props_json.len(),
                     props_json
                 );
-                for _ in 0..props_count {
-                    if let Ok((mut s, _)) = l.accept().await {
+                let mut listener = Some(l);
+                for served in 1..=props_count {
+                    let l = listener.as_ref().expect("open until the last reply");
+                    let accepted = l.accept().await;
+                    // Refuse connects before the last reply. Another test's fork can hold the
+                    // closed listener open until it execs, so wait until the port says no.
+                    if served == props_count {
+                        listener = None;
+                        while tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    }
+                    if let Ok((mut s, _)) = accepted {
                         let mut buf = [0u8; 1024];
                         let _ = s.read(&mut buf).await;
                         let _ = s.write_all(props_hdr.as_bytes()).await;
                         let _ = s.shutdown().await;
                     }
                 }
-                drop(l);
             });
             (port, task)
         }

@@ -103,6 +103,8 @@ pub struct SwitchSolverSnapshot {
     pub manual_mode_auto: bool,
     pub manual_epoch: u64,
     pub layout_rev: u64,
+    /// Narrowest group the current load allows (`1` unless a width floor applies).
+    pub width_floor: u32,
     pub has_active_lease_or_sidecar: bool,
     pub member_waiters: usize,
     pub backend_states: BTreeMap<String, BackendSolverSnapshot>,
@@ -192,6 +194,11 @@ pub trait SwitchHost: Send + Sync {
 
     /// Active sticky sessions across the cluster, each counted once.
     fn active_sessions(&self) -> u64 {
+        0
+    }
+
+    /// Long prefills running at the router (marks the workload as mixed prefill + decode).
+    fn long_prefills(&self) -> u64 {
         0
     }
 
@@ -3095,6 +3102,7 @@ mod tests {
             hold_s: 30.0,
             tp2_floor_mib: 16384,
             min_group_size: 1,
+            mixed_min_group_size: 1,
             groups: None,
             solver: crate::solver::SolverConfig::default(),
         }
