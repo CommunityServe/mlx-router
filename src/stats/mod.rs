@@ -957,6 +957,10 @@ impl StatsStore {
     /// Signal bounded shutdown, close the channel, and join the DB worker with a deadline,
     /// returning an error if SQLite could not commit remaining queued writes or gap metadata.
     pub fn shutdown_checked(&self) -> Result<(), String> {
+        self.shutdown_checked_with_timeout(SHUTDOWN_JOIN_TIMEOUT)
+    }
+
+    fn shutdown_checked_with_timeout(&self, timeout: Duration) -> Result<(), String> {
         self.shutting_down.store(true, Ordering::Release);
         let (tx, handle, done_rx, done_tx) = {
             let mut w = lock_unpoisoned(&self.worker);
@@ -973,15 +977,15 @@ impl StatsStore {
                 WorkerState::ShuttingDown(rx) => {
                     *w = WorkerState::ShuttingDown(rx.clone());
                     drop(w);
-                    let deadline = std::time::Instant::now() + SHUTDOWN_JOIN_TIMEOUT;
+                    let deadline = std::time::Instant::now() + timeout;
                     loop {
                         if let Some(res) = rx.borrow().clone() {
                             return res;
                         }
                         if std::time::Instant::now() >= deadline {
                             return Err(format!(
-                                "stats db worker shutdown timed out after {}s",
-                                SHUTDOWN_JOIN_TIMEOUT.as_secs()
+                                "stats db worker shutdown timed out after {:?}",
+                                timeout
                             ));
                         }
                         std::thread::sleep(Duration::from_millis(5));
@@ -996,15 +1000,15 @@ impl StatsStore {
         };
         // Closing the sender signals EOF after queued writes drain, so join can never deadlock.
         drop(tx);
-        let res = match done_rx.recv_timeout(SHUTDOWN_JOIN_TIMEOUT) {
+        let res = match done_rx.recv_timeout(timeout) {
             Ok(res) => {
                 let _ = handle.join();
                 res
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let msg = format!(
-                    "stats db worker shutdown timed out after {}s (detached)",
-                    SHUTDOWN_JOIN_TIMEOUT.as_secs()
+                    "stats db worker shutdown timed out after {:?} (detached)",
+                    timeout
                 );
                 self.telemetry.record_backfill_incomplete(&msg);
                 emit_structured_log(&json!({
@@ -4164,7 +4168,7 @@ mod tests {
         let db_path = dir.path().join("stats.db");
         let now = 1_800_000_000.0;
 
-        // Part 1: locked DB during shutdown finishes promptly (bounded 100ms busy_timeout) and returns Err
+        // Part 1: shutdown gives up at the join timeout while the worker sits in the 5s busy_timeout
         {
             let store1 = StatsStore::open(Some(&db_path), 0.15).unwrap();
             let locker = Connection::open(&db_path).unwrap();
@@ -4185,11 +4189,11 @@ mod tests {
                 ));
             }
             let t_start = std::time::Instant::now();
-            let res = store1.shutdown_checked();
+            let res = store1.shutdown_checked_with_timeout(Duration::from_millis(200));
             assert!(res.is_err(), "shutdown_checked must return Err when DB is locked");
             assert!(
-                t_start.elapsed() < Duration::from_secs(6),
-                "shutdown must remain bounded and not multiply 5s busy_timeout across batches"
+                t_start.elapsed() < Duration::from_secs(4),
+                "shutdown must end at the join timeout, before even one 5s busy_timeout expires"
             );
             locker.execute_batch("ROLLBACK;").unwrap();
         }

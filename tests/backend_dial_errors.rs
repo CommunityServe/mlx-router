@@ -49,6 +49,10 @@ impl Drop for RouterProc {
 
 impl RouterProc {
     fn start(backends: &[(&str, SocketAddr)]) -> Self {
+        Self::start_with_probe_ttl(backends, Duration::from_secs(3))
+    }
+
+    fn start_with_probe_ttl(backends: &[(&str, SocketAddr)], probe_ttl: Duration) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let addr = unused_addr();
         let specs: Vec<Value> = backends
@@ -62,6 +66,7 @@ impl RouterProc {
             json!({
                 "listen": addr.to_string(),
                 "backends": specs,
+                "probe_ttl_s": probe_ttl.as_secs_f64(),
                 "stats": {"db_path": stats_db.to_string_lossy()},
             })
             .to_string(),
@@ -112,8 +117,6 @@ impl RouterProc {
     }
 }
 
-const PAST_PROBE_TTL: Duration = Duration::from_millis(3300);
-
 fn bind_again(addr: SocketAddr) -> TcpListener {
     TcpListener::bind(addr).unwrap()
 }
@@ -142,13 +145,14 @@ fn failed_request_dial_reports_its_os_error_and_fails_over() {
 #[test]
 fn idle_probe_reports_once_and_clears_on_recovery() {
     let addr = unused_addr();
-    let router = RouterProc::start(&[("B", addr)]);
+    let probe_ttl = Duration::from_millis(100);
+    let router = RouterProc::start_with_probe_ttl(&[("B", addr)], probe_ttl);
 
     for _ in 0..2 {
         let b = router.get("/stats.json").1["groups"]["B"].clone();
         assert_eq!(b["state"], "down");
         assert!(b["last_error"].as_str().unwrap().contains("refused"), "{b}");
-        thread::sleep(PAST_PROBE_TTL);
+        thread::sleep(probe_ttl * 2);
     }
     assert_eq!(router.events("backend_error").len(), 1);
 

@@ -13,7 +13,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
 
-from tests.stubs import StubBackend
+from tests.stubs import STOP_POLL_S, StubBackend
 from tests.test_e2e import _http_call, _safe_health_ok, _stop_router_subprocess, _wait_until
 
 _REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -350,7 +350,7 @@ class _SwitchableStubBackend(StubBackend):
                 self._handle()
 
         self._httpd = _Threaded((self._bind_host, self._bind_port), _Handler)
-        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, args=(STOP_POLL_S,), daemon=True)
         self._thread.start()
         return self
 

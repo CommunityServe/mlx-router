@@ -279,9 +279,10 @@ mod tests {
 
     #[test]
     fn concurrent_start_and_stop_never_hang_or_leave_a_live_thread() {
-        let tmp = tempfile::tempdir().unwrap();
+        let not_a_dir = tempfile::NamedTempFile::new().unwrap();
         let router = Router::builder(vec![make_spec("A", 11301, "s1")]).build();
-        let store = StickyStore::new(router, tmp.path().join("sticky.json"));
+        // Saves fail before their fsync, so the 300 rounds time only the start/stop race.
+        let store = StickyStore::new(router, not_a_dir.path().join("sticky.json"));
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let racing = Arc::clone(&store);
         thread::spawn(move || {
@@ -297,6 +298,7 @@ mod tests {
                 starter.join().unwrap();
                 racing.stop();
             }
+            drop(racing);
             let _ = done_tx.send(());
         });
         done_rx
