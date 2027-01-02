@@ -1,0 +1,187 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" width="1200" height="560" role="img" aria-label="mlx-router Cluster Concurrency: Slot-Aware PriorityGate, Phase-Cost Routing, SGLang Hysteresis, and 2xTP2 Mixed Floor">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1200" y2="560" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b0e17"/>
+      <stop offset="50%" stop-color="#101627"/>
+      <stop offset="100%" stop-color="#0b0e17"/>
+    </linearGradient>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <path d="M 28 0 L 0 0 0 28" fill="none" stroke="#1e2740" stroke-width="0.7" opacity="0.55"/>
+    </pattern>
+    <pattern id="hazard" width="14" height="14" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="7" height="14" fill="#ff5a00" opacity="0.16"/>
+    </pattern>
+    <filter id="glowLime" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="2.8" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="glowCyan" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="2.5" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <style>
+    .sans { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-variant-numeric: tabular-nums; }
+    .flowR { stroke-dasharray: 9 7; animation: dashR 1.0s linear infinite; }
+    .flowSlow { stroke-dasharray: 7 7; animation: dashR 1.5s linear infinite; }
+    .flowRet { stroke-dasharray: 6 6; animation: dashL 1.5s linear infinite; }
+    @keyframes dashR { from { stroke-dashoffset: 32; } to { stroke-dashoffset: 0; } }
+    @keyframes dashL { from { stroke-dashoffset: 0; } to { stroke-dashoffset: 24; } }
+    .hb1 { animation: hb 1.5s ease-in-out infinite; }
+    .hb2 { animation: hb 1.5s ease-in-out 0.35s infinite; }
+    .hb3 { animation: hb 1.5s ease-in-out 0.7s infinite; }
+    .hb4 { animation: hb 1.5s ease-in-out 1.05s infinite; }
+    @keyframes hb { 0%, 100% { opacity: 1; } 50% { opacity: 0.28; } }
+    .scan { animation: sweep 3.0s linear infinite; }
+    @keyframes sweep { 0% { transform: translateX(0px); } 100% { transform: translateX(1080px); } }
+  </style>
+
+  <!-- Outer midnight frame -->
+  <rect x="2" y="2" width="1196" height="556" rx="16" fill="url(#bgGrad)" stroke="#2d354c" stroke-width="2"/>
+  <rect x="2" y="2" width="1196" height="556" rx="16" fill="url(#grid)"/>
+
+  <!-- Header Bar -->
+  <rect x="22" y="18" width="1156" height="58" rx="12" fill="#141a2a" stroke="#2d354c" stroke-width="1.5"/>
+  <rect x="38" y="33" width="12" height="12" rx="3" fill="#2bd9ff"/>
+  <rect x="53" y="33" width="12" height="12" rx="3" fill="#c1adff"/>
+  <rect x="38" y="48" width="27" height="12" rx="3" fill="#d8fa82"/>
+  <text x="80" y="45" class="sans" font-size="20" font-weight="900" fill="#f3f4ff" letter-spacing="0.8">MLX-ROUTER · CLUSTER CONCURRENCY &amp; ADAPTIVE WIDTH</text>
+  <text x="80" y="64" class="mono" font-size="11.5" fill="#a9b4ce">SLOT-AWARE PRIORITY GATE · PHASE-COST SCORING · SGLANG DUAL HYSTERESIS · 2×TP2 MIXED FLOOR</text>
+
+  <!-- Status Pill -->
+  <rect x="896" y="30" width="266" height="34" rx="8" fill="#122b26" stroke="#77f2cc" stroke-width="1.5"/>
+  <circle cx="914" cy="47" r="5" fill="#d8fa82" class="hb1" filter="url(#glowLime)"/>
+  <text x="928" y="51" class="mono" font-size="12" font-weight="700" fill="#77f2cc">4/4 PASS · 6/6 MUTANTS KILLED</text>
+
+  <!-- KPI Strip (4 Cards) -->
+  <rect x="22" y="88" width="277" height="96" rx="12" fill="#141a2a" stroke="#2d354c" stroke-width="1.5"/>
+  <rect x="22" y="88" width="277" height="4" rx="2" fill="#d8fa82"/>
+  <text x="38" y="112" class="mono" font-size="11" font-weight="700" fill="#d8fa82">P4.1 · PRIORITY GATE</text>
+  <text x="38" y="143" class="sans" font-size="22" font-weight="900" fill="#f3f4ff">SLOT &amp; PHASE AWARE</text>
+  <text x="38" y="164" class="mono" font-size="10.5" fill="#a9b4ce">Low runs on spare slots; yields on</text>
+  <text x="38" y="177" class="mono" font-size="10.5" fill="#77f2cc">normal_queued + mark_decoding wake</text>
+
+  <rect x="315" y="88" width="277" height="96" rx="12" fill="#141a2a" stroke="#2d354c" stroke-width="1.5"/>
+  <rect x="315" y="88" width="277" height="4" rx="2" fill="#2bd9ff"/>
+  <text x="331" y="112" class="mono" font-size="11" font-weight="700" fill="#2bd9ff">P4.2 · PHASE-COST ROUTER</text>
+  <text x="331" y="143" class="sans" font-size="22" font-weight="900" fill="#f3f4ff">SPILL HYSTERESIS</text>
+  <text x="331" y="164" class="mono" font-size="10.5" fill="#a9b4ce">SHORT_DECODE_PACK_CAP=8 + SGLang</text>
+  <text x="331" y="177" class="mono" font-size="10.5" fill="#77f2cc">abs &amp;&amp; rel spill-away from prefill</text>
+
+  <rect x="608" y="88" width="277" height="96" rx="12" fill="#141a2a" stroke="#2d354c" stroke-width="1.5"/>
+  <rect x="608" y="88" width="277" height="4" rx="2" fill="#c1adff"/>
+  <text x="624" y="112" class="mono" font-size="11" font-weight="700" fill="#c1adff">P4.3 · WIDTH SWITCHER</text>
+  <text x="624" y="143" class="sans" font-size="22" font-weight="900" fill="#f3f4ff">2×TP2 MIXED FLOOR</text>
+  <text x="624" y="164" class="mono" font-size="10.5" fill="#a9b4ce">mixed_min_group_size=2 across</text>
+  <text x="624" y="177" class="mono" font-size="10.5" fill="#77f2cc">legacy, latches, &amp; solver actions</text>
+
+  <rect x="901" y="88" width="277" height="96" rx="12" fill="#141a2a" stroke="#2d354c" stroke-width="1.5"/>
+  <rect x="901" y="88" width="277" height="4" rx="2" fill="#77f2cc"/>
+  <text x="917" y="112" class="mono" font-size="11" font-weight="700" fill="#77f2cc">VERIFICATION GAUNTLET</text>
+  <text x="917" y="143" class="mono" font-size="26" font-weight="900" fill="#f3f4ff">644 TESTS GREEN</text>
+  <text x="917" y="164" class="mono" font-size="10.5" fill="#a9b4ce">577 lib · 47 integ · 13 UI · 7 E2E</text>
+  <text x="917" y="177" class="mono" font-size="10.5" fill="#d8fa82">13 files · +633 / -88 LOC · clean</text>
+
+  <!-- Main Kinetic Pipeline Panel -->
+  <rect x="22" y="198" width="1156" height="292" rx="12" fill="#121828" stroke="#2d354c" stroke-width="1.5"/>
+  <text x="40" y="222" class="sans" font-size="13.5" font-weight="800" fill="#f3f4ff" letter-spacing="0.6">REQUEST CONVEYOR: INTERACTIVE + SWARM TRAFFIC WITHOUT SERIALIZING SPARE STUDIOS</text>
+
+  <!-- Connecting spine wires -->
+  <!-- Ingress -> Gate -->
+  <line x1="210" y1="286" x2="274" y2="286" stroke="#1f2d22" stroke-width="6" stroke-linecap="round"/>
+  <line x1="210" y1="286" x2="274" y2="286" stroke="#d8fa82" stroke-width="2.8" class="flowR"/>
+  <line x1="210" y1="358" x2="274" y2="358" stroke="#281d3d" stroke-width="6" stroke-linecap="round"/>
+  <line x1="210" y1="358" x2="274" y2="358" stroke="#c1adff" stroke-width="2.8" class="flowSlow"/>
+  <!-- Gate -> Scorer -->
+  <line x1="510" y1="322" x2="574" y2="322" stroke="#162e3d" stroke-width="6" stroke-linecap="round"/>
+  <line x1="510" y1="322" x2="574" y2="322" stroke="#2bd9ff" stroke-width="2.8" class="flowR"/>
+  <!-- Scorer -> Cluster -->
+  <line x1="816" y1="286" x2="880" y2="286" stroke="#16352e" stroke-width="6" stroke-linecap="round"/>
+  <line x1="816" y1="286" x2="880" y2="286" stroke="#77f2cc" stroke-width="2.8" class="flowR"/>
+  <line x1="816" y1="358" x2="880" y2="358" stroke="#281d3d" stroke-width="6" stroke-linecap="round"/>
+  <line x1="816" y1="358" x2="880" y2="358" stroke="#c1adff" stroke-width="2.8" class="flowR"/>
+
+  <!-- Fast-wake feedback arc from Cluster (mark_decoding) back to PriorityGate -->
+  <path d="M 1018 416 L 1018 452 L 392 452 L 392 414" fill="none" stroke="#ff6bc1" stroke-width="2.2" class="flowRet"/>
+  <polygon points="392,408 386,420 398,420" fill="#ff6bc1"/>
+  <rect x="572" y="438" width="280" height="26" rx="7" fill="#251326" stroke="#ff6bc1" stroke-width="1.2"/>
+  <text x="712" y="455" text-anchor="middle" class="mono" font-size="10.5" font-weight="700" fill="#ff6bc1">mark_decoding() → slot_freed WAKE</text>
+
+  <!-- Animated packets -->
+  <circle r="4.5" fill="#d8fa82" filter="url(#glowLime)">
+    <animateMotion dur="1.5s" repeatCount="indefinite" path="M210,286 L274,286"/>
+  </circle>
+  <circle r="4.5" fill="#c1adff">
+    <animateMotion dur="1.5s" repeatCount="indefinite" path="M210,358 L274,358"/>
+  </circle>
+  <circle r="4.5" fill="#2bd9ff" filter="url(#glowCyan)">
+    <animateMotion dur="1.5s" repeatCount="indefinite" path="M510,322 L574,322"/>
+  </circle>
+  <circle r="4.5" fill="#77f2cc" filter="url(#glowCyan)">
+    <animateMotion dur="1.5s" repeatCount="indefinite" path="M816,286 L880,286"/>
+  </circle>
+  <circle r="4" fill="#ff6bc1">
+    <animateMotion dur="3.0s" repeatCount="indefinite" path="M1018,416 L1018,452 L392,452 L392,414"/>
+  </circle>
+
+  <!-- Stage 1: Ingress -->
+  <rect x="38" y="242" width="172" height="168" rx="10" fill="#141a2a" stroke="#2d354c" stroke-width="1.5"/>
+  <text x="52" y="264" class="mono" font-size="11" font-weight="800" fill="#a9b4ce">1 · INGRESS</text>
+  <rect x="50" y="274" width="148" height="44" rx="7" fill="#1b260d" stroke="#d8fa82" stroke-width="1.2"/>
+  <text x="60" y="293" class="mono" font-size="11" font-weight="800" fill="#d8fa82">INTERACTIVE</text>
+  <text x="60" y="309" class="mono" font-size="10" fill="#cbd5e1">normal priority</text>
+  <rect x="50" y="336" width="148" height="54" rx="7" fill="#231c3d" stroke="#c1adff" stroke-width="1.2"/>
+  <text x="60" y="355" class="mono" font-size="11" font-weight="800" fill="#c1adff">SWARM / BATCH</text>
+  <text x="60" y="371" class="mono" font-size="10" fill="#cbd5e1">X-Priority: low</text>
+  <text x="60" y="383" class="mono" font-size="9.5" fill="#a9b4ce">uses spare capacity</text>
+
+  <!-- Stage 2: PriorityGate -->
+  <rect x="276" y="242" width="234" height="168" rx="10" fill="#141a2a" stroke="#d8fa82" stroke-width="1.5"/>
+  <text x="290" y="264" class="mono" font-size="11" font-weight="800" fill="#d8fa82">2 · SLOT-AWARE PRIORITY GATE</text>
+  <text x="290" y="286" class="mono" font-size="10.5" fill="#f3f4ff">• Admits low when free slots &gt; 0</text>
+  <text x="290" y="305" class="mono" font-size="10.5" fill="#f3f4ff">• Yields if normal_queued &gt; 0</text>
+  <text x="290" y="324" class="mono" font-size="10.5" fill="#f3f4ff">• Yields when sleeping_backends</text>
+  <text x="290" y="340" class="mono" font-size="10.5" fill="#cbd5e1">  reduce live serving_capacity</text>
+  <rect x="290" y="354" width="206" height="42" rx="7" fill="#29140e" stroke="#ff5a00" stroke-width="1.1"/>
+  <rect x="290" y="354" width="206" height="42" rx="7" fill="url(#hazard)"/>
+  <text x="300" y="371" class="mono" font-size="10" font-weight="700" fill="#ffb703">NO STARVATION TRAPDOOR</text>
+  <text x="300" y="387" class="mono" font-size="10" fill="#cbd5e1">Exports priority.normal_queued</text>
+
+  <!-- Stage 3: Phase-Aware Router -->
+  <rect x="576" y="242" width="240" height="168" rx="10" fill="#141a2a" stroke="#2bd9ff" stroke-width="1.5"/>
+  <text x="590" y="264" class="mono" font-size="11" font-weight="800" fill="#2bd9ff">3 · PHASE-COST SCORER</text>
+  <text x="590" y="286" class="mono" font-size="10.5" fill="#f3f4ff">• Separates prefill vs decode</text>
+  <text x="590" y="305" class="mono" font-size="10.5" fill="#f3f4ff">• SHORT_DECODE_PACK_CAP = 8</text>
+  <text x="590" y="324" class="mono" font-size="10.5" fill="#f3f4ff">• Symmetric ShortOrDecode</text>
+  <text x="590" y="340" class="mono" font-size="10.5" fill="#cbd5e1">  spill-away from cold prefillers</text>
+  <rect x="590" y="354" width="212" height="42" rx="7" fill="#122836" stroke="#2bd9ff" stroke-width="1.1"/>
+  <text x="600" y="371" class="mono" font-size="10" font-weight="700" fill="#2bd9ff">SGLANG DUAL HYSTERESIS</text>
+  <text x="600" y="387" class="mono" font-size="10" fill="#cbd5e1">Spills only on abs &amp;&amp; rel gain</text>
+
+  <!-- Stage 4: Adaptive Cluster (2xTP2 Soft P/D Floor) -->
+  <rect x="882" y="242" width="276" height="168" rx="10" fill="#141a2a" stroke="#77f2cc" stroke-width="1.5"/>
+  <text x="896" y="264" class="mono" font-size="11" font-weight="800" fill="#77f2cc">4 · 2×TP2 SOFT P/D FLOOR</text>
+
+  <!-- P12 Pair -->
+  <rect x="896" y="276" width="248" height="54" rx="8" fill="#0d1220" stroke="#77f2cc" stroke-width="1.2"/>
+  <circle cx="910" cy="294" r="4" fill="#d8fa82" class="hb1"/>
+  <circle cx="922" cy="294" r="4" fill="#2bd9ff" class="hb2"/>
+  <text x="934" y="298" class="mono" font-size="11.5" font-weight="800" fill="#f3f4ff">P12 · S1 + S2 (TP2)</text>
+  <text x="910" y="318" class="mono" font-size="10" fill="#77f2cc">9.6k pf · 444 B=8 dec · 199ms ITL</text>
+
+  <!-- P34 Pair -->
+  <rect x="896" y="340" width="248" height="54" rx="8" fill="#0d1220" stroke="#c1adff" stroke-width="1.2"/>
+  <circle cx="910" cy="358" r="4" fill="#77f2cc" class="hb3"/>
+  <circle cx="922" cy="358" r="4" fill="#c1adff" class="hb4"/>
+  <text x="934" y="362" class="mono" font-size="11.5" font-weight="800" fill="#f3f4ff">P34 · S3 + S4 (TP2)</text>
+  <text x="910" y="382" class="mono" font-size="10" fill="#c1adff">mixed_min_group_size=2 live!</text>
+
+  <!-- Bottom Sweeping Scan Bar + Provenance -->
+  <rect x="22" y="502" width="1156" height="14" rx="7" fill="#13192a" stroke="#2d354c"/>
+  <rect x="24" y="504" width="72" height="10" rx="5" fill="#2bd9ff" class="scan" filter="url(#glowCyan)"/>
+
+  <text x="26" y="540" class="mono" font-size="11" fill="#a9b4ce">BRANCH bees/router-p4 · HEAD c45795e9 · BASE e3ad4bc (0 BEHIND) · 13 FILES · CLIPPY &amp; 644 TESTS GREEN</text>
+  <text x="1174" y="540" text-anchor="end" class="mono" font-size="11" font-weight="700" fill="#77f2cc">LIVE ON STUDIO1:11234</text>
+</svg>
