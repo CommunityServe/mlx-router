@@ -2381,9 +2381,95 @@ async function showTab(name) {
     && !leasedAccentCard.classList.contains("is-degraded")
     && !leasedAccentCard.classList.contains("is-sidecar"),
     "leased node must not wear is-degraded or is-sidecar accent");
+  assert(leasedAccentCard.textContent.includes("LEASING"),
+    "online borrowed node draining out of rotation must render LEASING badge, got: " + leasedAccentCard.textContent);
   groupsOverride.S1.state = "serving";
   clusterPayload.layout = {};
   sidecarPayload = null;
+
+  // 19b) Concurrent CPU-only Latch jobs are ancillary: never hijack card frame, header badges, or inference client footer,
+  // even inside a formed TP2 group or when an older agent omits `gpu` on an ordinary job.
+  const prevDispEnLatch = displayEnabled;
+  displayEnabled = true;
+  clusterPayload.switcher.enabled = true;
+  clusterPayload.switcher.formed = [{ group: "P34", members: ["S3", "S4"], leader: "S3", N: 2 }];
+  groupsOverride.S2.box = "studio2";
+  groupsOverride.S3.box = "studio3";
+  groupsOverride.S4.box = "studio4";
+  groupsOverride.S2.inflight = 1;
+  displayNodesOverride = [
+    {
+      name: "studio2", state: "LIVE", gpu: 75, cpu: 28, mem: 84, temp: 72, watts: 280, dec: 296, pre: 0,
+      latch: {
+        process_latch: "shared", isolated: false, gpu_reserved: false,
+        jobs: [
+          { name: "cargo-build", classification: "ordinary", state: "running", gpu: false, cpu_cores: 8, memory_mib: 4096, elapsed_s: 15 },
+          { name: "pytest", classification: "ordinary", state: "running", gpu: false, cpu_cores: 4, memory_mib: 512, elapsed_s: 4 },
+        ],
+      },
+    },
+    {
+      name: "studio3", state: "LIVE", gpu: 0, cpu: 7, mem: 87, temp: 49, watts: 23, dec: 0, pre: 0,
+      latch: {
+        process_latch: "shared", isolated: false, gpu_reserved: false,
+        jobs: [
+          // Intentionally omit `gpu` (older agent shape) with classification="ordinary" to verify fail-safe classification.
+          { name: "sh", classification: "ordinary", state: "running", cpu_cores: 1, memory_mib: 64, elapsed_s: 12 },
+        ],
+      },
+    },
+    {
+      name: "studio4", state: "LIVE", gpu: 0, cpu: 2, mem: 83, temp: 49, watts: 44, dec: 0, pre: 0,
+      latch: { process_latch: "free", isolated: false, gpu_reserved: false, jobs: [] },
+    },
+  ];
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const cardsByTag = new Map(
+    byId.get("overview-nodes").querySelectorAll("article.node-card").map(c => [c.querySelector(".node-tag").textContent, c])
+  );
+  const s2CpuCard = cardsByTag.get("S2");
+  const s3TpCpuCard = cardsByTag.get("S3");
+  assert(s2CpuCard && s2CpuCard.classList.contains("is-active") && !s2CpuCard.classList.contains("is-leased"),
+    "active inference studio with CPU Latch jobs must stay green is-active and never is-leased");
+  assert(!s2CpuCard.querySelector(".panel-pills"),
+    "CPU-only Latch jobs must not add header badges on S2");
+  assert(s2CpuCard.querySelector(".hw-bg-tag") && s2CpuCard.querySelector(".hw-bg-tag").textContent === "2bg",
+    "S2 CPU row must show subtle 2bg indicator for 2 concurrent CPU jobs");
+  const s2CpuRow = s2CpuCard.querySelectorAll(".hw-row")[1];
+  assert((s2CpuRow.getAttribute("title") || "").includes("cargo-build") && (s2CpuRow.getAttribute("title") || "").includes("inference unaffected"),
+    "S2 CPU row tooltip must explain concurrent CPU jobs do not affect inference");
+  assert(s3TpCpuCard && !s3TpCpuCard.classList.contains("is-leased"),
+    "TP2 studio running ordinary CPU Latch job must not wear is-leased amber frame");
+  assert(!s3TpCpuCard.querySelector(".panel-pills"),
+    "TP2 studio running ordinary CPU Latch job must not show LATCH header badge");
+  assert(!s3TpCpuCard.querySelector(".node-client").textContent.includes("sh"),
+    "inference client footer must not be polluted by ancillary CPU Latch job");
+  assert(s3TpCpuCard.querySelector(".hw-bg-tag") && s3TpCpuCard.querySelector(".hw-bg-tag").textContent === "bg",
+    "S3 CPU row must show quiet bg indicator");
+  const s3CpuRow = s3TpCpuCard.querySelectorAll(".hw-row")[1];
+  assert((s3CpuRow.getAttribute("title") || "").includes("sh") && (s3CpuRow.getAttribute("title") || "").includes("64M"),
+    "S3 CPU row tooltip must include job name and MiB spec");
+
+  // Unborrowed GPU Latch job while online warns in header (GPU LATCH) without marking the serving card as out-of-rotation is-leased.
+  displayNodesOverride[0].latch = {
+    process_latch: "exclusive", isolated: false, gpu_reserved: true,
+    jobs: [{ name: "metal-bench", classification: "ordinary", state: "running", gpu: true, elapsed_s: 30 }],
+  };
+  intervalCb();
+  await new Promise(r => setTimeout(r, 25));
+  const s2GpuCard = byId.get("overview-nodes").querySelectorAll("article.node-card")
+    .find(c => c.querySelector(".node-tag").textContent === "S2");
+  assert(s2GpuCard && s2GpuCard.classList.contains("is-active") && !s2GpuCard.classList.contains("is-leased"),
+    "unborrowed GPU Latch on serving node must preserve active inference card frame");
+  const s2GpuBadges = s2GpuCard.querySelector(".panel-pills");
+  assert(s2GpuBadges && s2GpuBadges.textContent.includes("GPU LATCH") && !s2GpuBadges.textContent.includes("LEASED"),
+    "unborrowed GPU Latch on serving node must show GPU LATCH warning pill, not LEASED");
+  groupsOverride.S2.inflight = 0;
+  clusterPayload.switcher.formed = [];
+  clusterPayload.switcher.enabled = false;
+  displayNodesOverride = null;
+  displayEnabled = prevDispEnLatch;
 
   clusterPayload.enabled = false;
   intervalCb();

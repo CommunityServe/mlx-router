@@ -754,12 +754,18 @@ pub fn parse_latch_view(text: &str) -> Option<Value> {
     let tasks: HashMap<&str, LatchTaskMeta<'_>> = list("tasks")
         .take(64)
         .filter_map(|task| {
-            let id = task.get("id")?.as_str().filter(|s| !s.is_empty())?;
-            let reqs = task
-                .get("task")
-                .and_then(|inner| inner.get("requirements"))
+            let inner = task.get("task");
+            let id = task
+                .get("id")
+                .or_else(|| inner.and_then(|t| t.get("id")))?
+                .as_str()
+                .filter(|s| !s.is_empty())?;
+            let reqs = inner
+                .and_then(|t| t.get("requirements"))
+                .or_else(|| task.get("requirements"))
                 .and_then(Value::as_object);
-            let waiting = trimmed(task.get("waitingFor"));
+            let waiting = trimmed(task.get("waitingFor"))
+                .or_else(|| inner.and_then(|t| trimmed(t.get("waitingFor"))));
             (reqs.is_some() || waiting.is_some()).then_some((id, (reqs, waiting)))
         })
         .collect();
@@ -1860,5 +1866,50 @@ hca_id:\trdma_en4
             parsed["jobs"][0]["blocked_by"].as_str(),
             Some("waiting for GPU thermal headroom")
         );
+    }
+
+    #[test]
+    fn parse_latch_view_joins_nested_task_id_and_requirements() {
+        let sample = r#"{
+            "processLatch": "shared",
+            "isolatedTaskRunning": false,
+            "capacity": {"gpuReserved": false},
+            "jobs": [
+                {
+                    "jobID": "67D4E399-1A44-4464-A31F-EFE300FF0E17",
+                    "name": "sh",
+                    "classification": "ordinary",
+                    "state": "running",
+                    "pid": 79872,
+                    "elapsedSeconds": 12.34,
+                    "complete": false
+                }
+            ],
+            "tasks": [
+                {
+                    "task": {
+                        "id": "67D4E399-1A44-4464-A31F-EFE300FF0E17",
+                        "name": "sh",
+                        "state": "running",
+                        "requirements": {
+                            "gpu": false,
+                            "cpuCores": 1,
+                            "memoryMiB": 64,
+                            "mode": "batch"
+                        }
+                    }
+                }
+            ]
+        }"#;
+        let parsed = parse_latch_view(sample).expect("parsed latch view");
+        assert_eq!(parsed["process_latch"], json!("shared"));
+        assert_eq!(parsed["isolated"], json!(false));
+        assert_eq!(parsed["gpu_reserved"], json!(false));
+        assert_eq!(parsed["jobs"][0]["name"], json!("sh"));
+        assert_eq!(parsed["jobs"][0]["classification"], json!("ordinary"));
+        assert_eq!(parsed["jobs"][0]["gpu"], json!(false));
+        assert_eq!(parsed["jobs"][0]["cpu_cores"], json!(1));
+        assert_eq!(parsed["jobs"][0]["memory_mib"], json!(64));
+        assert_eq!(parsed["jobs"][0]["mode"], json!("batch"));
     }
 }

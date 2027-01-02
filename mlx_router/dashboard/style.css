@@ -444,9 +444,6 @@ h1 {
 .badge.st-lease { background: rgba(217, 155, 38, 0.16); color: #f6c453; border: 1px solid rgba(217, 155, 38, 0.42); }
 .badge.st-sleep { background: rgba(56, 189, 248, 0.12); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.34); }
 .badge.st-waking { background: rgba(56, 189, 248, 0.22); color: #bae6fd; border: 1px solid rgba(56, 189, 248, 0.55); }
-.badge.st-latch-cpu { background: rgba(56, 189, 248, 0.12); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.34); }
-.badge.st-latch-queued { background: rgba(148, 163, 184, 0.10); color: var(--fg-sec); border: 1px dashed rgba(148, 163, 184, 0.34); }
-.node-client.is-latch-cpu { color: #7dd3fc; }
 .badge.st-sidecar { background: rgba(167, 139, 250, 0.14); color: #c4b5fd; border: 1px solid rgba(167, 139, 250, 0.38); }
 .node-client.is-leased { color: #f6c453; }
 .rate-num.is-lease { font-size: 14px; color: #f6c453; letter-spacing: -0.01em; }
@@ -606,6 +603,7 @@ h1 {
 .seg-cell-fill { display: block; height: 100%; border-radius: 1px; }
 .hw-val { text-align: right; color: #edf1ee; white-space: nowrap; }
 .hw-val .dim { color: #859089; }
+.hw-val .hw-bg-tag { color: #6c7670; font-size: 9.5px; font-weight: 400; }
 
 /* OLED Footer (Carbon #2: no redundant "warm" or "hit" words) */
 .oled-foot {
