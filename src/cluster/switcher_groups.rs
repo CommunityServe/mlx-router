@@ -345,14 +345,14 @@ impl Drop for WaiterCount<'_> {
 
 /// Widest group the live concurrency table allows:
 /// 0-1 concurrent generations prefer TP4, 2-4 fall back to 2xTP2, 5+ fall back to 4xTP1
-/// (clamped below by `min_group_size`, so `min_group_size = 2` keeps 2+ on 2xTP2).
-fn widest_for(concurrent: u64, min_group_size: u32) -> u32 {
+/// (clamped below by `floor`, so a floor of 2 keeps 2+ on 2xTP2).
+fn widest_for(concurrent: u64, floor: u32) -> u32 {
     match concurrent {
         0..=1 => u32::MAX,
         2..=4 => 2,
         _ => 0,
     }
-    .max(min_group_size)
+    .max(floor)
 }
 
 impl SwitchController {
@@ -1208,6 +1208,7 @@ impl SwitchController {
     /// latest reports, and the `manual_epoch` observed atomically with `manual_width`.
     fn demand_plan_with_epoch(&self, borrows: &HashSet<String>) -> (Vec<String>, Vec<Unfit>, u64) {
         let active_generations = self.host.active_generations();
+        let long_prefills = self.host.long_prefills();
         let now = (self.clock)();
         let mut unfit: Vec<Unfit> = Vec::new();
         let (mut eligible, plan_epoch): (Vec<&SwitchGroup>, u64) = {
@@ -1216,7 +1217,15 @@ impl SwitchController {
                 inner.control.set_step_down(None);
             }
             let live_concurrency = Self::live_concurrency_locked(&inner, active_generations);
-            let base_widest = widest_for(live_concurrency, self.config.min_group_size);
+            // A long prefill beside other work keeps two groups apart (one prefills, one decodes).
+            let mixed = live_concurrency >= 2
+                && (long_prefills > 0 || !inner.prompt_homes.is_empty());
+            let floor = if mixed {
+                self.config.min_group_size.max(self.config.mixed_min_group_size)
+            } else {
+                self.config.min_group_size
+            };
+            let base_widest = widest_for(live_concurrency, floor);
             let effective_widest = match inner.control.step_down() {
                 Some((cap, until)) if now < until => base_widest.min(cap),
                 _ => base_widest,

@@ -313,6 +313,7 @@ struct GroupHost {
     sleeping: Mutex<HashSet<String>>,
     down: Mutex<HashSet<String>>,
     credits_dropped: Mutex<Vec<String>>,
+    long_prefills: AtomicU64,
     preimports: Mutex<Vec<String>>,
     preimport_open_during: Mutex<Vec<PreimportOpenObs>>,
     preimport_delay_ms: AtomicU64,
@@ -332,6 +333,9 @@ impl SwitchHost for GroupHost {
     }
     fn active_generations(&self) -> u64 {
         self.active.load(Ordering::Relaxed)
+    }
+    fn long_prefills(&self) -> u64 {
+        self.long_prefills.load(Ordering::Relaxed)
     }
     fn inflight_of(&self, backend_names: &[String]) -> u64 {
         let inflight = self.inflight.lock().unwrap();
@@ -425,6 +429,7 @@ fn group_cfg() -> SwitcherConfig {
         hold_s: HOLD_S,
         tp2_floor_mib: 16384,
         min_group_size: 1,
+        mixed_min_group_size: 1,
         groups: Some(BTreeMap::from([
             ("T4".to_string(), group(&NAMES, "0.0.0.0:11440")),
             ("P12".to_string(), group(&["S1", "S2"], "10.254.12.1:11442")),
@@ -4939,4 +4944,22 @@ async fn demand_step_up_skips_when_preimport_leaves_cold_sessions_while_manual_f
         "tp2",
         "untagged-only cold count must not block automatic TP1 -> TP2 step-up"
     );
+}
+
+#[tokio::test]
+async fn mixed_floor_keeps_two_pairs_only_while_a_long_prefill_runs_beside_decodes() {
+    let mut cfg = group_cfg();
+    cfg.mixed_min_group_size = 2;
+    let rig = Rig::build(cfg, [1; 4], |_, _| {});
+
+    rig.host.long_prefills.store(1, Ordering::Relaxed);
+    rig.settle(1).await;
+    assert_eq!(rig.formed(), only("T4", 1), "a solo long prefill takes TP4");
+
+    rig.settle(16).await;
+    assert_eq!(rig.formed(), pairs(2, 3), "mixed load keeps prefill and decode apart");
+
+    rig.host.long_prefills.store(0, Ordering::Relaxed);
+    rig.settle(16).await;
+    assert!(rig.formed().is_empty(), "pure high-concurrency decode scales out to TP1");
 }

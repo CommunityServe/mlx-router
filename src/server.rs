@@ -226,6 +226,10 @@ impl SwitchHost for ClusterSwitchHost {
         self.router.active_generations()
     }
 
+    fn long_prefills(&self) -> u64 {
+        self.router.long_prefills()
+    }
+
     fn inflight_of(&self, backend_names: &[String]) -> u64 {
         self.router.inflight_of(backend_names)
     }
@@ -2839,6 +2843,7 @@ mod tests {
                     hold_s: 30.0,
                     tp2_floor_mib: 16384,
                     min_group_size: 1,
+                    mixed_min_group_size: 1,
                     groups: None,
                     solver: crate::solver::SolverConfig::default(),
                 },

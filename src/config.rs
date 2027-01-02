@@ -227,6 +227,7 @@ pub fn default_config() -> AppConfig {
                 hold_s: 30.0,
                 tp2_floor_mib: 16384,
                 min_group_size: 1,
+                mixed_min_group_size: 1,
                 groups: None,
                 solver: SolverConfig::default(),
             },
@@ -750,6 +751,7 @@ fn validate_cluster(
             hold_s: non_negative,
             tp2_floor_mib: uint,
             min_group_size: validate_min_group_size,
+            mixed_min_group_size: validate_min_group_size,
             groups: |v, _| validate_switch_groups(v, backends),
             solver: validate_solver,
         });
@@ -769,16 +771,17 @@ fn validate_cluster(
     }
 
     let switcher = &mut cluster.switcher;
-    if switcher.min_group_size > 1 {
-        let has_matching_group = switcher.groups.as_ref().is_some_and(|groups| {
-            groups
-                .values()
-                .any(|g| g.members.len() as u32 == switcher.min_group_size)
-        });
-        if !has_matching_group {
+    for (field, width) in [
+        ("min_group_size", switcher.min_group_size),
+        ("mixed_min_group_size", switcher.mixed_min_group_size),
+    ] {
+        let has_matching_group = switcher
+            .groups
+            .as_ref()
+            .is_some_and(|groups| groups.values().any(|g| g.members.len() as u32 == width));
+        if width > 1 && !has_matching_group {
             return Err(err(format!(
-                "cluster.switcher.min_group_size ({}) requires cluster.switcher.groups with at least one {}-member group",
-                switcher.min_group_size, switcher.min_group_size
+                "cluster.switcher.{field} ({width}) requires cluster.switcher.groups with at least one {width}-member group"
             )));
         }
     }
@@ -2158,6 +2161,24 @@ mod tests {
         opt_in["display"]["enabled"] = json!(false);
         opt_in["cluster"]["idle_sleep"]["allow_without_latch_guard"] = json!(true);
         assert!(validate_config_value(&opt_in).is_ok());
+    }
+
+    #[test]
+    fn mixed_min_group_size_requires_matching_configured_group() {
+        let config = |groups: serde_json::Value| {
+            validate_config_value(&json!({
+                "backends": [
+                    {"name": "S1", "url": "http://127.0.0.1:11311", "box": "studio1"},
+                    {"name": "S2", "url": "http://127.0.0.1:11312", "box": "studio2"}
+                ],
+                "cluster": {"switcher": {"mixed_min_group_size": 2, "groups": groups}}
+            }))
+        };
+        assert!(config(json!({})).is_err());
+        let cfg = config(json!({"P12": {"members": ["S1", "S2"], "coordinator": "10.0.0.1:11442"}}))
+            .expect("a pair group satisfies the mixed floor");
+        assert_eq!(cfg.cluster.switcher.mixed_min_group_size, 2);
+        assert_eq!(cfg.cluster.switcher.min_group_size, 1);
     }
 
     #[test]

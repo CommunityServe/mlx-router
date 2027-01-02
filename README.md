@@ -295,6 +295,7 @@ Full configuration schema with defaults (verified against [`src/config.rs`](src/
       "tp2_floor_mib": 16384,
       "tp4_floor_mib": 16384,
       "min_group_size": 1,
+      "mixed_min_group_size": 1,
       "groups": null,
       "solver": {
         "policy": "legacy",
@@ -320,6 +321,8 @@ Full configuration schema with defaults (verified against [`src/config.rs`](src/
 
 - **Hardware auto-detection**: `backends[].mem_total_gb`, `chip`, `cpu_cores`, and `gpu_cores` are optional overrides. When omitted, `mlx-router` probes local hosts via OS APIs (`sysctl`/`ioreg` on macOS, `/proc` on Linux), reads remote `/props` and `/metrics.json`, and merges node-agent payloads from `/ingest`.
 - **3-state TP2/TP4 groups**: With four backends `S1`..`S4`, set `cluster.switcher.groups` to map group names (`P12`, `P34`, `T4`) to `{"members": [...], "coordinator": "<ip>:<port>"}`.
+- **Mixed-load width floor**: `cluster.switcher.mixed_min_group_size: 2` keeps `2xTP2` instead of `4xTP1` while a long prefill runs beside other generations, so prefill and decode stay on separate boxes.
+- **`X-Priority: low`**: low-priority requests wait while a normal request is queued for admission, or while normal traffic is active and no backend is both free of long prefills and below 4 inflight (30 s budget).
 - **API key precedence**: Non-empty env var named by `api_key_env`, then stripped contents of `api_key_file`, then `None`. Secrets (`api_key`, `internal_key`, `ingest_key`, `mirror.key_file`) stay out of logs, URLs, `/stats.json`, and unauthenticated `/display/state.json`.
 - **Atomic `0600` persistence**: `requests.jsonl` (rotates to `.1` above `max_mb`), `sticky.file`, `display.state_file`, and `layout_dir/switch.n` are written atomically with mode `0600`. `SIGTERM` / `SIGINT` drain and flush `sticky.file` and `display.state_file`.
 - **Layout control files (`cluster.layout_dir`)**: Plain filesystem markers (`switch.on`, `fetch.on`, `drain.<box>`, `borrow.<box>`, `restart.<box>`, `switch.n`) coordinate cluster lifecycle.

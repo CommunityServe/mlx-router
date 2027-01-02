@@ -3,6 +3,8 @@
 use crate::solver::signature::{ChipId, NodeHwProfile, TopologyClass, UnitSignature};
 
 pub const L_REF_TOKENS: f64 = 32_768.0;
+/// Batched decode contention: aggregate tok/s roughly doubles from 1 to 8 streams.
+const DECODE_SIGMA_EFF: f64 = 0.35;
 
 /// Initial weak prior parameters and diagonal log-space variances for one `UnitSignature`.
 #[derive(Debug, Clone, PartialEq)]
@@ -113,12 +115,12 @@ pub fn build_prior(sig: &UnitSignature) -> HardwarePrior {
     let width = sig.width.max(1) as f64;
     let comm = comm_efficiency(sig.topology, sig.min_edge_k());
     let (scale_d, scale_p, sigma_eff_prior, kappa_d_prior) = if sig.width <= 1 {
-        (1.0, 1.0, 0.08, 0.01)
+        (1.0, 1.0, DECODE_SIGMA_EFF, 0.01)
     } else if sig.topology == TopologyClass::FullMesh {
         let extra = width - 1.0;
-        let sd = (1.0 + 0.45 * extra * comm).min(width * 0.75);
-        let sp = (1.0 + 0.65 * extra * comm).min(width * 0.9);
-        (sd, sp, 0.14 + 0.04 * (1.0 - comm), 0.015 + 0.01 * (1.0 - comm))
+        let sd = (1.0 + 0.22 * extra * comm).min(width * 0.75);
+        let sp = (1.0 + 0.58 * extra * comm).min(width * 0.9);
+        (sd, sp, DECODE_SIGMA_EFF, 0.015 + 0.01 * (1.0 - comm))
     } else {
         (1.0, 1.0, 0.25, 0.03)
     };
@@ -192,6 +194,39 @@ mod tests {
             let sigma = v.sqrt();
             assert!((0.8..=1.0).contains(&sigma), "sigma_log={sigma}");
         }
+    }
+
+    #[test]
+    fn mesh_width_and_batch_scaling_match_measured_curves() {
+        let node = NodeHwProfile::from_raw("s", Some("M3 Ultra"), Some(80), Some(512)).unwrap();
+        let model = |width: usize| {
+            let links: Vec<Vec<u8>> = (0..width)
+                .map(|a| (0..width).map(|b| if a == b { 0 } else { 4 }).collect())
+                .collect();
+            let topology = if width == 1 { TopologyClass::SingleNode } else { TopologyClass::FullMesh };
+            let sig = UnitSignature::canonicalize(
+                "m",
+                "b",
+                0,
+                vec![node.clone(); width],
+                topology,
+                &links,
+            )
+            .unwrap();
+            crate::solver::model::UnitModel::from_signature(&sig)
+        };
+        let (tp1, tp2, tp4) = (model(1), model(2), model(4));
+        let pf = |m: &crate::solver::model::UnitModel| m.predict_prefill_tps(L_REF_TOKENS, false, None);
+        let dec = |m: &crate::solver::model::UnitModel, c| m.predict_decode_tps(c, false, None);
+
+        assert!((1.4..1.6).contains(&(pf(&tp2) / pf(&tp1))));
+        assert!((2.4..2.8).contains(&(pf(&tp4) / pf(&tp1))));
+        assert!((1.15..1.35).contains(&(dec(&tp2, 1) / dec(&tp1, 1))));
+        assert!((1.5..1.75).contains(&(dec(&tp4, 1) / dec(&tp1, 1))));
+        for m in [&tp1, &tp2, &tp4] {
+            assert!((1.8..2.2).contains(&(dec(m, 8) / dec(m, 1))), "batch 8 about doubles decode");
+        }
+        assert!(2.0 * dec(&tp2, 8) > dec(&tp4, 8), "two pairs out-decode one quad");
     }
 
     #[test]

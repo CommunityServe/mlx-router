@@ -195,6 +195,11 @@ pub trait SwitchHost: Send + Sync {
         0
     }
 
+    /// Long prefills running at the router (marks the workload as mixed prefill + decode).
+    fn long_prefills(&self) -> u64 {
+        0
+    }
+
     /// Live concurrent generation requests running at the router (the demand signal for grouped auto mode).
     fn active_generations(&self) -> u64 {
         0
@@ -3095,6 +3100,7 @@ mod tests {
             hold_s: 30.0,
             tp2_floor_mib: 16384,
             min_group_size: 1,
+            mixed_min_group_size: 1,
             groups: None,
             solver: crate::solver::SolverConfig::default(),
         }
