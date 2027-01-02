@@ -3,18 +3,42 @@ on:
   push:
     branches: [main]
   pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: test-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
 jobs:
-  rust:
+  # Lints on the newest stable. The other jobs use the runner's preinstalled stable, which skips a 12s download.
+  lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - uses: astral-sh/setup-uv@v5
       - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
       - run: python3 -m unittest tests/test_dashboard_static.py -v
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test
+        env:
+          # The tests mostly wait on sockets and timers, so they outnumber the 4 cores.
+          RUST_TEST_THREADS: 16
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
-      - run: ROUTER_BIN=./target/release/mlx-router uv run --no-project --python 3.12 python -m unittest tests/test_e2e.py tests/conformance/test_cluster_e2e.py -v
+      - run: python3 -m unittest tests/test_e2e.py tests/conformance/test_cluster_e2e.py -v

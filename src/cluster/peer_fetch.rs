@@ -3421,15 +3421,19 @@ mod tests {
                     props_json.len(),
                     props_json
                 );
-                for _ in 0..props_count {
-                    if let Ok((mut s, _)) = l.accept().await {
-                        let mut buf = [0u8; 1024];
-                        let _ = s.read(&mut buf).await;
-                        let _ = s.write_all(props_hdr.as_bytes()).await;
-                        let _ = s.shutdown().await;
+                let mut listener = Some(l);
+                for remaining in (0..props_count).rev() {
+                    let (mut s, _) = listener.as_ref().unwrap().accept().await.unwrap();
+                    if remaining == 0 {
+                        listener = None;
+                        // A child process forked by another test can hold the socket open until it execs.
+                        while TcpStream::connect(("127.0.0.1", port)).await.is_ok() {}
                     }
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(props_hdr.as_bytes()).await;
+                    let _ = s.shutdown().await;
                 }
-                drop(l);
             });
             (port, task)
         }
@@ -3517,7 +3521,7 @@ mod tests {
                 tokio::time::Instant::now() + Duration::from_secs(2),
             )
             .await;
-        assert_eq!(r_relay.outcome, "import_connect_error");
+        assert_eq!(r_relay.outcome, "import_connect_error", "{r_relay:?}");
         assert_eq!(*failed.lock().unwrap(), vec!["S2".to_string(), "S2".to_string()]);
 
         src_task.abort();

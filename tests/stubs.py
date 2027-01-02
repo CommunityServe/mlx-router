@@ -10,6 +10,9 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
 
+# `shutdown()` blocks for up to one `serve_forever` poll, 0.5s by default.
+STOP_POLL_S = 0.01
+
 _GUARD_REFUSAL_MSG = (
     "This prompt (1000 tokens) does not fit in GPU memory even after freeing the prefix cache: "
     "it requires ~8000MB GPU memory but only ~4000MB is available."
@@ -596,7 +599,7 @@ class StubBackend:
                 self._handle()
 
         self._httpd = _ThreadedStubHTTPServer((self._bind_host, self._bind_port), _Handler)
-        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, args=(STOP_POLL_S,), daemon=True)
         self._thread.start()
         return self
 
@@ -720,7 +723,7 @@ class StubRelay:
                 self._send_json(200, {"ok": True})
 
         self._httpd = _ThreadedStubHTTPServer((self._bind_host, self._bind_port), _RelayHandler)
-        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, args=(STOP_POLL_S,), daemon=True)
         self._thread.start()
         return self
 

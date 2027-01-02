@@ -329,6 +329,32 @@ const appCode = fs.readFileSync(process.argv[2], "utf8");
 const html = fs.readFileSync(process.argv[3], "utf8");
 const rglCoreCode = fs.readFileSync(process.argv[4], "utf8");
 
+// Timers fire in due order as soon as the event loop is idle, so waits cost no wall-clock time.
+function virtualTimers() {
+  const pending = new Map();
+  let now = 0;
+  let lastId = 0;
+  const fireNext = () => {
+    let next = null;
+    for (const timer of pending.values()) if (!next || timer.at < next.at) next = timer;
+    if (!next) return;
+    pending.delete(next.id);
+    now = next.at;
+    if (pending.size) setImmediate(fireNext);
+    next.callback();
+  };
+  return {
+    setTimeout(callback, ms) {
+      const id = ++lastId;
+      if (!pending.size) setImmediate(fireNext);
+      pending.set(id, { id, callback, at: now + Math.max(1, ms) });
+      return id;
+    },
+    clearTimeout(id) { pending.delete(id); },
+  };
+}
+const { setTimeout, clearTimeout } = virtualTimers();
+
 class FakeClassList {
   constructor(el) { this.el = el; this.set = new Set(); }
   add(...cs) { cs.forEach(c => this.set.add(c)); }

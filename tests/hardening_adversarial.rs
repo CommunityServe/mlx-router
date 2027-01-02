@@ -400,9 +400,12 @@ async fn proxy_head_request_does_not_false_cut_and_wire_torture_holds() {
 
     // 3. CONNECT rejected with 405 and never forwarded to backend.
     let before_count = seen_headers.lock().unwrap().len();
-    let raw_connect = send_raw_http(addr, b"CONNECT evil.com:443 HTTP/1.1\r\nHost: evil.com:443\r\n\r\n")
-        .await
-        .unwrap();
+    let raw_connect = send_raw_http(
+        addr,
+        b"CONNECT evil.com:443 HTTP/1.1\r\nHost: evil.com:443\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
     assert!(raw_connect.starts_with("HTTP/1.1 405"), "got: {raw_connect}");
     assert_eq!(seen_headers.lock().unwrap().len(), before_count);
 
