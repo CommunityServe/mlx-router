@@ -4963,3 +4963,51 @@ async fn mixed_floor_keeps_two_pairs_only_while_a_long_prefill_runs_beside_decod
     rig.settle(16).await;
     assert!(rig.formed().is_empty(), "pure high-concurrency decode scales out to TP1");
 }
+
+#[tokio::test]
+async fn mixed_floor_holds_tp4_while_pairs_are_unfit() {
+    let mut cfg = group_cfg();
+    cfg.mixed_min_group_size = 2;
+    let rig = Rig::build(cfg, [1; 4], |_, _| {});
+    rig.host.long_prefills.store(1, Ordering::Relaxed);
+    rig.settle(1).await;
+    assert_eq!(rig.formed(), only("T4", 1));
+
+    for n in NAMES {
+        rig.with_box(n, |b| b.room_mib = 100);
+    }
+    rig.settle(5).await;
+    assert_eq!(rig.formed(), only("T4", 1), "unfit pairs must not collapse a mixed load to 4xTP1");
+}
+
+#[tokio::test]
+async fn mixed_floor_overrides_a_stale_tp1_step_down_latch() {
+    let mut cfg = group_cfg();
+    cfg.mixed_min_group_size = 2;
+    let rig = Rig::build(cfg, [1; 4], |_, _| {});
+    rig.ctl.inner.lock().unwrap().control.set_step_down(Some((0, f64::MAX)));
+    rig.host.long_prefills.store(1, Ordering::Relaxed);
+    rig.settle(16).await;
+    assert_eq!(rig.formed(), pairs(1, 2));
+}
+
+#[tokio::test]
+async fn solver_targets_and_snapshot_respect_the_mixed_floor() {
+    let mut cfg = solver_group_cfg();
+    cfg.mixed_min_group_size = 2;
+    let rig = Rig::build(cfg, [1; 4], |_, boxes| {
+        for n in NAMES {
+            boxes.insert(n.into(), FakeBox::tp1());
+        }
+    });
+    rig.tick().await;
+    rig.host.active.store(5, Ordering::Relaxed);
+    assert_eq!(rig.ctl.solver_switch_snapshot().width_floor, 1);
+
+    rig.host.long_prefills.store(1, Ordering::Relaxed);
+    assert_eq!(rig.ctl.solver_switch_snapshot().width_floor, 2);
+    let tp1 = solver_action(&rig, 1, &[], 1, 1);
+    assert_eq!(rig.ctl.accept_solver_action(tp1, 1), Err(StandDownReason::TargetUnfit));
+    let pair = solver_action(&rig, 2, &["P12", "P34"], 2, 2);
+    assert_eq!(rig.ctl.accept_solver_action(pair, 2), Ok(()));
+}

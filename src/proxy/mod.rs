@@ -2535,6 +2535,7 @@ async fn yield_low_priority(
         if let Some(sc) = state.sidecar.as_ref().filter(|sc| sc.enabled()) {
             barred.extend(sc.barred_for_primary());
         }
+        barred.extend(state.cluster.sleeping_backends());
         !state.router.has_low_priority_headroom(&barred, pin_group)
     };
     let Some(ms) = unless_client_gone_or_cancel(
@@ -8419,6 +8420,124 @@ mod tests {
             .await
             .expect("free slots admit low-priority traffic while a normal request runs")
             .unwrap();
+    }
+
+    async fn yields_for(state: &ProxyState, during: Duration, release: impl FnOnce()) {
+        let (_cancel_tx, mut cancel_rx) = watch::channel(false);
+        let mut trail = Trail {
+            t0: 0.0,
+            held_ms: 0,
+            moved_from: None,
+            fetch: FetchNote::None,
+        };
+        let mut yielded_ms = 0;
+        let low = yield_low_priority(state, None, &mut cancel_rx, None, &mut trail, &mut yielded_ms, "gone");
+        tokio::pin!(low);
+        assert!(tokio::time::timeout(during, &mut low).await.is_err(), "low priority must yield");
+        release();
+        tokio::time::timeout(Duration::from_secs(2), low)
+            .await
+            .expect("low priority must wake once released")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn parked_low_priority_wakes_when_long_prefill_starts_decoding() {
+        let router = Router::builder(vec![make_spec("A", 11311, "studio1")]).build();
+        let state = ProxyState::new(Arc::clone(&router));
+        let _active = state.priority_gate.enter_normal();
+        assert!(router.acquire_inflight("A"));
+        let prefill = router.wrap_acquired_inflight_with_phase("A", true);
+        yields_for(&state, Duration::from_millis(50), || prefill.phase_handle().mark_decoding()).await;
+    }
+
+    #[tokio::test]
+    async fn sleeping_backend_is_not_low_priority_headroom() {
+        let router = Router::builder(vec![
+            make_spec("A", 11311, "studio1"),
+            make_spec("B", 11312, "studio2"),
+        ])
+        .build();
+        let cluster = Arc::new(FakeSleepCluster {
+            sleeping: Mutex::new(vec!["B".into()]),
+            wake_calls: Mutex::new(Vec::new()),
+        });
+        let state = ProxyState::new(Arc::clone(&router)).with_cluster(cluster);
+        let normal = state.priority_gate.enter_normal();
+        for _ in 0..4 {
+            assert!(router.acquire_inflight("A"));
+        }
+        yields_for(&state, Duration::from_millis(50), || drop(normal)).await;
+    }
+
+    #[tokio::test]
+    async fn low_priority_yields_while_a_normal_request_waits_for_admission() {
+        struct HeldFirstAdmission {
+            calls: AtomicUsize,
+            release: Notify,
+        }
+        #[async_trait]
+        impl ClusterApi for HeldFirstAdmission {
+            async fn wait_admission_for(
+                &self,
+                _: Option<&str>,
+                _: usize,
+                _: usize,
+                _: Option<&str>,
+                _: Option<oneshot::Receiver<()>>,
+                _: Duration,
+            ) -> Result<u64, String> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    self.release.notified().await;
+                }
+                Ok(0)
+            }
+        }
+
+        let backend = StubBackend::start("A", None).await;
+        let cluster = Arc::new(HeldFirstAdmission {
+            calls: AtomicUsize::new(0),
+            release: Notify::new(),
+        });
+        let router = Router::builder(vec![make_spec("A", backend.addr.port(), "studio1")]).build();
+        let state = Arc::new(
+            ProxyState::new(router).with_cluster(Arc::clone(&cluster) as Arc<dyn ClusterApi>),
+        );
+        let (addr, tx, handle) = spawn_test_server(Arc::clone(&state)).await;
+        let send = |priority: &'static str| {
+            let body = json!({"model": "m", "messages": [{"role": "user", "content": priority}]})
+                .to_string()
+                .into_bytes();
+            tokio::spawn(async move {
+                http_send(addr, "POST", "/v1/chat/completions", &[("X-Priority", priority)], Some(&body))
+                    .await
+                    .unwrap()
+            })
+        };
+        let reaches = |done: fn(&PriorityGate) -> bool| {
+            let state = Arc::clone(&state);
+            async move {
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while !done(&state.priority_gate) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+            }
+        };
+
+        let normal = send("normal");
+        reaches(|gate| gate.queued_normal() == 1).await.expect("normal queued in admission");
+        let low = send("low");
+        reaches(|gate| gate.low_waiters.load(Ordering::SeqCst) == 1)
+            .await
+            .expect("low must yield to the queued normal request despite free slots");
+
+        cluster.release.notify_one();
+        assert_eq!(normal.await.unwrap().0, 200);
+        assert_eq!(low.await.unwrap().0, 200);
+        let _ = tx.send(true);
+        let _ = handle.await;
     }
 
     #[tokio::test]

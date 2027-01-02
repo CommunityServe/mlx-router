@@ -820,7 +820,7 @@ impl RouterCore {
         }
     }
 
-    /// Dynamo phase-aware queue cost (lower is preferred): penalizes long prefills heavily for
+    /// Phase-aware queue cost (lower is preferred): penalizes long prefills heavily for
     /// incoming decodes (`8x`) and moderately for other long prefills (`4x`), so mixed-phase
     /// tie-breaks never dump decodes onto a backend running multiple long prefills.
     fn backend_phase_cost(b: &BackendState, hint: PrefillHint) -> u64 {
@@ -831,7 +831,7 @@ impl RouterCore {
     }
 
     /// Ordering key for load balancing: phase compatibility (idle -> same phase -> non-conflicting
-    /// -> opposite phase), then Dynamo phase-aware queue cost, fewest substantial/active sessions,
+    /// -> opposite phase), then phase-aware queue cost, fewest substantial/active sessions,
     /// widest serving group, then fewest routed.
     fn backend_load_key(
         &self,
@@ -1186,6 +1186,10 @@ impl BackendPhaseHandle {
                 b.prefilling_long = b.prefilling_long.saturating_sub(1);
             }
             b.decoding = b.decoding.saturating_add(1);
+        }
+        drop(core);
+        if cur == PHASE_LONG_PREFILL {
+            self.router.slot_freed.notify_waiters();
         }
     }
 }
@@ -6213,7 +6217,7 @@ mod tests {
         drop(g_dec);
         drop(g_long);
 
-        // Dynamo phase-aware cost tie-break: when both backends are opposite-phase (rank 3)
+        // Phase-aware cost tie-break: when both backends are opposite-phase (rank 3)
         // with equal or higher total inflight on S2, ShortOrDecode prefers S2 (1 long prefill +
         // 2 decodes -> cost 11) over S1 (2 long prefills -> cost 18).
         assert!(r.acquire_inflight("S1"));
@@ -6228,7 +6232,7 @@ mod tests {
         assert!(r.acquire_inflight("S2"));
         let s2_d2 = r.wrap_acquired_inflight_with_phase("S2", false);
         s2_d2.phase_handle().mark_decoding();
-        let (b_dynamo, _, _) = r.pick_route_for_request_with_hint(
+        let (b_phase, _, _) = r.pick_route_for_request_with_hint(
             Some("fresh-decode-mixed"),
             &skip,
             false,
@@ -6239,9 +6243,9 @@ mod tests {
             PrefillHint::ShortOrDecode,
         );
         assert_eq!(
-            b_dynamo.unwrap().name,
+            b_phase.unwrap().name,
             "S2",
-            "ShortOrDecode must prefer fewer long prefills (Dynamo phase cost) over lower raw inflight"
+            "ShortOrDecode must prefer fewer long prefills (phase-aware cost) over lower raw inflight"
         );
         r.release_inflight("S2");
         drop((s1_l1, s1_l2, s2_l1, s2_d1, s2_d2));

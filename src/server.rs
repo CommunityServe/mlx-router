@@ -1148,6 +1148,7 @@ fn build_workload_snapshot_with_meta(
         meta_map,
         cfg,
     };
+    let width_floor = cfg.switcher.min_group_size.max(sw_snap.width_floor);
     let mut covered: HashSet<String> = HashSet::new();
     let mut current_groups: Vec<GroupSpec> = Vec::new();
     let mut formed_by_name: BTreeMap<String, GroupSpec> = BTreeMap::new();
@@ -1238,7 +1239,7 @@ fn build_workload_snapshot_with_meta(
             if !covered.contains(&spec.name) {
                 current_groups.push(gs.clone());
             }
-            if ctx.cfg.switcher.min_group_size <= 1 {
+            if width_floor <= 1 {
                 available_groups.push(gs);
             }
         }
@@ -1251,7 +1252,7 @@ fn build_workload_snapshot_with_meta(
             available_groups.push(retained.clone());
             continue;
         }
-        if g.members.len() < ctx.cfg.switcher.min_group_size as usize {
+        if g.members.len() < width_floor as usize {
             continue;
         }
         let boxes: Vec<String> = g
@@ -3142,6 +3143,7 @@ mod tests {
             })
             .collect();
         SwitchSolverSnapshot {
+            width_floor: 1,
             manual_mode_auto: true,
             manual_epoch: 1,
             layout_rev: 0,
@@ -3740,6 +3742,13 @@ mod tests {
             wl_min2.candidates.iter().any(|c| c.id == "P12+P34"),
             "min_group_size=2 must keep 2xTP2 candidate, got {:?}",
             wl_min2.candidates.iter().map(|c| c.id.as_str()).collect::<Vec<_>>()
+        );
+        let mut floored = sw_pairs.clone();
+        floored.width_floor = 2;
+        let wl_mixed = build_workload_snapshot(&rt, &cfg, &topo, &r_snap, &floored, Some(1000.0));
+        assert!(
+            !wl_mixed.candidates.iter().any(|c| c.id == "S1+S2+S3+S4"),
+            "a mixed-load floor must exclude standalone TP1 candidates"
         );
         let mut cfg_min4 = cfg_min2.clone();
         cfg_min4.switcher.min_group_size = 4;

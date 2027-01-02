@@ -103,6 +103,8 @@ pub struct SwitchSolverSnapshot {
     pub manual_mode_auto: bool,
     pub manual_epoch: u64,
     pub layout_rev: u64,
+    /// Narrowest group the current load allows (`1` unless a width floor applies).
+    pub width_floor: u32,
     pub has_active_lease_or_sidecar: bool,
     pub member_waiters: usize,
     pub backend_states: BTreeMap<String, BackendSolverSnapshot>,

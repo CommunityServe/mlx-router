@@ -1206,28 +1206,20 @@ impl SwitchController {
 
     /// The demand target, each group demand would pick that cannot form on its members'
     /// latest reports, and the `manual_epoch` observed atomically with `manual_width`.
-    fn demand_plan_with_epoch(&self, borrows: &HashSet<String>) -> (Vec<String>, Vec<Unfit>, u64) {
-        let active_generations = self.host.active_generations();
-        let long_prefills = self.host.long_prefills();
+    fn demand_plan_with_epoch(&self, borrows: &HashSet<String>) -> (Vec<String>, Vec<Unfit>, u64, u32) {
+        let load = self.host_load();
         let now = (self.clock)();
         let mut unfit: Vec<Unfit> = Vec::new();
-        let (mut eligible, plan_epoch): (Vec<&SwitchGroup>, u64) = {
+        let (mut eligible, plan_epoch, floor): (Vec<&SwitchGroup>, u64, u32) = {
             let mut inner = self.lock();
             if inner.control.step_down().is_some_and(|(_, until)| now >= until) {
                 inner.control.set_step_down(None);
             }
-            let live_concurrency = Self::live_concurrency_locked(&inner, active_generations);
-            // A long prefill beside other work keeps two groups apart (one prefills, one decodes).
-            let mixed = live_concurrency >= 2
-                && (long_prefills > 0 || !inner.prompt_homes.is_empty());
-            let floor = if mixed {
-                self.config.min_group_size.max(self.config.mixed_min_group_size)
-            } else {
-                self.config.min_group_size
-            };
+            let live_concurrency = Self::live_concurrency_locked(&inner, load.0);
+            let floor = self.width_floor_locked(&inner, load);
             let base_widest = widest_for(live_concurrency, floor);
             let effective_widest = match inner.control.step_down() {
-                Some((cap, until)) if now < until => base_widest.min(cap),
+                Some((cap, until)) if now < until => base_widest.min(cap.max(floor)),
                 _ => base_widest,
             };
             let widest = inner.control.pinned().unwrap_or(effective_widest);
@@ -1250,7 +1242,7 @@ impl SwitchController {
                     Err((reason, extra)) => unfit.push((g.clone(), reason, extra)),
                 }
             }
-            (fit, epoch)
+            (fit, epoch, floor)
         };
         eligible.retain(|g| {
             self.width_cap(g.size()).is_some()
@@ -1265,7 +1257,24 @@ impl SwitchController {
         }
         let mut names: Vec<String> = picked.iter().map(|g| g.name.clone()).collect();
         names.sort();
-        (names, unfit, plan_epoch)
+        (names, unfit, plan_epoch, floor)
+    }
+
+    /// `(active generations, long prefills)`, read before taking the controller lock.
+    fn host_load(&self) -> (u64, u64) {
+        (self.host.active_generations(), self.host.long_prefills())
+    }
+
+    /// Demand width floor. A long prefill beside other work raises it to
+    /// `mixed_min_group_size`, keeping one group for prefill and one for decode.
+    fn width_floor_locked(&self, inner: &SwitchInner, (active, long_prefills): (u64, u64)) -> u32 {
+        let mixed = Self::live_concurrency_locked(inner, active) >= 2
+            && (long_prefills > 0 || !inner.prompt_homes.is_empty());
+        if mixed {
+            self.config.min_group_size.max(self.config.mixed_min_group_size)
+        } else {
+            self.config.min_group_size
+        }
     }
 
     /// Log each unfit group once per backoff window, as a skipped formation.
@@ -1643,15 +1652,16 @@ impl SwitchController {
         &self,
         inner: &SwitchInner,
         targets: &[String],
+        floor: u32,
     ) -> Result<(), Vec<Unfit>> {
         let mut unfit = Vec::new();
         let mut ok = true;
-        if self.config.min_group_size > 1 && targets.is_empty() {
+        if floor > 1 && targets.is_empty() {
             return Err(unfit);
         }
         for name in targets {
             let g = self.group(name).expect("validated by solver_target_groups");
-            if (!inner.formed().contains_key(&g.name) && g.size() < self.config.min_group_size)
+            if (!inner.formed().contains_key(&g.name) && g.size() < floor)
                 || self.width_cap(g.size()).is_none()
                 || self.group_pinned(inner, &g.name)
                 || !g.members.iter().all(|m| self.member_healthy(inner, m))
@@ -1684,6 +1694,7 @@ impl SwitchController {
         }) {
             return Err(StandDownReason::TargetUnfit);
         }
+        let load = self.host_load();
         let mut inner = self.lock();
         if inner.control.pinned().is_some() {
             return Err(StandDownReason::ManualPreempt);
@@ -1694,7 +1705,8 @@ impl SwitchController {
             cur_solver_rev,
             inner.solver_fallback_legacy,
         )?;
-        if self.check_solver_targets_locked(&inner, &targets).is_err() {
+        let floor = self.width_floor_locked(&inner, load);
+        if self.check_solver_targets_locked(&inner, &targets, floor).is_err() {
             return Err(StandDownReason::TargetUnfit);
         }
         inner.active_solver_action = Some(action);
@@ -1721,12 +1733,14 @@ impl SwitchController {
     fn plan_with_epoch(
         &self,
         borrows: &HashSet<String>,
-    ) -> (Vec<String>, Vec<Unfit>, u64, Option<u64>) {
+    ) -> (Vec<String>, Vec<Unfit>, u64, Option<u64>, u32) {
         let now = (self.clock)();
-        let (solver_pick, expired_drains) = {
+        let load = self.host_load();
+        let (solver_pick, floor, expired_drains) = {
             let mut inner = self.lock();
+            let floor = self.width_floor_locked(&inner, load);
             if !self.solver_active_locked(&inner) {
-                (None, Vec::new())
+                (None, floor, Vec::new())
             } else {
                 let (validated, expired) = self.validate_active_solver_action_locked(&mut inner, now);
                 let pick = match validated {
@@ -1735,7 +1749,7 @@ impl SwitchController {
                         (cur, Vec::new(), inner.epoch.current, None)
                     }
                     Some(Ok((action_id, target))) => {
-                        match self.check_solver_targets_locked(&inner, &target) {
+                        match self.check_solver_targets_locked(&inner, &target, floor) {
                             Ok(()) => (target, Vec::new(), inner.epoch.current, Some(action_id)),
                             Err(unfit) => {
                                 inner.active_solver_action = None;
@@ -1745,7 +1759,7 @@ impl SwitchController {
                         }
                     }
                 };
-                (Some(pick), expired)
+                (Some(pick), floor, expired)
             }
         };
         self.log_expired_drains(expired_drains, now);
@@ -1765,15 +1779,15 @@ impl SwitchController {
                     target = self.safe_formed_names_locked(&inner);
                     drop(inner);
                     self.filter_unblocked_groups(&mut target, borrows);
-                    return (target, unfit, epoch, None);
+                    return (target, unfit, epoch, None, floor);
                 }
             } else {
                 self.filter_unblocked_groups(&mut target, borrows);
             }
-            return (target, unfit, epoch, owned_action_id);
+            return (target, unfit, epoch, owned_action_id, floor);
         }
-        let (target, unfit, epoch) = self.demand_plan_with_epoch(borrows);
-        (target, unfit, epoch, None)
+        let (target, unfit, epoch, floor) = self.demand_plan_with_epoch(borrows);
+        (target, unfit, epoch, None, floor)
     }
 
     async fn policy_groups(&self) {
@@ -1781,7 +1795,7 @@ impl SwitchController {
         self.sync_group_pins();
         let switch_on = self.switch_on();
         let borrows = read_all_borrows(&self.layout_dir);
-        let (target, unfit, plan_epoch, owned_action_id) = self.plan_with_epoch(&borrows);
+        let (target, unfit, plan_epoch, owned_action_id, floor) = self.plan_with_epoch(&borrows);
         self.report_unfit(unfit);
         let target_width = target
             .iter()
@@ -1834,9 +1848,9 @@ impl SwitchController {
         for (g, n) in self.formed_snapshot() {
             let forced = self.forced_release(&g, switch_on, prompt.holds(&g), &borrows);
             let demand_below_min = !manual_active
-                && self.config.min_group_size > 1
-                && target_width < self.config.min_group_size
-                && g.size() >= self.config.min_group_size;
+                && floor > 1
+                && target_width < floor
+                && g.size() >= floor;
             let demand = (due
                 && counter_ok
                 && !demand_below_min
@@ -1851,7 +1865,7 @@ impl SwitchController {
             .iter()
             .any(|(g, _, reason)| *reason == ReleaseReason::Demand && target_width < g.size())
         {
-            let latch_cap = target_width.max(self.config.min_group_size);
+            let latch_cap = target_width.max(floor);
             let mut inner = self.lock();
             let until = now + self.config.down_drain_s + self.config.hold_s;
             let latch = match inner.control.step_down() {
@@ -3176,7 +3190,9 @@ impl SwitchController {
             .collect();
         let has_active_lease_or_sidecar = !parked_set.is_empty();
         let grouped = self.grouped();
+        let load = self.host_load();
         let inner = self.lock();
+        let width_floor = self.width_floor_locked(&inner, load);
         let groups = self
             .groups
             .iter()
@@ -3243,6 +3259,7 @@ impl SwitchController {
             })
             .collect();
         SwitchSolverSnapshot {
+            width_floor,
             manual_mode_auto: inner.control.pinned().is_none(),
             manual_epoch: inner.epoch.current,
             layout_rev: inner.layout_rev,

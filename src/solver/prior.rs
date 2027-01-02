@@ -122,7 +122,7 @@ pub fn build_prior(sig: &UnitSignature) -> HardwarePrior {
         let sp = (1.0 + 0.58 * extra * comm).min(width * 0.9);
         (sd, sp, DECODE_SIGMA_EFF, 0.015 + 0.01 * (1.0 - comm))
     } else {
-        (1.0, 1.0, 0.25, 0.03)
+        (1.0, 1.0, DECODE_SIGMA_EFF, 0.03)
     };
 
     let r_d0 = (straggler_d * scale_d).clamp(1.0, 2_000.0);
