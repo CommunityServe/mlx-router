@@ -3421,15 +3421,20 @@ mod tests {
                     props_json.len(),
                     props_json
                 );
-                for _ in 0..props_count {
+                let mut listener = Some(l);
+                for served in 1..=props_count {
+                    let Some(l) = listener.as_ref() else { break };
                     if let Ok((mut s, _)) = l.accept().await {
+                        // Close before the last reply so the client's next connect is refused.
+                        if served == props_count {
+                            listener = None;
+                        }
                         let mut buf = [0u8; 1024];
                         let _ = s.read(&mut buf).await;
                         let _ = s.write_all(props_hdr.as_bytes()).await;
                         let _ = s.shutdown().await;
                     }
                 }
-                drop(l);
             });
             (port, task)
         }
