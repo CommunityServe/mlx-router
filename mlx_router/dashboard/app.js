@@ -56,6 +56,11 @@
   let lastRequests = null;
   let lastDisplay = null;
   let lastStatsHistory = null;
+  let lastOverviewFlow = null;
+  let overviewFlowWindow = "1h";
+  let overviewFlowMetric = "requests";
+  let statsFlowMetric = "requests";
+  let overviewFlowSeq = 0;
   let statsWindow = "7d";
   let statsEntityTab = "swarms";
   let statsEntityTabPinned = false;
@@ -108,7 +113,7 @@
   const dirty = new Set();
   const followUpTimers = new Set();
   const clusterHist = { gpu: [], cpu: [], mem: [], watts: [], dec: [], pre: [] };
-  const busy = { stats: false, statsHistory: false, backends: false, requests: false, display: false, keys: false };
+  const busy = { stats: false, statsHistory: false, overviewFlow: false, backends: false, requests: false, display: false, keys: false };
   const keysPendingIds = new Set();
   const imgBlobState = typeof WeakMap === "function" ? new WeakMap() : new Map();
 
@@ -3688,6 +3693,1352 @@
     if (lastStats) drawTrafficChart();
     renderGenSpeedChart();
     renderPromptSpeedChart();
+    if (overviewFlowView) overviewFlowView.resizeAndDraw();
+  }
+
+  // ---- traffic flow Sankey engine (OLED fiber-optic canvas) ----
+
+  const FONT_MONO = '"JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace';
+  const FLOW_COL_TITLES = ["CLIENT", "SWARM / ROUTE", "SERVER", "MODEL"];
+  const FLOW_PALETTES = [
+    ["#00c8ff", "#38bdf8", "#95adff", "#2dd4bf", "#818cf8", "#67e8f9", "#60a5fa"],
+    ["#00e178", "#34d399", "#2dd4bf", "#a3e635", "#22d3ee", "#4ade80", "#86efac"],
+    ["#ffbe28", "#ff9468", "#fbbf24", "#fb923c", "#f59e0b", "#fdba74"],
+    ["#c77dff", "#f472b6", "#ff9468", "#00c8ff", "#00e178", "#ffbe28", "#a78bfa"],
+  ];
+  const FLOW_COLOR_UNROUTED = "#ff6452";
+  const FLOW_COLOR_SIDECAR = "#c77dff";
+  const FLOW_COLOR_MUTED = "#64748b";
+  const FLOW_COLOR_DECODE = "#00e178";
+  const FLOW_COLOR_PREFILL = "#ffbe28";
+
+  function hexToRgb(hex) {
+    const h = String(hex || "#00c8ff").replace("#", "");
+    const full = h.length === 3 ? h.split("").map((c) => c + c).join("") : h;
+    const n = parseInt(full, 16);
+    if (!Number.isFinite(n)) return [0, 200, 255];
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+  }
+
+  function rgba(hex, a) {
+    const [r, g, b] = hexToRgb(hex);
+    return "rgba(" + r + "," + g + "," + b + "," + Math.max(0, Math.min(1, a)).toFixed(3) + ")";
+  }
+
+  function hashStr(s) {
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  function normalizeClientUa(raw) {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    const tok = s.split(/[\s/(;]+/).find(Boolean) || "";
+    const low = tok.toLowerCase();
+    if (low === "omp") return "omp";
+    if (low === "claude" || low === "claude-code" || low === "claude-cli") return "claude";
+    if (low === "codex" || low === "codex-cli") return "codex";
+    if (low === "python-urllib" || low === "python-httpx" || low === "python-requests" || low === "python" || low === "aiohttp") return "python";
+    if (low === "curl") return "curl";
+    if (low === "agent-local-bench") return "bench";
+    if (low === "openai" || low === "openai-python" || low === "openai-js") return "openai-sdk";
+    if (low === "anthropic" || low === "anthropic-python" || low === "anthropic-js") return "anthropic-sdk";
+    if (low === "undici" || low === "node" || low === "node-fetch") return "node";
+    if (low === "bun") return "bun";
+    if (low === "go-http-client") return "go";
+    if (low === "reqwest") return "rust";
+    if (low === "mozilla") return "browser";
+    return tok.slice(0, 24);
+  }
+
+  function isLoopbackHost(raw) {
+    const s = String(raw || "").trim().toLowerCase();
+    return !s || s === "127.0.0.1" || s === "::1" || s === "::ffff:127.0.0.1" || s === "localhost" || s.startsWith("127.");
+  }
+
+  function classifyFlowServerKind(name) {
+    const g = String(name || "").trim();
+    if (!g || g === "(no backend)") return "unrouted";
+    if (/^M\d+$/.test(g)) return "sidecar";
+    return "primary";
+  }
+
+  function serverBoxMap() {
+    const map = new Map();
+    if (lastStats && lastStats.groups) {
+      for (const [k, g] of Object.entries(lastStats.groups)) {
+        if (g && g.box) map.set(k, String(g.box));
+      }
+    }
+    if (lastBackends && lastBackends.backends) {
+      for (const [k, b] of Object.entries(lastBackends.backends)) {
+        if (b && b.box && !map.has(k)) map.set(k, String(b.box));
+      }
+    }
+    return map;
+  }
+
+  function formatFlowServerLabel(raw, compact) {
+    if (!raw || raw === "(no backend)") return "(no backend)";
+    const box = serverBoxMap().get(raw);
+    if (box && box !== raw && !compact) return raw + " · " + box;
+    return raw;
+  }
+
+  function shortenFlowModelLabel(raw, maxChars) {
+    const s = String(raw || "(no model)");
+    if (s.length <= maxChars) return s;
+    return s.slice(0, Math.max(8, maxChars - 1)) + "…";
+  }
+
+  function mapRequestRowToFlowTuple(row) {
+    if (!row || typeof row !== "object") return null;
+    const uaFam = normalizeClientUa(row.ua);
+    const ip = String(row.client || "").trim();
+    const remoteIp = ip && !isLoopbackHost(ip) ? ip : "";
+    const keyId = row.api_key_id ? String(row.api_key_id).trim() : "";
+    const keyName = row.api_key_name ? String(row.api_key_name).trim() : "";
+    let clientId;
+    let client;
+    let clientKind;
+    let apiKeyId = null;
+    if (keyId && authState.role !== "client") {
+      clientId = "key:" + keyId;
+      client = keyName || keyId;
+      clientKind = "key";
+      apiKeyId = keyId;
+    } else if (remoteIp) {
+      clientId = "ip:" + remoteIp;
+      client = remoteIp;
+      clientKind = "ip";
+    } else if (uaFam) {
+      clientId = "ua:" + uaFam;
+      client = uaFam;
+      clientKind = "ua";
+    } else {
+      clientId = "local";
+      client = "local";
+      clientKind = "local";
+    }
+    const swarm = String(row.swarm || "").trim();
+    let route;
+    let routeKind;
+    if (swarm) {
+      route = swarm;
+      routeKind = "swarm";
+    } else if ((clientKind === "key" || clientKind === "ip") && uaFam) {
+      route = uaFam;
+      routeKind = "ua";
+    } else {
+      route = "(direct)";
+      routeKind = "direct";
+    }
+    const grp = String(row.group || "").trim();
+    const server = grp || "(no backend)";
+    const serverKind = classifyFlowServerKind(server);
+    const model = String(row.model || "").trim() || "(no model)";
+    const phase = String(row.phase || "").toLowerCase();
+    const isDecode = phase === "generating" || phase === "decode" || phase === "streaming";
+    return { clientId, client, clientKind, apiKeyId, route, routeKind, server, serverKind, model, isDecode };
+  }
+
+  function buildFallbackFlowFromRequests(reqData) {
+    const recent = reqData && Array.isArray(reqData.recent) ? reqData.recent : [];
+    const map = new Map();
+    let totalReq = 0;
+    let totalTok = 0;
+    let totalErr = 0;
+    for (const r of recent) {
+      const t = mapRequestRowToFlowTuple(r);
+      if (!t) continue;
+      const key = t.clientId + "\0" + t.route + "\0" + t.server + "\0" + t.model;
+      let agg = map.get(key);
+      if (!agg) {
+        agg = {
+          client_id: t.clientId, client: t.client, client_kind: t.clientKind, api_key_id: t.apiKeyId,
+          route: t.route, route_kind: t.routeKind, server: t.server, server_kind: t.serverKind, model: t.model,
+          requests: 0, errors: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, tokens: 0,
+        };
+        map.set(key, agg);
+      }
+      const p = numOr(r.prompt_tokens, 0);
+      const c = numOr(r.cached_tokens, 0);
+      const g = numOr(r.completion_tokens, 0);
+      const err = r.error ? 1 : 0;
+      agg.requests += 1;
+      agg.errors += err;
+      agg.prompt_tokens += p;
+      agg.cached_tokens += Math.min(c, p);
+      agg.completion_tokens += g;
+      agg.tokens += p + g;
+      totalReq += 1;
+      totalTok += p + g;
+      totalErr += err;
+    }
+    return { total_requests: totalReq, total_tokens: totalTok, total_errors: totalErr, paths: Array.from(map.values()) };
+  }
+
+  function collectLiveFlowPaths(reqData, filterOpt) {
+    const inflight = reqData && Array.isArray(reqData.inflight) ? reqData.inflight : [];
+    const out = [];
+    for (const r of inflight) {
+      if (filterOpt) {
+        if (filterOpt.model && String(r.model || "") !== filterOpt.model) continue;
+        if (filterOpt.swarm && String(r.swarm || "") !== filterOpt.swarm) continue;
+        if (filterOpt.apiKeyId) {
+          const rid = r.api_key_id ? String(r.api_key_id) : "";
+          if (filterOpt.apiKeyId === "su" ? Boolean(rid) : rid !== filterOpt.apiKeyId) continue;
+        }
+      }
+      const t = mapRequestRowToFlowTuple(r);
+      if (t) out.push(t);
+    }
+    return out;
+  }
+
+  function pickFlowColor(col, node, rank) {
+    if (node.isOther) return FLOW_COLOR_MUTED;
+    if (col === 2) {
+      if (node.serverKind === "unrouted") return FLOW_COLOR_UNROUTED;
+      if (node.serverKind === "sidecar") return FLOW_COLOR_SIDECAR;
+    }
+    if (col === 1 && (node.routeKind === "direct" || node.raw === "(direct)")) return FLOW_COLOR_MUTED;
+    if (col === 3 && node.raw === "(no model)") return FLOW_COLOR_MUTED;
+    const pal = FLOW_PALETTES[col] || FLOW_PALETTES[0];
+    if (rank < pal.length) return pal[rank];
+    return pal[hashStr(node.id) % pal.length];
+  }
+
+  function cubicPt(x0, y0, x1, y1, t) {
+    const cx0 = x0 + (x1 - x0) * 0.48;
+    const cx1 = x1 - (x1 - x0) * 0.48;
+    const u = 1 - t;
+    const uu = u * u;
+    const tt = t * t;
+    return [
+      uu * u * x0 + 3 * uu * t * cx0 + 3 * u * tt * cx1 + tt * t * x1,
+      uu * u * y0 + 3 * uu * t * y0 + 3 * u * tt * y1 + tt * t * y1,
+    ];
+  }
+
+  function cubicYAtX(x0, y0, x1, y1, x) {
+    const span = x1 - x0;
+    if (span <= 0) return y0;
+    const s = Math.max(0, Math.min(1, (x - x0) / span));
+    // Invert symmetric S-curve x(t) = x0 + span * (3*0.48*t*(1-t)^2 + 3*0.52*t^2*(1-t) + t^3)
+    let lo = 0;
+    let hi = 1;
+    for (let i = 0; i < 8; i++) {
+      const mid = (lo + hi) * 0.5;
+      const [mx] = cubicPt(x0, y0, x1, y1, mid);
+      if (mx < x) lo = mid;
+      else hi = mid;
+    }
+    const t = (lo + hi) * 0.5;
+    return cubicPt(x0, y0, x1, y1, t)[1];
+  }
+
+  function roundRectPath(ctx, x, y, w, h, r) {
+    const rr = Math.min(r, w * 0.5, h * 0.5);
+    ctx.beginPath();
+    ctx.moveTo(x + rr, y);
+    ctx.lineTo(x + w - rr, y);
+    if (typeof ctx.quadraticCurveTo === "function") {
+      ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
+      ctx.lineTo(x + w, y + h - rr);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+      ctx.lineTo(x + rr, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
+      ctx.lineTo(x, y + rr);
+      ctx.quadraticCurveTo(x, y, x + rr, y);
+    } else {
+      ctx.lineTo(x + w, y);
+      ctx.lineTo(x + w, y + h);
+      ctx.lineTo(x, y + h);
+    }
+    if (typeof ctx.closePath === "function") ctx.closePath();
+  }
+
+  function drawRibbonPath(ctx, x0, sy0, sy1, x1, ty0, ty1) {
+    const cx0 = x0 + (x1 - x0) * 0.48;
+    const cx1 = x1 - (x1 - x0) * 0.48;
+    ctx.beginPath();
+    ctx.moveTo(x0, sy0);
+    if (typeof ctx.bezierCurveTo === "function") {
+      ctx.bezierCurveTo(cx0, sy0, cx1, ty0, x1, ty0);
+      ctx.lineTo(x1, ty1);
+      ctx.bezierCurveTo(cx1, ty1, cx0, sy1, x0, sy1);
+    } else {
+      ctx.lineTo(x1, ty0);
+      ctx.lineTo(x1, ty1);
+      ctx.lineTo(x0, sy1);
+    }
+    if (typeof ctx.closePath === "function") ctx.closePath();
+  }
+
+  function strokeCurve(ctx, x0, y0, x1, y1) {
+    const cx0 = x0 + (x1 - x0) * 0.48;
+    const cx1 = x1 - (x1 - x0) * 0.48;
+    ctx.beginPath();
+    ctx.moveTo(x0, y0);
+    if (typeof ctx.bezierCurveTo === "function") ctx.bezierCurveTo(cx0, y0, cx1, y1, x1, y1);
+    else ctx.lineTo(x1, y1);
+    ctx.stroke();
+  }
+
+  function createTrafficFlowView(cfg) {
+    const state = {
+      cfg,
+      metric: cfg.defaultMetric || "requests",
+      flowData: null,
+      livePaths: [],
+      layout: null,
+      prevNodes: new Map(),
+      prevLinks: new Map(),
+      particles: new Map(),
+      hover: null, // { type: "node"|"link", id, col }
+      pinned: null, // { type: "node"|"link", id, col }
+      pointer: null,
+      focusAlpha: new Map(),
+      rafId: null,
+      lastFrameTs: 0,
+      width: 0,
+      height: 0,
+      reducedMotion: false,
+    };
+
+    const isReducedMotion = () => {
+      try {
+        return typeof window !== "undefined" && typeof window.matchMedia === "function" &&
+          window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      } catch (e) {
+        return false;
+      }
+    };
+
+    const isVisible = () => {
+      if (typeof document !== "undefined" && document.hidden) return false;
+      if (cfg.tab && activeTab !== cfg.tab) return false;
+      const canvas = $(cfg.canvasId);
+      return Boolean(canvas);
+    };
+
+    function activeFocus() {
+      return state.hover || state.pinned;
+    }
+
+    function computeGraph(width, height) {
+      const flow = state.flowData;
+      const rawPaths = (flow && Array.isArray(flow.paths)) ? flow.paths : [];
+      const merged = new Map();
+      for (const p of rawPaths) {
+        const cid = String(p.client_id || p.client || "local");
+        const route = String(p.route || "(direct)");
+        const srv = String(p.server || "(no backend)");
+        const mdl = String(p.model || "(no model)");
+        const key = cid + "\0" + route + "\0" + srv + "\0" + mdl;
+        const cur = merged.get(key) || {
+          clientId: cid, client: String(p.client || cid), clientKind: String(p.client_kind || "local"),
+          apiKeyId: p.api_key_id || null, route, routeKind: String(p.route_kind || "direct"),
+          server: srv, serverKind: String(p.server_kind || classifyFlowServerKind(srv)), model: mdl,
+          requests: 0, errors: 0, prompt: 0, cached: 0, completion: 0, tokens: 0, live: 0, liveDecode: 0, livePrefill: 0,
+        };
+        cur.requests += numOr(p.requests, 0);
+        cur.errors += numOr(p.errors, 0);
+        cur.prompt += numOr(p.prompt_tokens, 0);
+        cur.cached += numOr(p.cached_tokens, 0);
+        cur.completion += numOr(p.completion_tokens, 0);
+        cur.tokens += numOr(p.tokens, numOr(p.prompt_tokens, 0) + numOr(p.completion_tokens, 0));
+        merged.set(key, cur);
+      }
+      for (const lp of state.livePaths) {
+        const key = lp.clientId + "\0" + lp.route + "\0" + lp.server + "\0" + lp.model;
+        const cur = merged.get(key) || {
+          clientId: lp.clientId, client: lp.client, clientKind: lp.clientKind, apiKeyId: lp.apiKeyId,
+          route: lp.route, routeKind: lp.routeKind, server: lp.server, serverKind: lp.serverKind, model: lp.model,
+          requests: 0, errors: 0, prompt: 0, cached: 0, completion: 0, tokens: 0, live: 0, liveDecode: 0, livePrefill: 0,
+        };
+        cur.live += 1;
+        if (lp.isDecode) cur.liveDecode += 1;
+        else cur.livePrefill += 1;
+        merged.set(key, cur);
+      }
+
+      const allPaths = Array.from(merged.values());
+      if (!allPaths.length) return null;
+
+      const metricVal = (p) => {
+        const raw = state.metric === "tokens" ? p.tokens : p.requests;
+        if (raw > 0) return raw;
+        return p.live > 0 ? 1 : (state.metric === "tokens" && p.requests > 0 ? 1 : 0);
+      };
+
+      const topPad = 36;
+      const botPad = 22;
+      const plotH = Math.max(40, height - topPad - botPad);
+      const maxPerCol = Math.max(4, Math.min(9, Math.floor((plotH + 8) / 31)));
+
+      // Determine top-N kept IDs per column (keep live paths and fold tiny tail into "+N others")
+      const colMaps = [new Map(), new Map(), new Map(), new Map()];
+      const colKeyOf = (p, c) => (c === 0 ? p.clientId : c === 1 ? p.route : c === 2 ? p.server : p.model);
+      for (const p of allPaths) {
+        const w = metricVal(p);
+        if (w <= 0) continue;
+        for (let c = 0; c < 4; c++) {
+          const k = colKeyOf(p, c);
+          const entry = colMaps[c].get(k) || { key: k, weight: 0, live: 0, specialLast: false };
+          entry.weight += w;
+          entry.live += p.live;
+          if (k === "(other)" || k === "other" || k === "(no backend)" || k === "(no model)") entry.specialLast = true;
+          colMaps[c].set(k, entry);
+        }
+      }
+
+      const keptSets = colMaps.map((m) => {
+        const sorted = Array.from(m.values()).sort((a, b) => {
+          if (a.specialLast !== b.specialLast) return a.specialLast ? 1 : -1;
+          if ((b.live > 0) !== (a.live > 0)) return b.live > 0 ? 1 : -1;
+          return b.weight - a.weight;
+        });
+        if (sorted.length <= maxPerCol) return new Set(sorted.map((x) => x.key));
+        return new Set(sorted.slice(0, maxPerCol - 1).map((x) => x.key));
+      });
+      const foldedCounts = colMaps.map((m, c) => Math.max(0, m.size - keptSets[c].size));
+
+      // Re-bucket paths using keptSets so nodes stay crisp and totals stay conserved
+      const compactMap = new Map();
+      const compact = width < 680;
+      for (const p of allPaths) {
+        const w = metricVal(p);
+        if (w <= 0) continue;
+        const ids = [
+          keptSets[0].has(p.clientId) ? p.clientId : "__other_0__",
+          keptSets[1].has(p.route) ? p.route : "__other_1__",
+          keptSets[2].has(p.server) ? p.server : "__other_2__",
+          keptSets[3].has(p.model) ? p.model : "__other_3__",
+        ];
+        const key = ids.join("\0");
+        let cp = compactMap.get(key);
+        if (!cp) {
+          cp = {
+            id: key,
+            nodes: ids,
+            client: ids[0] === "__other_0__" ? "+" + foldedCounts[0] + " others" : p.client,
+            clientKind: ids[0] === "__other_0__" ? "other" : p.clientKind,
+            apiKeyId: ids[0] === "__other_0__" ? null : p.apiKeyId,
+            route: ids[1] === "__other_1__" ? "+" + foldedCounts[1] + " others" : p.route,
+            routeKind: ids[1] === "__other_1__" ? "other" : p.routeKind,
+            server: ids[2] === "__other_2__" ? "+" + foldedCounts[2] + " others" : p.server,
+            serverKind: ids[2] === "__other_2__" ? "other" : p.serverKind,
+            model: ids[3] === "__other_3__" ? "+" + foldedCounts[3] + " others" : p.model,
+            requests: 0, errors: 0, prompt: 0, cached: 0, completion: 0, tokens: 0, weight: 0,
+            live: 0, liveDecode: 0, livePrefill: 0,
+          };
+          compactMap.set(key, cp);
+        }
+        cp.requests += p.requests;
+        cp.errors += p.errors;
+        cp.prompt += p.prompt;
+        cp.cached += p.cached;
+        cp.completion += p.completion;
+        cp.tokens += p.tokens;
+        cp.weight += w;
+        cp.live += p.live;
+        cp.liveDecode += p.liveDecode;
+        cp.livePrefill += p.livePrefill;
+      }
+
+      const paths = Array.from(compactMap.values());
+      const totalWeight = paths.reduce((s, p) => s + p.weight, 0) || 1;
+      const totalReq = paths.reduce((s, p) => s + p.requests, 0);
+      const totalTok = paths.reduce((s, p) => s + p.tokens, 0);
+      const totalLive = paths.reduce((s, p) => s + p.live, 0);
+
+      // Build column nodes & adjacent links
+      const cols = [[], [], [], []];
+      const nodeById = new Map();
+      const ensureNode = (c, localId, p) => {
+        const nid = c + ":" + localId;
+        let node = nodeById.get(nid);
+        if (!node) {
+          const isOther = localId.startsWith("__other_") || localId === "other" || localId === "(other)";
+          const raw = c === 0 ? p.client : c === 1 ? p.route : c === 2 ? p.server : p.model;
+          const label = c === 2 && !isOther ? formatFlowServerLabel(raw, compact) : raw;
+          node = {
+            id: nid, col: c, localId, raw, label, isOther,
+            clientKind: c === 0 ? p.clientKind : null,
+            apiKeyId: c === 0 ? p.apiKeyId : null,
+            routeKind: c === 1 ? p.routeKind : null,
+            serverKind: c === 2 ? p.serverKind : null,
+            rawModel: c === 3 && !isOther && raw !== "(no model)" ? raw : null,
+            weight: 0, requests: 0, errors: 0, prompt: 0, cached: 0, completion: 0, tokens: 0,
+            live: 0, liveDecode: 0, livePrefill: 0,
+            pathIds: new Set(), outLinks: [], inLinks: [],
+            x: 0, y: 0, w: 10, h: 4, animY: 0, animH: 4, color: "#00c8ff",
+          };
+          nodeById.set(nid, node);
+          cols[c].push(node);
+        }
+        node.weight += p.weight;
+        node.requests += p.requests;
+        node.errors += p.errors;
+        node.prompt += p.prompt;
+        node.cached += p.cached;
+        node.completion += p.completion;
+        node.tokens += p.tokens;
+        node.live += p.live;
+        node.liveDecode += p.liveDecode;
+        node.livePrefill += p.livePrefill;
+        node.pathIds.add(p.id);
+        return node;
+      };
+
+      const linkMap = new Map();
+      for (const p of paths) {
+        const ns = [0, 1, 2, 3].map((c) => ensureNode(c, p.nodes[c], p));
+        for (let c = 0; c < 3; c++) {
+          const lid = ns[c].id + "->" + ns[c + 1].id;
+          let lk = linkMap.get(lid);
+          if (!lk) {
+            lk = {
+              id: lid, col: c, src: ns[c], dst: ns[c + 1],
+              weight: 0, requests: 0, errors: 0, prompt: 0, cached: 0, completion: 0, tokens: 0,
+              live: 0, liveDecode: 0, livePrefill: 0, pathIds: new Set(),
+              sy0: 0, sy1: 0, ty0: 0, ty1: 0, animSy0: 0, animSy1: 0, animTy0: 0, animTy1: 0,
+            };
+            linkMap.set(lid, lk);
+            ns[c].outLinks.push(lk);
+            ns[c + 1].inLinks.push(lk);
+          }
+          lk.weight += p.weight;
+          lk.requests += p.requests;
+          lk.errors += p.errors;
+          lk.prompt += p.prompt;
+          lk.cached += p.cached;
+          lk.completion += p.completion;
+          lk.tokens += p.tokens;
+          lk.live += p.live;
+          lk.liveDecode += p.liveDecode;
+          lk.livePrefill += p.livePrefill;
+          lk.pathIds.add(p.id);
+        }
+      }
+
+      const sortBottomWeight = (n) => (n.isOther ? 2 : (n.serverKind === "unrouted" || n.raw === "(no model)" || n.raw === "(direct)" ? 1 : 0));
+
+      // Initial sort by weight descending, special buckets last
+      for (let c = 0; c < 4; c++) {
+        cols[c].sort((a, b) => {
+          const ba = sortBottomWeight(a);
+          const bb = sortBottomWeight(b);
+          if (ba !== bb) return ba - bb;
+          return b.weight - a.weight || a.label.localeCompare(b.label);
+        });
+        cols[c].forEach((n, idx) => { n.color = pickFlowColor(c, n, idx); });
+      }
+
+      // Compute horizontal positions for the 4 pillars
+      const padL = compact ? 12 : 20;
+      const padR = compact ? 12 : 20;
+      const pillarW = compact ? 8 : 10;
+      const innerW = Math.max(200, width - padL - padR - pillarW);
+      const colFrac = [0.0, 0.31, 0.64, 1.0];
+      const colX = colFrac.map((f) => padL + f * innerW);
+
+      const layoutColY = (c) => {
+        const list = cols[c];
+        const gap = list.length > 6 ? 7 : 10;
+        const minBar = 4;
+        const avail = Math.max(40, plotH - gap * Math.max(0, list.length - 1));
+        const rawH = list.map((n) => Math.max(minBar, (n.weight / totalWeight) * avail));
+        const sumH = rawH.reduce((s, v) => s + v, 0);
+        const scale = sumH > avail ? avail / sumH : 1;
+        let y = topPad + Math.max(0, (avail - sumH * scale) * 0.25);
+        for (let i = 0; i < list.length; i++) {
+          const n = list[i];
+          n.x = colX[c];
+          n.w = pillarW;
+          n.y = y;
+          n.h = Math.max(3, rawH[i] * scale);
+          y += n.h + gap;
+        }
+      };
+
+      // Two-pass barycenter crossing reduction
+      for (let c = 0; c < 4; c++) layoutColY(c);
+      for (let pass = 0; pass < 2; pass++) {
+        for (let c = 1; c < 4; c++) {
+          cols[c].sort((a, b) => {
+            const ba = sortBottomWeight(a);
+            const bb = sortBottomWeight(b);
+            if (ba !== bb) return ba - bb;
+            const bary = (n) => {
+              let num = 0;
+              let den = 0;
+              for (const lk of n.inLinks) {
+                num += (lk.src.y + lk.src.h * 0.5) * lk.weight;
+                den += lk.weight;
+              }
+              return den > 0 ? num / den : n.y;
+            };
+            return bary(a) - bary(b) || b.weight - a.weight;
+          });
+          layoutColY(c);
+        }
+      }
+
+      // Stack outgoing and incoming ribbon attachment slots cleanly by opposite-end Y
+      for (let c = 0; c < 4; c++) {
+        for (const n of cols[c]) {
+          n.outLinks.sort((a, b) => a.dst.y - b.dst.y);
+          let sy = n.y;
+          for (const lk of n.outLinks) {
+            const lh = n.weight > 0 ? (lk.weight / n.weight) * n.h : 0;
+            lk.sy0 = sy;
+            lk.sy1 = sy + Math.max(1.2, lh);
+            sy += lh;
+          }
+          n.inLinks.sort((a, b) => a.src.y - b.src.y);
+          let ty = n.y;
+          for (const lk of n.inLinks) {
+            const lh = n.weight > 0 ? (lk.weight / n.weight) * n.h : 0;
+            lk.ty0 = ty;
+            lk.ty1 = ty + Math.max(1.2, lh);
+            ty += lh;
+          }
+        }
+      }
+
+      // Seed animation coordinates from previous layout for smooth morphing
+      const links = Array.from(linkMap.values());
+      for (const n of nodeById.values()) {
+        const prev = state.prevNodes.get(n.id);
+        n.animY = prev ? prev.y : n.y;
+        n.animH = prev ? prev.h : n.h;
+      }
+      for (const lk of links) {
+        const prev = state.prevLinks.get(lk.id);
+        lk.animSy0 = prev ? prev.sy0 : lk.sy0;
+        lk.animSy1 = prev ? prev.sy1 : lk.sy1;
+        lk.animTy0 = prev ? prev.ty0 : lk.ty0;
+        lk.animTy1 = prev ? prev.ty1 : lk.ty1;
+      }
+
+      // Seed/resize photon particle pools per link
+      const nextParticles = new Map();
+      for (const lk of links) {
+        const share = lk.weight / totalWeight;
+        const baseCount = lk.live > 0
+          ? Math.min(6, 2 + lk.live)
+          : (share >= 0.12 ? 4 : share >= 0.04 ? 3 : share >= 0.012 ? 2 : 1);
+        const existing = state.particles.get(lk.id) || [];
+        const pool = [];
+        for (let i = 0; i < baseCount; i++) {
+          if (i < existing.length) {
+            pool.push(existing[i]);
+          } else {
+            const seed = hashStr(lk.id + "#" + i);
+            pool.push({
+              t: (i / baseCount + ((seed % 100) / 1000)) % 1,
+              lane: 0.18 + ((seed >>> 8) % 64) / 100,
+              speed: 0.15 + ((seed >>> 16) % 10) * 0.012 + Math.min(0.14, share * 0.28),
+              size: 1.5 + ((seed >>> 24) % 10) * 0.12,
+            });
+          }
+        }
+        nextParticles.set(lk.id, pool);
+      }
+      state.particles = nextParticles;
+
+      return {
+        width, height, topPad, plotH, compact, pillarW, colX,
+        cols, nodes: Array.from(nodeById.values()), nodeById, links, paths,
+        totalWeight, totalReq, totalTok, totalLive,
+      };
+    }
+
+    function focusedPathSet() {
+      const f = activeFocus();
+      if (!f || !state.layout) return null;
+      if (f.type === "node") {
+        const n = state.layout.nodeById.get(f.id);
+        return n ? n.pathIds : null;
+      }
+      const lk = state.layout.links.find((l) => l.id === f.id);
+      return lk ? lk.pathIds : null;
+    }
+
+    function intersects(setA, setB) {
+      if (!setA || !setB) return false;
+      for (const v of setA) if (setB.has(v)) return true;
+      return false;
+    }
+
+    function drawFrame(nowMs) {
+      const canvas = $(cfg.canvasId);
+      const emptyEl = $(cfg.emptyId);
+      if (!canvas) return;
+      const g = state.layout;
+      if (!g) {
+        if (emptyEl) emptyEl.hidden = false;
+        const w = canvas.clientWidth || 720;
+        const h = canvas.clientHeight || cfg.defaultHeight || 280;
+        setupCanvas(canvas, w, h);
+        return;
+      }
+      if (emptyEl) emptyEl.hidden = true;
+
+      const dt = state.lastFrameTs > 0 ? Math.min(0.05, Math.max(0.001, (nowMs - state.lastFrameTs) / 1000)) : 0.016;
+      state.lastFrameTs = nowMs;
+      const morphK = state.reducedMotion ? 1 : (1 - Math.exp(-dt * 11));
+      const focusK = state.reducedMotion ? 1 : (1 - Math.exp(-dt * 14));
+
+      const focusPaths = focusedPathSet();
+      const hasFocus = Boolean(focusPaths);
+
+      // Step node & link morphs + focus alphas
+      for (const n of g.nodes) {
+        n.animY += (n.y - n.animY) * morphK;
+        n.animH += (n.h - n.animH) * morphK;
+        state.prevNodes.set(n.id, { y: n.animY, h: n.animH });
+        const targetA = !hasFocus || intersects(n.pathIds, focusPaths) ? 1 : 0.16;
+        const curA = state.focusAlpha.has(n.id) ? state.focusAlpha.get(n.id) : targetA;
+        state.focusAlpha.set(n.id, curA + (targetA - curA) * focusK);
+      }
+      for (const lk of g.links) {
+        lk.animSy0 += (lk.sy0 - lk.animSy0) * morphK;
+        lk.animSy1 += (lk.sy1 - lk.animSy1) * morphK;
+        lk.animTy0 += (lk.ty0 - lk.animTy0) * morphK;
+        lk.animTy1 += (lk.ty1 - lk.animTy1) * morphK;
+        state.prevLinks.set(lk.id, { sy0: lk.animSy0, sy1: lk.animSy1, ty0: lk.animTy0, ty1: lk.animTy1 });
+        const active = !hasFocus || intersects(lk.pathIds, focusPaths);
+        const targetA = active ? (hasFocus ? 1.0 : 0.72) : 0.07;
+        const curA = state.focusAlpha.has(lk.id) ? state.focusAlpha.get(lk.id) : targetA;
+        state.focusAlpha.set(lk.id, curA + (targetA - curA) * focusK);
+      }
+
+      const w = g.width;
+      const h = g.height;
+      const sc = setupCanvas(canvas, w, h);
+      if (!sc) return;
+      const ctx = sc.ctx;
+
+      // 1) OLED micro-grid & faint column rails
+      ctx.fillStyle = "rgba(255, 255, 255, 0.036)";
+      for (let gx = 16; gx < w; gx += 26) {
+        for (let gy = g.topPad; gy < h - 8; gy += 26) {
+          ctx.fillRect(gx, gy, 1, 1);
+        }
+      }
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.04)";
+      ctx.lineWidth = 1;
+      for (let c = 0; c < 4; c++) {
+        const rx = g.colX[c] + g.pillarW * 0.5;
+        ctx.beginPath();
+        ctx.moveTo(rx, g.topPad - 4);
+        ctx.lineTo(rx, h - 10);
+        ctx.stroke();
+      }
+
+      // 2) Column headers
+      ctx.font = "600 10px " + FONT_MONO;
+      ctx.textBaseline = "middle";
+      for (let c = 0; c < 4; c++) {
+        const x = c === 3 ? g.colX[c] + g.pillarW : g.colX[c];
+        ctx.textAlign = c === 3 ? "right" : "left";
+        ctx.fillStyle = "rgba(182, 198, 190, 0.78)";
+        ctx.fillText(FLOW_COL_TITLES[c] + " (" + g.cols[c].length + ")", x, 17);
+      }
+
+      const pulsePhase = 0.5 + 0.5 * Math.sin(nowMs * 0.0045);
+      const wavePos = ((nowMs * 0.00055) % 1);
+
+      // 3) Subtle ambient LED backlight glow behind major / live node pillars
+      if (typeof ctx.createRadialGradient === "function") {
+        if (typeof ctx.save === "function") ctx.save();
+        if ("globalCompositeOperation" in ctx) ctx.globalCompositeOperation = "lighter";
+        for (const n of g.nodes) {
+          const na = state.focusAlpha.get(n.id) ?? 1;
+          if (na < 0.35 || (n.animH < 24 && !n.live)) continue;
+          const cx = n.x + n.w * 0.5;
+          const cy = n.animY + n.animH * 0.5;
+          const r = Math.min(95, Math.max(36, n.animH * 0.85));
+          const glowCol = n.live > 0 ? (n.liveDecode > 0 ? FLOW_COLOR_DECODE : FLOW_COLOR_PREFILL) : n.color;
+          const rad = ctx.createRadialGradient(cx, cy, 2, cx, cy, r);
+          const peak = n.live > 0 ? (0.14 + 0.06 * pulsePhase) : 0.075;
+          rad.addColorStop(0, rgba(glowCol, peak * na));
+          rad.addColorStop(1, rgba(glowCol, 0));
+          ctx.fillStyle = rad;
+          ctx.fillRect(cx - r, cy - r, r * 2, r * 2);
+        }
+        if (typeof ctx.restore === "function") ctx.restore();
+      }
+
+      // 4) Fiber-optic cubic Bézier ribbons (dim/unfocused first, focused/live on top)
+      const sortedLinks = g.links.slice().sort((a, b) => {
+        const fa = state.focusAlpha.get(a.id) || 0;
+        const fb = state.focusAlpha.get(b.id) || 0;
+        return fa - fb || (a.live - b.live) || (a.weight - b.weight);
+      });
+
+      for (const lk of sortedLinks) {
+        const x0 = lk.src.x + lk.src.w;
+        const x1 = lk.dst.x;
+        const fa = state.focusAlpha.get(lk.id) ?? 0.72;
+        const isLit = hasFocus && fa > 0.6;
+        const isLive = lk.live > 0;
+        const fillAlpha = isLit
+          ? 0.46
+          : isLive
+            ? (0.31 + 0.09 * pulsePhase) * (hasFocus ? fa : 1)
+            : 0.27 * (fa / 0.72);
+        const edgeAlpha = isLit ? 0.90 : isLive ? 0.74 * (hasFocus ? fa : 1) : 0.40 * (fa / 0.72);
+
+        const grad = typeof ctx.createLinearGradient === "function"
+          ? ctx.createLinearGradient(x0, 0, x1, 0)
+          : null;
+        if (grad) {
+          grad.addColorStop(0, rgba(lk.src.color, fillAlpha));
+          if (isLive) {
+            const liveCol = lk.liveDecode > 0 ? FLOW_COLOR_DECODE : FLOW_COLOR_PREFILL;
+            const wCenter = Math.max(0.12, Math.min(0.88, (wavePos + lk.col * 0.27) % 1));
+            grad.addColorStop(Math.max(0.02, wCenter - 0.14), rgba(lk.src.color, fillAlpha));
+            grad.addColorStop(wCenter, rgba(liveCol, Math.min(0.72, fillAlpha * 1.65)));
+            grad.addColorStop(Math.min(0.98, wCenter + 0.14), rgba(lk.dst.color, fillAlpha));
+          }
+          grad.addColorStop(1, rgba(lk.dst.color, fillAlpha));
+        }
+        drawRibbonPath(ctx, x0, lk.animSy0, lk.animSy1, x1, lk.animTy0, lk.animTy1);
+        ctx.fillStyle = grad || rgba(lk.src.color, fillAlpha);
+        ctx.fill();
+
+        // Top & bottom luminous glass filaments
+        if (edgeAlpha > 0.05) {
+          const eGrad = typeof ctx.createLinearGradient === "function"
+            ? ctx.createLinearGradient(x0, 0, x1, 0)
+            : null;
+          if (eGrad) {
+            eGrad.addColorStop(0, rgba(lk.src.color, edgeAlpha));
+            if (isLive) {
+              const liveCol = lk.liveDecode > 0 ? FLOW_COLOR_DECODE : FLOW_COLOR_PREFILL;
+              eGrad.addColorStop(0.5, rgba(liveCol, Math.min(1, edgeAlpha * 1.2)));
+            }
+            eGrad.addColorStop(1, rgba(lk.dst.color, edgeAlpha));
+          }
+          ctx.strokeStyle = eGrad || rgba(lk.src.color, edgeAlpha);
+          ctx.lineWidth = isLit || isLive ? 1.35 : 0.85;
+          strokeCurve(ctx, x0, lk.animSy0 + 0.4, x1, lk.animTy0 + 0.4);
+          if (lk.animSy1 - lk.animSy0 > 3 || lk.animTy1 - lk.animTy0 > 3) {
+            strokeCurve(ctx, x0, lk.animSy1 - 0.4, x1, lk.animTy1 - 0.4);
+          }
+        }
+      }
+
+      // 5) Animated glowing photon / plasma packets streaming along ribbons
+      if (typeof ctx.save === "function") ctx.save();
+      if ("globalCompositeOperation" in ctx) ctx.globalCompositeOperation = "lighter";
+      for (const lk of sortedLinks) {
+        const fa = state.focusAlpha.get(lk.id) ?? 0.72;
+        if (hasFocus && fa < 0.25) continue;
+        const pool = state.particles.get(lk.id);
+        if (!pool || !pool.length) continue;
+        const x0 = lk.src.x + lk.src.w;
+        const x1 = lk.dst.x;
+        const isLit = hasFocus && fa > 0.6;
+        const isLive = lk.live > 0;
+        const speedMul = (isLive ? 2.25 : 1.0) * (isLit ? 1.45 : 1.0);
+        const liveCol = lk.liveDecode > 0 ? FLOW_COLOR_DECODE : FLOW_COLOR_PREFILL;
+
+        for (let i = 0; i < pool.length; i++) {
+          const pt = pool[i];
+          if (!state.reducedMotion) {
+            pt.t = (pt.t + dt * pt.speed * speedMul) % 1;
+          }
+          const sy = lk.animSy0 + (lk.animSy1 - lk.animSy0) * pt.lane;
+          const ty = lk.animTy0 + (lk.animTy1 - lk.animTy0) * pt.lane;
+          const [px, py] = cubicPt(x0, sy, x1, ty, pt.t);
+          const edgeFade = Math.sin(pt.t * Math.PI);
+          const alpha = edgeFade * (isLive ? 0.96 : isLit ? 0.90 : 0.62);
+          if (alpha <= 0.03) continue;
+
+          const col = isLive ? liveCol : (pt.t < 0.5 ? lk.src.color : lk.dst.color);
+          const tailLen = isLive ? 0.13 : (isLit ? 0.095 : 0.068);
+          const t0 = Math.max(0, pt.t - tailLen);
+          const [tx, tyTail] = cubicPt(x0, sy, x1, ty, t0);
+
+          const tGrad = typeof ctx.createLinearGradient === "function"
+            ? ctx.createLinearGradient(tx, tyTail, px, py)
+            : null;
+          if (tGrad) {
+            tGrad.addColorStop(0, rgba(col, 0));
+            tGrad.addColorStop(1, rgba(col, alpha));
+          }
+          ctx.strokeStyle = tGrad || rgba(col, alpha);
+          ctx.lineWidth = isLive ? pt.size * 1.65 : pt.size * 1.15;
+          if ("lineCap" in ctx) ctx.lineCap = "round";
+          ctx.beginPath();
+          ctx.moveTo(tx, tyTail);
+          ctx.lineTo(px, py);
+          ctx.stroke();
+
+          // Soft optical bloom halo around photon head
+          if (typeof ctx.createRadialGradient === "function") {
+            const hr = isLive ? pt.size * 4.4 : pt.size * 3.0;
+            const hGrad = ctx.createRadialGradient(px, py, 0.4, px, py, hr);
+            hGrad.addColorStop(0, rgba(col, alpha * (isLive ? 0.85 : 0.55)));
+            hGrad.addColorStop(1, rgba(col, 0));
+            ctx.fillStyle = hGrad;
+            ctx.beginPath();
+            ctx.arc(px, py, hr, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          // Bright white-hot photon core
+          ctx.fillStyle = rgba("#ffffff", alpha * (isLive ? 0.98 : 0.82));
+          ctx.beginPath();
+          ctx.arc(px, py, isLive ? pt.size * 1.05 : pt.size * 0.68, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      if (typeof ctx.restore === "function") ctx.restore();
+
+      // 5) Glowing LED node pillars
+      const focused = activeFocus();
+      for (const n of g.nodes) {
+        const na = state.focusAlpha.get(n.id) ?? 1;
+        const isHovered = focused && focused.type === "node" && focused.id === n.id;
+        const isLive = n.live > 0;
+        if (typeof ctx.save === "function") ctx.save();
+        if ("globalAlpha" in ctx) ctx.globalAlpha = Math.max(0.18, na);
+        if ((isHovered || isLive || na > 0.85) && "shadowBlur" in ctx) {
+          ctx.shadowColor = isLive ? (n.liveDecode > 0 ? FLOW_COLOR_DECODE : FLOW_COLOR_PREFILL) : n.color;
+          ctx.shadowBlur = isHovered ? 16 : isLive ? (9 + 5 * pulsePhase) : 6;
+        }
+        const pGrad = typeof ctx.createLinearGradient === "function"
+          ? ctx.createLinearGradient(n.x, n.animY, n.x, n.animY + n.animH)
+          : null;
+        if (pGrad) {
+          pGrad.addColorStop(0, n.color);
+          pGrad.addColorStop(1, rgba(n.color, 0.72));
+        }
+        roundRectPath(ctx, n.x, n.animY, n.w, n.animH, 3.5);
+        ctx.fillStyle = pGrad || n.color;
+        ctx.fill();
+
+        // Crisp specular top highlight + hovered rim
+        if (n.animH >= 6) {
+          ctx.fillStyle = "rgba(255, 255, 255, 0.28)";
+          ctx.fillRect(n.x + 1.5, n.animY + 1, Math.max(1, n.w - 3), 1.5);
+        }
+        if (isHovered) {
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 1.25;
+          roundRectPath(ctx, n.x - 0.5, n.animY - 0.5, n.w + 1, n.animH + 1, 4);
+          ctx.stroke();
+        }
+        if (isLive) {
+          const liveCol = n.liveDecode > 0 ? FLOW_COLOR_DECODE : FLOW_COLOR_PREFILL;
+          ctx.fillStyle = "#ffffff";
+          ctx.beginPath();
+          ctx.arc(n.x + n.w * 0.5, n.animY + n.animH * 0.5, Math.min(2.6, Math.max(1.5, n.animH * 0.22)), 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = liveCol;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+        if (typeof ctx.restore === "function") ctx.restore();
+      }
+
+      // 6) Crisp labels with collision avoidance & high-contrast dark halo
+      for (let c = 0; c < 4; c++) {
+        const rightAligned = c === 3;
+        const maxLabelW = c === 0
+          ? Math.max(70, (g.colX[1] - g.colX[0]) - g.pillarW - 22)
+          : c === 1
+            ? Math.max(70, (g.colX[2] - g.colX[1]) - g.pillarW - 22)
+            : c === 2
+              ? Math.max(68, (g.colX[3] - g.colX[2]) - g.pillarW - 24)
+              : Math.max(96, (g.colX[3] - g.colX[2]) - 24);
+        const maxChars = Math.max(10, Math.floor(maxLabelW / 7.1));
+        let lastLabelBottom = g.topPad - 4;
+
+        for (const n of g.cols[c]) {
+          const na = state.focusAlpha.get(n.id) ?? 1;
+          const cy = n.animY + n.animH * 0.5;
+          const showSub = n.animH >= 28;
+          const neededH = showSub ? 24 : 13;
+          const topY = cy - neededH * 0.5;
+          if (topY < lastLabelBottom && !n.live && (!focused || focused.id !== n.id)) {
+            if (n.animH < 10) continue;
+          }
+          const drawY = Math.min(h - neededH * 0.5 - 6, Math.max(lastLabelBottom + neededH * 0.5, cy));
+          if (drawY - neededH * 0.5 < g.topPad - 4) continue;
+          lastLabelBottom = drawY + neededH * 0.5 + 2;
+
+          const lx = rightAligned ? (n.x - 10) : (n.x + n.w + 10);
+          const text = shortenFlowModelLabel(n.label, maxChars);
+          const valText = state.metric === "tokens"
+            ? fmtTokCompact(n.tokens) + " tok"
+            : fmtInt(n.requests) + " req";
+          const pctText = Math.round((n.weight / g.totalWeight) * 100) + "%";
+          const subText = valText + " · " + pctText + (n.live > 0 ? " · " + n.live + " live" : "");
+
+          if (typeof ctx.save === "function") ctx.save();
+          if ("globalAlpha" in ctx) ctx.globalAlpha = Math.max(0.24, na);
+          ctx.textAlign = rightAligned ? "right" : "left";
+          ctx.textBaseline = "middle";
+          ctx.font = "500 11.5px " + FONT_MONO;
+          const mainY = showSub ? drawY - 6 : drawY;
+
+          // Subtle dark OLED halo so text remains >=7:1 contrast across bright ribbons
+          if ("shadowBlur" in ctx) {
+            ctx.shadowColor = "rgba(7, 9, 8, 0.96)";
+            ctx.shadowBlur = 7;
+          }
+          ctx.fillStyle = n.isOther ? "#929c96" : (n.serverKind === "unrouted" ? "#ff9e92" : "#f3f6f4");
+          ctx.fillText(text, lx, mainY);
+
+          if (showSub) {
+            ctx.font = "500 10px " + FONT_MONO;
+            ctx.fillStyle = n.live > 0 ? FLOW_COLOR_DECODE : "#8f9d96";
+            ctx.fillText(subText, lx, drawY + 7);
+          }
+          if (typeof ctx.restore === "function") ctx.restore();
+        }
+      }
+    }
+
+    function stopAnim() {
+      if (state.rafId != null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(state.rafId);
+      }
+      state.rafId = null;
+      state.lastFrameTs = 0;
+    }
+
+    let syncRafDetected = false;
+
+    function tick(ts) {
+      state.rafId = null;
+      if (!isVisible() || !state.layout) return;
+      drawFrame(typeof ts === "number" ? ts : Date.now());
+      if (!state.reducedMotion && !syncRafDetected && typeof requestAnimationFrame === "function") {
+        let nested = true;
+        state.rafId = requestAnimationFrame((nextTs) => {
+          if (nested) {
+            syncRafDetected = true;
+            state.rafId = null;
+            return;
+          }
+          tick(nextTs);
+        });
+        nested = false;
+      }
+    }
+
+    function ensureAnim() {
+      state.reducedMotion = isReducedMotion();
+      if (!isVisible()) {
+        stopAnim();
+        return;
+      }
+      if (!state.layout) {
+        drawFrame(Date.now());
+        stopAnim();
+        return;
+      }
+      if (state.reducedMotion || syncRafDetected || typeof requestAnimationFrame !== "function") {
+        drawFrame(Date.now());
+        return;
+      }
+      if (state.rafId == null) {
+        let nested = true;
+        state.rafId = requestAnimationFrame((ts) => {
+          if (nested) {
+            syncRafDetected = true;
+            state.rafId = null;
+            return;
+          }
+          tick(ts);
+        });
+        nested = false;
+      }
+    }
+
+    function hitTest(mx, my) {
+      const g = state.layout;
+      if (!g) return null;
+      // 1) Node pillars + label zones
+      for (const n of g.nodes) {
+        const padY = Math.max(4, (14 - n.animH) * 0.5);
+        const y0 = n.animY - padY;
+        const y1 = n.animY + n.animH + padY;
+        const x0 = n.col === 3 ? (n.x - 140) : (n.x - 4);
+        const x1 = n.col === 3 ? (n.x + n.w + 4) : (n.x + n.w + 118);
+        if (mx >= x0 && mx <= x1 && my >= y0 && my <= y1) {
+          return { type: "node", id: n.id, col: n.col, item: n };
+        }
+      }
+      // 2) Curved ribbons
+      let best = null;
+      for (const lk of g.links) {
+        const x0 = lk.src.x + lk.src.w;
+        const x1 = lk.dst.x;
+        if (mx < x0 || mx > x1) continue;
+        const yTop = cubicYAtX(x0, lk.animSy0, x1, lk.animTy0, mx);
+        const yBot = cubicYAtX(x0, lk.animSy1, x1, lk.animTy1, mx);
+        const pad = Math.max(3, (8 - (yBot - yTop)) * 0.5);
+        if (my >= yTop - pad && my <= yBot + pad) {
+          if (!best || (yBot - yTop) < best.span) {
+            best = { type: "link", id: lk.id, col: lk.col, item: lk, span: yBot - yTop };
+          }
+        }
+      }
+      return best;
+    }
+
+    function renderTooltip() {
+      const tip = $(cfg.tipId);
+      const stage = $(cfg.stageId);
+      if (!tip || !stage) return;
+      if (!state.hover || !state.layout || !state.pointer) {
+        tip.hidden = true;
+        return;
+      }
+      const g = state.layout;
+      const item = state.hover.item;
+      const isNode = state.hover.type === "node";
+      const title = isNode
+        ? FLOW_COL_TITLES[item.col] + " · " + item.label
+        : item.src.label + " → " + item.dst.label;
+      const pct = g.totalWeight > 0 ? ((item.weight / g.totalWeight) * 100).toFixed(1) + "%" : "0%";
+      const hitRate = item.prompt > 0 ? ((item.cached / item.prompt) * 100).toFixed(0) + "%" : "—";
+
+      const grid = el("div", { className: "flow-tip-grid" },
+        span("flow-tip-k", "Requests"),
+        span("flow-tip-v", fmtInt(item.requests) + (item.errors > 0 ? " (" + fmtInt(item.errors) + " err)" : "")),
+        span("flow-tip-k", "Share"),
+        span("flow-tip-v", pct),
+        span("flow-tip-k", "Tokens"),
+        span("flow-tip-v", fmtTokCompact(item.tokens) + " (" + fmtTokCompact(item.prompt) + " in / " + fmtTokCompact(item.completion) + " out)"),
+        span("flow-tip-k", "Cache hit"),
+        span("flow-tip-v", hitRate),
+      );
+      const kids = [div("flow-tip-path", title), grid];
+      if (item.live > 0) {
+        const phaseTxt = item.liveDecode > 0 && item.livePrefill > 0
+          ? item.liveDecode + " decoding · " + item.livePrefill + " prefilling"
+          : item.liveDecode > 0 ? item.liveDecode + " decoding" : item.livePrefill + " prefilling";
+        kids.push(div("flow-tip-live", "● LIVE · " + phaseTxt));
+      }
+      if (isNode && cfg.onNodeClick && canFilterNode(item)) {
+        kids.push(div("flow-tip-hint", "Click to filter stats by this " + FLOW_COL_TITLES[item.col].toLowerCase()));
+      } else if (isNode && !cfg.onNodeClick) {
+        kids.push(div("flow-tip-hint", state.pinned && state.pinned.id === item.id ? "Pinned · click to release" : "Click to pin spotlight"));
+      }
+      tip.replaceChildren(...kids);
+      tip.hidden = false;
+
+      const sw = stage.clientWidth || g.width || 600;
+      const sh = stage.clientHeight || g.height || 280;
+      const tw = Math.min(310, Math.max(210, sw * 0.42));
+      const th = item.live > 0 ? 148 : 122;
+      let left = state.pointer.x + 16;
+      if (left + tw > sw - 8) left = Math.max(8, state.pointer.x - tw - 16);
+      let top = state.pointer.y - 16;
+      if (top + th > sh - 8) top = Math.max(8, sh - th - 8);
+      if (top < 8) top = 8;
+      if (tip.style) {
+        tip.style.left = Math.round(left) + "px";
+        tip.style.top = Math.round(top) + "px";
+      }
+    }
+
+    function canFilterNode(node) {
+      if (!node || node.isOther) return false;
+      if (node.col === 0 && node.apiKeyId) return true;
+      if (node.col === 1 && node.routeKind === "swarm") return true;
+      if (node.col === 3 && node.rawModel) return true;
+      return false;
+    }
+
+    function updateHeaderMeta() {
+      const sub = $(cfg.subId);
+      const livePill = $(cfg.liveId);
+      const g = state.layout;
+      if (sub) {
+        if (!g) {
+          sub.textContent = cfg.windowLabel ? cfg.windowLabel() : "";
+        } else {
+          const prefix = cfg.windowLabel ? cfg.windowLabel() + " · " : "";
+          sub.textContent = prefix + fmtInt(g.totalReq) + " req · " + fmtTokCompact(g.totalTok) + " tok";
+        }
+      }
+      if (livePill) {
+        const liveCount = g ? g.totalLive : state.livePaths.length;
+        livePill.hidden = liveCount <= 0;
+        if (liveCount > 0) livePill.textContent = "● " + liveCount + " live";
+      }
+      const stage = $(cfg.stageId);
+      if (stage) stage.classList.toggle("is-pinned", Boolean(state.pinned));
+    }
+
+    function rebuild() {
+      const canvas = $(cfg.canvasId);
+      if (!canvas) return;
+      const w = canvas.clientWidth || 720;
+      const h = canvas.clientHeight || cfg.defaultHeight || 280;
+      state.width = w;
+      state.height = h;
+      state.layout = computeGraph(w, h);
+      if (state.pinned && (!state.layout || !state.layout.nodeById.has(state.pinned.id))) {
+        state.pinned = null;
+      }
+      updateHeaderMeta();
+      drawFrame(Date.now());
+      ensureAnim();
+    }
+
+    function bindEvents() {
+      const canvas = $(cfg.canvasId);
+      if (!canvas) return;
+      on(canvas, "mousemove", (ev) => {
+        if (!state.layout || typeof canvas.getBoundingClientRect !== "function") return;
+        const rect = canvas.getBoundingClientRect();
+        const mx = ev.clientX - rect.left;
+        const my = ev.clientY - rect.top;
+        state.pointer = { x: mx, y: my };
+        const hit = hitTest(mx, my);
+        state.hover = hit;
+        const clickable = Boolean(hit && hit.type === "node" && (!cfg.onNodeClick || canFilterNode(hit.item)));
+        canvas.classList.toggle("is-clickable", clickable);
+        renderTooltip();
+        if (state.reducedMotion || state.rafId == null) drawFrame(Date.now());
+      });
+      on(canvas, "mouseleave", () => {
+        state.hover = null;
+        state.pointer = null;
+        canvas.classList.remove("is-clickable");
+        renderTooltip();
+        if (state.reducedMotion || state.rafId == null) drawFrame(Date.now());
+      });
+      on(canvas, "click", (ev) => {
+        if (!state.layout) return;
+        let hit = state.hover;
+        if (!hit && typeof canvas.getBoundingClientRect === "function" && fin(ev.clientX) && fin(ev.clientY)) {
+          const rect = canvas.getBoundingClientRect();
+          hit = hitTest(ev.clientX - rect.left, ev.clientY - rect.top);
+        }
+        if (hit && hit.type === "node") {
+          if (cfg.onNodeClick && canFilterNode(hit.item)) {
+            cfg.onNodeClick(hit.item);
+            return;
+          }
+          state.pinned = (state.pinned && state.pinned.id === hit.id) ? null : { type: "node", id: hit.id, col: hit.col };
+        } else {
+          state.pinned = null;
+        }
+        updateHeaderMeta();
+        renderTooltip();
+        if (state.reducedMotion || state.rafId == null) drawFrame(Date.now());
+      });
+    }
+
+    return {
+      bindEvents,
+      setData(flowData, livePaths) {
+        state.flowData = flowData || null;
+        state.livePaths = Array.isArray(livePaths) ? livePaths : [];
+        rebuild();
+      },
+      setMetric(metric) {
+        if (metric !== "requests" && metric !== "tokens") return;
+        if (state.metric === metric) return;
+        state.metric = metric;
+        rebuild();
+      },
+      getMetric: () => state.metric,
+      clearPin() {
+        if (!state.pinned) return;
+        state.pinned = null;
+        updateHeaderMeta();
+        drawFrame(Date.now());
+      },
+      resizeAndDraw: rebuild,
+      syncAnim: ensureAnim,
+      stopAnim,
+    };
+  }
+
+  let overviewFlowView = null;
+  let statsFlowView = null;
+
+  function renderOverviewTrafficFlow() {
+    if (!overviewFlowView) return;
+    const flow = (lastOverviewFlow && lastOverviewFlow.traffic_flow)
+      ? lastOverviewFlow.traffic_flow
+      : buildFallbackFlowFromRequests(lastRequests);
+    const live = collectLiveFlowPaths(lastRequests, null);
+    overviewFlowView.setData(flow, live);
+  }
+
+  function renderStatsTrafficFlow(data) {
+    if (!statsFlowView) return;
+    const flow = (data && data.traffic_flow) ? data.traffic_flow : null;
+    const live = collectLiveFlowPaths(lastRequests, statsFilter);
+    statsFlowView.setData(flow, live);
+  }
+
+  async function pollOverviewFlow(force) {
+    if (activeTab !== "overview" || !isDashboardAllowed()) return;
+    if (busy.overviewFlow && !force) return;
+    busy.overviewFlow = true;
+    const seq = ++overviewFlowSeq;
+    try {
+      const url = ROUTES.statsHistory + "?window=" + encodeURIComponent(overviewFlowWindow);
+      const res = await fetchJson(url, { headers: authHeaders() });
+      if (seq !== overviewFlowSeq) return;
+      if (!res.ok) {
+        if (activeTab === "overview") renderOverviewTrafficFlow();
+        return;
+      }
+      const data = await res.json();
+      if (seq !== overviewFlowSeq) return;
+      lastOverviewFlow = data;
+      if (activeTab === "overview") renderOverviewTrafficFlow();
+    } catch (err) {
+      if (seq === overviewFlowSeq && activeTab === "overview") renderOverviewTrafficFlow();
+    } finally {
+      if (seq === overviewFlowSeq) busy.overviewFlow = false;
+    }
+  }
+
+  function setOverviewFlowWindow(win) {
+    if (!["15m", "1h", "1d", "7d"].includes(win)) return;
+    overviewFlowWindow = win;
+    const grp = $("overview-flow-window");
+    if (grp) {
+      for (const b of grp.querySelectorAll(".seg-btn[data-flow-win]")) {
+        b.classList.toggle("is-active", b.dataset.flowWin === win);
+      }
+    }
+    pollOverviewFlow(true);
+  }
+
+  function setFlowMetricToggle(groupId, metric, view, onAssign) {
+    if (metric !== "requests" && metric !== "tokens") return;
+    onAssign(metric);
+    const grp = $(groupId);
+    if (grp) {
+      for (const b of grp.querySelectorAll(".seg-btn[data-flow-metric]")) {
+        b.classList.toggle("is-active", b.dataset.flowMetric === metric);
+      }
+    }
+    if (view) view.setMetric(metric);
   }
 
   // ---- follow conversation ----
@@ -4820,7 +6171,11 @@
         renderGenSpeedChart();
         renderPromptSpeedChart();
       },
-      requests: () => rerenderOverviewRequests(),
+      requests() {
+        rerenderOverviewRequests();
+        renderOverviewTrafficFlow();
+      },
+      flow: () => renderOverviewTrafficFlow(),
     },
     backends: {
       backends() {
@@ -4846,7 +6201,11 @@
         if (lastDisplay) renderDisplay(lastDisplay);
       },
     },
-    stats: {},
+    stats: {
+      requests() {
+        if (lastStatsHistory) renderStatsTrafficFlow(lastStatsHistory);
+      },
+    },
     keys: {
       keys() {
         if (lastKeysData) renderKeys(lastKeysData);
@@ -5414,6 +6773,7 @@
     setText("stats-series-pwr-lbl", isFiltered ? "~Wh / bucket" : "cluster W");
     setText("stats-series-sub", "Window " + String(data.window || statsWindow) + " · " +
       bucketLabel(numOr(data.bucket_s, 60)) + " buckets · " + fmtInt(sum.requests || 0) + " requests");
+    renderStatsTrafficFlow(data);
     drawStatsSeriesChart(data);
     renderStatsModelsTable(data, rate);
     renderStatsKeysTable(data, rate);
@@ -5948,6 +7308,7 @@
       renderOverviewNodes();
       renderGenSpeedChart();
       renderPromptSpeedChart();
+      if (overviewFlowView) overviewFlowView.resizeAndDraw();
     }
     if (activeTab === "backends" && lastBackends) {
       const byKey = new Map();
@@ -5957,7 +7318,10 @@
         if (canvases.every(Boolean)) drawBackendCharts((b || {}).series, canvases);
       }
     }
-    if (activeTab === "stats" && lastStatsHistory) drawStatsSeriesChart(lastStatsHistory);
+    if (activeTab === "stats" && lastStatsHistory) {
+      if (statsFlowView) statsFlowView.resizeAndDraw();
+      drawStatsSeriesChart(lastStatsHistory);
+    }
   }
 
   function switchTab(tab) {
@@ -5981,13 +7345,21 @@
         /* ignore */
       }
     }
+    if (overviewFlowView) overviewFlowView.syncAnim();
+    if (statsFlowView) statsFlowView.syncAnim();
     // Hidden tabs are never rebuilt, so bring this one up to date as it appears.
     if (document.hidden) dirty.add("tab");
     scheduleDraw("tab", () => {
-      if (tab === "overview") layoutOverviewGrid(false);
+      if (tab === "overview") {
+        layoutOverviewGrid(false);
+        if (!lastOverviewFlow && isDashboardAllowed()) pollOverviewFlow(false);
+      }
       renderActiveTab();
       if (tab === "stats") {
-        if (lastStatsHistory) drawStatsSeriesChart(lastStatsHistory);
+        if (lastStatsHistory) {
+          renderStatsTrafficFlow(lastStatsHistory);
+          drawStatsSeriesChart(lastStatsHistory);
+        }
         if (isDashboardAllowed()) pollStatsHistory(true);
       } else if (tab === "keys" && isSuKeysAllowed()) {
         pollKeys(true);
@@ -5999,18 +7371,24 @@
 
   const defaultRglLayouts = () => ({
     lg: [
-      rglItem("gen", 0, 0, 6, 6, 3, 5), rglItem("pre", 6, 0, 6, 6, 3, 5), rglItem("mesh", 0, 6, 6, 9, 4, 6),
-      rglItem("traffic", 0, 15, 6, 9, 4, 7), rglItem("requests", 6, 6, 6, 18, 4, 6),
+      rglItem("gen", 0, 0, 6, 6, 3, 5), rglItem("pre", 6, 0, 6, 6, 3, 5),
+      rglItem("flow", 0, 6, 12, 9, 6, 7),
+      rglItem("mesh", 0, 15, 6, 9, 4, 6),
+      rglItem("traffic", 0, 24, 6, 9, 4, 7), rglItem("requests", 6, 15, 6, 18, 4, 6),
     ],
     sm: [
-      rglItem("gen", 0, 0, 6, 6, 3, 5), rglItem("pre", 0, 6, 6, 6, 3, 5), rglItem("requests", 0, 12, 6, 12, 3, 6),
-      rglItem("mesh", 0, 24, 6, 9, 3, 6), rglItem("traffic", 0, 33, 6, 9, 3, 7),
+      rglItem("gen", 0, 0, 6, 6, 3, 5), rglItem("pre", 0, 6, 6, 6, 3, 5),
+      rglItem("flow", 0, 12, 6, 9, 4, 7),
+      rglItem("requests", 0, 21, 6, 12, 3, 6),
+      rglItem("mesh", 0, 33, 6, 9, 3, 6), rglItem("traffic", 0, 42, 6, 9, 3, 7),
     ],
   });
 
   const wideRequestsRglLayoutLg = () => [
-    rglItem("gen", 0, 0, 6, 6, 3, 5), rglItem("pre", 6, 0, 6, 6, 3, 5), rglItem("requests", 0, 6, 12, 11, 4, 6),
-    rglItem("mesh", 0, 17, 6, 9, 4, 6), rglItem("traffic", 6, 17, 6, 9, 4, 7),
+    rglItem("gen", 0, 0, 6, 6, 3, 5), rglItem("pre", 6, 0, 6, 6, 3, 5),
+    rglItem("flow", 0, 6, 12, 9, 6, 7),
+    rglItem("requests", 0, 15, 12, 11, 4, 6),
+    rglItem("mesh", 0, 26, 6, 9, 4, 6), rglItem("traffic", 6, 26, 6, 9, 4, 7),
   ];
 
   const rglApi = () =>
@@ -6460,6 +7838,56 @@
       genSpeedMode = mode;
       renderGenSpeedChart();
     });
+    onPick("overview-flow-window", ".seg-btn[data-flow-win]", "flowWin", setOverviewFlowWindow);
+    onPick("overview-flow-metric", ".seg-btn[data-flow-metric]", "flowMetric", (metric) => {
+      setFlowMetricToggle("overview-flow-metric", metric, overviewFlowView, (m) => { overviewFlowMetric = m; });
+    });
+    onPick("stats-flow-metric", ".seg-btn[data-flow-metric]", "flowMetric", (metric) => {
+      setFlowMetricToggle("stats-flow-metric", metric, statsFlowView, (m) => { statsFlowMetric = m; });
+    });
+
+    overviewFlowView = createTrafficFlowView({
+      tab: "overview",
+      canvasId: "overview-flow-canvas",
+      stageId: "overview-flow-stage",
+      tipId: "overview-flow-tip",
+      emptyId: "overview-flow-empty",
+      subId: "overview-flow-sub",
+      liveId: "overview-flow-live",
+      defaultMetric: overviewFlowMetric,
+      defaultHeight: 280,
+      windowLabel: () => overviewFlowWindow,
+    });
+    overviewFlowView.bindEvents();
+
+    statsFlowView = createTrafficFlowView({
+      tab: "stats",
+      canvasId: "stats-flow-canvas",
+      stageId: "stats-flow-stage",
+      tipId: "stats-flow-tip",
+      emptyId: "stats-flow-empty",
+      subId: "stats-flow-sub",
+      liveId: "stats-flow-live",
+      defaultMetric: statsFlowMetric,
+      defaultHeight: 330,
+      windowLabel: () => String((lastStatsHistory && lastStatsHistory.window) || statsWindow),
+      onNodeClick(node) {
+        if (node.col === 0 && node.apiKeyId) {
+          setFilter({ apiKeyId: statsFilter.apiKeyId === node.apiKeyId ? "" : node.apiKeyId });
+        } else if (node.col === 1 && node.routeKind === "swarm") {
+          setFilter(Object.assign({ swarm: statsFilter.swarm === node.raw ? "" : node.raw }, NO_MEMBER));
+        } else if (node.col === 3 && node.rawModel) {
+          setFilter({ model: statsFilter.model === node.rawModel ? "" : node.rawModel, modelMissing: false });
+        }
+      },
+    });
+    statsFlowView.bindEvents();
+
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+      document.addEventListener("keydown", (ev) => {
+        if (ev && ev.key === "Escape" && overviewFlowView) overviewFlowView.clearPin();
+      });
+    }
 
     const model = $("stats-filter-model");
     on(model, "change", () => setFilter(decodeModelOption(model.value)));
@@ -6493,6 +7921,7 @@
 
   function pollAll() {
     if (!isDashboardAllowed()) return Promise.resolve();
+    if (activeTab === "overview") pollOverviewFlow(false);
     if (activeTab === "stats") pollStatsHistory(false);
     if (activeTab === "keys" && isSuKeysAllowed()) pollKeys(false);
     return refresh(pollStats, pollBackends, pollRequests, pollDisplay);
@@ -6517,6 +7946,7 @@
       dirty.add("telemetry");
     }
     statsPollCounter += 1;
+    if (activeTab === "overview" && statsPollCounter % 3 === 0) pollOverviewFlow(false);
     if (activeTab === "stats" && statsPollCounter % 3 === 0) pollStatsHistory(false);
     return refresh(pollStats, pollBackends, pollRequests, pollDisplay);
   }
@@ -6526,9 +7956,13 @@
       if (document.hidden) {
         cancelFollowUpPolls();
         cancelScheduledDraws();
+        if (overviewFlowView) overviewFlowView.stopAnim();
+        if (statsFlowView) statsFlowView.stopAnim();
       } else if (isDashboardAllowed()) {
         pollAll();
         scheduleDraw("tab", redrawVisibleCanvases);
+        if (overviewFlowView) overviewFlowView.syncAnim();
+        if (statsFlowView) statsFlowView.syncAnim();
       }
     });
   }
@@ -6537,11 +7971,15 @@
       stopPollTimer();
       cancelFollowUpPolls();
       cancelScheduledDraws();
+      if (overviewFlowView) overviewFlowView.stopAnim();
+      if (statsFlowView) statsFlowView.stopAnim();
     });
     window.addEventListener("pageshow", () => {
       if (!document.hidden && isDashboardAllowed()) {
         startPollTimer();
         pollAll();
+        if (overviewFlowView) overviewFlowView.syncAnim();
+        if (statsFlowView) statsFlowView.syncAnim();
       }
     });
   }

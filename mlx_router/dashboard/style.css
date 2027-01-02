@@ -181,7 +181,7 @@ h1 {
   border: 1px solid rgba(255, 100, 82, 0.35);
   color: var(--err);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
 }
@@ -779,12 +779,14 @@ h1 {
 .rgl-grid.is-mobile-stack .rgl-chart-box { flex: none; min-height: 0; }
 .rgl-grid.is-mobile-stack .rgl-canvas-slot { flex: none; height: 146px; }
 .rgl-grid.is-mobile-stack #overview-panel-traffic .rgl-canvas-slot { height: 140px; }
+.rgl-grid.is-mobile-stack #overview-panel-flow .rgl-canvas-slot { height: 300px; }
 .rgl-grid.is-mobile-stack .req-stream { max-height: 460px; }
 .rgl-grid.is-mobile-stack #overview-panel-gen { order: 1; }
 .rgl-grid.is-mobile-stack #overview-panel-pre { order: 2; }
-.rgl-grid.is-mobile-stack #overview-panel-requests { order: 3; }
-.rgl-grid.is-mobile-stack #overview-cluster-card { order: 4; }
-.rgl-grid.is-mobile-stack #overview-panel-traffic { order: 5; }
+.rgl-grid.is-mobile-stack #overview-panel-flow { order: 3; }
+.rgl-grid.is-mobile-stack #overview-panel-requests { order: 4; }
+.rgl-grid.is-mobile-stack #overview-cluster-card { order: 5; }
+.rgl-grid.is-mobile-stack #overview-panel-traffic { order: 6; }
 .req-head-right { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .req-wide-btn { width: 26px; height: 26px; padding: 0; border-radius: 6px; }
 .req-wide-btn.is-active { background: var(--bg-control); border-color: var(--accent); color: var(--accent); }
@@ -1657,7 +1659,7 @@ table.data-table th {
   text-align: left;
   color: var(--muted);
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   text-transform: uppercase;
   padding: 9px 12px;
@@ -2133,6 +2135,91 @@ td.tail pre {
 /* ── SPEED TELEMETRY PAIR (Generation Area + Prompt Lollipop) ── */
 .sec-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
 .sec-dot-gen, .sec-dot-pre, .sec-dot-active { background: var(--ctx-new); }
+.sec-dot-flow { background: var(--led-gpu); }
+
+/* ── TRAFFIC FLOW SANKEY (OLED FIBER-OPTIC TELEMETRY) ── */
+.flow-panel-head { flex-wrap: wrap; gap: 10px; }
+.flow-head-right { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.flow-live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--led-decode);
+  background: var(--led-decode-soft);
+  border: 1px solid rgba(0, 225, 120, 0.34);
+}
+.flow-panel-body { padding: 10px 14px 14px; }
+.flow-stage {
+  position: relative;
+  background: radial-gradient(ellipse at 50% 0%, rgba(0, 200, 255, 0.06) 0%, var(--bg-oled) 64%);
+  border: 1px solid var(--oled-border);
+  border-radius: var(--r-oled);
+  overflow: hidden;
+  min-height: 220px;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.035), inset 0 -18px 32px rgba(0, 0, 0, 0.35);
+}
+.flow-stage.is-pinned { border-color: rgba(0, 200, 255, 0.48); }
+.flow-stage-stats { height: 340px; }
+.flow-canvas { display: block; width: 100%; height: 100%; }
+.flow-canvas.is-clickable { cursor: pointer; }
+.flow-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  font-size: 12px;
+  letter-spacing: 0.02em;
+  pointer-events: none;
+}
+.flow-tooltip {
+  position: absolute;
+  z-index: 6;
+  pointer-events: none;
+  max-width: 310px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: rgba(11, 14, 13, 0.94);
+  border: 1px solid rgba(0, 200, 255, 0.32);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.52);
+  color: #eef3f0;
+  font-size: 11px;
+  line-height: 1.45;
+  backdrop-filter: blur(8px);
+}
+.flow-tip-path {
+  font-weight: 600;
+  color: #ffffff;
+  margin-bottom: 6px;
+  word-break: break-word;
+}
+.flow-tip-grid {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 12px;
+  align-items: baseline;
+}
+.flow-tip-k { color: #8c9892; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; }
+.flow-tip-v { color: #e7eeea; text-align: right; font-weight: 500; }
+.flow-tip-live {
+  margin-top: 6px;
+  padding-top: 5px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--led-decode);
+  font-size: 11px;
+  font-weight: 600;
+}
+.flow-tip-hint {
+  margin-top: 5px;
+  color: #8c9892;
+  font-size: 10px;
+}
 .speed-panel-head { flex-wrap: wrap; gap: 8px 12px; }
 .speed-head-right { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .seg-toggle {
@@ -2254,7 +2341,7 @@ table.active-req-table tbody tr:hover { background: var(--surface-alt); }
   padding: 3px 10px;
   border-radius: 999px;
   font-family: var(--mono);
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   border: 1px solid var(--border-strong);
@@ -2711,6 +2798,8 @@ body.is-client-view #req-key-filter-wrap { display: none !important; }
   .stats-kpi-val { font-size: 22px; }
   .stats-search { width: 100%; min-width: 0; font-size: 16px; padding: 7px 10px; }
   .stats-chart-wrap .hist-axis { gap: 8px; }
+  .flow-stage-stats { height: 290px; }
+  .flow-head-right { width: 100%; justify-content: space-between; }
 
   /* Auth Gate & Keys Tab */
   .auth-gate { padding: 36px 14px; }

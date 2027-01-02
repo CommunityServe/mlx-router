@@ -585,6 +585,25 @@ fn enrich_by_key_names(report: &mut Value, client_keys: Option<&ClientKeyStore>)
             }
         }
     }
+    if let Some(paths) = report
+        .get_mut("traffic_flow")
+        .and_then(|tf| tf.get_mut("paths"))
+        .and_then(Value::as_array_mut)
+    {
+        for path in paths {
+            if let Some(obj) = path.as_object_mut() {
+                if obj.get("client_kind").and_then(Value::as_str) == Some("key") {
+                    if let Some(kid) = obj
+                        .get("api_key_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                    {
+                        obj.insert("client".to_string(), Value::String(label_for(&kid)));
+                    }
+                }
+            }
+        }
+    }
     if let Some(opts) = report
         .get_mut("filter_options")
         .and_then(Value::as_object_mut)

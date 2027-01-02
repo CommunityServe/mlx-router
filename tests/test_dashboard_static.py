@@ -382,7 +382,11 @@ class FakeElement {
     this.scrollTop = 0;
     this.clientWidth = 360;
     this.clientHeight = 96;
+    this.style = {};
     this.value = "";
+  }
+  getBoundingClientRect() {
+    return { left: 0, top: 0, width: this.clientWidth || 720, height: this.clientHeight || 280 };
   }
   set className(v) {
     this.attrs.class = v;
@@ -506,17 +510,31 @@ class FakeElement {
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
   getContext() {
     const el = this;
-    if (!el._drawStats) el._drawStats = { lineTo: 0, stroke: 0, lastY: null, fillRects: [], fillTexts: [], strokes: [], lines: [] };
+    if (!el._drawStats) el._drawStats = { lineTo: 0, stroke: 0, bezier: 0, lastY: null, fillRects: [], fillTexts: [], strokes: [], lines: [] };
     let curMove = null;
     let curLine = null;
     const ctx = {
       fillStyle: "",
       strokeStyle: "",
+      globalAlpha: 1,
+      globalCompositeOperation: "source-over",
+      shadowBlur: 0,
+      shadowColor: "",
+      lineWidth: 1,
+      lineCap: "butt",
       setTransform() {},
-      clearRect() { el._drawStats.fillRects = []; el._drawStats.fillTexts = []; el._drawStats.strokes = []; el._drawStats.lines = []; curMove = null; curLine = null; },
+      save() {},
+      restore() {},
+      closePath() {},
+      createLinearGradient() { return { addColorStop() {} }; },
+      createRadialGradient() { return { addColorStop() {} }; },
+      measureText(t) { return { width: String(t || "").length * 7 }; },
+      clearRect() { el._drawStats.fillRects = []; el._drawStats.fillTexts = []; el._drawStats.strokes = []; el._drawStats.lines = []; el._drawStats.bezier = 0; curMove = null; curLine = null; },
       beginPath() { curMove = null; curLine = null; },
       moveTo(x, y) { curMove = [x, y]; },
       lineTo(x, y) { el._drawStats.lineTo += 1; el._drawStats.lastY = y; curLine = [x, y]; },
+      bezierCurveTo() { el._drawStats.bezier += 1; },
+      quadraticCurveTo() {},
       stroke() {
         el._drawStats.stroke += 1;
         el._drawStats.strokes.push(ctx.strokeStyle);
@@ -824,6 +842,28 @@ async function fakeFetch(url, opts) {
           }],
           by_session: [],
           by_key: byKeyStatsOverride,
+          traffic_flow: {
+            total_requests: 12,
+            total_tokens: 1800,
+            total_errors: 1,
+            paths: [
+              {
+                client_id: "ua:omp", client: "omp", client_kind: "ua", api_key_id: null,
+                route: "mega", route_kind: "swarm", server: "S1", server_kind: "primary", model: "ds4.1",
+                requests: 8, errors: 0, prompt_tokens: 900, cached_tokens: 700, completion_tokens: 400, tokens: 1300,
+              },
+              {
+                client_id: "key:k_alex", client: "alex", client_kind: "key", api_key_id: "k_alex",
+                route: "python", route_kind: "ua", server: "M2", server_kind: "sidecar", model: "Qwen4-35B",
+                requests: 3, errors: 0, prompt_tokens: 300, cached_tokens: 200, completion_tokens: 200, tokens: 500,
+              },
+              {
+                client_id: "ua:curl", client: "curl", client_kind: "ua", api_key_id: null,
+                route: "(direct)", route_kind: "direct", server: "(no backend)", server_kind: "unrouted", model: "ds4.1",
+                requests: 1, errors: 1, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, tokens: 0,
+              },
+            ],
+          },
         };
       },
     };
@@ -3314,6 +3354,52 @@ async function showTab(name) {
   await intervalCb();
   await sleep(30);
   assert(revokedUrls.includes(firstBlobSrc), "previous blob URL must be revoked on frame refresh");
+
+  // (g) Traffic Flow Sankey renders on Overview and Stats, toggles Requests/Tokens, shows hover HUD, and filters on click.
+  const ovFlowCanvas = byId.get("overview-flow-canvas");
+  const stFlowCanvas = byId.get("stats-flow-canvas");
+  if (ovFlowCanvas) { ovFlowCanvas.clientWidth = 1080; ovFlowCanvas.clientHeight = 280; }
+  if (stFlowCanvas) { stFlowCanvas.clientWidth = 1080; stFlowCanvas.clientHeight = 330; }
+  await showTab("overview");
+  await sleep(40);
+  assert(ovFlowCanvas && ovFlowCanvas._drawStats && ovFlowCanvas._drawStats.bezier > 0,
+    "Overview Traffic Flow canvas must draw cubic Bezier ribbons");
+  const ovLabels = ovFlowCanvas._drawStats.fillTexts.map(t => t.text);
+  assert(ovLabels.some(t => t.startsWith("CLIENT")), "Overview Traffic Flow must draw CLIENT column header");
+  assert(ovLabels.some(t => t.startsWith("SERVER")), "Overview Traffic Flow must draw SERVER column header");
+  assert(ovLabels.some(t => t.includes("omp")), "Overview Traffic Flow must draw client node label");
+  assert(ovLabels.some(t => t.includes("mega")), "Overview Traffic Flow must draw swarm/route node label");
+  assert.strictEqual(byId.get("overview-flow-empty").hidden, true, "Overview Traffic Flow empty state must hide when data present");
+  assert.strictEqual(byId.get("overview-flow-live").hidden, false, "Overview Traffic Flow live pill must show when inflight active");
+
+  // Switch Overview flow window & metric toggle
+  fetchCalls.length = 0;
+  const ovWin7d = bodyEl.querySelector('.seg-btn[data-flow-win="7d"]');
+  assert(ovWin7d, "expected overview flow 7d button");
+  await byId.get("overview-flow-window").trigger("click", { target: ovWin7d });
+  await sleep(30);
+  assert(fetchCalls.some(c => c.url === "/stats/history.json?window=7d"), "Overview flow 7d button must fetch window=7d");
+  const ovTokBtn = bodyEl.querySelectorAll('.seg-btn[data-flow-metric="tokens"]')[0];
+  assert(ovTokBtn, "expected overview flow tokens button");
+  await byId.get("overview-flow-metric").trigger("click", { target: ovTokBtn });
+  assert(ovFlowCanvas._drawStats.bezier > 0, "Overview Traffic Flow must redraw ribbons in Tokens mode");
+
+  // Switch to Stats tab and verify Stats Traffic Flow canvas + metric toggle + hover tooltip
+  await showTab("stats");
+  await sleep(40);
+  assert(stFlowCanvas && stFlowCanvas._drawStats && stFlowCanvas._drawStats.bezier > 0,
+    "Stats Traffic Flow canvas must draw cubic Bezier ribbons");
+  const stLabels = stFlowCanvas._drawStats.fillTexts.map(t => t.text);
+  assert(stLabels.some(t => t.includes("alex")), "Stats Traffic Flow must draw enriched API key client label");
+  assert(stLabels.some(t => t.includes("M2")), "Stats Traffic Flow must draw sidecar server label");
+  assert(stLabels.some(t => t.includes("Qwen4-35B")), "Stats Traffic Flow must draw model label");
+
+  // Hover near top-left client node (col 0) to trigger tooltip
+  await stFlowCanvas.trigger("mousemove", { clientX: 25, clientY: 60 });
+  assert.strictEqual(byId.get("stats-flow-tip").hidden, false, "Hovering a Traffic Flow node must show tooltip");
+  assert(byId.get("stats-flow-tip").textContent.includes("Requests"), "Traffic Flow tooltip must show Requests metric");
+  await stFlowCanvas.trigger("mouseleave");
+  assert.strictEqual(byId.get("stats-flow-tip").hidden, true, "Leaving Traffic Flow canvas must hide tooltip");
 })();
 """
         script_path = None

@@ -199,6 +199,7 @@ pub struct RequestStatsRow {
     pub session_id: Option<String>,
     pub sticky_key: Option<String>,
     pub api_key_id: Option<String>,
+    pub client: Option<String>,
     pub ua: Option<String>,
     pub group_name: Option<String>,
     pub mode: Option<String>,
@@ -1220,6 +1221,7 @@ fn open_and_init_db(path: Option<&Path>) -> Result<Connection, String> {
              active_wh REAL,
              prompt_tokens_incomplete INTEGER NOT NULL DEFAULT 0,
              api_key_id TEXT,
+             client TEXT,
              provenance TEXT NOT NULL DEFAULT 'unknown'
          );
          CREATE INDEX IF NOT EXISTS idx_requests_ts_end ON requests(ts_end);
@@ -1340,6 +1342,12 @@ fn migrate_requests_schema(conn: &mut Connection) -> Result<(), String> {
         steps.push((
             "ALTER TABLE requests ADD COLUMN api_key_id TEXT",
             "migrate requests.api_key_id error",
+        ));
+    }
+    if !has_col("client") {
+        steps.push((
+            "ALTER TABLE requests ADD COLUMN client TEXT",
+            "migrate requests.client error",
         ));
     }
     if has_col("from_backfill") && prov_migrated.as_deref() != Some("1") {
@@ -1779,10 +1787,10 @@ const REQUEST_INSERT_HEAD: &str = "(
     id, ts_start, ts_end, method, path, model, swarm, member, session_id, sticky_key,
     ua, group_name, mode, status, is_error, prompt_tokens, cached_tokens,
     completion_tokens, ttfb_ms, ttft_ms, dur_ms, total_ms, bytes_in, bytes_out,
-    active_wh, prompt_tokens_incomplete, api_key_id, provenance
+    active_wh, prompt_tokens_incomplete, api_key_id, client, provenance
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-    ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ";
+    ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ";
 
 /// Rows whose provenance is still `unknown` are upgraded to a backfilled row only when the
 /// incoming prompt count is strictly more informative than the stored one.
@@ -1807,7 +1815,7 @@ fn backfill_merge_case(complete: &str, adopt: &str, keep: &str) -> String {
 }
 
 impl RequestStatsRow {
-    /// Execute an insert prepared from `REQUEST_INSERT_HEAD`; `bind_provenance` binds `?28`.
+    /// Execute an insert prepared from `REQUEST_INSERT_HEAD`; `bind_provenance` binds `?29`.
     fn execute_insert(
         &self,
         stmt: &mut rusqlite::Statement<'_>,
@@ -1850,6 +1858,7 @@ impl RequestStatsRow {
             &self.active_wh,
             &incomplete,
             &self.api_key_id,
+            &self.client,
         ];
         if bind_provenance {
             p.push(&provenance);
@@ -1889,7 +1898,7 @@ fn write_batch_in_tx(
 ) -> rusqlite::Result<()> {
     if !reqs.is_empty() {
         let mut stmt = tx.prepare_cached(&format!(
-            "INSERT OR REPLACE INTO requests {REQUEST_INSERT_HEAD}?28)"
+            "INSERT OR REPLACE INTO requests {REQUEST_INSERT_HEAD}?29)"
         ))?;
         for r in reqs {
             r.execute_insert(&mut stmt, true)?;
@@ -2136,6 +2145,7 @@ fn import_jsonl_backfill(
                     member = COALESCE(requests.member, excluded.member),
                     session_id = COALESCE(requests.session_id, excluded.session_id),
                     api_key_id = COALESCE(requests.api_key_id, excluded.api_key_id),
+                    client = COALESCE(requests.client, excluded.client),
                     prompt_tokens = {},
                     cached_tokens = {},
                     prompt_tokens_incomplete = {},
@@ -2338,6 +2348,7 @@ fn parse_jsonl_row(
         session_id,
         sticky_key,
         api_key_id: text("api_key_id"),
+        client: text("client"),
         ua: text("ua"),
         group_name: text("group"),
         mode: text("mode"),
@@ -2733,6 +2744,7 @@ fn execute_history_query(
     } else {
         query_by_key(conn, &where_sql, &params_vec, electricity_usd_per_kwh)?
     };
+    let traffic_flow = query_traffic_flow(conn, &where_sql, &params_vec, q.scoped_to_key)?;
     // Filter options are scoped by the time window (and forced key when non-su).
     let filter_options =
         query_filter_options(conn, since, q.scoped_to_key.then_some(q.api_key_id.as_deref()).flatten())?;
@@ -2807,6 +2819,7 @@ fn execute_history_query(
         "by_swarm": by_swarm,
         "by_session": by_session,
         "by_key": by_key,
+        "traffic_flow": traffic_flow,
         "filter_options": filter_options,
     }))
 }
@@ -3189,6 +3202,323 @@ fn query_by_key(
     })
 }
 
+const MAX_TRAFFIC_FLOW_PATHS: usize = 120;
+
+fn is_loopback_client(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => v4.is_loopback(),
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+    }
+    false
+}
+
+fn normalize_ua_family(raw: Option<&str>) -> Option<String> {
+    let s = raw?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let token = s
+        .split(|c: char| c.is_whitespace() || c == '/' || c == '(' || c == ';')
+        .find(|part| !part.is_empty())?;
+    let lower = token.to_ascii_lowercase();
+    let canonical = match lower.as_str() {
+        "omp" => "omp",
+        "claude" | "claude-code" | "claude-cli" => "claude",
+        "codex" | "codex-cli" => "codex",
+        "python-urllib" | "python-httpx" | "python-requests" | "python" | "aiohttp" => "python",
+        "curl" => "curl",
+        "agent-local-bench" => "bench",
+        "openai" | "openai-python" | "openai-js" => "openai-sdk",
+        "anthropic" | "anthropic-python" | "anthropic-js" => "anthropic-sdk",
+        "undici" | "node" | "node-fetch" => "node",
+        "bun" => "bun",
+        "go-http-client" => "go",
+        "reqwest" => "rust",
+        "mozilla" => "browser",
+        _ => {
+            let cleaned: String = token
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(24)
+                .collect();
+            return (!cleaned.is_empty()).then_some(cleaned);
+        }
+    };
+    Some(canonical.to_string())
+}
+
+fn classify_server_kind(group: Option<&str>) -> &'static str {
+    let Some(g) = group.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "unrouted";
+    };
+    let bytes = g.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'M' && bytes[1..].iter().all(u8::is_ascii_digit) {
+        return "sidecar";
+    }
+    "primary"
+}
+
+#[derive(Debug, Default, Clone)]
+struct FlowPathAgg {
+    client_id: String,
+    client: String,
+    client_kind: &'static str,
+    api_key_id: Option<String>,
+    route: String,
+    route_kind: &'static str,
+    server: String,
+    server_kind: &'static str,
+    model: String,
+    requests: i64,
+    errors: i64,
+    prompt_tokens: i64,
+    cached_tokens: i64,
+    completion_tokens: i64,
+}
+
+impl FlowPathAgg {
+    fn total_tokens(&self) -> i64 {
+        self.prompt_tokens.saturating_add(self.completion_tokens)
+    }
+
+    fn add_counts(&mut self, reqs: i64, errs: i64, prompt: i64, cached: i64, comp: i64) {
+        self.requests = self.requests.saturating_add(reqs);
+        self.errors = self.errors.saturating_add(errs);
+        self.prompt_tokens = self.prompt_tokens.saturating_add(prompt);
+        self.cached_tokens = self.cached_tokens.saturating_add(cached);
+        self.completion_tokens = self.completion_tokens.saturating_add(comp);
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "client_id": self.client_id,
+            "client": self.client,
+            "client_kind": self.client_kind,
+            "api_key_id": self.api_key_id,
+            "route": self.route,
+            "route_kind": self.route_kind,
+            "server": self.server,
+            "server_kind": self.server_kind,
+            "model": self.model,
+            "requests": self.requests,
+            "errors": self.errors,
+            "prompt_tokens": self.prompt_tokens,
+            "cached_tokens": self.cached_tokens,
+            "completion_tokens": self.completion_tokens,
+            "tokens": self.total_tokens(),
+        })
+    }
+}
+
+fn query_traffic_flow(
+    conn: &Connection,
+    where_sql: &str,
+    params_vec: &[&dyn ToSql],
+    scoped_to_key: bool,
+) -> Result<Value, String> {
+    let sql = format!(
+        "SELECT
+            api_key_id,
+            client,
+            ua,
+            swarm,
+            group_name,
+            model,
+            COUNT(*),
+            SUM(CASE WHEN is_error != 0 THEN 1 ELSE 0 END),
+            SUM(COALESCE(prompt_tokens, 0)),
+            COALESCE(SUM(CASE WHEN prompt_tokens_incomplete = 0 AND prompt_tokens IS NOT NULL AND cached_tokens IS NOT NULL THEN MIN(cached_tokens, prompt_tokens) ELSE 0 END), 0),
+            SUM(COALESCE(completion_tokens, 0))
+         FROM requests
+         WHERE {where_sql}
+         GROUP BY api_key_id, client, ua, swarm, group_name, model"
+    );
+
+    let mut merged: HashMap<(String, String, String, String), FlowPathAgg> = HashMap::new();
+    let mut total_requests: i64 = 0;
+    let mut total_errors: i64 = 0;
+    let mut total_tokens: i64 = 0;
+
+    query_vec(conn, &sql, params_vec, "traffic_flow", |row| {
+        let api_key_id: Option<String> = row.get(0)?;
+        let client_raw: Option<String> = row.get(1)?;
+        let ua_raw: Option<String> = row.get(2)?;
+        let swarm_raw: Option<String> = row.get(3)?;
+        let group_raw: Option<String> = row.get(4)?;
+        let model_raw: Option<String> = row.get(5)?;
+        let reqs = col_i64(row, 6)?;
+        let errs = col_i64(row, 7)?;
+        let prompt = col_i64(row, 8)?;
+        let cached = col_i64(row, 9)?;
+        let comp = col_i64(row, 10)?;
+
+        total_requests = total_requests.saturating_add(reqs);
+        total_errors = total_errors.saturating_add(errs);
+        total_tokens = total_tokens.saturating_add(prompt.saturating_add(comp));
+
+        let ua_fam = normalize_ua_family(ua_raw.as_deref());
+        let remote_ip = client_raw
+            .as_deref()
+            .map(str::trim)
+            .filter(|ip| !ip.is_empty() && !is_loopback_client(ip))
+            .map(String::from);
+
+        let (client_id, client, client_kind, key_ref) = if !scoped_to_key {
+            if let Some(kid) = api_key_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                (
+                    format!("key:{kid}"),
+                    kid.to_string(),
+                    "key",
+                    Some(kid.to_string()),
+                )
+            } else if let Some(ip) = remote_ip {
+                (format!("ip:{ip}"), ip, "ip", None)
+            } else if let Some(ref fam) = ua_fam {
+                (format!("ua:{fam}"), fam.clone(), "ua", None)
+            } else {
+                ("local".to_string(), "local".to_string(), "local", None)
+            }
+        } else if let Some(ip) = remote_ip {
+            (format!("ip:{ip}"), ip, "ip", None)
+        } else if let Some(ref fam) = ua_fam {
+            (format!("ua:{fam}"), fam.clone(), "ua", None)
+        } else {
+            ("local".to_string(), "local".to_string(), "local", None)
+        };
+
+        let (route, route_kind) = if let Some(sw) = swarm_raw
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            (sw.to_string(), "swarm")
+        } else if matches!(client_kind, "key" | "ip") {
+            if let Some(fam) = ua_fam {
+                (fam, "ua")
+            } else {
+                ("(direct)".to_string(), "direct")
+            }
+        } else {
+            ("(direct)".to_string(), "direct")
+        };
+
+        let server_kind = classify_server_kind(group_raw.as_deref());
+        let server = group_raw
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(no backend)")
+            .to_string();
+        let model = model_raw
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("(no model)")
+            .to_string();
+
+        let key = (client_id.clone(), route.clone(), server.clone(), model.clone());
+        let entry = merged.entry(key).or_insert_with(|| FlowPathAgg {
+            client_id,
+            client,
+            client_kind,
+            api_key_id: key_ref,
+            route,
+            route_kind,
+            server,
+            server_kind,
+            model,
+            ..Default::default()
+        });
+        entry.add_counts(reqs, errs, prompt, cached, comp);
+        Ok(())
+    })?;
+
+    let mut rows: Vec<FlowPathAgg> = merged.into_values().collect();
+    // Keep union of top paths by requests and top paths by tokens so toggling either
+    // metric stays sharp even on busy clusters with 100+ swarms.
+    let mut kept_indices: HashSet<usize> = HashSet::new();
+    let per_metric = (MAX_TRAFFIC_FLOW_PATHS * 3) / 4;
+    let mut by_req: Vec<usize> = (0..rows.len()).collect();
+    by_req.sort_by(|&a, &b| {
+        rows[b]
+            .requests
+            .cmp(&rows[a].requests)
+            .then_with(|| rows[b].total_tokens().cmp(&rows[a].total_tokens()))
+            .then_with(|| rows[a].client_id.cmp(&rows[b].client_id))
+            .then_with(|| rows[a].route.cmp(&rows[b].route))
+    });
+    for &idx in by_req.iter().take(per_metric) {
+        kept_indices.insert(idx);
+    }
+    let mut by_tok: Vec<usize> = (0..rows.len()).collect();
+    by_tok.sort_by(|&a, &b| {
+        rows[b]
+            .total_tokens()
+            .cmp(&rows[a].total_tokens())
+            .then_with(|| rows[b].requests.cmp(&rows[a].requests))
+            .then_with(|| rows[a].client_id.cmp(&rows[b].client_id))
+            .then_with(|| rows[a].route.cmp(&rows[b].route))
+    });
+    for &idx in by_tok.iter().take(per_metric) {
+        if kept_indices.len() >= MAX_TRAFFIC_FLOW_PATHS {
+            break;
+        }
+        kept_indices.insert(idx);
+    }
+
+    let mut kept: Vec<FlowPathAgg> = Vec::with_capacity(kept_indices.len() + 4);
+    let mut overflow: HashMap<(String, String), FlowPathAgg> = HashMap::new();
+    for (idx, item) in rows.drain(..).enumerate() {
+        if kept_indices.contains(&idx) {
+            kept.push(item);
+        } else {
+            let okey = (item.server.clone(), item.model.clone());
+            let entry = overflow.entry(okey).or_insert_with(|| FlowPathAgg {
+                client_id: "other".to_string(),
+                client: "(other)".to_string(),
+                client_kind: "other",
+                api_key_id: None,
+                route: "(other)".to_string(),
+                route_kind: "other",
+                server: item.server.clone(),
+                server_kind: item.server_kind,
+                model: item.model.clone(),
+                ..Default::default()
+            });
+            entry.add_counts(
+                item.requests,
+                item.errors,
+                item.prompt_tokens,
+                item.cached_tokens,
+                item.completion_tokens,
+            );
+        }
+    }
+    kept.extend(overflow.into_values());
+    kept.sort_by(|a, b| {
+        b.requests
+            .cmp(&a.requests)
+            .then_with(|| b.total_tokens().cmp(&a.total_tokens()))
+            .then_with(|| a.client_id.cmp(&b.client_id))
+            .then_with(|| a.route.cmp(&b.route))
+    });
+
+    Ok(json!({
+        "total_requests": total_requests,
+        "total_tokens": total_tokens,
+        "total_errors": total_errors,
+        "paths": kept.iter().map(FlowPathAgg::to_json).collect::<Vec<_>>(),
+    }))
+}
+
 fn query_filter_options(
     conn: &Connection,
     since: Option<f64>,
@@ -3302,6 +3632,7 @@ mod tests {
             session_id: session.map(String::from),
             sticky_key: session.map(String::from),
             api_key_id: None,
+            client: None,
             ua: Some("omp/19.4.9".to_string()),
             group_name: Some("S1".to_string()),
             mode: Some("tp1".to_string()),
@@ -5072,5 +5403,85 @@ mod tests {
         // The entry past the cap was served but never stored.
         let uncached = get(&mut cache, 99.0, HISTORY_CACHE_MAX_ENTRIES);
         assert_ne!(get(&mut cache, 99.0, HISTORY_CACHE_MAX_ENTRIES), uncached);
+    }
+
+    #[test]
+    fn traffic_flow_aggregates_clients_routes_servers_models_and_key_scope() {
+        let store = StatsStore::open(None, 0.15).unwrap();
+        let now = 1_800_000_000.0;
+
+        // 1. Loopback su traffic with two omp versions collapses to client="omp", route="mega"
+        let mut r1 = sample_row("f1", now - 60.0, Some("ds4.1"), Some("mega"), Some("w1"), Some("s1"), 1000, Some(800), 200, None);
+        r1.client = Some("127.0.0.1".to_string());
+        r1.ua = Some("omp/19.8.15".to_string());
+        r1.group_name = Some("S1".to_string());
+
+        let mut r2 = sample_row("f2", now - 50.0, Some("ds4.1"), Some("mega"), Some("w2"), Some("s2"), 500, Some(300), 100, None);
+        r2.client = Some("::1".to_string());
+        r2.ua = Some("omp/19.9.0".to_string());
+        r2.group_name = Some("S1".to_string());
+
+        // 2. Named client API key with no swarm uses UA as route and sidecar M2
+        let mut r3 = sample_row("f3", now - 40.0, Some("Qwen4-35B"), None, None, None, 2000, Some(500), 400, None);
+        r3.api_key_id = Some("k_stella".to_string());
+        r3.client = Some("10.0.0.25".to_string());
+        r3.ua = Some("Python-httpx/0.27".to_string());
+        r3.group_name = Some("M2".to_string());
+
+        // 3. Remote LAN su client with unrouted error
+        let mut r4 = sample_row("f4", now - 30.0, Some("ds4.1"), None, None, None, 0, None, 0, None);
+        r4.client = Some("10.0.0.99".to_string());
+        r4.ua = Some("curl/8.14.1".to_string());
+        r4.group_name = None;
+        r4.is_error = true;
+
+        for r in [r1, r2, r3, r4] {
+            store.record_request(r);
+        }
+
+        let report = store.query_history_blocking(d1_query(now, None)).unwrap();
+        let tf = &report["traffic_flow"];
+        assert_eq!(tf["total_requests"], 4);
+        assert_eq!(tf["total_errors"], 1);
+        assert_eq!(tf["total_tokens"], 4200);
+        let paths = tf["paths"].as_array().unwrap();
+        assert_eq!(paths.len(), 3);
+
+        let omp_path = paths.iter().find(|p| p["client"] == "omp").unwrap();
+        assert_eq!(omp_path["client_kind"], "ua");
+        assert_eq!(omp_path["route"], "mega");
+        assert_eq!(omp_path["route_kind"], "swarm");
+        assert_eq!(omp_path["server"], "S1");
+        assert_eq!(omp_path["server_kind"], "primary");
+        assert_eq!(omp_path["model"], "ds4.1");
+        assert_eq!(omp_path["requests"], 2);
+        assert_eq!(omp_path["tokens"], 1800);
+        assert_eq!(omp_path["cached_tokens"], 1100);
+
+        let key_path = paths.iter().find(|p| p["client_kind"] == "key").unwrap();
+        assert_eq!(key_path["api_key_id"], "k_stella");
+        assert_eq!(key_path["route"], "python");
+        assert_eq!(key_path["server"], "M2");
+        assert_eq!(key_path["server_kind"], "sidecar");
+        assert_eq!(key_path["tokens"], 2400);
+
+        let err_path = paths.iter().find(|p| p["server_kind"] == "unrouted").unwrap();
+        assert_eq!(err_path["client"], "10.0.0.99");
+        assert_eq!(err_path["client_kind"], "ip");
+        assert_eq!(err_path["route"], "curl");
+        assert_eq!(err_path["server"], "(no backend)");
+        assert_eq!(err_path["errors"], 1);
+
+        // Scoped key query isolates strictly to k_stella and breaks down by IP/UA rather than leaking key ids.
+        let mut scoped_q = d1_query(now, None);
+        scoped_q.api_key_id = Some("k_stella".to_string());
+        scoped_q.scoped_to_key = true;
+        let scoped = store.query_history_blocking(scoped_q).unwrap();
+        let scoped_paths = scoped["traffic_flow"]["paths"].as_array().unwrap();
+        assert_eq!(scoped["traffic_flow"]["total_requests"], 1);
+        assert_eq!(scoped_paths.len(), 1);
+        assert_eq!(scoped_paths[0]["client"], "10.0.0.25");
+        assert_eq!(scoped_paths[0]["client_kind"], "ip");
+        assert_eq!(scoped_paths[0]["api_key_id"], Value::Null);
     }
 }

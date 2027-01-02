@@ -183,6 +183,38 @@
             <div class="rgl-resize-handle" data-rgl-resize="se" aria-hidden="true"></div>
           </section>
 
+          <section class="panel flow-panel rgl-item" id="overview-panel-flow" data-grid-id="flow">
+            <div class="panel-head flow-panel-head rgl-drag-handle">
+              <div class="panel-head-title">
+                <span class="rgl-grip" aria-hidden="true">⋮⋮</span>
+                <span class="sec-dot sec-dot-flow" aria-hidden="true"></span>
+                <h2 class="panel-title">Traffic Flow</h2>
+                <span class="panel-sub mono" id="overview-flow-sub"></span>
+              </div>
+              <div class="flow-head-right">
+                <span class="flow-live-pill mono" id="overview-flow-live" hidden></span>
+                <div class="seg-toggle" id="overview-flow-window" role="group" aria-label="Traffic flow time window">
+                  <button type="button" class="seg-btn" data-flow-win="15m">15m</button>
+                  <button type="button" class="seg-btn is-active" data-flow-win="1h">1h</button>
+                  <button type="button" class="seg-btn" data-flow-win="1d">1d</button>
+                  <button type="button" class="seg-btn" data-flow-win="7d">7d</button>
+                </div>
+                <div class="seg-toggle" id="overview-flow-metric" role="group" aria-label="Traffic flow metric">
+                  <button type="button" class="seg-btn is-active" data-flow-metric="requests">Requests</button>
+                  <button type="button" class="seg-btn" data-flow-metric="tokens">Tokens</button>
+                </div>
+              </div>
+            </div>
+            <div class="panel-body rgl-flex-body flow-panel-body">
+              <div class="flow-stage rgl-canvas-slot" id="overview-flow-stage">
+                <canvas id="overview-flow-canvas" class="flow-canvas rgl-grow-canvas" height="280"></canvas>
+                <div class="flow-tooltip mono" id="overview-flow-tip" hidden></div>
+                <div class="flow-empty mono" id="overview-flow-empty" hidden>No traffic in window</div>
+              </div>
+            </div>
+            <div class="rgl-resize-handle" data-rgl-resize="se" aria-hidden="true"></div>
+          </section>
+
           <section class="panel cluster-card rgl-item" id="overview-cluster-card" data-grid-id="mesh" hidden>
             <div class="panel-head rgl-drag-handle">
               <div class="panel-head-title">
@@ -379,6 +411,30 @@
         </section>
 
         <section class="stats-kpi-grid is-skeleton" id="stats-kpis" aria-label="Usage Summary KPIs"></section>
+
+        <section class="panel flow-panel" id="stats-flow-panel">
+          <div class="panel-head flow-panel-head">
+            <div class="panel-head-title">
+              <span class="sec-dot sec-dot-flow" aria-hidden="true"></span>
+              <h2 class="panel-title">Traffic Flow</h2>
+              <span class="panel-sub mono" id="stats-flow-sub"></span>
+            </div>
+            <div class="flow-head-right">
+              <span class="flow-live-pill mono" id="stats-flow-live" hidden></span>
+              <div class="seg-toggle" id="stats-flow-metric" role="group" aria-label="Stats traffic flow metric">
+                <button type="button" class="seg-btn is-active" data-flow-metric="requests">Requests</button>
+                <button type="button" class="seg-btn" data-flow-metric="tokens">Tokens</button>
+              </div>
+            </div>
+          </div>
+          <div class="panel-body flow-panel-body">
+            <div class="flow-stage flow-stage-stats" id="stats-flow-stage">
+              <canvas id="stats-flow-canvas" class="flow-canvas" height="330"></canvas>
+              <div class="flow-tooltip mono" id="stats-flow-tip" hidden></div>
+              <div class="flow-empty mono" id="stats-flow-empty" hidden>No traffic in window</div>
+            </div>
+          </div>
+        </section>
 
         <section class="panel">
           <div class="panel-head">
