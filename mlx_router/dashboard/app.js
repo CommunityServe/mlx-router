@@ -3700,17 +3700,20 @@
 
   const FONT_MONO = '"JetBrains Mono", ui-monospace, "SF Mono", Menlo, monospace';
   const FLOW_COL_TITLES = ["CLIENT", "SWARM / ROUTE", "SERVER", "MODEL"];
+  // Cohesive cool sapphire / cyan / teal optical grammar; semantic accents reserved for state/kind.
   const FLOW_PALETTES = [
-    ["#00c8ff", "#38bdf8", "#95adff", "#2dd4bf", "#818cf8", "#67e8f9", "#60a5fa"],
-    ["#00e178", "#34d399", "#2dd4bf", "#a3e635", "#22d3ee", "#4ade80", "#86efac"],
-    ["#ffbe28", "#ff9468", "#fbbf24", "#fb923c", "#f59e0b", "#fdba74"],
-    ["#c77dff", "#f472b6", "#ff9468", "#00c8ff", "#00e178", "#ffbe28", "#a78bfa"],
+    ["#00c8ff", "#38bdf8", "#60a5fa", "#7dd3fc", "#818cf8", "#2dd4bf", "#93c5fd"],
+    ["#2dd4bf", "#22d3ee", "#38bdf8", "#5eead4", "#60a5fa", "#67e8f9", "#818cf8"],
+    ["#38bdf8", "#0ea5e9", "#60a5fa", "#2dd4bf", "#7dd3fc", "#818cf8"],
+    ["#60a5fa", "#818cf8", "#38bdf8", "#2dd4bf", "#7dd3fc", "#93c5fd", "#a5b4fc"],
   ];
   const FLOW_COLOR_UNROUTED = "#ff6452";
-  const FLOW_COLOR_SIDECAR = "#c77dff";
+  const FLOW_COLOR_SIDECAR = "#a78bfa";
   const FLOW_COLOR_MUTED = "#64748b";
+  const FLOW_COLOR_CACHED = "#00c8ff";
   const FLOW_COLOR_DECODE = "#00e178";
   const FLOW_COLOR_PREFILL = "#ffbe28";
+  const FLOW_MAX_PARTICLES = 96;
 
   function hexToRgb(hex) {
     const h = String(hex || "#00c8ff").replace("#", "");
@@ -3789,10 +3792,61 @@
     return raw;
   }
 
-  function shortenFlowModelLabel(raw, maxChars) {
-    const s = String(raw || "(no model)");
+  function formatFlowModelLabel(raw, maxChars) {
+    const full = String(raw || "(no model)").trim();
+    if (!full || full === "(no model)" || full.startsWith("+")) return full || "(no model)";
+    const tail = full.includes("/") ? full.slice(full.lastIndexOf("/") + 1) : full;
+    let abbrev = fmtModelShort(tail) || tail;
+    abbrev = abbrev
+      .replace(/[-_](?:o?Q\d+[a-z0-9]*|mtp|instruct|chat|base|preview|latest)(?=$|[-_])/gi, "")
+      .replace(/[-_]research(?=$|[-_])/gi, "")
+      .replace(/[-_]+$/, "");
+    if (!abbrev) abbrev = tail;
+    if (abbrev.length <= maxChars) return abbrev;
+    return abbrev.slice(0, Math.max(8, maxChars - 1)) + "…";
+  }
+
+  function clipFlowText(raw, maxChars) {
+    const s = String(raw || "");
     if (s.length <= maxChars) return s;
     return s.slice(0, Math.max(8, maxChars - 1)) + "…";
+  }
+
+  function flowServerSortKey(raw) {
+    const m = String(raw || "").match(/^([A-Za-z]+)(\d+)$/);
+    if (!m) return [2, String(raw || ""), 0];
+    const pfx = m[1].toUpperCase();
+    const tier = pfx === "S" ? 0 : pfx === "M" ? 1 : 2;
+    return [tier, pfx, parseInt(m[2], 10) || 0];
+  }
+
+  function particleRadiusForTokens(tokens, bytesFallback) {
+    const eff = tokens > 0 ? tokens : Math.max(40, Math.round((bytesFallback || 0) / 4));
+    const r = 1.15 + Math.log10(Math.max(40, eff)) * 0.78;
+    return Math.max(1.7, Math.min(5.2, r));
+  }
+
+  function classifyRequestParticleColor(row) {
+    if (!row) return FLOW_COLOR_CACHED;
+    if (row.error || !row.group || (fin(row.status) && row.status >= 400)) return FLOW_COLOR_UNROUTED;
+    const p = numOr(row.prompt_tokens, 0);
+    const c = numOr(row.cached_tokens, 0);
+    if (p > 0 && row.cached_tokens != null) {
+      return (c / p) >= 0.5 ? FLOW_COLOR_CACHED : FLOW_COLOR_PREFILL;
+    }
+    if (numOr(row.completion_tokens, 0) > 0) return FLOW_COLOR_DECODE;
+    return FLOW_COLOR_CACHED;
+  }
+
+  function filterMatchesRequestRow(r, filterOpt) {
+    if (!filterOpt) return true;
+    if (filterOpt.model && String(r.model || "") !== filterOpt.model) return false;
+    if (filterOpt.swarm && String(r.swarm || "") !== filterOpt.swarm) return false;
+    if (filterOpt.apiKeyId) {
+      const rid = r.api_key_id ? String(r.api_key_id) : "";
+      if (filterOpt.apiKeyId === "su" ? Boolean(rid) : rid !== filterOpt.apiKeyId) return false;
+    }
+    return true;
   }
 
   function mapRequestRowToFlowTuple(row) {
@@ -3843,7 +3897,21 @@
     const model = String(row.model || "").trim() || "(no model)";
     const phase = String(row.phase || "").toLowerCase();
     const isDecode = phase === "generating" || phase === "decode" || phase === "streaming";
-    return { clientId, client, clientKind, apiKeyId, route, routeKind, server, serverKind, model, isDecode };
+    const promptTok = numOr(row.prompt_tokens, 0);
+    const cachedTok = numOr(row.cached_tokens, 0);
+    const compTok = numOr(row.completion_tokens, numOr(row.generated_tokens, 0));
+    const totalTok = promptTok + compTok;
+    const bytes = numOr(row.bytes_in, 0) + numOr(row.bytes_out, 0);
+    const decodeTps = numOr(row.decode_tps, 0);
+    const durMs = numOr(row.dur_ms, numOr(row.total_ms, 0));
+    return {
+      id: row.id ? String(row.id) : "",
+      tsEnd: numOr(row.ts_end, numOr(row.ts_start, 0)),
+      clientId, client, clientKind, apiKeyId, route, routeKind, server, serverKind, model,
+      isDecode, promptTok, cachedTok, compTok, totalTok, bytes, decodeTps, durMs,
+      isError: Boolean(row.error) || !grp || (fin(row.status) && row.status >= 400),
+      color: classifyRequestParticleColor(row),
+    };
   }
 
   function buildFallbackFlowFromRequests(reqData) {
@@ -3886,16 +3954,20 @@
     const inflight = reqData && Array.isArray(reqData.inflight) ? reqData.inflight : [];
     const out = [];
     for (const r of inflight) {
-      if (filterOpt) {
-        if (filterOpt.model && String(r.model || "") !== filterOpt.model) continue;
-        if (filterOpt.swarm && String(r.swarm || "") !== filterOpt.swarm) continue;
-        if (filterOpt.apiKeyId) {
-          const rid = r.api_key_id ? String(r.api_key_id) : "";
-          if (filterOpt.apiKeyId === "su" ? Boolean(rid) : rid !== filterOpt.apiKeyId) continue;
-        }
-      }
+      if (!filterMatchesRequestRow(r, filterOpt)) continue;
       const t = mapRequestRowToFlowTuple(r);
       if (t) out.push(t);
+    }
+    return out;
+  }
+
+  function collectRecentFlowEvents(reqData, filterOpt) {
+    const recent = reqData && Array.isArray(reqData.recent) ? reqData.recent : [];
+    const out = [];
+    for (const r of recent) {
+      if (!filterMatchesRequestRow(r, filterOpt)) continue;
+      const t = mapRequestRowToFlowTuple(r);
+      if (t && t.id) out.push(t);
     }
     return out;
   }
@@ -3999,7 +4071,11 @@
       layout: null,
       prevNodes: new Map(),
       prevLinks: new Map(),
-      particles: new Map(),
+      activeParticles: [],
+      seenRecentIds: new Set(),
+      recentSeeded: false,
+      liveNextEmitMs: new Map(),
+      livePrevTokens: new Map(),
       hover: null, // { type: "node"|"link", id, col }
       pinned: null, // { type: "node"|"link", id, col }
       pointer: null,
@@ -4167,7 +4243,11 @@
         if (!node) {
           const isOther = localId.startsWith("__other_") || localId === "other" || localId === "(other)";
           const raw = c === 0 ? p.client : c === 1 ? p.route : c === 2 ? p.server : p.model;
-          const label = c === 2 && !isOther ? formatFlowServerLabel(raw, compact) : raw;
+          const label = c === 2 && !isOther
+            ? formatFlowServerLabel(raw, compact)
+            : c === 3 && !isOther
+              ? formatFlowModelLabel(raw, 22)
+              : raw;
           node = {
             id: nid, col: c, localId, raw, label, isOther,
             clientKind: c === 0 ? p.clientKind : null,
@@ -4268,7 +4348,7 @@
         }
       };
 
-      // Two-pass barycenter crossing reduction
+      // Two-pass barycenter crossing reduction (keep Server column in natural S1..S4, M1..M4 order)
       for (let c = 0; c < 4; c++) layoutColY(c);
       for (let pass = 0; pass < 2; pass++) {
         for (let c = 1; c < 4; c++) {
@@ -4276,6 +4356,14 @@
             const ba = sortBottomWeight(a);
             const bb = sortBottomWeight(b);
             if (ba !== bb) return ba - bb;
+            if (c === 2) {
+              const ka = flowServerSortKey(a.raw);
+              const kb = flowServerSortKey(b.raw);
+              if (ka[0] !== kb[0]) return ka[0] - kb[0];
+              if (ka[1] !== kb[1]) return ka[1].localeCompare(kb[1]);
+              if (ka[2] !== kb[2]) return ka[2] - kb[2];
+              return b.weight - a.weight;
+            }
             const bary = (n) => {
               let num = 0;
               let den = 0;
@@ -4328,37 +4416,160 @@
         lk.animTy1 = prev ? prev.ty1 : lk.ty1;
       }
 
-      // Seed/resize photon particle pools per link
-      const nextParticles = new Map();
-      for (const lk of links) {
-        const share = lk.weight / totalWeight;
-        const baseCount = lk.live > 0
-          ? Math.min(6, 2 + lk.live)
-          : (share >= 0.12 ? 4 : share >= 0.04 ? 3 : share >= 0.012 ? 2 : 1);
-        const existing = state.particles.get(lk.id) || [];
-        const pool = [];
-        for (let i = 0; i < baseCount; i++) {
-          if (i < existing.length) {
-            pool.push(existing[i]);
-          } else {
-            const seed = hashStr(lk.id + "#" + i);
-            pool.push({
-              t: (i / baseCount + ((seed % 100) / 1000)) % 1,
-              lane: 0.18 + ((seed >>> 8) % 64) / 100,
-              speed: 0.15 + ((seed >>> 16) % 10) * 0.012 + Math.min(0.14, share * 0.28),
-              size: 1.5 + ((seed >>> 24) % 10) * 0.12,
-            });
-          }
-        }
-        nextParticles.set(lk.id, pool);
-      }
-      state.particles = nextParticles;
-
       return {
         width, height, topPad, plotH, compact, pillarW, colX,
-        cols, nodes: Array.from(nodeById.values()), nodeById, links, paths,
+        cols, nodes: Array.from(nodeById.values()), nodeById, links, linkMap, paths,
         totalWeight, totalReq, totalTok, totalLive,
       };
+    }
+
+    function resolveTupleLinkIds(g, tuple) {
+      if (!g || !tuple) return null;
+      const rawIds = [tuple.clientId, tuple.route, tuple.server, tuple.model];
+      const nids = rawIds.map((rid, c) => {
+        const direct = c + ":" + rid;
+        if (g.nodeById.has(direct)) return direct;
+        const other = c + ":__other_" + c + "__";
+        if (g.nodeById.has(other)) return other;
+        return null;
+      });
+      if (nids.some((x) => !x)) return null;
+      const linkIds = [];
+      for (let c = 0; c < 3; c++) {
+        const lid = nids[c] + "->" + nids[c + 1];
+        if (!g.linkMap.has(lid)) return null;
+        linkIds.push(lid);
+      }
+      return linkIds;
+    }
+
+    function enqueueRealParticle(g, tuple, opts) {
+      const linkIds = resolveTupleLinkIds(g, tuple);
+      if (!linkIds) return;
+      if (state.activeParticles.length >= FLOW_MAX_PARTICLES) {
+        state.activeParticles.shift();
+      }
+      const o = opts || {};
+      const seed = hashStr((tuple.id || tuple.clientId) + "#" + Math.round(o.delayMs || 0) + "#" + state.activeParticles.length);
+      const radius = particleRadiusForTokens(
+        o.tokens != null ? o.tokens : tuple.totalTok,
+        tuple.bytes,
+      );
+      const durSpeed = tuple.durMs > 0
+        ? Math.max(0.45, Math.min(1.25, 1.15 - Math.log10(Math.max(40, tuple.durMs)) * 0.22))
+        : 0.72;
+      const speed = o.isLive
+        ? (tuple.isDecode ? Math.min(1.45, 0.75 + Math.log1p(Math.max(1, tuple.decodeTps)) * 0.14) : 0.65)
+        : durSpeed;
+      state.activeParticles.push({
+        linkIds,
+        hop: o.startHop || 0,
+        t: o.startT || 0,
+        delayS: Math.max(0, (o.delayMs || 0) / 1000),
+        lane: 0.16 + ((seed >>> 8) % 68) / 100,
+        radius,
+        speed,
+        color: o.color || tuple.color || FLOW_COLOR_CACHED,
+        isLive: Boolean(o.isLive),
+        maxHops: o.maxHops || 3,
+      });
+    }
+
+    function ingestRecentTraffic(recentTuples) {
+      const g = state.layout;
+      if (!g || !Array.isArray(recentTuples) || !recentTuples.length) return;
+      if (!state.recentSeeded) {
+        state.recentSeeded = true;
+        // Seed initial replay of recent real requests from the last 120s so opening the view
+        // shows real recent traffic scaled by token size, without inventing fake ambient traffic.
+        const maxTs = recentTuples.reduce((m, r) => Math.max(m, r.tsEnd || 0), 0);
+        const cutoff = maxTs > 0 ? maxTs - 120 : 0;
+        const fresh = recentTuples
+          .filter((r) => !cutoff || (r.tsEnd || 0) >= cutoff)
+          .slice(0, 22);
+        for (const r of recentTuples) state.seenRecentIds.add(r.id);
+        const span = Math.max(1, maxTs - (fresh.length ? (fresh[fresh.length - 1].tsEnd || maxTs) : maxTs));
+        fresh.forEach((r, idx) => {
+          const frac = fresh.length <= 1 ? 0 : (maxTs - (r.tsEnd || maxTs)) / span;
+          // Place a few already mid-flight across the 3 hops and stagger the newest smoothly.
+          const initProgress = idx < 6 ? (0.15 + idx * 0.42) : 0;
+          const startHop = Math.min(2, Math.floor(initProgress));
+          const startT = initProgress - startHop;
+          enqueueRealParticle(g, r, {
+            startHop,
+            startT,
+            delayMs: idx < 6 ? 0 : Math.min(2800, frac * 2400 + idx * 65),
+          });
+        });
+        return;
+      }
+
+      const newlyFinished = [];
+      for (const r of recentTuples) {
+        if (!state.seenRecentIds.has(r.id)) {
+          state.seenRecentIds.add(r.id);
+          newlyFinished.push(r);
+        }
+      }
+      if (state.seenRecentIds.size > 600) {
+        const keep = new Set(recentTuples.map((r) => r.id));
+        state.seenRecentIds = keep;
+      }
+      if (!newlyFinished.length) return;
+
+      const sorted = newlyFinished.slice(0, 28).sort((a, b) => (a.tsEnd || 0) - (b.tsEnd || 0));
+      const minTs = sorted[0].tsEnd || 0;
+      const maxTs = sorted[sorted.length - 1].tsEnd || minTs;
+      const span = Math.max(0.25, maxTs - minTs);
+      sorted.forEach((r, idx) => {
+        const delayMs = sorted.length === 1
+          ? 0
+          : Math.min(2600, ((r.tsEnd - minTs) / span) * 2400 + idx * 35);
+        enqueueRealParticle(g, r, { delayMs });
+      });
+    }
+
+    function emitLiveInflightParticles(g, nowMs) {
+      if (!g || !state.livePaths.length) {
+        state.liveNextEmitMs.clear();
+        state.livePrevTokens.clear();
+        return;
+      }
+      const aliveIds = new Set();
+      for (const lp of state.livePaths) {
+        const lid = lp.id || (lp.clientId + "\0" + lp.route + "\0" + lp.server + "\0" + lp.model);
+        aliveIds.add(lid);
+        const prevTok = state.livePrevTokens.get(lid);
+        const curTok = lp.compTok;
+        const deltaTok = prevTok != null && curTok > prevTok ? (curTok - prevTok) : 0;
+        state.livePrevTokens.set(lid, curTok);
+
+        const nextAt = state.liveNextEmitMs.get(lid) || 0;
+        if (nowMs < nextAt) continue;
+
+        const tps = lp.isDecode ? Math.max(4, lp.decodeTps || 24) : 10;
+        const rateHz = lp.isDecode
+          ? Math.max(0.8, Math.min(4.8, 0.75 + Math.log1p(tps) * 0.85))
+          : 1.1;
+        const intervalMs = 1000 / rateHz;
+        state.liveNextEmitMs.set(lid, nowMs + intervalMs);
+
+        const effTok = lp.isDecode
+          ? Math.max(250, deltaTok > 0 ? deltaTok * 18 : lp.promptTok * 0.25 + lp.compTok * 8)
+          : Math.max(600, lp.promptTok || Math.round(lp.bytes / 4));
+        enqueueRealParticle(g, lp, {
+          isLive: true,
+          tokens: effTok,
+          color: lp.isDecode ? FLOW_COLOR_DECODE : FLOW_COLOR_PREFILL,
+          maxHops: lp.isDecode ? 3 : 2,
+        });
+      }
+      for (const k of Array.from(state.liveNextEmitMs.keys())) {
+        if (!aliveIds.has(k)) {
+          state.liveNextEmitMs.delete(k);
+          state.livePrevTokens.delete(k);
+        }
+      }
     }
 
     function focusedPathSet() {
@@ -4492,11 +4703,11 @@
         const isLit = hasFocus && fa > 0.6;
         const isLive = lk.live > 0;
         const fillAlpha = isLit
-          ? 0.46
+          ? 0.40
           : isLive
-            ? (0.31 + 0.09 * pulsePhase) * (hasFocus ? fa : 1)
-            : 0.27 * (fa / 0.72);
-        const edgeAlpha = isLit ? 0.90 : isLive ? 0.74 * (hasFocus ? fa : 1) : 0.40 * (fa / 0.72);
+            ? (0.24 + 0.07 * pulsePhase) * (hasFocus ? fa : 1)
+            : 0.19 * (fa / 0.72);
+        const edgeAlpha = isLit ? 0.85 : isLive ? 0.68 * (hasFocus ? fa : 1) : 0.34 * (fa / 0.72);
 
         const grad = typeof ctx.createLinearGradient === "function"
           ? ctx.createLinearGradient(x0, 0, x1, 0)
@@ -4507,7 +4718,7 @@
             const liveCol = lk.liveDecode > 0 ? FLOW_COLOR_DECODE : FLOW_COLOR_PREFILL;
             const wCenter = Math.max(0.12, Math.min(0.88, (wavePos + lk.col * 0.27) % 1));
             grad.addColorStop(Math.max(0.02, wCenter - 0.14), rgba(lk.src.color, fillAlpha));
-            grad.addColorStop(wCenter, rgba(liveCol, Math.min(0.72, fillAlpha * 1.65)));
+            grad.addColorStop(wCenter, rgba(liveCol, Math.min(0.62, fillAlpha * 1.55)));
             grad.addColorStop(Math.min(0.98, wCenter + 0.14), rgba(lk.dst.color, fillAlpha));
           }
           grad.addColorStop(1, rgba(lk.dst.color, fillAlpha));
@@ -4530,7 +4741,7 @@
             eGrad.addColorStop(1, rgba(lk.dst.color, edgeAlpha));
           }
           ctx.strokeStyle = eGrad || rgba(lk.src.color, edgeAlpha);
-          ctx.lineWidth = isLit || isLive ? 1.35 : 0.85;
+          ctx.lineWidth = isLit || isLive ? 1.2 : 0.75;
           strokeCurve(ctx, x0, lk.animSy0 + 0.4, x1, lk.animTy0 + 0.4);
           if (lk.animSy1 - lk.animSy0 > 3 || lk.animTy1 - lk.animTy0 > 3) {
             strokeCurve(ctx, x0, lk.animSy1 - 0.4, x1, lk.animTy1 - 0.4);
@@ -4538,72 +4749,81 @@
         }
       }
 
-      // 5) Animated glowing photon / plasma packets streaming along ribbons
+      // 5) Real data-driven traffic particles (sized by real tokens/bytes, colored by cache/phase/error)
+      emitLiveInflightParticles(g, nowMs);
       if (typeof ctx.save === "function") ctx.save();
       if ("globalCompositeOperation" in ctx) ctx.globalCompositeOperation = "lighter";
-      for (const lk of sortedLinks) {
+      const surviving = [];
+      for (let i = 0; i < state.activeParticles.length; i++) {
+        const pt = state.activeParticles[i];
+        if (pt.delayS > 0) {
+          if (!state.reducedMotion) pt.delayS = Math.max(0, pt.delayS - dt);
+          surviving.push(pt);
+          continue;
+        }
+        if (!state.reducedMotion) {
+          pt.t += dt * pt.speed;
+          while (pt.t >= 1 && pt.hop + 1 < pt.maxHops) {
+            pt.t -= 1;
+            pt.hop += 1;
+          }
+        }
+        if (pt.t >= 1) continue;
+        const lk = g.linkMap.get(pt.linkIds[pt.hop]);
+        if (!lk) continue;
+        surviving.push(pt);
+
         const fa = state.focusAlpha.get(lk.id) ?? 0.72;
-        if (hasFocus && fa < 0.25) continue;
-        const pool = state.particles.get(lk.id);
-        if (!pool || !pool.length) continue;
+        if (hasFocus && fa < 0.22) continue;
+
         const x0 = lk.src.x + lk.src.w;
         const x1 = lk.dst.x;
-        const isLit = hasFocus && fa > 0.6;
-        const isLive = lk.live > 0;
-        const speedMul = (isLive ? 2.25 : 1.0) * (isLit ? 1.45 : 1.0);
-        const liveCol = lk.liveDecode > 0 ? FLOW_COLOR_DECODE : FLOW_COLOR_PREFILL;
+        const sy = lk.animSy0 + (lk.animSy1 - lk.animSy0) * pt.lane;
+        const ty = lk.animTy0 + (lk.animTy1 - lk.animTy0) * pt.lane;
+        const [px, py] = cubicPt(x0, sy, x1, ty, pt.t);
+        const edgeFade = Math.sin(Math.min(1, Math.max(0, pt.t)) * Math.PI);
+        const alpha = Math.max(0.18, edgeFade) * (pt.isLive ? 0.96 : 0.88) * (hasFocus ? fa : 1);
+        if (alpha <= 0.04) continue;
 
-        for (let i = 0; i < pool.length; i++) {
-          const pt = pool[i];
-          if (!state.reducedMotion) {
-            pt.t = (pt.t + dt * pt.speed * speedMul) % 1;
-          }
-          const sy = lk.animSy0 + (lk.animSy1 - lk.animSy0) * pt.lane;
-          const ty = lk.animTy0 + (lk.animTy1 - lk.animTy0) * pt.lane;
-          const [px, py] = cubicPt(x0, sy, x1, ty, pt.t);
-          const edgeFade = Math.sin(pt.t * Math.PI);
-          const alpha = edgeFade * (isLive ? 0.96 : isLit ? 0.90 : 0.62);
-          if (alpha <= 0.03) continue;
+        const col = pt.color;
+        const tailLen = Math.min(0.18, 0.055 + pt.radius * 0.022);
+        const t0 = Math.max(0, pt.t - tailLen);
+        const [tx, tyTail] = cubicPt(x0, sy, x1, ty, t0);
 
-          const col = isLive ? liveCol : (pt.t < 0.5 ? lk.src.color : lk.dst.color);
-          const tailLen = isLive ? 0.13 : (isLit ? 0.095 : 0.068);
-          const t0 = Math.max(0, pt.t - tailLen);
-          const [tx, tyTail] = cubicPt(x0, sy, x1, ty, t0);
+        const tGrad = typeof ctx.createLinearGradient === "function"
+          ? ctx.createLinearGradient(tx, tyTail, px, py)
+          : null;
+        if (tGrad) {
+          tGrad.addColorStop(0, rgba(col, 0));
+          tGrad.addColorStop(1, rgba(col, alpha));
+        }
+        ctx.strokeStyle = tGrad || rgba(col, alpha);
+        ctx.lineWidth = Math.max(1.2, pt.radius * 0.85);
+        if ("lineCap" in ctx) ctx.lineCap = "round";
+        ctx.beginPath();
+        ctx.moveTo(tx, tyTail);
+        ctx.lineTo(px, py);
+        ctx.stroke();
 
-          const tGrad = typeof ctx.createLinearGradient === "function"
-            ? ctx.createLinearGradient(tx, tyTail, px, py)
-            : null;
-          if (tGrad) {
-            tGrad.addColorStop(0, rgba(col, 0));
-            tGrad.addColorStop(1, rgba(col, alpha));
-          }
-          ctx.strokeStyle = tGrad || rgba(col, alpha);
-          ctx.lineWidth = isLive ? pt.size * 1.65 : pt.size * 1.15;
-          if ("lineCap" in ctx) ctx.lineCap = "round";
+        // Soft optical bloom halo proportional to real payload size
+        if (typeof ctx.createRadialGradient === "function") {
+          const hr = pt.radius * (pt.isLive ? 3.4 : 2.8);
+          const hGrad = ctx.createRadialGradient(px, py, 0.4, px, py, hr);
+          hGrad.addColorStop(0, rgba(col, alpha * 0.82));
+          hGrad.addColorStop(1, rgba(col, 0));
+          ctx.fillStyle = hGrad;
           ctx.beginPath();
-          ctx.moveTo(tx, tyTail);
-          ctx.lineTo(px, py);
-          ctx.stroke();
-
-          // Soft optical bloom halo around photon head
-          if (typeof ctx.createRadialGradient === "function") {
-            const hr = isLive ? pt.size * 4.4 : pt.size * 3.0;
-            const hGrad = ctx.createRadialGradient(px, py, 0.4, px, py, hr);
-            hGrad.addColorStop(0, rgba(col, alpha * (isLive ? 0.85 : 0.55)));
-            hGrad.addColorStop(1, rgba(col, 0));
-            ctx.fillStyle = hGrad;
-            ctx.beginPath();
-            ctx.arc(px, py, hr, 0, Math.PI * 2);
-            ctx.fill();
-          }
-
-          // Bright white-hot photon core
-          ctx.fillStyle = rgba("#ffffff", alpha * (isLive ? 0.98 : 0.82));
-          ctx.beginPath();
-          ctx.arc(px, py, isLive ? pt.size * 1.05 : pt.size * 0.68, 0, Math.PI * 2);
+          ctx.arc(px, py, hr, 0, Math.PI * 2);
           ctx.fill();
         }
+
+        // Crisp glowing core sized by real token count
+        ctx.fillStyle = rgba("#ffffff", alpha * 0.95);
+        ctx.beginPath();
+        ctx.arc(px, py, pt.radius * 0.58, 0, Math.PI * 2);
+        ctx.fill();
       }
+      state.activeParticles = surviving;
       if (typeof ctx.restore === "function") ctx.restore();
 
       // 5) Glowing LED node pillars
@@ -4653,39 +4873,44 @@
         if (typeof ctx.restore === "function") ctx.restore();
       }
 
-      // 6) Crisp labels with collision avoidance & high-contrast dark halo
+      // 6) Crisp labels with strict non-overlapping column spans & frosted dark backdrop
       for (let c = 0; c < 4; c++) {
         const rightAligned = c === 3;
-        const maxLabelW = c === 0
-          ? Math.max(70, (g.colX[1] - g.colX[0]) - g.pillarW - 22)
+        const spanW = c === 0
+          ? (g.colX[1] - g.colX[0] - g.pillarW)
           : c === 1
-            ? Math.max(70, (g.colX[2] - g.colX[1]) - g.pillarW - 22)
-            : c === 2
-              ? Math.max(68, (g.colX[3] - g.colX[2]) - g.pillarW - 24)
-              : Math.max(96, (g.colX[3] - g.colX[2]) - 24);
-        const maxChars = Math.max(10, Math.floor(maxLabelW / 7.1));
+            ? (g.colX[2] - g.colX[1] - g.pillarW)
+            : (g.colX[3] - g.colX[2] - g.pillarW);
+        // Col 2 (left of gap) and Col 3 (right of gap) share the final span — cap each <=44% so they never collide.
+        const maxLabelW = (c === 2 || c === 3)
+          ? Math.max(66, spanW * 0.44 - 12)
+          : Math.max(72, spanW * 0.72 - 14);
+        const maxChars = Math.max(9, Math.floor(maxLabelW / 7.0));
         let lastLabelBottom = g.topPad - 4;
 
         for (const n of g.cols[c]) {
           const na = state.focusAlpha.get(n.id) ?? 1;
           const cy = n.animY + n.animH * 0.5;
           const showSub = n.animH >= 28;
-          const neededH = showSub ? 24 : 13;
+          const neededH = showSub ? 25 : 14;
           const topY = cy - neededH * 0.5;
           if (topY < lastLabelBottom && !n.live && (!focused || focused.id !== n.id)) {
             if (n.animH < 10) continue;
           }
-          const drawY = Math.min(h - neededH * 0.5 - 6, Math.max(lastLabelBottom + neededH * 0.5, cy));
+          const drawY = Math.min(h - neededH * 0.5 - 12, Math.max(lastLabelBottom + neededH * 0.5, cy));
           if (drawY - neededH * 0.5 < g.topPad - 4) continue;
-          lastLabelBottom = drawY + neededH * 0.5 + 2;
+          lastLabelBottom = drawY + neededH * 0.5 + 3;
 
           const lx = rightAligned ? (n.x - 10) : (n.x + n.w + 10);
-          const text = shortenFlowModelLabel(n.label, maxChars);
+          const text = c === 3 ? formatFlowModelLabel(n.raw, maxChars) : clipFlowText(n.label, maxChars);
+          const compactSub = maxLabelW < 165;
           const valText = state.metric === "tokens"
-            ? fmtTokCompact(n.tokens) + " tok"
-            : fmtInt(n.requests) + " req";
+            ? fmtTokCompact(n.tokens) + (compactSub ? "" : " tok")
+            : (compactSub ? fmtTokCompact(n.requests) : fmtInt(n.requests) + " req");
           const pctText = Math.round((n.weight / g.totalWeight) * 100) + "%";
-          const subText = valText + " · " + pctText + (n.live > 0 ? " · " + n.live + " live" : "");
+          const liveSuffix = n.live > 0 ? (compactSub ? " · " + n.live + "●" : " · " + n.live + " live") : "";
+          const maxSubChars = Math.max(10, Math.floor(maxLabelW / 6.1));
+          const subText = clipFlowText(valText + " · " + pctText + liveSuffix, maxSubChars);
 
           if (typeof ctx.save === "function") ctx.save();
           if ("globalAlpha" in ctx) ctx.globalAlpha = Math.max(0.24, na);
@@ -4694,11 +4919,21 @@
           ctx.font = "500 11.5px " + FONT_MONO;
           const mainY = showSub ? drawY - 6 : drawY;
 
-          // Subtle dark OLED halo so text remains >=7:1 contrast across bright ribbons
-          if ("shadowBlur" in ctx) {
-            ctx.shadowColor = "rgba(7, 9, 8, 0.96)";
-            ctx.shadowBlur = 7;
+          // Subtle dark frosted backdrop pill sized tightly to actual rendered text
+          if (typeof ctx.measureText === "function") {
+            const mw = ctx.measureText(text).width;
+            ctx.font = "500 10px " + FONT_MONO;
+            const sw = showSub ? ctx.measureText(subText).width : 0;
+            const bw = Math.min(maxLabelW + 12, Math.max(mw, sw) + 12);
+            const bh = showSub ? 28 : 16;
+            const bx = rightAligned ? (lx - bw + 6) : (lx - 6);
+            const by = drawY - bh * 0.5;
+            roundRectPath(ctx, bx, by, bw, bh, 4);
+            ctx.fillStyle = "rgba(7, 9, 8, 0.72)";
+            ctx.fill();
           }
+
+          ctx.font = "500 11.5px " + FONT_MONO;
           ctx.fillStyle = n.isOther ? "#929c96" : (n.serverKind === "unrouted" ? "#ff9e92" : "#f3f6f4");
           ctx.fillText(text, lx, mainY);
 
@@ -4708,6 +4943,32 @@
             ctx.fillText(subText, lx, drawY + 7);
           }
           if (typeof ctx.restore === "function") ctx.restore();
+        }
+      }
+
+      // 7) Subtle particle key along top-center header strip (compact, zero overlap with columns)
+      if (w >= 640) {
+        ctx.font = "500 9.5px " + FONT_MONO;
+        ctx.textBaseline = "middle";
+        ctx.textAlign = "left";
+        const items = [
+          [FLOW_COLOR_CACHED, "cached"],
+          [FLOW_COLOR_DECODE, "decode"],
+          [FLOW_COLOR_PREFILL, "prefill"],
+          [FLOW_COLOR_UNROUTED, "err"],
+        ];
+        let xCursor = g.colX[0] + 82;
+        if (xCursor + 245 < g.colX[1] - 8) {
+          for (const [col, lbl] of items) {
+            ctx.fillStyle = col;
+            ctx.beginPath();
+            ctx.arc(xCursor, 17, 2.4, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.fillStyle = "rgba(146, 156, 150, 0.78)";
+            ctx.fillText(lbl, xCursor + 6, 17);
+            const tw = typeof ctx.measureText === "function" ? ctx.measureText(lbl).width : lbl.length * 6;
+            xCursor += tw + 18;
+          }
         }
       }
     }
@@ -4813,8 +5074,8 @@
       const item = state.hover.item;
       const isNode = state.hover.type === "node";
       const title = isNode
-        ? FLOW_COL_TITLES[item.col] + " · " + item.label
-        : item.src.label + " → " + item.dst.label;
+        ? FLOW_COL_TITLES[item.col] + " · " + (item.col === 3 && item.raw ? item.raw : item.label)
+        : item.src.label + " → " + (item.dst.col === 3 && item.dst.raw ? item.dst.raw : item.dst.label);
       const pct = g.totalWeight > 0 ? ((item.weight / g.totalWeight) * 100).toFixed(1) + "%" : "0%";
       const hitRate = item.prompt > 0 ? ((item.cached / item.prompt) * 100).toFixed(0) + "%" : "—";
 
@@ -4950,10 +5211,15 @@
 
     return {
       bindEvents,
-      setData(flowData, livePaths) {
+      setData(flowData, livePaths, recentTuples) {
         state.flowData = flowData || null;
         state.livePaths = Array.isArray(livePaths) ? livePaths : [];
         rebuild();
+        if (Array.isArray(recentTuples) && recentTuples.length) {
+          ingestRecentTraffic(recentTuples);
+          drawFrame(Date.now());
+          ensureAnim();
+        }
       },
       setMetric(metric) {
         if (metric !== "requests" && metric !== "tokens") return;
@@ -4983,14 +5249,16 @@
       ? lastOverviewFlow.traffic_flow
       : buildFallbackFlowFromRequests(lastRequests);
     const live = collectLiveFlowPaths(lastRequests, null);
-    overviewFlowView.setData(flow, live);
+    const recent = collectRecentFlowEvents(lastRequests, null);
+    overviewFlowView.setData(flow, live, recent);
   }
 
   function renderStatsTrafficFlow(data) {
     if (!statsFlowView) return;
     const flow = (data && data.traffic_flow) ? data.traffic_flow : null;
     const live = collectLiveFlowPaths(lastRequests, statsFilter);
-    statsFlowView.setData(flow, live);
+    const recent = collectRecentFlowEvents(lastRequests, statsFilter);
+    statsFlowView.setData(flow, live, recent);
   }
 
   async function pollOverviewFlow(force) {

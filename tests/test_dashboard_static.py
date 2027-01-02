@@ -529,7 +529,7 @@ class FakeElement {
       createLinearGradient() { return { addColorStop() {} }; },
       createRadialGradient() { return { addColorStop() {} }; },
       measureText(t) { return { width: String(t || "").length * 7 }; },
-      clearRect() { el._drawStats.fillRects = []; el._drawStats.fillTexts = []; el._drawStats.strokes = []; el._drawStats.lines = []; el._drawStats.bezier = 0; curMove = null; curLine = null; },
+      clearRect() { el._drawStats.fillRects = []; el._drawStats.fillTexts = []; el._drawStats.strokes = []; el._drawStats.lines = []; el._drawStats.arcs = []; el._drawStats.bezier = 0; curMove = null; curLine = null; },
       beginPath() { curMove = null; curLine = null; },
       moveTo(x, y) { curMove = [x, y]; },
       lineTo(x, y) { el._drawStats.lineTo += 1; el._drawStats.lastY = y; curLine = [x, y]; },
@@ -544,7 +544,7 @@ class FakeElement {
       },
       fillRect(x, y, w, h) { el._drawStats.fillRects.push({ x, y, w, h, fillStyle: ctx.fillStyle }); },
       fillText(text, x, y) { el._drawStats.fillTexts.push({ text: String(text), x, y, fillStyle: ctx.fillStyle }); },
-      arc() {},
+      arc(x, y, r) { el._drawStats.arcs = (el._drawStats.arcs || []); el._drawStats.arcs.push({ x, y, r, fillStyle: ctx.fillStyle }); },
       fill() {},
     };
     return ctx;
@@ -849,17 +849,17 @@ async function fakeFetch(url, opts) {
             paths: [
               {
                 client_id: "ua:omp", client: "omp", client_kind: "ua", api_key_id: null,
-                route: "mega", route_kind: "swarm", server: "S1", server_kind: "primary", model: "ds4.1",
+                route: "mega", route_kind: "swarm", server: "S1", server_kind: "primary", model: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
                 requests: 8, errors: 0, prompt_tokens: 900, cached_tokens: 700, completion_tokens: 400, tokens: 1300,
               },
               {
                 client_id: "key:k_alex", client: "alex", client_kind: "key", api_key_id: "k_alex",
-                route: "python", route_kind: "ua", server: "M2", server_kind: "sidecar", model: "Qwen4-35B",
+                route: "python", route_kind: "ua", server: "M2", server_kind: "sidecar", model: "Qwen4-35B-A3B-oQ4e-mtp",
                 requests: 3, errors: 0, prompt_tokens: 300, cached_tokens: 200, completion_tokens: 200, tokens: 500,
               },
               {
                 client_id: "ua:curl", client: "curl", client_kind: "ua", api_key_id: null,
-                route: "(direct)", route_kind: "direct", server: "(no backend)", server_kind: "unrouted", model: "ds4.1",
+                route: "(direct)", route_kind: "direct", server: "(no backend)", server_kind: "unrouted", model: "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
                 requests: 1, errors: 1, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0, tokens: 0,
               },
             ],
@@ -3392,7 +3392,9 @@ async function showTab(name) {
   const stLabels = stFlowCanvas._drawStats.fillTexts.map(t => t.text);
   assert(stLabels.some(t => t.includes("alex")), "Stats Traffic Flow must draw enriched API key client label");
   assert(stLabels.some(t => t.includes("M2")), "Stats Traffic Flow must draw sidecar server label");
-  assert(stLabels.some(t => t.includes("Qwen4-35B")), "Stats Traffic Flow must draw model label");
+  assert(stLabels.some(t => t === "DS41-1214"), "Stats Traffic Flow must abbreviate DeepSeek model name to DS41-1214");
+  assert(stLabels.some(t => t.startsWith("Qwen4-35B")), "Stats Traffic Flow must abbreviate Qwen4 model name");
+  assert(!stLabels.some(t => t.includes("Sushi-STQ")), "Stats Traffic Flow must not render raw unabbreviated quant suffix");
 
   // Hover near top-left client node (col 0) to trigger tooltip
   await stFlowCanvas.trigger("mousemove", { clientX: 25, clientY: 60 });
