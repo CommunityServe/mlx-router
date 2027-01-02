@@ -775,9 +775,11 @@ impl RouterCore {
             .min_by_key(|&idx| self.backend_load_key(idx, &counts, serving_widths, hint))
     }
 
+    const SHORT_DECODE_PACK_CAP: u64 = 8;
+
     /// Phase compatibility rank for a candidate backend (lower is preferred):
-    /// idle always wins (`0`), then same-phase peers (`1`: prefill with prefill, decode with
-    /// decode), then non-conflicting (`2`), then opposite-phase (`3`).
+    /// idle always wins (`0`), then same-phase peers (`1`: up to `4` for long prefills or
+    /// `SHORT_DECODE_PACK_CAP` for decode), then non-conflicting (`2`), then opposite-phase (`3`).
     fn backend_phase_rank(b: &BackendState, hint: PrefillHint) -> u8 {
         if b.inflight == 0 {
             return 0;
@@ -794,7 +796,11 @@ impl RouterCore {
             }
             PrefillHint::ShortOrDecode => {
                 if b.decoding > 0 && b.prefilling_long == 0 {
-                    if b.inflight < 8 { 1 } else { 2 }
+                    if b.inflight < Self::SHORT_DECODE_PACK_CAP {
+                        1
+                    } else {
+                        2
+                    }
                 } else if b.prefilling_long == 0 {
                     2
                 } else {
@@ -804,9 +810,19 @@ impl RouterCore {
         }
     }
 
+    /// Dynamo phase-aware queue cost (lower is preferred): penalizes long prefills heavily for
+    /// incoming decodes (`8x`) and moderately for other long prefills (`4x`), so mixed-phase
+    /// tie-breaks never dump decodes onto a backend running multiple long prefills.
+    fn backend_phase_cost(b: &BackendState, hint: PrefillHint) -> u64 {
+        match hint {
+            PrefillHint::LongPrefill => b.prefilling_long.saturating_mul(4).saturating_add(b.inflight),
+            PrefillHint::ShortOrDecode => b.prefilling_long.saturating_mul(8).saturating_add(b.inflight),
+        }
+    }
+
     /// Ordering key for load balancing: phase compatibility (idle -> same phase -> non-conflicting
-    /// -> opposite phase), then fewest inflight, fewest substantial/active sessions, widest serving
-    /// group, then fewest routed.
+    /// -> opposite phase), then Dynamo phase-aware queue cost, fewest substantial/active sessions,
+    /// widest serving group, then fewest routed.
     fn backend_load_key(
         &self,
         idx: usize,
@@ -818,7 +834,7 @@ impl RouterCore {
         let width = serving_widths.get(idx).copied().unwrap_or(1).max(1);
         (
             Self::backend_phase_rank(b, hint),
-            b.inflight,
+            Self::backend_phase_cost(b, hint),
             substantial.get(&b.spec.name).copied().unwrap_or(0),
             active.get(&b.spec.name).copied().unwrap_or(0),
             std::cmp::Reverse(width),
@@ -1017,7 +1033,7 @@ impl RouterCore {
                         || (hint == PrefillHint::ShortOrDecode
                             && home_long > 0
                             && other_long == 0
-                            && other_inf <= home_inf)
+                            && other_inf < Self::SHORT_DECODE_PACK_CAP)
                 });
                 match spill {
                     Some(other_idx) => (Some(other_idx), true),
@@ -1034,7 +1050,7 @@ impl RouterCore {
                         let width = serving_widths.get(i).copied().unwrap_or(1).max(1);
                         (
                             Self::backend_phase_rank(b, hint),
-                            b.inflight,
+                            Self::backend_phase_cost(b, hint),
                             std::cmp::Reverse(width),
                             b.routed,
                         )
@@ -6032,7 +6048,8 @@ mod tests {
         assert_eq!(b_nofetch.unwrap().name, "S1");
         r.release_inflight("S1");
 
-        // With KV fetch enabled, ShortOrDecode spills off long-prefilling S1 onto decoding S2.
+        // With KV fetch enabled, ShortOrDecode spills off long-prefilling S1 onto decoding S2,
+        // even when S2 already has more inflight decodes than S1's single long prefill (up to cap 8).
         let (b_spill, _, _) = r.pick_route_for_request_with_hint(
             Some("short-on-prefiller"),
             &skip,
@@ -6046,7 +6063,8 @@ mod tests {
         assert_eq!(b_spill.unwrap().name, "S2");
         r.release_inflight("S2");
 
-        // Verify ShortOrDecode packs onto decoding S2 up to 7 inflight (rank 1) before ranking 2.
+        // Verify ShortOrDecode still spills off S1 (home_inf=1, home_long=1) onto S2 when S2 has
+        // 2..=7 active decodes (`other_inf > home_inf` yet `< SHORT_DECODE_PACK_CAP`), and ranks 1.
         let mut s2_extra = Vec::new();
         for _ in 0..6 {
             assert!(r.acquire_inflight("S2"));
@@ -6060,6 +6078,24 @@ mod tests {
             assert_eq!(s2.inflight, 7);
             assert_eq!(RouterCore::backend_phase_rank(s2, PrefillHint::ShortOrDecode), 1);
         }
+        let (b_spill_busy, _, _) = r.pick_route_for_request_with_hint(
+            Some("short-on-prefiller"),
+            &skip,
+            false,
+            None,
+            &fetch_cluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::ShortOrDecode,
+        );
+        assert_eq!(
+            b_spill_busy.unwrap().name,
+            "S2",
+            "ShortOrDecode must still spill off LongPrefill S1 onto decoding S2 at inflight=7"
+        );
+        r.release_inflight("S2");
+
+        // Once S2 reaches SHORT_DECODE_PACK_CAP (8), rank becomes 2 and spill stops overloading S2.
         assert!(r.acquire_inflight("S2"));
         let g8 = r.wrap_acquired_inflight_with_phase("S2", false);
         g8.phase_handle().mark_decoding();
@@ -6069,10 +6105,55 @@ mod tests {
             assert_eq!(s2.inflight, 8);
             assert_eq!(RouterCore::backend_phase_rank(s2, PrefillHint::ShortOrDecode), 2);
         }
+        let (b_at_cap, _, _) = r.pick_route_for_request_with_hint(
+            Some("short-on-prefiller"),
+            &skip,
+            false,
+            None,
+            &fetch_cluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::ShortOrDecode,
+        );
+        assert_eq!(b_at_cap.unwrap().name, "S1");
+        r.release_inflight("S1");
         drop(g8);
         drop(s2_extra);
         drop(g_dec);
         drop(g_long);
+
+        // Dynamo phase-aware cost tie-break: when both backends are opposite-phase (rank 3)
+        // with equal or higher total inflight on S2, ShortOrDecode prefers S2 (1 long prefill +
+        // 2 decodes -> cost 11) over S1 (2 long prefills -> cost 18).
+        assert!(r.acquire_inflight("S1"));
+        let s1_l1 = r.wrap_acquired_inflight_with_phase("S1", true);
+        assert!(r.acquire_inflight("S1"));
+        let s1_l2 = r.wrap_acquired_inflight_with_phase("S1", true);
+        assert!(r.acquire_inflight("S2"));
+        let s2_l1 = r.wrap_acquired_inflight_with_phase("S2", true);
+        assert!(r.acquire_inflight("S2"));
+        let s2_d1 = r.wrap_acquired_inflight_with_phase("S2", false);
+        s2_d1.phase_handle().mark_decoding();
+        assert!(r.acquire_inflight("S2"));
+        let s2_d2 = r.wrap_acquired_inflight_with_phase("S2", false);
+        s2_d2.phase_handle().mark_decoding();
+        let (b_dynamo, _, _) = r.pick_route_for_request_with_hint(
+            Some("fresh-decode-mixed"),
+            &skip,
+            false,
+            None,
+            &fetch_cluster,
+            &|| Vec::new(),
+            true,
+            PrefillHint::ShortOrDecode,
+        );
+        assert_eq!(
+            b_dynamo.unwrap().name,
+            "S2",
+            "ShortOrDecode must prefer fewer long prefills (Dynamo phase cost) over lower raw inflight"
+        );
+        r.release_inflight("S2");
+        drop((s1_l1, s1_l2, s2_l1, s2_d1, s2_d2));
     }
 
     #[test]
